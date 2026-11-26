@@ -7,14 +7,15 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use iletki_3d::{
-    DiagnosticView, GizmoAxis, Grid3DConfig, GtaoConfig, InfiniteGrid3DLayer, Material3D,
-    MaterialFlags, MaterialId, Mesh3D, Scene3DLayer, SectionCapConfig, SectionCapPattern,
-    TransformGizmoLayer, VisualStyle, triangle_bvh_from_mesh3d,
+    Annotation, AnnotationLayer, DiagnosticView, GizmoAxis, Grid3DConfig, GtaoConfig,
+    InfiniteGrid3DLayer, Material3D, MaterialFlags, MaterialId, Mesh3D, Scene3DLayer,
+    SectionCapConfig, SectionCapPattern, TransformGizmoLayer, ViewCubeLayer, VisualStyle,
+    triangle_bvh_from_mesh3d,
 };
 use iletki_core::{
     Bounds3, Camera, DirtyFlags, DrawPhase, DrawPhaseMask, PickId, Plane, SelectionFilter,
     SelectionLevel, SelectionMask, SelectionPolicy, SnapConfig, SnapKind, SnapMask, Vec2, Vec3,
-    ViewportId, ViewportMode,
+    ViewCubeConfig, ViewCubeRegion, ViewportId, ViewportMode, viewcube_rect,
 };
 use iletki_wgpu::{
     DEPTH_FORMAT, DEPTH_STENCIL_FORMAT, PaintCtx, PrepareCtx, ViewportConfig, ViewportHost,
@@ -3881,4 +3882,178 @@ fn opt_in_cpu_bvh_raycasts_snaps_and_refines_gpu_picks_at_utm_coordinates() {
     assert!(!scene.cpu_bvh_enabled());
     assert!(scene.cpu_bvh().is_none());
     assert!(scene.raycast_screen(&cam, top_px, vp).is_none());
+}
+
+#[test]
+fn viewcube_and_sdf_annotations_render_cleanly_at_utm_and_2d() {
+    let Some((device, queue)) = create_headless_device() else {
+        return;
+    };
+    let vp_u32 = [320u32, 240u32];
+    let vp = Vec2::new(f64::from(vp_u32[0]), f64::from(vp_u32[1]));
+    let origin = Vec3::new(661_858.0, 4_491_159.0, 120.0);
+
+    let mut host = ViewportHost::new(
+        &device,
+        ViewportConfig {
+            color_format: wgpu::TextureFormat::Rgba8Unorm,
+            msaa_samples: 4,
+            clear_color: [0.05, 0.06, 0.08, 1.0],
+            initial_px: vp_u32,
+            upload_budget: iletki_core::UploadBudget::UNLIMITED,
+            ..ViewportConfig::default()
+        },
+    )
+    .expect("viewport host");
+
+    let cam = Camera::perspective_3d(
+        origin + Vec3::new(5.0, -7.0, 5.5),
+        origin + Vec3::new(0.0, 0.0, 1.0),
+        Vec3::Z,
+        45.0_f64.to_radians(),
+        0.05,
+    );
+    *host.camera_mut() = cam.clone();
+
+    let mut scene = Scene3DLayer::new(1);
+    let mut box_mesh = Mesh3D::at_origin(origin);
+    box_mesh.push_box_with_edges(
+        Vec3::new(-1.0, -1.0, 0.0),
+        Vec3::new(1.0, 1.0, 2.0),
+        [150, 165, 180, 255],
+        [20, 25, 35, 255],
+        PickId::new(1, 1, 0),
+        true,
+    );
+    scene.insert(box_mesh);
+
+    let vc_cfg = ViewCubeConfig {
+        size_px: 96.0,
+        margin_px: 10.0,
+        ..ViewCubeConfig::default()
+    };
+    let mut viewcube = ViewCubeLayer::new(2, vc_cfg);
+    let mut annotations = AnnotationLayer::new(3);
+
+    // 1. Baseline: scene + ViewCube (annotations empty = strictly zero-tax).
+    assert!(annotations.is_empty());
+    let render_img = |host: &mut ViewportHost,
+                      scene: &mut Scene3DLayer,
+                      vc: &mut ViewCubeLayer,
+                      ann: &mut AnnotationLayer| {
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        let mut layers: [&mut dyn ViewportLayer<()>; 3] = [scene, vc, ann];
+        host.render_to_texture(&device, &queue, &mut enc, &(), &mut layers);
+        queue.submit(std::iter::once(enc.finish()));
+        host.readback_rgba_blocking(&device, &queue)
+            .expect("readback")
+    };
+
+    let img_base = render_img(&mut host, &mut scene, &mut viewcube, &mut annotations);
+    let vc_rect = viewcube_rect(vc_cfg, vp).expect("viewcube rect");
+    let count_lit_in_rect = |img: &iletki_wgpu::RgbaImage, x0: u32, y0: u32, x1: u32, y1: u32| {
+        let mut lit = 0usize;
+        for y in y0..y1.min(img.height) {
+            for x in x0..x1.min(img.width) {
+                if let Some(px) = img.pixel(x, y)
+                    && (px[0] > 40 || px[1] > 40 || px[2] > 40)
+                {
+                    lit += 1;
+                }
+            }
+        }
+        lit
+    };
+    let vc_lit = count_lit_in_rect(
+        &img_base,
+        vc_rect.min.x as u32,
+        vc_rect.min.y as u32,
+        vc_rect.max.x as u32,
+        vc_rect.max.y as u32,
+    );
+    assert!(
+        vc_lit > 400,
+        "ViewCube must render visibly in top-right corner (vc_lit={vc_lit})"
+    );
+
+    // 2. Hovering ViewCube TOP face changes rendered corner pixels to accent blue highlight.
+    let vc_center = (vc_rect.min + vc_rect.max) * 0.5;
+    let hit = viewcube.on_pointer_move(&cam, vc_center, vp);
+    assert!(hit.is_some(), "ViewCube center must hit under 3D camera");
+    viewcube.set_hovered(Some(ViewCubeRegion::TOP));
+    let img_hover = render_img(&mut host, &mut scene, &mut viewcube, &mut annotations);
+    assert_ne!(
+        img_base.pixels, img_hover.pixels,
+        "ViewCube hover highlight must visibly update the cube facet"
+    );
+
+    // Clicking ViewCube produces a valid CameraTransition.
+    let bounds = Bounds3::from_corners(origin - Vec3::splat(2.0), origin + Vec3::splat(2.0));
+    let (mut tr, pivot, region) = viewcube
+        .transition_for_click(&cam, bounds, vc_center, vp)
+        .expect("ViewCube click transition");
+    assert!(pivot.approx_eq(origin, 1e-6));
+    assert!(!region.label().is_empty());
+    let mut anim_cam = cam.clone();
+    assert!(tr.tick(0.5, &mut anim_cam));
+
+    // 3. Add full suite of UTM-anchored M7.2 SDF dimensions & callouts and verify visible output.
+    let id_dim = annotations.insert(Annotation::linear_dimension(
+        origin + Vec3::new(-1.0, -1.0, 2.0),
+        origin + Vec3::new(1.0, -1.0, 2.0),
+        Vec3::new(0.0, 0.0, 0.5),
+    ));
+    annotations.insert(Annotation::angular_dimension(
+        origin + Vec3::new(-1.0, -1.0, 0.0),
+        origin + Vec3::new(1.0, -1.0, 0.0),
+        origin + Vec3::new(-1.0, -1.0, 2.0),
+        0.75,
+    ));
+    annotations.insert(Annotation::callout(
+        origin + Vec3::new(1.0, 1.0, 2.0),
+        "ROOF",
+        Vec2::new(26.0, -20.0),
+    ));
+    annotations.insert(Annotation::spot_coordinate(origin, Vec2::new(-40.0, 24.0)));
+
+    let img_ann = render_img(&mut host, &mut scene, &mut viewcube, &mut annotations);
+    let diff_px = img_hover
+        .pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(img_ann.pixels.as_chunks::<4>().0.iter())
+        .filter(|(a, b)| a != b)
+        .count();
+    assert!(
+        diff_px > 250,
+        "SDF annotations and dimensions must render crisply over 3D scene (diff_px={diff_px})"
+    );
+
+    // 4. Hiding ViewCube and clearing annotations restores clean baseline.
+    assert!(annotations.remove(id_dim));
+    annotations.clear();
+    viewcube.set_visible(false);
+    let img_clean = render_img(&mut host, &mut scene, &mut viewcube, &mut annotations);
+    let vc_after_hide = count_lit_in_rect(
+        &img_clean,
+        vc_rect.min.x as u32,
+        vc_rect.min.y as u32,
+        vc_rect.max.x as u32,
+        vc_rect.max.y as u32,
+    );
+    assert_eq!(
+        vc_after_hide, 0,
+        "hidden ViewCube must draw zero pixels in top-right corner"
+    );
+
+    // 5. Verify 2D Ortho2D camera renders SDF text annotations cleanly at UTM coordinates.
+    *host.camera_mut() = Camera::ortho_2d(Vec2::new(origin.x, origin.y), 25.0);
+    annotations.insert(Annotation::label(origin, "2D UTM 12.50 m"));
+    let img_2d = render_img(&mut host, &mut scene, &mut viewcube, &mut annotations);
+    let lit_2d = count_lit_in_rect(&img_2d, 0, 0, vp_u32[0], vp_u32[1]);
+    assert!(
+        lit_2d > 40,
+        "2D Ortho2D SDF text annotation must render visibly (lit_2d={lit_2d})"
+    );
 }

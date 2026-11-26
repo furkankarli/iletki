@@ -29,8 +29,9 @@ pub use iletki_2d::{
 pub use iletki_3d as cad3d;
 #[cfg(feature = "cad3d")]
 pub use iletki_3d::{
-    Chunk3DId, DiagnosticView, GizmoAxis, Grid3DConfig, GridPlane, GtaoConfig, InfiniteGrid3DLayer,
+    Annotation, AnnotationId, AnnotationKind, AnnotationLayer, AnnotationStyle, Chunk3DId,
+    DiagnosticView, GizmoAxis, Grid3DConfig, GridPlane, GtaoConfig, InfiniteGrid3DLayer,
     Instance3D, InstancedMesh3DLayer, Material3D, MaterialFlags, MaterialId, Mesh3D, Scene3DLayer,
     SceneRayHit, SceneSelectionHit, SceneSnapResult, SectionCapConfig, SectionCapPattern,
-    TransformGizmoLayer, Vertex3D, VisualStyle, triangle_bvh_from_mesh3d,
+    TransformGizmoLayer, Vertex3D, ViewCubeLayer, VisualStyle, triangle_bvh_from_mesh3d,
 };
