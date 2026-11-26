@@ -1,8 +1,16 @@
 //! 2D CAD/vector mesh builders and [`Scene2DLayer`] implementing [`iletki_wgpu::ViewportLayer`].
 
+use crate::curve::{
+    flatten_arc, flatten_cubic_bezier, flatten_elliptical_arc, flatten_quad_bezier,
+};
+use crate::hatch::{HatchStyle, generate_hatch_segments};
 use crate::paged_buffer::{PagedBuffer, SlotHandle};
+use crate::polygon::triangulate_polygon;
 use crate::spatial::{TileRange, bucket_plain, bucket_wide};
-use crate::vertex::{DrawStyle2D, Vertex2D, WideVertex2D, push_wide_segment};
+use crate::vertex::{
+    CAP_SEAMLESS, DrawStyle2D, StrokeStyle2D, Vertex2D, WideVertex2D, push_wide_join_internal,
+    push_wide_segment, push_wide_segment_internal,
+};
 use iletki_core::{DrawPhase, DrawPhaseMask, PickId, Vec2};
 use iletki_wgpu::{
     CAMERA_WGSL, DEPTH_FORMAT, LayerRevision, PICK_ID_FORMAT, PaintCtx, PrepareCtx, ViewportLayer,
@@ -144,6 +152,481 @@ impl Mesh2D {
         self.push_line(p10, p11, style);
         self.push_line(p11, p01, style);
         self.push_line(p01, p00, style);
+    }
+
+    /// Pushes an analytic-AA styled line segment with configurable width, caps, and dash pattern.
+    pub fn push_styled_line(
+        &mut self,
+        a: Vec2,
+        b: Vec2,
+        stroke: StrokeStyle2D,
+        style: DrawStyle2D,
+    ) {
+        let prev = self.wide.len();
+        let cap = stroke.cap as u32;
+        if push_wide_segment_internal(
+            &mut self.wide,
+            a,
+            b,
+            stroke.width_pt,
+            cap,
+            cap,
+            0.0,
+            stroke.dash,
+            style,
+        ) {
+            Self::record_pick_ids(&mut self.wide_pick_ids, prev, 6, style.pick_id);
+        }
+    }
+
+    /// Pushes a 1 px open or closed polyline through `points`.
+    pub fn push_polyline(&mut self, points: &[Vec2], closed: bool, style: DrawStyle2D) {
+        if points.len() < 2 {
+            return;
+        }
+        for pair in points.windows(2) {
+            if let [a, b] = pair {
+                self.push_line(*a, *b, style);
+            }
+        }
+        if closed
+            && points.len() >= 3
+            && let (Some(&last), Some(&first)) = (points.last(), points.first())
+        {
+            self.push_line(last, first, style);
+        }
+    }
+
+    /// Pushes an analytic-AA styled polyline with exact caps, zero-overlap GPU joins (`Miter`,
+    /// `Bevel`, or `Round`), and continuous arc-length dash cadence across all segments.
+    pub fn push_polyline_styled(
+        &mut self,
+        points: &[Vec2],
+        closed: bool,
+        stroke: StrokeStyle2D,
+        style: DrawStyle2D,
+    ) {
+        if points.len() < 2 || !stroke.width_pt.is_finite() || stroke.width_pt <= 0.0 {
+            return;
+        }
+        // Filter consecutive coincident or non-finite points cleanly.
+        let mut pts: Vec<Vec2> = Vec::with_capacity(points.len());
+        for &p in points {
+            if !p.is_finite() {
+                continue;
+            }
+            if pts
+                .last()
+                .is_some_and(|prev: &Vec2| (*prev - p).length_squared() <= 1e-20)
+            {
+                continue;
+            }
+            pts.push(p);
+        }
+        if closed
+            && pts.len() >= 2
+            && let (Some(&first), Some(&last)) = (pts.first(), pts.last())
+            && (first - last).length_squared() <= 1e-20
+        {
+            pts.pop();
+        }
+        let n = pts.len();
+        if n < 2 {
+            return;
+        }
+        let seg_count = if closed && n >= 3 { n } else { n - 1 };
+        let open_cap = stroke.cap as u32;
+
+        let mut arc_len = 0.0_f64;
+        let mut seg_dirs: Vec<Vec2> = Vec::with_capacity(seg_count);
+        let mut seg_end_offsets: Vec<f64> = Vec::with_capacity(seg_count);
+
+        for i in 0..seg_count {
+            let (Some(&a), Some(&b)) = (pts.get(i), pts.get((i + 1) % n)) else {
+                continue;
+            };
+            let delta = b - a;
+            let len = delta.length();
+            if !len.is_finite() || len <= 1e-12 {
+                continue;
+            }
+            let dir = delta / len;
+            let start_cap = if !closed && i == 0 {
+                open_cap
+            } else {
+                CAP_SEAMLESS
+            };
+            let end_cap = if !closed && i + 1 == seg_count {
+                open_cap
+            } else {
+                CAP_SEAMLESS
+            };
+            let prev = self.wide.len();
+            if push_wide_segment_internal(
+                &mut self.wide,
+                a,
+                b,
+                stroke.width_pt,
+                start_cap,
+                end_cap,
+                arc_len,
+                stroke.dash,
+                style,
+            ) {
+                Self::record_pick_ids(&mut self.wide_pick_ids, prev, 6, style.pick_id);
+            }
+            arc_len += len;
+            seg_dirs.push(dir);
+            seg_end_offsets.push(arc_len);
+        }
+
+        // Emit zero-overlap analytic-AA GPU joins at interior corners (and wrap corner if closed).
+        let join_count = if closed && seg_dirs.len() >= 3 {
+            seg_dirs.len()
+        } else {
+            seg_dirs.len().saturating_sub(1)
+        };
+        for j in 0..join_count {
+            let next_j = (j + 1) % seg_dirs.len();
+            let (Some(&d_in), Some(&d_out), Some(&offset), Some(&vertex)) = (
+                seg_dirs.get(j),
+                seg_dirs.get(next_j),
+                seg_end_offsets.get(j),
+                pts.get((j + 1) % n),
+            ) else {
+                continue;
+            };
+            let prev = self.wide.len();
+            if push_wide_join_internal(&mut self.wide, vertex, d_in, d_out, stroke, offset, style) {
+                Self::record_pick_ids(&mut self.wide_pick_ids, prev, 6, style.pick_id);
+            }
+        }
+    }
+
+    /// Pushes a 1 px quadratic Bézier curve flattened within `tolerance_world`.
+    pub fn push_quad_bezier(
+        &mut self,
+        p0: Vec2,
+        p1: Vec2,
+        p2: Vec2,
+        tolerance_world: f64,
+        style: DrawStyle2D,
+    ) {
+        let mut pts = Vec::new();
+        flatten_quad_bezier(p0, p1, p2, tolerance_world, &mut pts);
+        self.push_polyline(&pts, false, style);
+    }
+
+    /// Pushes an analytic-AA styled quadratic Bézier curve flattened within `tolerance_world`.
+    pub fn push_quad_bezier_styled(
+        &mut self,
+        p0: Vec2,
+        p1: Vec2,
+        p2: Vec2,
+        tolerance_world: f64,
+        stroke: StrokeStyle2D,
+        style: DrawStyle2D,
+    ) {
+        let mut pts = Vec::new();
+        flatten_quad_bezier(p0, p1, p2, tolerance_world, &mut pts);
+        self.push_polyline_styled(&pts, false, stroke, style);
+    }
+
+    /// Pushes a 1 px cubic Bézier curve flattened within `tolerance_world`.
+    pub fn push_cubic_bezier(
+        &mut self,
+        p0: Vec2,
+        p1: Vec2,
+        p2: Vec2,
+        p3: Vec2,
+        tolerance_world: f64,
+        style: DrawStyle2D,
+    ) {
+        let mut pts = Vec::new();
+        flatten_cubic_bezier(p0, p1, p2, p3, tolerance_world, &mut pts);
+        self.push_polyline(&pts, false, style);
+    }
+
+    /// Pushes an analytic-AA styled cubic Bézier curve flattened within `tolerance_world`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_cubic_bezier_styled(
+        &mut self,
+        p0: Vec2,
+        p1: Vec2,
+        p2: Vec2,
+        p3: Vec2,
+        tolerance_world: f64,
+        stroke: StrokeStyle2D,
+        style: DrawStyle2D,
+    ) {
+        let mut pts = Vec::new();
+        flatten_cubic_bezier(p0, p1, p2, p3, tolerance_world, &mut pts);
+        self.push_polyline_styled(&pts, false, stroke, style);
+    }
+
+    /// Pushes a 1 px circular arc flattened within `tolerance_world`.
+    pub fn push_arc(
+        &mut self,
+        center: Vec2,
+        radius: f64,
+        start_angle: f64,
+        sweep_angle: f64,
+        tolerance_world: f64,
+        style: DrawStyle2D,
+    ) {
+        let mut pts = Vec::new();
+        flatten_arc(
+            center,
+            radius,
+            start_angle,
+            sweep_angle,
+            tolerance_world,
+            &mut pts,
+        );
+        self.push_polyline(&pts, false, style);
+    }
+
+    /// Pushes an analytic-AA styled circular arc flattened within `tolerance_world`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_arc_styled(
+        &mut self,
+        center: Vec2,
+        radius: f64,
+        start_angle: f64,
+        sweep_angle: f64,
+        tolerance_world: f64,
+        stroke: StrokeStyle2D,
+        style: DrawStyle2D,
+    ) {
+        let mut pts = Vec::new();
+        flatten_arc(
+            center,
+            radius,
+            start_angle,
+            sweep_angle,
+            tolerance_world,
+            &mut pts,
+        );
+        self.push_polyline_styled(&pts, false, stroke, style);
+    }
+
+    /// Pushes a 1 px circle outline flattened within `tolerance_world`.
+    pub fn push_circle(
+        &mut self,
+        center: Vec2,
+        radius: f64,
+        tolerance_world: f64,
+        style: DrawStyle2D,
+    ) {
+        let mut pts = Vec::new();
+        flatten_arc(
+            center,
+            radius,
+            0.0,
+            std::f64::consts::TAU,
+            tolerance_world,
+            &mut pts,
+        );
+        self.push_polyline(&pts, true, style);
+    }
+
+    /// Pushes an analytic-AA styled circle outline flattened within `tolerance_world`.
+    pub fn push_circle_styled(
+        &mut self,
+        center: Vec2,
+        radius: f64,
+        tolerance_world: f64,
+        stroke: StrokeStyle2D,
+        style: DrawStyle2D,
+    ) {
+        let mut pts = Vec::new();
+        flatten_arc(
+            center,
+            radius,
+            0.0,
+            std::f64::consts::TAU,
+            tolerance_world,
+            &mut pts,
+        );
+        self.push_polyline_styled(&pts, true, stroke, style);
+    }
+
+    /// Pushes a filled circle triangulated cleanly from its center within `tolerance_world`.
+    pub fn push_circle_fill(
+        &mut self,
+        center: Vec2,
+        radius: f64,
+        tolerance_world: f64,
+        style: DrawStyle2D,
+    ) {
+        self.push_ellipse_fill(
+            center,
+            Vec2::new(radius, radius),
+            0.0,
+            tolerance_world,
+            style,
+        );
+    }
+
+    /// Pushes a 1 px rotated elliptical arc flattened within `tolerance_world`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_elliptical_arc(
+        &mut self,
+        center: Vec2,
+        radii: Vec2,
+        rotation: f64,
+        start_angle: f64,
+        sweep_angle: f64,
+        tolerance_world: f64,
+        style: DrawStyle2D,
+    ) {
+        let mut pts = Vec::new();
+        flatten_elliptical_arc(
+            center,
+            radii,
+            rotation,
+            start_angle,
+            sweep_angle,
+            tolerance_world,
+            &mut pts,
+        );
+        self.push_polyline(&pts, false, style);
+    }
+
+    /// Pushes an analytic-AA styled rotated elliptical arc flattened within `tolerance_world`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_elliptical_arc_styled(
+        &mut self,
+        center: Vec2,
+        radii: Vec2,
+        rotation: f64,
+        start_angle: f64,
+        sweep_angle: f64,
+        tolerance_world: f64,
+        stroke: StrokeStyle2D,
+        style: DrawStyle2D,
+    ) {
+        let mut pts = Vec::new();
+        flatten_elliptical_arc(
+            center,
+            radii,
+            rotation,
+            start_angle,
+            sweep_angle,
+            tolerance_world,
+            &mut pts,
+        );
+        self.push_polyline_styled(&pts, false, stroke, style);
+    }
+
+    /// Pushes a 1 px rotated ellipse outline flattened within `tolerance_world`.
+    pub fn push_ellipse(
+        &mut self,
+        center: Vec2,
+        radii: Vec2,
+        rotation: f64,
+        tolerance_world: f64,
+        style: DrawStyle2D,
+    ) {
+        let mut pts = Vec::new();
+        flatten_elliptical_arc(
+            center,
+            radii,
+            rotation,
+            0.0,
+            std::f64::consts::TAU,
+            tolerance_world,
+            &mut pts,
+        );
+        self.push_polyline(&pts, true, style);
+    }
+
+    /// Pushes an analytic-AA styled rotated ellipse outline flattened within `tolerance_world`.
+    pub fn push_ellipse_styled(
+        &mut self,
+        center: Vec2,
+        radii: Vec2,
+        rotation: f64,
+        tolerance_world: f64,
+        stroke: StrokeStyle2D,
+        style: DrawStyle2D,
+    ) {
+        let mut pts = Vec::new();
+        flatten_elliptical_arc(
+            center,
+            radii,
+            rotation,
+            0.0,
+            std::f64::consts::TAU,
+            tolerance_world,
+            &mut pts,
+        );
+        self.push_polyline_styled(&pts, true, stroke, style);
+    }
+
+    /// Pushes a filled rotated ellipse triangulated cleanly from its center within `tolerance_world`.
+    pub fn push_ellipse_fill(
+        &mut self,
+        center: Vec2,
+        radii: Vec2,
+        rotation: f64,
+        tolerance_world: f64,
+        style: DrawStyle2D,
+    ) {
+        let mut pts = Vec::new();
+        flatten_elliptical_arc(
+            center,
+            radii,
+            rotation,
+            0.0,
+            std::f64::consts::TAU,
+            tolerance_world,
+            &mut pts,
+        );
+        for pair in pts.windows(2) {
+            if let [a, b] = pair {
+                self.push_triangle(center, *a, *b, style);
+            }
+        }
+    }
+
+    /// Pushes a filled 2D polygon defined by `outer` and zero or more `holes`, triangulated in
+    /// exact local-anchored `f64` precision.
+    pub fn push_polygon_fill(&mut self, outer: &[Vec2], holes: &[&[Vec2]], style: DrawStyle2D) {
+        for [a, b, c] in triangulate_polygon(outer, holes) {
+            self.push_triangle(a, b, c, style);
+        }
+    }
+
+    /// Pushes a parametric CAD hatch (`ANSI31`, `ANSI37`, `Brick`, `Dots`, `Grid`, `Custom`)
+    /// analytically clipped to `(outer, holes)` in `f64`, with optional solid background fill and
+    /// analytic-AA wide or 1 px strokes.
+    pub fn push_hatch(
+        &mut self,
+        outer: &[Vec2],
+        holes: &[&[Vec2]],
+        hatch: &HatchStyle,
+        style: DrawStyle2D,
+    ) {
+        if let Some(bg) = hatch.background_fill {
+            let bg_depth = (style.depth - 1e-4).max(1e-5);
+            self.push_polygon_fill(
+                outer,
+                holes,
+                DrawStyle2D::new(bg, style.linear, bg_depth, style.pick_id),
+            );
+        }
+        let segs = generate_hatch_segments(outer, holes, hatch);
+        if let Some(width_pt) = hatch.line_width_pt {
+            let stroke = StrokeStyle2D::solid(width_pt).with_cap(crate::vertex::LineCap::Butt);
+            for (a, b) in segs {
+                self.push_styled_line(a, b, stroke, style);
+            }
+        } else {
+            for (a, b) in segs {
+                self.push_line(a, b, style);
+            }
+        }
     }
 }
 
@@ -401,7 +884,10 @@ impl Scene2DLayer {
                 4 => Float32x2,
                 5 => Float32,
                 6 => Unorm8x4,
-                7 => Float32
+                7 => Float32,
+                9 => Float32,
+                10 => Float32x2,
+                11 => Uint32
             ],
         };
         let pick_layout = wgpu::VertexBufferLayout {
@@ -484,7 +970,7 @@ impl Scene2DLayer {
                 "iletki-2d wide",
                 wgpu::PrimitiveTopology::TriangleList,
                 "vs_wide",
-                "fs_color",
+                "fs_wide",
                 &wide_only,
                 ctx.color_format,
                 ctx.depth_format,
@@ -517,7 +1003,7 @@ impl Scene2DLayer {
                 "iletki-2d wide pick",
                 wgpu::PrimitiveTopology::TriangleList,
                 "vs_wide_pick",
-                "fs_pick",
+                "fs_wide_pick",
                 &wide_and_pick,
                 PICK_ID_FORMAT,
                 DEPTH_FORMAT,

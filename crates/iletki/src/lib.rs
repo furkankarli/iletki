@@ -28,8 +28,11 @@ pub use iletki_wgpu::{
 pub use iletki_2d as cad2d;
 #[cfg(feature = "cad2d")]
 pub use iletki_2d::{
-    Chunk2DHandle, DrawStyle2D, GridStyle, Mesh2D, PagedBuffer, Scene2DLayer, SlotHandle,
-    TileRange, Vertex2D, WideVertex2D, order_to_depth, push_wide_segment, to_linear,
+    Chunk2DHandle, DashPattern, DrawStyle2D, GridStyle, HatchLineDef, HatchPattern, HatchStyle,
+    LineCap, LineJoin, MAX_CURVE_SEGMENTS, Mesh2D, PagedBuffer, Scene2DLayer, SlotHandle,
+    StrokeStyle2D, TileRange, Vertex2D, WideVertex2D, flatten_arc, flatten_cubic_bezier,
+    flatten_elliptical_arc, flatten_quad_bezier, generate_hatch_segments, order_to_depth,
+    polygon_signed_area, push_wide_segment, screen_curve_tolerance, to_linear, triangulate_polygon,
 };
 
 #[cfg(feature = "cad3d")]
