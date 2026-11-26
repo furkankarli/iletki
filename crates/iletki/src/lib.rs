@@ -74,3 +74,21 @@ pub use iletki_pbr::{
     PbrMeshId, PbrPlugin, PbrScene3DLayer, PbrTexture, PbrTextureId, PbrVertex, ShadowConfig,
     ToneMap,
 };
+
+#[cfg(feature = "io")]
+pub use iletki_io as io;
+#[cfg(feature = "io")]
+pub use iletki_io::{
+    ImportedMaterial, ImportedMesh, ImportedPoint, ImportedPointCloud, ImportedScene, IoError,
+    MeshSink, PointSink, load_glb_bytes, load_gltf_bytes, load_las_bytes, load_obj_bytes,
+    load_stl_bytes, stream_las_bytes,
+};
+
+#[cfg(feature = "io")]
+mod io_bridge;
+#[cfg(all(feature = "io", feature = "points"))]
+pub use io_bridge::{imported_cloud_to_point_cloud, insert_imported_point_cloud};
+#[cfg(all(feature = "io", feature = "cad3d"))]
+pub use io_bridge::{imported_mesh_to_mesh3d, insert_imported_scene_3d};
+#[cfg(all(feature = "io", feature = "pbr"))]
+pub use io_bridge::{imported_mesh_to_pbr, insert_imported_scene_pbr};

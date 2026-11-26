@@ -23,7 +23,8 @@ kit-annotations = ["wgpu", "dep:iletki-kit", "iletki-kit/annotations"]
 kit = ["kit-viewcube", "kit-snap", "kit-annotations"]
 points = ["wgpu", "dep:iletki-points"]
 pbr = ["wgpu", "dep:iletki-pbr"]
-full = ["wgpu", "cad2d", "cad3d", "kit", "points", "pbr"]
+io = ["dep:iletki-io"]
+full = ["wgpu", "cad2d", "cad3d", "kit", "points", "pbr", "io"]
 threaded = ["iletki-3d?/threaded"]
 profiling = ["wgpu", "iletki-wgpu/profiling", "iletki-3d?/profiling"]
 
@@ -43,6 +44,7 @@ iletki-3d = { workspace = true, optional = true }
 iletki-kit = { workspace = true, default-features = false, optional = true }
 iletki-points = { workspace = true, optional = true }
 iletki-pbr = { workspace = true, optional = true }
+iletki-io = { workspace = true, optional = true }
 
 [lints]
 workspace = true
