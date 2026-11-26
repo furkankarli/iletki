@@ -18,7 +18,7 @@ every CI run by `cargo xtask layers`.
 | 3 | `iletki-egui` | ready | Optional thin `egui` / `eframe` adapter (`ViewportPaintCallback`, input & command translation) |
 | 3 | `iletki-slint` | ready | Optional Slint adapter using an application-supplied image importer, with viewport sizing and picking in logical coordinates |
 | 3 | `iletki` | ready | Top-level facade re-exporting workspace crates behind granular features (`wgpu`, `cad2d`, `cad3d`, `kit-viewcube`, `kit-snap`, `kit-annotations`, `kit`, `points`, `pbr`, `io`, `full`) plus 3-line `io_bridge` helpers and headless visual/benchmark showcase (`examples/showcase.rs`) |
-| app | `iletki-demo` | ready | Standalone interactive desktop test app (`winit` + `wgpu`, unpublished) exercising 3D Arch, 4-Way Quad-View, 2D 500k UTM CAD, 100k 3D Instancing, Section Clips, ViewCube, CAD Snapping, SDF Dimensioning and 64-bit GPU Picking |
+| app | `iletki-demo` | ready | Standalone interactive desktop test app (`winit` + `wgpu`, unpublished) exercising 3D Arch, 4-Way Quad-View, 2D 500k UTM CAD, 100k 3D Instancing, 3D PBR Studio (GGX + IBL + 3-Cascade CSM + AgX), UTM LiDAR Point Cloud (EDL + Colormap LUTs), `iletki-io` STL/OBJ/GLB/LAS import, Section Clips, ViewCube, CAD Snapping, SDF Dimensioning and 64-bit GPU Picking |
 
 ## Principles
 

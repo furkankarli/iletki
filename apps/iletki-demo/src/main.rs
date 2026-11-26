@@ -13,12 +13,15 @@
 //! - `1` : 3D Architectural Scene (Shaded with Edges + JFA Outline + Grid + Gizmo)
 //! - `2` : 2D National-Grid CAD Stress (500,000 segments at UTM 661km / 4491km)
 //! - `3` : 100,000-Instance 3D City Stress (1.2M triangles in 1 draw call)
+//! - `4` : 3D PBR Studio Showcase (Metallic-Roughness GGX + HDR IBL + 3-Cascade CSM + AgX)
+//! - `5` : 3D LiDAR Point Cloud at UTM 661km (`f64` Octree + Eye-Dome Lighting + Colormap LUTs)
+//! - `E` : Cycle PBR IBL preset (Scene 4) / Toggle LiDAR Eye-Dome Lighting (Scene 5)
 //! - `Q` : Toggle 4-Way CAD Quad-View (Top / Persp / Front / Right in 1 CommandEncoder)
-//! - `C` : Toggle 3D Section Clip Plane
+//! - `C` : Toggle 3D Section Clip Plane (works in Arch3D, PBR Studio, and 661km UTM LiDAR)
 //! - `K` : Cycle Section Caps (Off / Solid / Hatch / CrossHatch)
 //! - `A` : Toggle Full-Res Depth-Only GTAO (Ambient Occlusion)
-//! - `S` : Cycle CAD VisualStyle (Shaded+Edges / Shaded / Technical / Wireframe / X-Ray)
-//! - `D` : Cycle DiagnosticView (None / Normals / Facets / Backfaces / Overdraw / Chunks / Depth)
+//! - `S` : Cycle VisualStyle (Scene 1) / ToneMap (Scene 4) / Scientific Colormap (Scene 5)
+//! - `D` : Cycle DiagnosticView (Scene 1) / Toggle CSM Shadows (Scene 4) / Splat Style (Scene 5)
 //! - `G` : Toggle Ghost (WBOIT) on selected 3D part(s)
 //! - `O` : Toggle Weighted Blended OIT for translucent vertex-alpha meshes
 //! - `N` : Toggle live `f64` CPU-BVH CAD Snapping (Endpoint/Intersection/Midpoint/Center/Perp/Edge/Face/Grid)
@@ -32,7 +35,8 @@
 //! - `M` : Toggle `OnDemand` (0 static draws on idle) vs `Continuous`
 //! - `R` : Reset camera
 //!
-//! Set `ILETKI_DEMO_MODEL=/path/to/model.iltmesh` to inspect a tessellated CAD/BIM model interactively.
+//! Set `ILETKI_DEMO_MODEL=/path/to/model.{stl,obj,glb,las,iltmesh}` to inspect a 3D mesh or LiDAR
+//! point cloud interactively via `iletki-io`.
 
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
@@ -44,16 +48,20 @@ mod preview;
 use iletki::gpu::wgpu;
 use iletki::{
     Annotation, AnnotationPlugin, AnnotationStyle, Blackboard, Bounds2, Bounds3, Cad2DRig,
-    CadSnapPlugin, Camera, CameraTransition, Chunk3DId, DashPattern, DiagnosticView, DirtyFlags,
-    DrawStyle2D, Grid3DConfig, GridStyle, GtaoConfig, HatchPattern, HatchStyle,
-    InfiniteGrid3DLayer, Instance3D, InstancedMesh3DLayer, LineCap, LineJoin, MeasureMode, Mesh2D,
-    Mesh3D, Modifiers, OperatorCtx, OperatorOutcome, OrbitPivotTarget, OrbitRig, OutlineConfig,
-    PassTargetDesc, PendingPick, PendingSlotPreview, PickHit, PickId, Plane, PointerButton,
-    Projection, Scene2DLayer, Scene3DLayer, ScrollUnit, SectionCapConfig, SectionCapPattern,
-    SelectionCandidate, SelectionFilter, SelectionLevel, SelectionMask, SelectionPolicy,
-    SnapConfig, SnapKind, SnapMask, StandardView, StrokeStyle2D, TransformGizmoLayer, Vec2, Vec3,
-    ViewCubeConfig, ViewCubePlugin, ViewportConfig, ViewportHost, ViewportInput, ViewportLayer,
-    ViewportMode, ViewportPlugin, VisualStyle, order_to_depth, refine_gpu_pick, select_scene,
+    CadSnapPlugin, Camera, CameraTransition, Chunk3DId, ColorMap, ColorMode, DashPattern,
+    DiagnosticView, DirtyFlags, DrawStyle2D, EdlConfig, ElevationAxis, EnvironmentPreset,
+    Grid3DConfig, GridStyle, GtaoConfig, HatchPattern, HatchStyle, InfiniteGrid3DLayer, Instance3D,
+    InstancedMesh3DLayer, LineCap, LineJoin, MeasureMode, Mesh2D, Mesh3D, Modifiers, OperatorCtx,
+    OperatorOutcome, OrbitPivotTarget, OrbitRig, OutlineConfig, PassTargetDesc, PbrEnvironment,
+    PbrMaterial, PbrMesh, PbrScene3DLayer, PbrTexture, PendingPick, PendingSlotPreview, PickHit,
+    PickId, Plane, PointCloud, PointCloud3DLayer, PointCloudConfig, PointShape, PointSizeMode,
+    PointerButton, Projection, Scene2DLayer, Scene3DLayer, ScrollUnit, SectionCapConfig,
+    SectionCapPattern, SelectionCandidate, SelectionFilter, SelectionLevel, SelectionMask,
+    SelectionPolicy, ShadowConfig, SnapConfig, SnapKind, SnapMask, StandardView, StrokeStyle2D,
+    ToneMap, TransformGizmoLayer, Vec2, Vec3, ViewCubeConfig, ViewCubePlugin, ViewportConfig,
+    ViewportHost, ViewportInput, ViewportLayer, ViewportMode, ViewportPlugin, VisualStyle,
+    imported_mesh_to_mesh3d, insert_imported_point_cloud, load_glb_bytes, load_las_bytes,
+    load_obj_bytes, load_stl_bytes, order_to_depth, refine_gpu_pick, select_scene,
 };
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -149,6 +157,8 @@ enum DemoScene {
     Arch3D,
     Cad2D,
     Instanced100k,
+    PbrStudio,
+    LidarPoints,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -319,6 +329,12 @@ struct GpuState {
     snap_plugin: CadSnapPlugin,
     blackboard: Blackboard,
     instanced_3d: InstancedMesh3DLayer,
+    pbr_3d: PbrScene3DLayer,
+    points_3d: PointCloud3DLayer,
+    lidar_origin: Vec3,
+    lidar_z_range: (f64, f64),
+    lidar_mode_idx: u8,
+    lidar_size_idx: u8,
     scene_2d: Scene2DLayer,
     origin_2d: Vec2,
 
@@ -466,6 +482,8 @@ impl GpuState {
 
         let mut bench_fit = None;
         let mut bench_edits = Vec::new();
+        let mut initial_scene = DemoScene::Arch3D;
+        let mut loaded_lidar: Option<(PointCloud3DLayer, Vec3, (f64, f64))> = None;
         let interactive_bvh = bench.is_none();
         let (scene_3d, chunks_3d) = match bench.as_ref().map(|b| &b.scene) {
             Some(latency::Scene::Wide) => {
@@ -507,24 +525,105 @@ impl GpuState {
                 bench_scene(fixture.meshes, &mut bench_edits, false)
             }
             _ => {
-                if let Some(path) = std::env::var_os("ILETKI_DEMO_MODEL") {
-                    let fixture = assembly_fixture::load(std::path::Path::new(&path))
-                        .map_err(|error| error.to_string())?;
-                    let center = fixture.bounds.center().ok_or("model bounds are empty")?;
-                    let radius = fixture.bounds.radius() * 2.2;
-                    if !center.is_finite() || !radius.is_finite() || radius <= 0.0 {
-                        return Err("model camera bounds are invalid".into());
+                if let Some(path_os) = std::env::var_os("ILETKI_DEMO_MODEL") {
+                    let path = std::path::Path::new(&path_os);
+                    let ext = path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(str::to_ascii_lowercase);
+                    match ext.as_deref() {
+                        Some("stl" | "obj" | "glb") => {
+                            let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+                            let imported = match ext.as_deref() {
+                                Some("stl") => load_stl_bytes(&bytes),
+                                Some("obj") => load_obj_bytes(&bytes),
+                                _ => load_glb_bytes(&bytes),
+                            }
+                            .map_err(|e| e.to_string())?;
+                            let mut bounds = Bounds3::EMPTY;
+                            let mut meshes = Vec::with_capacity(imported.meshes.len());
+                            let mut tri_count = 0usize;
+                            for (idx, m) in imported.meshes.iter().enumerate() {
+                                let wb = m.world_bounds();
+                                if !wb.is_empty() {
+                                    bounds.include(wb.min);
+                                    bounds.include(wb.max);
+                                }
+                                let obj_id =
+                                    u32::try_from(idx.saturating_add(1)).unwrap_or(u32::MAX);
+                                let m3d = imported_mesh_to_mesh3d(
+                                    m,
+                                    [200, 206, 214, 255],
+                                    PickId::new(1, obj_id, 0),
+                                );
+                                tri_count = tri_count.saturating_add(m3d.vertices.len() / 3);
+                                meshes.push(m3d);
+                            }
+                            let center = bounds.center().ok_or("model bounds are empty")?;
+                            let radius = bounds.radius().max(0.5) * 2.2;
+                            if !center.is_finite() || !radius.is_finite() || radius <= 0.0 {
+                                return Err("model camera bounds are invalid".into());
+                            }
+                            bench_fit = Some((center, radius));
+                            let t_bvh = Instant::now();
+                            let out = bench_scene(meshes, &mut bench_edits, interactive_bvh);
+                            println!(
+                                "iletki-io model: {} meshes, {} triangles (CPU-BVH built in {:.1} ms)",
+                                out.1.len(),
+                                tri_count,
+                                t_bvh.elapsed().as_secs_f64() * 1e3
+                            );
+                            out
+                        }
+                        Some("las") => {
+                            let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+                            let cloud = load_las_bytes(&bytes).map_err(|e| e.to_string())?;
+                            let wb = cloud.world_bounds();
+                            let z_range = if wb.is_empty() {
+                                (cloud.origin.z - 5.0, cloud.origin.z + 5.0)
+                            } else {
+                                (wb.min.z, wb.max.z.max(wb.min.z + 0.1))
+                            };
+                            let mut pc_layer = PointCloud3DLayer::new(10);
+                            pc_layer.set_config(PointCloudConfig {
+                                shape: PointShape::Circle,
+                                size: PointSizeMode::Pixels(3.5),
+                                lod_point_budget: Some(250_000),
+                            });
+                            pc_layer.set_edl(EdlConfig::enabled());
+                            let _ = insert_imported_point_cloud(&mut pc_layer, &cloud, Some(10));
+                            println!(
+                                "iletki-io LAS: {} points anchored at ({:.2}, {:.2}, {:.2})",
+                                pc_layer.point_count(),
+                                cloud.origin.x,
+                                cloud.origin.y,
+                                cloud.origin.z
+                            );
+                            loaded_lidar = Some((pc_layer, cloud.origin, z_range));
+                            initial_scene = DemoScene::LidarPoints;
+                            build_arch_3d(interactive_bvh)
+                        }
+                        _ => {
+                            let fixture =
+                                assembly_fixture::load(path).map_err(|error| error.to_string())?;
+                            let center = fixture.bounds.center().ok_or("model bounds are empty")?;
+                            let radius = fixture.bounds.radius() * 2.2;
+                            if !center.is_finite() || !radius.is_finite() || radius <= 0.0 {
+                                return Err("model camera bounds are invalid".into());
+                            }
+                            bench_fit = Some((center, radius));
+                            let t_bvh = Instant::now();
+                            let out =
+                                bench_scene(fixture.meshes, &mut bench_edits, interactive_bvh);
+                            println!(
+                                "demo model: {} chunks, {} triangles (CPU-BVH built in {:.1} ms)",
+                                out.1.len(),
+                                fixture.triangles,
+                                t_bvh.elapsed().as_secs_f64() * 1e3
+                            );
+                            out
+                        }
                     }
-                    bench_fit = Some((center, radius));
-                    let t_bvh = Instant::now();
-                    let out = bench_scene(fixture.meshes, &mut bench_edits, interactive_bvh);
-                    println!(
-                        "demo model: {} chunks, {} triangles (CPU-BVH built in {:.1} ms)",
-                        out.1.len(),
-                        fixture.triangles,
-                        t_bvh.elapsed().as_secs_f64() * 1e3
-                    );
-                    out
                 } else {
                     build_arch_3d(interactive_bvh)
                 }
@@ -571,6 +670,18 @@ impl GpuState {
         }
 
         let instanced_3d = build_instanced_100k();
+        let pbr_3d = if bench.is_none() {
+            build_pbr_studio()
+        } else {
+            PbrScene3DLayer::new(9)
+        };
+        let (points_3d, lidar_origin, lidar_z_range) = if let Some(loaded) = loaded_lidar {
+            loaded
+        } else if bench.is_none() {
+            build_lidar_utm()
+        } else {
+            (PointCloud3DLayer::new(10), Vec3::ZERO, (0.0, 10.0))
+        };
 
         let origin_2d = Vec2::new(661_858.0, 4_491_159.0);
         let mut scene_2d = Scene2DLayer::new(4);
@@ -638,9 +749,15 @@ impl GpuState {
             snap_plugin,
             blackboard: Blackboard::new(),
             instanced_3d,
+            pbr_3d,
+            points_3d,
+            lidar_origin,
+            lidar_z_range,
+            lidar_mode_idx: 0,
+            lidar_size_idx: 0,
             scene_2d,
             origin_2d,
-            active_scene: DemoScene::Arch3D,
+            active_scene: initial_scene,
             quad_view: false,
             clip_enabled,
             modifiers: Modifiers::default(),
@@ -791,6 +908,29 @@ impl GpuState {
                 self.orbit_rig.pivot = Vec3::new(0.0, 0.0, 2.0);
                 self.quad_view = false;
             }
+            DemoScene::PbrStudio => {
+                *self.vp_main.camera_mut() = Camera::perspective_3d(
+                    Vec3::new(7.4, -10.2, 5.4),
+                    Vec3::new(0.0, 0.0, 1.25),
+                    Vec3::Z,
+                    42.0_f64.to_radians(),
+                    0.05,
+                );
+                self.orbit_rig.pivot = Vec3::new(0.0, 0.0, 1.25);
+                self.quad_view = false;
+            }
+            DemoScene::LidarPoints => {
+                let target = self.lidar_origin + Vec3::new(0.0, 0.0, 2.6);
+                *self.vp_main.camera_mut() = Camera::perspective_3d(
+                    self.lidar_origin + Vec3::new(22.0, -28.0, 17.0),
+                    target,
+                    Vec3::Z,
+                    45.0_f64.to_radians(),
+                    0.1,
+                );
+                self.orbit_rig.pivot = target;
+                self.quad_view = false;
+            }
         }
         self.apply_clip_planes();
         self.resize_viewports();
@@ -808,12 +948,14 @@ impl GpuState {
     }
 
     fn apply_clip_planes(&mut self) {
+        let clip_origin = if self.active_scene == DemoScene::LidarPoints {
+            self.lidar_origin
+        } else {
+            self.bench_fit
+                .map_or(Vec3::new(0.0, -0.35, 0.0), |fit| fit.0)
+        };
         let clip = if self.clip_enabled {
-            Plane::from_normal_point(
-                Vec3::Y,
-                self.bench_fit
-                    .map_or(Vec3::new(0.0, -0.35, 0.0), |fit| fit.0),
-            )
+            Plane::from_normal_point(Vec3::Y, clip_origin)
         } else {
             None
         };
@@ -909,6 +1051,8 @@ impl GpuState {
             // The demo's 2D geometry is immutable. Cursor overlay writes are unrelated to picks.
             DemoScene::Cad2D => iletki::gpu::LayerRevision::default(),
             DemoScene::Instanced100k => ViewportLayer::<()>::revision(&self.instanced_3d),
+            DemoScene::PbrStudio => ViewportLayer::<()>::revision(&self.pbr_3d),
+            DemoScene::LidarPoints => ViewportLayer::<()>::revision(&self.points_3d),
         };
         PickView {
             scene: self.active_scene,
@@ -1393,6 +1537,16 @@ impl GpuState {
                 self.vp_main
                     .begin_pick_rect(&self.device, &self.queue, &(), &mut layers, rect)
             }
+            DemoScene::PbrStudio => {
+                let mut layers: [&mut dyn ViewportLayer<()>; 1] = [&mut self.pbr_3d];
+                self.vp_main
+                    .begin_pick_rect(&self.device, &self.queue, &(), &mut layers, rect)
+            }
+            DemoScene::LidarPoints => {
+                let mut layers: [&mut dyn ViewportLayer<()>; 1] = [&mut self.points_3d];
+                self.vp_main
+                    .begin_pick_rect(&self.device, &self.queue, &(), &mut layers, rect)
+            }
         };
         if let Ok(pick) = pick {
             // Picking can itself finish progressive uploads during preparation.
@@ -1725,10 +1879,17 @@ impl GpuState {
                 self.vp_main.mark_dirty(DirtyFlags::GIZMO);
             } else {
                 self.snap_plugin.set_selection_geometry(None);
-                self.last_pick_text = format!(
-                    "Picked layer={} obj={} sub={}",
-                    hit.id.layer, hit.id.object, hit.id.sub
-                );
+                self.last_pick_text = if let Some(wp) = hit.world_pos {
+                    format!(
+                        "Picked layer={} obj={} at ({:.2}, {:.2}, {:.2})",
+                        hit.id.layer, hit.id.object, wp.x, wp.y, wp.z
+                    )
+                } else {
+                    format!(
+                        "Picked layer={} obj={} sub={}",
+                        hit.id.layer, hit.id.object, hit.id.sub
+                    )
+                };
             }
         } else {
             if self.active_scene == DemoScene::Arch3D
@@ -1773,18 +1934,24 @@ impl GpuState {
             }
             DemoScene::Cad2D => "2D 500k CAD (UTM)",
             DemoScene::Instanced100k => "3D 100k Instances (1.2M tris)",
+            DemoScene::PbrStudio => "3D PBR Studio (GGX + IBL + CSM)",
+            DemoScene::LidarPoints => "3D LiDAR Point Cloud (UTM f64)",
         };
         let mode = match self.vp_main.mode() {
             ViewportMode::OnDemand => "OnDemand",
             ViewportMode::Continuous => "Continuous",
         };
         let clip = if self.clip_enabled {
-            let cap = self.scene_3d.section_caps();
-            if cap.enabled {
-                match cap.pattern {
-                    SectionCapPattern::Solid => " | CLIP+CAP:Solid",
-                    SectionCapPattern::Hatch => " | CLIP+CAP:Hatch",
-                    SectionCapPattern::CrossHatch => " | CLIP+CAP:Cross",
+            if self.active_scene == DemoScene::Arch3D {
+                let cap = self.scene_3d.section_caps();
+                if cap.enabled {
+                    match cap.pattern {
+                        SectionCapPattern::Solid => " | CLIP+CAP:Solid",
+                        SectionCapPattern::Hatch => " | CLIP+CAP:Hatch",
+                        SectionCapPattern::CrossHatch => " | CLIP+CAP:Cross",
+                    }
+                } else {
+                    " | CLIP"
                 }
             } else {
                 " | CLIP"
@@ -1792,65 +1959,116 @@ impl GpuState {
         } else {
             ""
         };
-        let gtao = if self.scene_3d.gtao().enabled {
-            " | GTAO"
-        } else {
-            ""
-        };
-        let oit = if self.scene_3d.oit_enabled() {
-            " | OIT"
-        } else {
-            ""
-        };
-        let style_tag = match self.scene_3d.diagnostic_view() {
-            DiagnosticView::None => match self.scene_3d.visual_style() {
-                VisualStyle::ShadedWithEdges => "",
-                VisualStyle::Shaded => " | Style:Shaded",
-                VisualStyle::Technical => " | Style:Technical",
-                VisualStyle::Wireframe => " | Style:Wireframe",
-                VisualStyle::XRay => " | Style:XRay",
-            },
-            DiagnosticView::Normals => " | Diag:Normals",
-            DiagnosticView::Facets => " | Diag:Facets",
-            DiagnosticView::Backfaces => " | Diag:Backfaces",
-            DiagnosticView::Overdraw => " | Diag:Overdraw",
-            DiagnosticView::Chunks => " | Diag:Chunks",
-            DiagnosticView::Depth => " | Diag:Depth",
-        };
-        let snap_tag = if self.active_scene == DemoScene::Arch3D && self.scene_3d.cpu_bvh_enabled()
-        {
-            if !self.snap_plugin.is_enabled() {
-                String::from(" | Snap:OFF")
-            } else if let Some(s) = self.snap_plugin.hovered() {
-                let p = s.position;
-                format!(
-                    " | Snap:{} ({:.2},{:.2},{:.2}) {:.1}µs",
-                    snap_kind_label(s.kind),
-                    p.x,
-                    p.y,
-                    p.z,
-                    self.snap_elapsed_us
-                )
-            } else {
-                String::from(" | Snap:ON")
+        let scene_tags = match self.active_scene {
+            DemoScene::Arch3D => {
+                let gtao = if self.scene_3d.gtao().enabled {
+                    " | GTAO"
+                } else {
+                    ""
+                };
+                let oit = if self.scene_3d.oit_enabled() {
+                    " | OIT"
+                } else {
+                    ""
+                };
+                let style_tag = match self.scene_3d.diagnostic_view() {
+                    DiagnosticView::None => match self.scene_3d.visual_style() {
+                        VisualStyle::ShadedWithEdges => "",
+                        VisualStyle::Shaded => " | Style:Shaded",
+                        VisualStyle::Technical => " | Style:Technical",
+                        VisualStyle::Wireframe => " | Style:Wireframe",
+                        VisualStyle::XRay => " | Style:XRay",
+                    },
+                    DiagnosticView::Normals => " | Diag:Normals",
+                    DiagnosticView::Facets => " | Diag:Facets",
+                    DiagnosticView::Backfaces => " | Diag:Backfaces",
+                    DiagnosticView::Overdraw => " | Diag:Overdraw",
+                    DiagnosticView::Chunks => " | Diag:Chunks",
+                    DiagnosticView::Depth => " | Diag:Depth",
+                };
+                let snap_tag = if self.scene_3d.cpu_bvh_enabled() {
+                    if !self.snap_plugin.is_enabled() {
+                        String::from(" | Snap:OFF")
+                    } else if let Some(s) = self.snap_plugin.hovered() {
+                        let p = s.position;
+                        format!(
+                            " | Snap:{} ({:.2},{:.2},{:.2}) {:.1}µs",
+                            snap_kind_label(s.kind),
+                            p.x,
+                            p.y,
+                            p.z,
+                            self.snap_elapsed_us
+                        )
+                    } else {
+                        String::from(" | Snap:ON")
+                    }
+                } else {
+                    String::new()
+                };
+                let sel_tag = if self.scene_3d.cpu_bvh_enabled() {
+                    let pol = if self.selection_policy == SelectionPolicy::Through {
+                        "+Through"
+                    } else {
+                        ""
+                    };
+                    format!(" | Sel:{}{pol}", self.selection_preset.label())
+                } else {
+                    String::new()
+                };
+                let tool_tag = measure_mode_label(self.annotations_3d.mode());
+                let vc_tag = match self.viewcube_3d.hovered() {
+                    Some(r) => format!(" | Cube:{}", r.label()),
+                    None => String::new(),
+                };
+                format!("{gtao}{oit}{style_tag}{snap_tag}{sel_tag}{tool_tag}{vc_tag}")
             }
-        } else {
-            String::new()
+            DemoScene::PbrStudio => {
+                let env = self.pbr_3d.environment();
+                let ibl = match env.preset {
+                    EnvironmentPreset::Studio => "Studio",
+                    EnvironmentPreset::OutdoorSky => "OutdoorSky",
+                    EnvironmentPreset::Warehouse => "Warehouse",
+                    EnvironmentPreset::Custom { .. } => "Custom",
+                };
+                let tm = match env.tone_map {
+                    ToneMap::AgX => "AgX",
+                    ToneMap::Aces => "ACES",
+                    ToneMap::PbrNeutral => "Neutral",
+                    ToneMap::Linear => "Linear",
+                };
+                let csm = if env.shadows.enabled { "ON" } else { "OFF" };
+                format!(" | IBL:{ibl} | ToneMap:{tm} | CSM:{csm}")
+            }
+            DemoScene::LidarPoints => {
+                let edl = if self.points_3d.edl().enabled {
+                    "ON"
+                } else {
+                    "OFF"
+                };
+                let cm = match self.lidar_mode_idx {
+                    0 => "RGB",
+                    1 => "Elev:Turbo",
+                    2 => "Scalar:Viridis",
+                    3 => "Scalar:Plasma",
+                    4 => "Scalar:Inferno",
+                    _ => "Scalar:Coolwarm",
+                };
+                let sz = match self.lidar_size_idx {
+                    0 => "Circle 3.5px",
+                    1 => "Square 4.5px",
+                    _ => "World 12cm",
+                };
+                format!(
+                    " | {} pts | EDL:{edl} | Color:{cm} | Splat:{sz}",
+                    self.points_3d.point_count()
+                )
+            }
+            DemoScene::Cad2D | DemoScene::Instanced100k => String::new(),
         };
-        let sel_tag = if self.active_scene == DemoScene::Arch3D && self.scene_3d.cpu_bvh_enabled() {
-            let pol = if self.selection_policy == SelectionPolicy::Through {
-                "+Through"
-            } else {
-                ""
-            };
-            format!(" | Sel:{}{pol}", self.selection_preset.label())
-        } else {
-            String::new()
-        };
-        let tool_tag = measure_mode_label(self.annotations_3d.mode());
-        let vc_tag = match self.viewcube_3d.hovered() {
-            Some(r) => format!(" | Cube:{}", r.label()),
-            None => String::new(),
+        let hint = match self.active_scene {
+            DemoScene::PbrStudio => "[1-5:Scenes E:IBL S:ToneMap D:CSM C:Clip]",
+            DemoScene::LidarPoints => "[1-5:Scenes E:EDL S:ColorMap D:Splat C:Clip]",
+            _ => "[1-5:Scenes L:Dim P:Angle B:Spot U:Cube N:Snap X:Sel H:Through]",
         };
         let frame_label = if self.timing_samples == 1 {
             "Startup frame"
@@ -1858,7 +2076,7 @@ impl GpuState {
             "Frame"
         };
         self.window.set_title(&format!(
-            "iletki-demo | {scene_name} | {mode}{clip}{gtao}{oit}{style_tag}{snap_tag}{sel_tag}{tool_tag}{vc_tag} | CPU {:.2} ms | {frame_label} {:.2} ms | {} | [L:Dim P:Angle B:Spot U:Cube N:Snap X:Sel H:Through]",
+            "iletki-demo | {scene_name} | {mode}{clip}{scene_tags} | CPU {:.2} ms | {frame_label} {:.2} ms | {} | {hint}",
             self.smoothed_encode_ms, self.smoothed_frame_ms, self.last_pick_text
         ));
     }
@@ -2322,6 +2540,29 @@ impl GpuState {
                         self.pass_desc,
                     )?
                 }
+                DemoScene::PbrStudio => {
+                    let mut layers: [&mut dyn ViewportLayer<()>; 2] =
+                        [&mut self.pbr_3d, &mut self.grid_3d];
+                    self.vp_main.prepare_for_pass(
+                        &self.device,
+                        &self.queue,
+                        &mut enc,
+                        &(),
+                        &mut layers,
+                        self.pass_desc,
+                    )?
+                }
+                DemoScene::LidarPoints => {
+                    let mut layers: [&mut dyn ViewportLayer<()>; 1] = [&mut self.points_3d];
+                    self.vp_main.prepare_for_pass(
+                        &self.device,
+                        &self.queue,
+                        &mut enc,
+                        &(),
+                        &mut layers,
+                        self.pass_desc,
+                    )?
+                }
             };
             streaming |= stats.streaming_pending;
             dynamic_drawn |= stats.dynamic_drawn;
@@ -2669,6 +2910,38 @@ impl ApplicationHandler for DemoApp {
                             s.active_scene = DemoScene::Instanced100k;
                             s.reset_cameras();
                         }
+                        KeyCode::Digit4 => {
+                            s.cancel_selection();
+                            s.active_scene = DemoScene::PbrStudio;
+                            s.reset_cameras();
+                        }
+                        KeyCode::Digit5 => {
+                            s.cancel_selection();
+                            s.active_scene = DemoScene::LidarPoints;
+                            s.reset_cameras();
+                        }
+                        KeyCode::KeyE => match s.active_scene {
+                            DemoScene::PbrStudio => {
+                                let mut env = s.pbr_3d.environment();
+                                env.preset = match env.preset {
+                                    EnvironmentPreset::Studio => EnvironmentPreset::OutdoorSky,
+                                    EnvironmentPreset::OutdoorSky => EnvironmentPreset::Warehouse,
+                                    _ => EnvironmentPreset::Studio,
+                                };
+                                s.pbr_3d.set_environment(env);
+                                s.vp_main.mark_dirty(DirtyFlags::STATIC_SCENE);
+                            }
+                            DemoScene::LidarPoints => {
+                                let cur = s.points_3d.edl();
+                                s.points_3d.set_edl(if cur.enabled {
+                                    EdlConfig::default()
+                                } else {
+                                    EdlConfig::enabled()
+                                });
+                                s.vp_main.mark_dirty(DirtyFlags::STATIC_SCENE);
+                            }
+                            _ => {}
+                        },
                         KeyCode::KeyQ => {
                             if s.active_scene == DemoScene::Arch3D {
                                 s.cancel_selection();
@@ -2729,8 +3002,8 @@ impl ApplicationHandler for DemoApp {
                                 s.mark_3d_dirty();
                             }
                         }
-                        KeyCode::KeyS => {
-                            if s.active_scene == DemoScene::Arch3D {
+                        KeyCode::KeyS => match s.active_scene {
+                            DemoScene::Arch3D => {
                                 s.scene_3d.set_diagnostic_view(DiagnosticView::None);
                                 let next = match s.scene_3d.visual_style() {
                                     VisualStyle::ShadedWithEdges => VisualStyle::Shaded,
@@ -2742,9 +3015,56 @@ impl ApplicationHandler for DemoApp {
                                 s.scene_3d.set_visual_style(next);
                                 s.mark_3d_dirty();
                             }
-                        }
-                        KeyCode::KeyD => {
-                            if s.active_scene == DemoScene::Arch3D {
+                            DemoScene::PbrStudio => {
+                                let mut env = s.pbr_3d.environment();
+                                env.tone_map = match env.tone_map {
+                                    ToneMap::AgX => ToneMap::Aces,
+                                    ToneMap::Aces => ToneMap::PbrNeutral,
+                                    ToneMap::PbrNeutral => ToneMap::Linear,
+                                    ToneMap::Linear => ToneMap::AgX,
+                                };
+                                s.pbr_3d.set_environment(env);
+                                s.vp_main.mark_dirty(DirtyFlags::STATIC_SCENE);
+                            }
+                            DemoScene::LidarPoints => {
+                                s.lidar_mode_idx = (s.lidar_mode_idx + 1) % 6;
+                                let (z_min, z_max) = s.lidar_z_range;
+                                let next_mode = match s.lidar_mode_idx {
+                                    0 => ColorMode::VertexColor,
+                                    1 => ColorMode::Elevation {
+                                        map: ColorMap::Turbo,
+                                        axis: ElevationAxis::Z,
+                                        min: z_min,
+                                        max: z_max,
+                                    },
+                                    2 => ColorMode::Scalar {
+                                        map: ColorMap::Viridis,
+                                        min: 0.0,
+                                        max: 100.0,
+                                    },
+                                    3 => ColorMode::Scalar {
+                                        map: ColorMap::Plasma,
+                                        min: 0.0,
+                                        max: 100.0,
+                                    },
+                                    4 => ColorMode::Scalar {
+                                        map: ColorMap::Inferno,
+                                        min: 0.0,
+                                        max: 100.0,
+                                    },
+                                    _ => ColorMode::Scalar {
+                                        map: ColorMap::Coolwarm,
+                                        min: 0.0,
+                                        max: 100.0,
+                                    },
+                                };
+                                s.points_3d.set_color_mode(next_mode);
+                                s.vp_main.mark_dirty(DirtyFlags::STATIC_SCENE);
+                            }
+                            _ => {}
+                        },
+                        KeyCode::KeyD => match s.active_scene {
+                            DemoScene::Arch3D => {
                                 let next = match s.scene_3d.diagnostic_view() {
                                     DiagnosticView::None => DiagnosticView::Normals,
                                     DiagnosticView::Normals => DiagnosticView::Facets,
@@ -2757,7 +3077,40 @@ impl ApplicationHandler for DemoApp {
                                 s.scene_3d.set_diagnostic_view(next);
                                 s.mark_3d_dirty();
                             }
-                        }
+                            DemoScene::PbrStudio => {
+                                let mut env = s.pbr_3d.environment();
+                                env.shadows.enabled = !env.shadows.enabled;
+                                s.pbr_3d.set_environment(env);
+                                s.vp_main.mark_dirty(DirtyFlags::STATIC_SCENE);
+                            }
+                            DemoScene::LidarPoints => {
+                                s.lidar_size_idx = (s.lidar_size_idx + 1) % 3;
+                                let cfg = match s.lidar_size_idx {
+                                    0 => PointCloudConfig {
+                                        shape: PointShape::Circle,
+                                        size: PointSizeMode::Pixels(3.5),
+                                        lod_point_budget: Some(250_000),
+                                    },
+                                    1 => PointCloudConfig {
+                                        shape: PointShape::Square,
+                                        size: PointSizeMode::Pixels(4.5),
+                                        lod_point_budget: Some(250_000),
+                                    },
+                                    _ => PointCloudConfig {
+                                        shape: PointShape::Circle,
+                                        size: PointSizeMode::World {
+                                            diameter: 0.12,
+                                            min_px: 1.5,
+                                            max_px: 18.0,
+                                        },
+                                        lod_point_budget: Some(250_000),
+                                    },
+                                };
+                                s.points_3d.set_config(cfg);
+                                s.vp_main.mark_dirty(DirtyFlags::STATIC_SCENE);
+                            }
+                            _ => {}
+                        },
                         KeyCode::KeyG => {
                             if s.active_scene == DemoScene::Arch3D {
                                 let targets: Vec<Chunk3DId> = if !s.committed_selection.is_empty() {
@@ -3351,9 +3704,256 @@ fn build_cad_2d(origin: Vec2, linear: bool) -> Mesh2D {
     mesh
 }
 
+fn build_pbr_studio() -> PbrScene3DLayer {
+    let mut layer = PbrScene3DLayer::new(9);
+    layer.set_environment(PbrEnvironment {
+        preset: EnvironmentPreset::Studio,
+        tone_map: ToneMap::AgX,
+        shadows: ShadowConfig::enabled(),
+        ..PbrEnvironment::default()
+    });
+
+    // Architectural checkerboard studio plinth receiving 3-cascade directional CSM shadows.
+    let floor_tex = layer.insert_texture(PbrTexture::checkerboard(
+        256,
+        12,
+        [204, 208, 214, 255],
+        [142, 148, 158, 255],
+        true,
+    ));
+    let floor_mat = layer.insert_material(PbrMaterial {
+        base_color: [1.0, 1.0, 1.0, 1.0],
+        metallic: 0.0,
+        roughness: 0.62,
+        base_color_tex: Some(floor_tex),
+        ..PbrMaterial::default()
+    });
+    let mut floor = PbrMesh::at_origin(Vec3::ZERO).with_material(floor_mat);
+    floor.push_box(
+        Vec3::new(-6.5, -5.5, -0.3),
+        Vec3::new(6.5, 5.5, 0.0),
+        PickId::new(9, 1, 0),
+    );
+    layer.insert_mesh(floor);
+
+    // 5x5 Metallic-Roughness calibration sphere gallery.
+    let mut obj_id = 10u32;
+    let row_tints: [[f32; 4]; 5] = [
+        [0.95, 0.78, 0.36, 1.0], // gold / brass
+        [0.92, 0.45, 0.28, 1.0], // copper / terracotta
+        [0.86, 0.88, 0.92, 1.0], // chrome / titanium
+        [0.18, 0.56, 0.88, 1.0], // anodized cobalt
+        [0.82, 0.16, 0.22, 1.0], // crimson lacquer
+    ];
+    for (row, &tint) in row_tints.iter().enumerate() {
+        let roughness = 0.08 + (row as f32) * 0.21;
+        for col in 0..5usize {
+            let metallic = (col as f32) / 4.0;
+            let mat = layer.insert_material(PbrMaterial {
+                base_color: tint,
+                metallic,
+                roughness,
+                ..PbrMaterial::default()
+            });
+            let cx = (col as f64 - 2.0) * 1.65;
+            let cy = (row as f64 - 2.0) * 1.65;
+            let mut sphere = PbrMesh::at_origin(Vec3::new(cx, cy, 0.58)).with_material(mat);
+            sphere.push_uv_sphere(Vec3::ZERO, 0.56, 20, 32, PickId::new(9, obj_id, 0));
+            layer.insert_mesh(sphere);
+            obj_id = obj_id.saturating_add(1);
+        }
+    }
+
+    // Tall brushed-aluminum columns casting crisp CSM shadows across the floor and spheres.
+    let col_mat = layer.insert_material(PbrMaterial {
+        base_color: [0.84, 0.86, 0.90, 1.0],
+        metallic: 0.92,
+        roughness: 0.24,
+        ..PbrMaterial::default()
+    });
+    for (i, pos) in [
+        Vec3::new(-4.8, -3.6, 0.0),
+        Vec3::new(4.8, -3.6, 0.0),
+        Vec3::new(0.0, 4.1, 0.0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut pillar = PbrMesh::at_origin(pos).with_material(col_mat);
+        pillar.push_box(
+            Vec3::new(-0.32, -0.32, 0.0),
+            Vec3::new(0.32, 0.32, 3.8),
+            PickId::new(9, 100 + i as u32, 0),
+        );
+        layer.insert_mesh(pillar);
+    }
+
+    // HDR emissive light strips highlighting AgX shoulder desaturation vs ACES/Linear.
+    let warm_emissive = layer.insert_material(PbrMaterial {
+        base_color: [0.05, 0.05, 0.05, 1.0],
+        metallic: 0.0,
+        roughness: 0.3,
+        emissive: [4.2, 1.8, 0.35],
+        ..PbrMaterial::default()
+    });
+    let cool_emissive = layer.insert_material(PbrMaterial {
+        base_color: [0.05, 0.05, 0.05, 1.0],
+        metallic: 0.0,
+        roughness: 0.3,
+        emissive: [0.45, 2.4, 4.6],
+        ..PbrMaterial::default()
+    });
+    let mut strip_l = PbrMesh::at_origin(Vec3::new(-4.8, 0.0, 0.0)).with_material(warm_emissive);
+    strip_l.push_box(
+        Vec3::new(-0.14, -2.2, 0.0),
+        Vec3::new(0.14, 2.2, 0.32),
+        PickId::new(9, 201, 0),
+    );
+    layer.insert_mesh(strip_l);
+
+    let mut strip_r = PbrMesh::at_origin(Vec3::new(4.8, 0.0, 0.0)).with_material(cool_emissive);
+    strip_r.push_box(
+        Vec3::new(-0.14, -2.2, 0.0),
+        Vec3::new(0.14, 2.2, 0.32),
+        PickId::new(9, 202, 0),
+    );
+    layer.insert_mesh(strip_r);
+
+    layer
+}
+
+fn build_lidar_utm() -> (PointCloud3DLayer, Vec3, (f64, f64)) {
+    let origin = Vec3::new(661_858.0, 4_491_159.0, 120.0);
+    let mut cloud = PointCloud::with_capacity(origin, 125_000);
+    let mut next_id = 1u32;
+    let mut z_min = f64::INFINITY;
+    let mut z_max = f64::NEG_INFINITY;
+
+    let mut push = |local: Vec3, color: [u8; 4], scalar: f32| {
+        let wz = origin.z + local.z;
+        z_min = z_min.min(wz);
+        z_max = z_max.max(wz);
+        cloud.push_point_scalar(local, color, scalar, PickId::new(10, next_id, 0));
+        next_id = next_id.saturating_add(1);
+    };
+
+    // 1) Rolling terraced terrain (280 x 280 = 78,400 LiDAR ground returns).
+    for iy in 0..280u32 {
+        let fy = (f64::from(iy) / 279.0 - 0.5) * 32.0;
+        for ix in 0..280u32 {
+            let fx = (f64::from(ix) / 279.0 - 0.5) * 32.0;
+            let dist = (fx * fx + fy * fy).sqrt();
+            let hill = (fx * 0.22).sin() * (fy * 0.19).cos() * 1.4
+                + (dist * 0.28).cos() * 0.65 * (-dist * 0.04).exp();
+            let z = if fx.abs() < 6.5 && fy.abs() < 5.5 {
+                0.65
+            } else {
+                hill
+            };
+            let scalar = ((fx + 16.0) / 32.0 * 65.0 + (z + 2.0) * 6.0).clamp(0.0, 100.0) as f32;
+            let col = if fx.abs() < 6.5 && fy.abs() < 5.5 {
+                [172, 168, 160, 255] // paved stone plaza
+            } else if z > 0.7 {
+                [132, 152, 92, 255] // dry ridge grass
+            } else if z < -0.5 {
+                [74, 112, 128, 255] // valley basin
+            } else {
+                [92, 146, 86, 255] // hillside meadow
+            };
+            push(Vec3::new(fx, fy, z), col, scalar);
+        }
+    }
+
+    // 2) Architectural pavilion scan (walls + pitched roof, ~28,000 returns).
+    for ix in 0..100u32 {
+        let u = f64::from(ix) / 99.0;
+        let x = -5.0 + u * 10.0;
+        for iz in 0..40u32 {
+            let v = f64::from(iz) / 39.0;
+            let z = 0.65 + v * 3.8;
+            let sc = (40.0 + v * 50.0) as f32;
+            // Front & back facades with window cutouts
+            let in_window = (x.abs() < 3.6 && (x.abs() - 1.8).abs() < 0.8) && (z > 1.8 && z < 3.3);
+            if !in_window {
+                push(Vec3::new(x, -3.5, z), [218, 212, 200, 255], sc);
+                push(Vec3::new(x, 3.5, z), [210, 204, 194, 255], sc);
+            }
+        }
+    }
+    for iy in 0..70u32 {
+        let u = f64::from(iy) / 69.0;
+        let y = -3.5 + u * 7.0;
+        for iz in 0..40u32 {
+            let v = f64::from(iz) / 39.0;
+            let z = 0.65 + v * 3.8;
+            let sc = (45.0 + v * 45.0) as f32;
+            push(Vec3::new(-5.0, y, z), [204, 198, 188, 255], sc);
+            push(Vec3::new(5.0, y, z), [204, 198, 188, 255], sc);
+        }
+    }
+    // Pitched terracotta roof
+    for ix in 0..110u32 {
+        let x = -5.5 + (f64::from(ix) / 109.0) * 11.0;
+        for iy in 0..80u32 {
+            let y = -4.0 + (f64::from(iy) / 79.0) * 8.0;
+            let z = 4.45 + (1.0 - (y.abs() / 4.0).min(1.0)) * 2.1;
+            let sc = (68.0 + (z - 4.45) * 14.0).clamp(0.0, 100.0) as f32;
+            push(Vec3::new(x, y, z), [186, 94, 68, 255], sc);
+        }
+    }
+
+    // 3) 4 scanned trees around the plaza (~12,000 canopy + trunk returns).
+    for (ti, &(tx, ty, h)) in [
+        (-9.5, -7.0, 5.2),
+        (9.5, -6.5, 4.6),
+        (-9.0, 7.5, 5.8),
+        (10.0, 7.2, 4.9),
+    ]
+    .iter()
+    .enumerate()
+    {
+        for i in 0..2_600u32 {
+            let fi = f64::from(i);
+            let golden = fi * 2.399_963_229_728_653;
+            if i < 400 {
+                let z = (fi / 400.0) * (h * 0.55);
+                let r = 0.24;
+                push(
+                    Vec3::new(tx + golden.cos() * r, ty + golden.sin() * r, z),
+                    [112, 82, 56, 255],
+                    25.0,
+                );
+            } else {
+                let k = (fi - 400.0) / 2_200.0;
+                let phi = (1.0 - 2.0 * k).acos();
+                let rad = 1.9 + 0.45 * ((fi * 0.13 + ti as f64).sin());
+                let lx = rad * phi.sin() * golden.cos();
+                let ly = rad * phi.sin() * golden.sin();
+                let lz = h * 0.68 + rad * 0.78 * phi.cos();
+                let shade = ((lz / (h + 2.0)).clamp(0.3, 1.0) * 185.0) as u8;
+                push(
+                    Vec3::new(tx + lx, ty + ly, lz),
+                    [44, shade.max(70), 48, 255],
+                    (75.0 + k * 25.0) as f32,
+                );
+            }
+        }
+    }
+
+    let mut layer = PointCloud3DLayer::new(10);
+    layer.set_config(PointCloudConfig {
+        shape: PointShape::Circle,
+        size: PointSizeMode::Pixels(3.5),
+        lod_point_budget: Some(250_000),
+    });
+    layer.set_edl(EdlConfig::enabled());
+    let _ = layer.insert(cloud);
+    (layer, origin, (z_min, z_max.max(z_min + 0.1)))
+}
+
 fn main() {
     println!(
-        "iletki-demo controls:\n  Middle/Right drag: Orbit (3D) / Pan (2D), Shift+drag: Pan 3D\n  Scroll: Zoom/Dolly | Left-click: Hybrid GPU+BVH Pick / ViewCube | Shift+Left drag: Marquee select\n  [1] 3D Arch  [2] 2D 500k UTM CAD  [3] 100k 3D Instances\n  [N] CAD Snap  [X] Selection Filter (All/Vertex/Edge/Face/Part/Asm)  [H] VisibleOnly/Through\n  [U] ViewCube  [L] Linear Dimension  [P] Angular Dimension  [B] Spot Coordinate  [Del/Bksp] Clear Annotations\n  [Q] 4-Way Quad-View  [C] Section Clip  [K] Section Caps (Solid/Hatch/Cross)  [A] GTAO\n  [S] VisualStyle (Shaded+Edges/Shaded/Technical/Wireframe/XRay)  [D] DiagnosticView\n  [G] Ghost Selected (WBOIT)  [O] WBOIT Translucency  [M] OnDemand/Continuous  [R] Reset"
+        "iletki-demo controls:\n  Middle/Right drag: Orbit (3D) / Pan (2D), Shift+drag: Pan 3D\n  Scroll: Zoom/Dolly | Left-click: Hybrid GPU+BVH Pick / ViewCube | Shift+Left drag: Marquee select\n  [1] 3D Arch  [2] 2D 500k UTM CAD  [3] 100k 3D Instances  [4] PBR Studio (IBL+CSM+AgX)  [5] LiDAR UTM (EDL+LUT)\n  [E] PBR IBL Preset (4) / LiDAR EDL Toggle (5)\n  [N] CAD Snap  [X] Selection Filter (All/Vertex/Edge/Face/Part/Asm)  [H] VisibleOnly/Through\n  [U] ViewCube  [L] Linear Dimension  [P] Angular Dimension  [B] Spot Coordinate  [Del/Bksp] Clear Annotations\n  [Q] 4-Way Quad-View  [C] Section Clip  [K] Section Caps (Solid/Hatch/Cross)  [A] GTAO\n  [S] VisualStyle (1) / ToneMap (4) / ColorMap (5)  [D] DiagnosticView (1) / CSM Shadows (4) / Splat Style (5)\n  [G] Ghost Selected (WBOIT)  [O] WBOIT Translucency  [M] OnDemand/Continuous  [R] Reset"
     );
     let Ok(event_loop) = EventLoop::new() else {
         eprintln!("failed to create winit event loop");
