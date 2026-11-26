@@ -21,6 +21,9 @@
 //! - `D` : Cycle DiagnosticView (None / Normals / Facets / Backfaces / Overdraw / Chunks / Depth)
 //! - `G` : Toggle Ghost (WBOIT) on selected 3D part(s)
 //! - `O` : Toggle Weighted Blended OIT for translucent vertex-alpha meshes
+//! - `N` : Toggle live `f64` CPU-BVH CAD Snapping (Endpoint/Intersection/Midpoint/Center/Perp/Edge/Face/Grid)
+//! - `X` : Cycle Hierarchical Selection Filter (`All` / `Vertex` / `Edge` / `Face` / `Part` / `Assembly`)
+//! - `H` : Toggle Through-Selection Policy (`VisibleOnly` vs `Through` — repeated clicks cycle rear hits)
 //! - `M` : Toggle `OnDemand` (0 static draws on idle) vs `Continuous`
 //! - `R` : Reset camera
 //!
@@ -32,6 +35,7 @@
 mod assembly_fixture;
 mod latency;
 mod preview;
+mod snap_overlay;
 
 use iletki::gpu::wgpu;
 use iletki::{
@@ -39,9 +43,11 @@ use iletki::{
     DrawStyle2D, Grid3DConfig, GridStyle, GtaoConfig, InfiniteGrid3DLayer, Instance3D,
     InstancedMesh3DLayer, Mesh2D, Mesh3D, Modifiers, OrbitRig, OutlineConfig, PassTargetDesc,
     PendingPick, PendingSlotPreview, PickHit, PickId, Plane, PointerButton, Projection,
-    Scene2DLayer, Scene3DLayer, ScrollUnit, SectionCapConfig, SectionCapPattern, StandardView,
-    TransformGizmoLayer, Vec2, Vec3, ViewportConfig, ViewportHost, ViewportInput, ViewportLayer,
-    ViewportMode, VisualStyle, order_to_depth,
+    Scene2DLayer, Scene3DLayer, SceneSelectionHit, SceneSnapResult, ScrollUnit, SectionCapConfig,
+    SectionCapPattern, SelectionFilter, SelectionGeometry, SelectionLevel, SelectionMask,
+    SelectionPolicy, SnapConfig, SnapKind, SnapMask, StandardView, TransformGizmoLayer, Vec2, Vec3,
+    ViewportConfig, ViewportHost, ViewportInput, ViewportLayer, ViewportMode, VisualStyle,
+    order_to_depth,
 };
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -137,6 +143,74 @@ enum DemoScene {
     Arch3D,
     Cad2D,
     Instanced100k,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SelectionPreset {
+    All,
+    Vertex,
+    Edge,
+    Face,
+    Part,
+    Assembly,
+}
+
+impl SelectionPreset {
+    fn next(self) -> Self {
+        match self {
+            Self::All => Self::Vertex,
+            Self::Vertex => Self::Edge,
+            Self::Edge => Self::Face,
+            Self::Face => Self::Part,
+            Self::Part => Self::Assembly,
+            Self::Assembly => Self::All,
+        }
+    }
+
+    fn mask(self) -> SelectionMask {
+        match self {
+            Self::All => SelectionMask::ALL,
+            Self::Vertex => SelectionMask::VERTEX,
+            Self::Edge => SelectionMask::EDGE,
+            Self::Face => SelectionMask::FACE,
+            Self::Part => SelectionMask::PART,
+            Self::Assembly => SelectionMask::ASSEMBLY,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Vertex => "Vertex",
+            Self::Edge => "Edge",
+            Self::Face => "Face",
+            Self::Part => "Part",
+            Self::Assembly => "Assembly",
+        }
+    }
+}
+
+fn snap_kind_label(kind: SnapKind) -> &'static str {
+    match kind {
+        SnapKind::Endpoint => "Endpoint",
+        SnapKind::Intersection => "Intersection",
+        SnapKind::Midpoint => "Midpoint",
+        SnapKind::Center => "Center",
+        SnapKind::Perpendicular => "Perp",
+        SnapKind::NearestEdge => "Edge",
+        SnapKind::FacePlane => "Face",
+        SnapKind::Grid => "Grid",
+    }
+}
+
+fn selection_level_label(level: SelectionLevel) -> &'static str {
+    match level {
+        SelectionLevel::Vertex => "Vertex",
+        SelectionLevel::Edge => "Edge",
+        SelectionLevel::Face => "Face",
+        SelectionLevel::Part => "Part",
+        SelectionLevel::Assembly => "Assembly",
+    }
 }
 
 struct ChunkMeta {
@@ -236,6 +310,16 @@ struct GpuState {
     marquee_origin: Option<Vec2>,
     marquee_rect: Option<[u32; 4]>,
     marquee_border: wgpu::RenderPipeline,
+    snap_overlay: snap_overlay::SnapOverlay,
+    snap_enabled: bool,
+    snap_hover: Option<SceneSnapResult>,
+    snap_elapsed_us: f64,
+    snap_reference_point: Option<Vec3>,
+    selection_preset: SelectionPreset,
+    selection_policy: SelectionPolicy,
+    active_selection_geom: Option<SelectionGeometry>,
+    through_cycle: (Option<Vec2>, usize),
+    last_click_logical: Vec2,
     pick_epoch: u64,
     pending_pick: Option<SubmittedPick>,
     queued_pick: Option<PickRequest>,
@@ -365,6 +449,7 @@ impl GpuState {
 
         let mut bench_fit = None;
         let mut bench_edits = Vec::new();
+        let interactive_bvh = bench.is_none();
         let (scene_3d, chunks_3d) = match bench.as_ref().map(|b| &b.scene) {
             Some(latency::Scene::Wide) => {
                 bench_fit = Some((Vec3::new(64.0, 312.0, 0.8), 626.0));
@@ -372,6 +457,7 @@ impl GpuState {
                 bench_scene(
                     (0..20_000).map(|index| latency::wide_mesh(index, style)),
                     &mut bench_edits,
+                    false,
                 )
             }
             Some(latency::Scene::Shuffled) => {
@@ -385,6 +471,7 @@ impl GpuState {
                         .into_iter()
                         .map(|index| latency::wide_mesh(index, style)),
                     &mut bench_edits,
+                    false,
                 )
             }
             Some(latency::Scene::Model(path)) => {
@@ -400,7 +487,7 @@ impl GpuState {
                     fixture.meshes.len(),
                     fixture.triangles
                 );
-                bench_scene(fixture.meshes, &mut bench_edits)
+                bench_scene(fixture.meshes, &mut bench_edits, false)
             }
             _ => {
                 if let Some(path) = std::env::var_os("ILETKI_DEMO_MODEL") {
@@ -412,14 +499,17 @@ impl GpuState {
                         return Err("model camera bounds are invalid".into());
                     }
                     bench_fit = Some((center, radius));
+                    let t_bvh = Instant::now();
+                    let out = bench_scene(fixture.meshes, &mut bench_edits, interactive_bvh);
                     println!(
-                        "demo model: {} chunks, {} triangles",
-                        fixture.meshes.len(),
-                        fixture.triangles
+                        "demo model: {} chunks, {} triangles (CPU-BVH built in {:.1} ms)",
+                        out.1.len(),
+                        fixture.triangles,
+                        t_bvh.elapsed().as_secs_f64() * 1e3
                     );
-                    bench_scene(fixture.meshes, &mut bench_edits)
+                    out
                 } else {
-                    build_arch_3d()
+                    build_arch_3d(interactive_bvh)
                 }
             }
         };
@@ -454,6 +544,7 @@ impl GpuState {
             .collect();
         let visible_selection = committed_selection.clone();
         let marquee_border = marquee_pipeline(&device, format);
+        let snap_overlay = snap_overlay::SnapOverlay::new(&device, format);
         let preview_pacing = preview::PreviewPacing::new(
             window
                 .current_monitor()
@@ -502,6 +593,16 @@ impl GpuState {
             marquee_origin: None,
             marquee_rect: None,
             marquee_border,
+            snap_overlay,
+            snap_enabled: interactive_bvh,
+            snap_hover: None,
+            snap_elapsed_us: 0.0,
+            snap_reference_point: None,
+            selection_preset: SelectionPreset::All,
+            selection_policy: SelectionPolicy::VisibleOnly,
+            active_selection_geom: None,
+            through_cycle: (None, 0),
+            last_click_logical: Vec2::ZERO,
             pick_epoch: 0,
             pending_pick: None,
             queued_pick: None,
@@ -767,7 +868,160 @@ impl GpuState {
         }
     }
 
+    fn active_selection_filter(&self) -> SelectionFilter {
+        SelectionFilter {
+            mask: self.selection_preset.mask(),
+            policy: self.selection_policy,
+            tolerance_px: 12.0,
+            layer_filter: None,
+        }
+    }
+
+    fn update_snap_hover(&mut self, cursor_logical: Vec2) {
+        if self.active_scene != DemoScene::Arch3D
+            || !self.snap_enabled
+            || self.quad_view
+            || self.bench_dual
+            || self.latency.is_some()
+            || !self.scene_3d.cpu_bvh_enabled()
+        {
+            if self.snap_hover.take().is_some() {
+                self.window.request_redraw();
+            }
+            return;
+        }
+        let logical = self.vp_main.logical_size();
+        let cam = self.vp_main.camera().clone();
+        let grid_z = self.bench_fit.map_or(0.0, |(c, _)| c.z);
+        let cfg = SnapConfig {
+            mask: SnapMask::ALL,
+            tolerance_px: 14.0,
+            visible_only: self.selection_policy == SelectionPolicy::VisibleOnly,
+            reference_point: self.snap_reference_point,
+            construction_plane: Plane::from_normal_point(Vec3::Z, Vec3::new(0.0, 0.0, grid_z)),
+            grid_spacing: Some(0.5),
+        };
+        let t0 = Instant::now();
+        let next = self
+            .scene_3d
+            .snap_screen(&cam, cursor_logical, logical, cfg);
+        self.snap_elapsed_us = t0.elapsed().as_secs_f64() * 1e6;
+        let changed = match (self.snap_hover, next) {
+            (None, None) => false,
+            (Some(a), Some(b)) => {
+                a.snap.kind != b.snap.kind
+                    || !a.snap.position.approx_eq(b.snap.position, 1e-6)
+                    || a.chunk_id != b.chunk_id
+            }
+            _ => true,
+        };
+        self.snap_hover = next;
+        if changed {
+            self.update_title();
+            self.window.request_redraw();
+        }
+    }
+
+    fn apply_analytical_selection(
+        &mut self,
+        sel: SceneSelectionHit,
+        through_tag: Option<(usize, usize)>,
+    ) {
+        self.preview_view = None;
+        self.committed_selection.clear();
+        self.active_selection_geom = Some(sel.candidate.geometry);
+        let mut name = "Object";
+        if let Some(chunk_id) = sel.chunk_id {
+            self.committed_selection.insert(chunk_id);
+            if let Some(meta) = self.chunks_3d.iter().find(|m| m.chunk_id == chunk_id) {
+                name = meta.name;
+            }
+        } else if let Some(meta) = self
+            .chunk_by_object
+            .get(&sel.candidate.raw_pick_id.object)
+            .and_then(|&idx| self.chunks_3d.get(idx))
+        {
+            self.committed_selection.insert(meta.chunk_id);
+            name = meta.name;
+        }
+        self.gizmo_3d.origin = Some(sel.candidate.world_pos);
+        self.sync_highlights(None);
+        self.vp_main.mark_dirty(DirtyFlags::GIZMO);
+        let p = sel.candidate.world_pos;
+        let lvl = selection_level_label(sel.candidate.level);
+        if let Some((idx, total)) = through_tag {
+            self.last_pick_text = format!(
+                "[{}/{total}] {lvl} {name} (obj={} sub={}) @ ({:.2}, {:.2}, {:.2})",
+                idx + 1,
+                sel.candidate.pick_id.object,
+                sel.candidate.pick_id.sub,
+                p.x,
+                p.y,
+                p.z
+            );
+        } else {
+            self.last_pick_text = format!(
+                "{lvl}: {name} (obj={} sub={}) @ ({:.2}, {:.2}, {:.2})",
+                sel.candidate.pick_id.object, sel.candidate.pick_id.sub, p.x, p.y, p.z
+            );
+        }
+        self.update_title();
+        self.window.request_redraw();
+    }
+
+    fn handle_through_click(&mut self, logical_pos: Vec2) {
+        let logical = self.vp_main.logical_size();
+        let cam = self.vp_main.camera().clone();
+        let filter = self.active_selection_filter();
+        let hits = self
+            .scene_3d
+            .select_screen(&cam, logical_pos, logical, filter);
+        if hits.is_empty() {
+            self.through_cycle = (None, 0);
+            self.preview_view = None;
+            self.committed_selection.clear();
+            self.active_selection_geom = None;
+            self.sync_highlights(None);
+            self.gizmo_3d.origin = None;
+            self.vp_main.mark_dirty(DirtyFlags::GIZMO);
+            self.last_pick_text = String::from("Through: empty");
+            self.update_title();
+            self.window.request_redraw();
+            return;
+        }
+        let same_spot = self
+            .through_cycle
+            .0
+            .is_some_and(|prev| (prev - logical_pos).length() <= 6.0);
+        let idx = if same_spot {
+            (self.through_cycle.1 + 1) % hits.len()
+        } else {
+            0
+        };
+        self.through_cycle = (Some(logical_pos), idx);
+        if let Some(&sel) = hits.get(idx) {
+            self.apply_analytical_selection(sel, Some((idx, hits.len())));
+        }
+    }
+
     fn handle_pick(&mut self, logical_pos: Vec2) {
+        self.last_click_logical = logical_pos;
+        if self.active_scene == DemoScene::Arch3D
+            && self.latency.is_none()
+            && self.scene_3d.cpu_bvh_enabled()
+            && !self.quad_view
+            && !self.bench_dual
+        {
+            if self.snap_enabled
+                && let Some(snapped) = self.snap_hover
+            {
+                self.snap_reference_point = Some(snapped.snap.position);
+            }
+            if self.selection_policy == SelectionPolicy::Through {
+                self.handle_through_click(logical_pos);
+                return;
+            }
+        }
         let now = Instant::now();
         let dpi = self.window.scale_factor();
         let px = (logical_pos.x * dpi).round().max(0.0) as u32;
@@ -1327,9 +1581,31 @@ impl GpuState {
                 }
             }
         } else if let Some(hit) = hits.first() {
+            if self.active_scene == DemoScene::Arch3D
+                && self.latency.is_none()
+                && self.scene_3d.cpu_bvh_enabled()
+                && !self.quad_view
+                && !self.bench_dual
+                && hit.id.layer == 1
+            {
+                let logical = self.vp_main.logical_size();
+                let cam = self.vp_main.camera().clone();
+                let filter = self.active_selection_filter();
+                if let Some(refined) = self.scene_3d.refine_gpu_pick(
+                    &cam,
+                    self.last_click_logical,
+                    logical,
+                    *hit,
+                    filter,
+                ) {
+                    self.apply_analytical_selection(refined, None);
+                    return;
+                }
+            }
             if self.active_scene == DemoScene::Arch3D && hit.id.layer == 1 {
                 self.preview_view = None;
                 self.committed_selection.clear();
+                self.active_selection_geom = None;
                 if let Some(meta) = self
                     .chunk_by_object
                     .get(&hit.id.object)
@@ -1345,15 +1621,37 @@ impl GpuState {
                 self.sync_highlights(None);
                 self.vp_main.mark_dirty(DirtyFlags::GIZMO);
             } else {
+                self.active_selection_geom = None;
                 self.last_pick_text = format!(
                     "Picked layer={} obj={} sub={}",
                     hit.id.layer, hit.id.object, hit.id.sub
                 );
             }
         } else {
+            if self.active_scene == DemoScene::Arch3D
+                && self.latency.is_none()
+                && self.scene_3d.cpu_bvh_enabled()
+                && !self.quad_view
+                && !self.bench_dual
+            {
+                let logical = self.vp_main.logical_size();
+                let cam = self.vp_main.camera().clone();
+                let filter = self.active_selection_filter();
+                if let Some(sel) = self
+                    .scene_3d
+                    .select_screen(&cam, self.last_click_logical, logical, filter)
+                    .into_iter()
+                    .next()
+                {
+                    self.apply_analytical_selection(sel, None);
+                    return;
+                }
+            }
             if self.active_scene == DemoScene::Arch3D {
                 self.preview_view = None;
                 self.committed_selection.clear();
+                self.active_selection_geom = None;
+                self.snap_reference_point = None;
                 self.sync_highlights(None);
                 self.gizmo_3d.origin = None;
                 self.vp_main.mark_dirty(DirtyFlags::GIZMO);
@@ -1417,13 +1715,43 @@ impl GpuState {
             DiagnosticView::Chunks => " | Diag:Chunks",
             DiagnosticView::Depth => " | Diag:Depth",
         };
+        let snap_tag = if self.active_scene == DemoScene::Arch3D && self.scene_3d.cpu_bvh_enabled()
+        {
+            if !self.snap_enabled {
+                String::from(" | Snap:OFF")
+            } else if let Some(s) = self.snap_hover {
+                let p = s.snap.position;
+                format!(
+                    " | Snap:{} ({:.2},{:.2},{:.2}) {:.1}µs",
+                    snap_kind_label(s.snap.kind),
+                    p.x,
+                    p.y,
+                    p.z,
+                    self.snap_elapsed_us
+                )
+            } else {
+                String::from(" | Snap:ON")
+            }
+        } else {
+            String::new()
+        };
+        let sel_tag = if self.active_scene == DemoScene::Arch3D && self.scene_3d.cpu_bvh_enabled() {
+            let pol = if self.selection_policy == SelectionPolicy::Through {
+                "+Through"
+            } else {
+                ""
+            };
+            format!(" | Sel:{}{pol}", self.selection_preset.label())
+        } else {
+            String::new()
+        };
         let frame_label = if self.timing_samples == 1 {
             "Startup frame"
         } else {
             "Frame"
         };
         self.window.set_title(&format!(
-            "iletki-demo | {scene_name} | {mode}{clip}{gtao}{oit}{style_tag} | CPU {:.2} ms | {frame_label} {:.2} ms | {} | [A:GTAO K:Cap S:Style D:Diag G:Ghost O:OIT C:Clip Q:Quad]",
+            "iletki-demo | {scene_name} | {mode}{clip}{gtao}{oit}{style_tag}{snap_tag}{sel_tag} | CPU {:.2} ms | {frame_label} {:.2} ms | {} | [N:Snap X:Sel H:Through A:GTAO K:Cap S:Style D:Diag C:Clip Q:Quad]",
             self.smoothed_encode_ms, self.smoothed_frame_ms, self.last_pick_text
         ));
     }
@@ -1879,6 +2207,28 @@ impl GpuState {
                 multiview_mask: None,
             });
             self.vp_main.paint_into_pass(&mut pass, self.pass_desc);
+            if self.active_scene == DemoScene::Arch3D
+                && self.latency.is_none()
+                && self.scene_3d.cpu_bvh_enabled()
+            {
+                let logical_vp = self.vp_main.logical_size();
+                let dpi = self.window.scale_factor();
+                self.snap_overlay.update_and_draw(
+                    &self.queue,
+                    &mut pass,
+                    self.vp_main.camera(),
+                    logical_vp,
+                    [w, h],
+                    dpi,
+                    if self.snap_enabled {
+                        self.snap_hover.map(|s| s.snap)
+                    } else {
+                        None
+                    },
+                    self.snap_reference_point,
+                    self.active_selection_geom,
+                );
+            }
             if let Some(rect) = self.marquee_rect {
                 marquee_border(&mut pass, &self.marquee_border, rect);
             }
@@ -2177,6 +2527,14 @@ impl ApplicationHandler for DemoApp {
                         {
                             s.cancel_selection()
                         }
+                        KeyCode::Escape
+                            if s.snap_reference_point.is_some()
+                                || s.active_selection_geom.is_some() =>
+                        {
+                            s.snap_reference_point = None;
+                            s.active_selection_geom = None;
+                            s.through_cycle = (None, 0);
+                        }
                         KeyCode::Escape => event_loop.exit(),
                         KeyCode::Digit1 => {
                             s.cancel_selection();
@@ -2203,6 +2561,7 @@ impl ApplicationHandler for DemoApp {
                         KeyCode::KeyC => {
                             s.clip_enabled = !s.clip_enabled;
                             s.apply_clip_planes();
+                            s.update_snap_hover(s.last_cursor);
                         }
                         KeyCode::KeyK => {
                             if s.active_scene == DemoScene::Arch3D {
@@ -2308,6 +2667,33 @@ impl ApplicationHandler for DemoApp {
                                 s.mark_3d_dirty();
                             }
                         }
+                        KeyCode::KeyN => {
+                            if s.active_scene == DemoScene::Arch3D && s.scene_3d.cpu_bvh_enabled() {
+                                s.snap_enabled = !s.snap_enabled;
+                                if !s.snap_enabled {
+                                    s.snap_hover = None;
+                                    s.snap_reference_point = None;
+                                } else {
+                                    s.update_snap_hover(s.last_cursor);
+                                }
+                            }
+                        }
+                        KeyCode::KeyX => {
+                            if s.active_scene == DemoScene::Arch3D && s.scene_3d.cpu_bvh_enabled() {
+                                s.selection_preset = s.selection_preset.next();
+                                s.through_cycle = (None, 0);
+                            }
+                        }
+                        KeyCode::KeyH => {
+                            if s.active_scene == DemoScene::Arch3D && s.scene_3d.cpu_bvh_enabled() {
+                                s.selection_policy = match s.selection_policy {
+                                    SelectionPolicy::VisibleOnly => SelectionPolicy::Through,
+                                    SelectionPolicy::Through => SelectionPolicy::VisibleOnly,
+                                };
+                                s.through_cycle = (None, 0);
+                                s.update_snap_hover(s.last_cursor);
+                            }
+                        }
                         KeyCode::KeyM => {
                             let next = match s.vp_main.mode() {
                                 ViewportMode::OnDemand => ViewportMode::Continuous,
@@ -2404,6 +2790,8 @@ impl ApplicationHandler for DemoApp {
                 }
                 if s.active_scene == DemoScene::Cad2D {
                     s.update_2d_overlay(pos);
+                } else if s.active_scene == DemoScene::Arch3D && s.press_pos.is_none() {
+                    s.update_snap_hover(pos);
                 }
                 if !s.vp_main.dirty().is_empty() {
                     s.window.request_redraw();
@@ -2429,6 +2817,8 @@ impl ApplicationHandler for DemoApp {
                 }
                 if s.active_scene == DemoScene::Cad2D {
                     s.update_2d_overlay(s.last_cursor);
+                } else if s.active_scene == DemoScene::Arch3D {
+                    s.update_snap_hover(s.last_cursor);
                 }
                 s.window.request_redraw();
             }
@@ -2446,8 +2836,10 @@ impl ApplicationHandler for DemoApp {
 fn bench_scene(
     meshes: impl IntoIterator<Item = Mesh3D>,
     edits: &mut Vec<(Chunk3DId, Vec3)>,
+    enable_bvh: bool,
 ) -> (Scene3DLayer, Vec<ChunkMeta>) {
     let mut scene = Scene3DLayer::new(1);
+    scene.set_cpu_bvh_enabled(enable_bvh);
     let mut meta = Vec::new();
     for (index, mesh) in meshes.into_iter().enumerate() {
         let origin = mesh.origin;
@@ -2468,8 +2860,9 @@ fn bench_scene(
     (scene, meta)
 }
 
-fn build_arch_3d() -> (Scene3DLayer, Vec<ChunkMeta>) {
+fn build_arch_3d(enable_bvh: bool) -> (Scene3DLayer, Vec<ChunkMeta>) {
     let mut scene = Scene3DLayer::new(1);
+    scene.set_cpu_bvh_enabled(enable_bvh);
     let mut meta = Vec::new();
     // Use translucent dark edge lines so the surface colors show through.
     let edge = [12, 16, 24, 110];
@@ -2624,7 +3017,7 @@ fn build_cad_2d(origin: Vec2, linear: bool) -> Mesh2D {
 
 fn main() {
     println!(
-        "iletki-demo controls:\n  Middle/Right drag: Orbit (3D) / Pan (2D), Shift+drag: Pan 3D\n  Scroll: Zoom/Dolly | Left-click: 64-bit GPU Pick + JFA Outline | Shift+Left drag: Marquee select\n  [1] 3D Arch  [2] 2D 500k UTM CAD  [3] 100k 3D Instances\n  [Q] 4-Way Quad-View  [C] Section Clip  [K] Section Caps (Solid/Hatch/Cross)  [A] GTAO\n  [S] VisualStyle (Shaded+Edges/Shaded/Technical/Wireframe/XRay)  [D] DiagnosticView\n  [G] Ghost Selected (WBOIT)  [O] WBOIT Translucency  [M] OnDemand/Continuous  [R] Reset"
+        "iletki-demo controls:\n  Middle/Right drag: Orbit (3D) / Pan (2D), Shift+drag: Pan 3D\n  Scroll: Zoom/Dolly | Left-click: Hybrid GPU+BVH Pick | Shift+Left drag: Marquee select\n  [1] 3D Arch  [2] 2D 500k UTM CAD  [3] 100k 3D Instances\n  [N] CAD Snap (OSNAP glyphs)  [X] Selection Filter (All/Vertex/Edge/Face/Part/Asm)  [H] VisibleOnly/Through\n  [Q] 4-Way Quad-View  [C] Section Clip  [K] Section Caps (Solid/Hatch/Cross)  [A] GTAO\n  [S] VisualStyle (Shaded+Edges/Shaded/Technical/Wireframe/XRay)  [D] DiagnosticView\n  [G] Ghost Selected (WBOIT)  [O] WBOIT Translucency  [M] OnDemand/Continuous  [R] Reset"
     );
     let Ok(event_loop) = EventLoop::new() else {
         eprintln!("failed to create winit event loop");
