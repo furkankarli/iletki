@@ -10,7 +10,7 @@ use std::process::{Command, ExitCode};
 type Result<T = ()> = std::result::Result<T, String>;
 
 /// The crates published to crates.io; they must also build for the web.
-const LIBRARIES: [&str; 9] = [
+const LIBRARIES: [&str; 10] = [
     "iletki",
     "iletki-core",
     "iletki-wgpu",
@@ -18,6 +18,7 @@ const LIBRARIES: [&str; 9] = [
     "iletki-3d",
     "iletki-kit",
     "iletki-points",
+    "iletki-pbr",
     "iletki-egui",
     "iletki-slint",
 ];
@@ -44,7 +45,7 @@ struct LayerRule {
     forbid_ui_deps: bool,
 }
 
-const LAYER_RULES: [LayerRule; 9] = [
+const LAYER_RULES: [LayerRule; 10] = [
     LayerRule {
         crate_name: "iletki-core",
         allowed_workspace_deps: &[],
@@ -82,6 +83,12 @@ const LAYER_RULES: [LayerRule; 9] = [
         forbid_ui_deps: true,
     },
     LayerRule {
+        crate_name: "iletki-pbr",
+        allowed_workspace_deps: &["iletki-core", "iletki-wgpu"],
+        forbid_external_deps: false,
+        forbid_ui_deps: true,
+    },
+    LayerRule {
         crate_name: "iletki-egui",
         allowed_workspace_deps: &["iletki-core", "iletki-wgpu"],
         forbid_external_deps: false,
@@ -102,6 +109,7 @@ const LAYER_RULES: [LayerRule; 9] = [
             "iletki-3d",
             "iletki-kit",
             "iletki-points",
+            "iletki-pbr",
         ],
         forbid_external_deps: false,
         forbid_ui_deps: true,

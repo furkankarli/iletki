@@ -18,6 +18,7 @@ iletki-2d = { version = "0.1.1", path = "crates/iletki-2d" }
 iletki-3d = { version = "0.1.1", path = "crates/iletki-3d" }
 iletki-kit = { version = "0.1.1", path = "crates/iletki-kit" }
 iletki-points = { version = "0.1.1", path = "crates/iletki-points" }
+iletki-pbr = { version = "0.1.1", path = "crates/iletki-pbr" }
 
 # gpu
 wgpu = "30"

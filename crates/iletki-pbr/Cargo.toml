@@ -1,0 +1,19 @@
+[package]
+name = "iletki-pbr"
+description = "Opt-in Metallic-Roughness PBR, procedural IBL, 3-cascade CSM shadows, AgX/ACES tone mapping and 64-bit picking for iletki"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+documentation = "https://docs.rs/iletki-pbr"
+
+[dependencies]
+iletki-core.workspace = true
+iletki-wgpu.workspace = true
+bytemuck.workspace = true
+
+[lints]
+workspace = true

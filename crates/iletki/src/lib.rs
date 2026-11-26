@@ -65,3 +65,12 @@ pub use iletki_points::{
     ColorMap, ColorMode, EdlConfig, ElevationAxis, Point3D, PointCloud, PointCloud3DLayer,
     PointCloudConfig, PointCloudId, PointCloudPlugin, PointShape, PointSizeMode,
 };
+
+#[cfg(feature = "pbr")]
+pub use iletki_pbr as pbr;
+#[cfg(feature = "pbr")]
+pub use iletki_pbr::{
+    DirectionalLight, EnvironmentPreset, PbrEnvironment, PbrMaterial, PbrMaterialId, PbrMesh,
+    PbrMeshId, PbrPlugin, PbrScene3DLayer, PbrTexture, PbrTextureId, PbrVertex, ShadowConfig,
+    ToneMap,
+};
