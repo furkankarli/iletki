@@ -7,15 +7,13 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use iletki_3d::{
-    Annotation, AnnotationLayer, DiagnosticView, GizmoAxis, Grid3DConfig, GtaoConfig,
-    InfiniteGrid3DLayer, Material3D, MaterialFlags, MaterialId, Mesh3D, Scene3DLayer,
-    SectionCapConfig, SectionCapPattern, TransformGizmoLayer, ViewCubeLayer, VisualStyle,
-    triangle_bvh_from_mesh3d,
+    DiagnosticView, GizmoAxis, Grid3DConfig, GtaoConfig, InfiniteGrid3DLayer, Material3D,
+    MaterialFlags, MaterialId, Mesh3D, Scene3DLayer, SectionCapConfig, SectionCapPattern,
+    TransformGizmoLayer, VisualStyle, triangle_bvh_from_mesh3d,
 };
 use iletki_core::{
-    Bounds3, Camera, DirtyFlags, DrawPhase, DrawPhaseMask, PickId, Plane, SelectionFilter,
-    SelectionLevel, SelectionMask, SelectionPolicy, SnapConfig, SnapKind, SnapMask, Vec2, Vec3,
-    ViewCubeConfig, ViewCubeRegion, ViewportId, ViewportMode, viewcube_rect,
+    Bounds3, Camera, DirtyFlags, DrawPhase, DrawPhaseMask, PickId, Plane, SpatialQuery, Vec2, Vec3,
+    ViewportId, ViewportMode,
 };
 use iletki_wgpu::{
     DEPTH_FORMAT, DEPTH_STENCIL_FORMAT, PaintCtx, PrepareCtx, ViewportConfig, ViewportHost,
@@ -3677,7 +3675,7 @@ fn antialiased_section_styles_render_cleanly_with_clip_distances_and_sampled_fal
 }
 
 #[test]
-fn opt_in_cpu_bvh_raycasts_snaps_and_refines_gpu_picks_at_utm_coordinates() {
+fn opt_in_cpu_bvh_and_spatial_query_match_gpu_picks_at_utm_coordinates() {
     let Some((device, queue)) = create_headless_device() else {
         return;
     };
@@ -3705,7 +3703,6 @@ fn opt_in_cpu_bvh_raycasts_snaps_and_refines_gpu_picks_at_utm_coordinates() {
     assert!(scene.cpu_bvh_enabled());
     assert_eq!(scene.cpu_bvh().map(|b| b.instance_count()), Some(1));
 
-    // Second chunk behind chunk_a along the view ray.
     let mut mesh_b = Mesh3D::at_origin(origin + Vec3::new(0.0, 4.0, 0.0));
     mesh_b.push_box(
         Vec3::new(-1.0, -1.0, 0.0),
@@ -3741,7 +3738,7 @@ fn opt_in_cpu_bvh_raycasts_snaps_and_refines_gpu_picks_at_utm_coordinates() {
     host.render_to_texture(&device, &queue, &mut enc, &(), &mut [&mut scene]);
     queue.submit(std::iter::once(enc.finish()));
 
-    // 2. Real GPU pick on top face center matches analytical f64 CPU-BVH raycast!
+    // 2. Real GPU pick on top face center matches analytical f64 raycast and SpatialQuery!
     let top_center = origin + Vec3::new(0.0, 0.0, 2.0);
     let top_px = cam.world_to_screen_3d(top_center, vp).expect("project top");
     let gpu_hits = host
@@ -3765,56 +3762,15 @@ fn opt_in_cpu_bvh_raycasts_snaps_and_refines_gpu_picks_at_utm_coordinates() {
     assert_eq!(ray_hit.hit.pick_id, gpu_top.id);
     assert!(ray_hit.hit.point.approx_eq(top_center, 1e-6));
 
-    // 3. Edge-less chunk_a still resolves Endpoint / Midpoint / Center snaps cleanly via derived
-    //    feature edges without false interior face-diagonal snaps!
-    let corner = origin + Vec3::new(1.0, -1.0, 2.0);
-    let corner_px = cam.world_to_screen_3d(corner, vp).expect("project corner");
-    let snap_ep = scene
-        .snap_screen(
-            &cam,
-            corner_px + Vec2::new(2.0, -1.5),
-            vp,
-            SnapConfig::default(),
-        )
-        .expect("endpoint snap on edge-less chunk");
-    assert_eq!(snap_ep.chunk_id, Some(chunk_a));
-    assert_eq!(snap_ep.snap.kind, SnapKind::Endpoint);
-    assert!(snap_ep.snap.position.approx_eq(corner, 1e-6));
+    let sq: &mut dyn SpatialQuery = &mut scene;
+    assert!(!sq.world_bounds().is_empty());
+    let sq_hit = sq
+        .raycast_screen(&cam, top_px, vp)
+        .expect("SpatialQuery screen raycast hit");
+    assert_eq!(sq_hit.pick_id, gpu_top.id);
+    assert!(sq.scene_bvh_mut().is_some());
 
-    let mid = origin + Vec3::new(0.0, -1.0, 2.0);
-    let mid_px = cam.world_to_screen_3d(mid, vp).expect("project mid");
-    let snap_mid = scene
-        .snap_screen(
-            &cam,
-            mid_px + Vec2::new(1.5, 1.0),
-            vp,
-            SnapConfig::default(),
-        )
-        .expect("midpoint snap");
-    assert_eq!(snap_mid.snap.kind, SnapKind::Midpoint);
-    assert!(snap_mid.snap.position.approx_eq(mid, 1e-6));
-
-    let snap_ctr = scene
-        .snap_screen(&cam, top_px, vp, SnapConfig::default())
-        .expect("face center snap");
-    assert_eq!(snap_ctr.snap.kind, SnapKind::Center);
-    assert!(snap_ctr.snap.position.approx_eq(top_center, 1e-6));
-
-    // 4. Hybrid GPU + CPU refinement upgrades GPU face pick near corner to exact Vertex!
-    let refined = scene
-        .refine_gpu_pick(
-            &cam,
-            corner_px + Vec2::new(2.0, -1.5),
-            vp,
-            gpu_top,
-            SelectionFilter::default(),
-        )
-        .expect("refined GPU pick");
-    assert_eq!(refined.chunk_id, Some(chunk_a));
-    assert_eq!(refined.candidate.level, SelectionLevel::Vertex);
-    assert!(refined.candidate.world_pos.approx_eq(corner, 1e-6));
-
-    // 5. Through-selection pierces both chunk_a (front) and chunk_b (behind) along a level ray.
+    // 3. Chunk lifecycle mutations (set_visible, set_origin, set_chunk_bvh, remove, disable).
     let level_cam = Camera::perspective_3d(
         origin + Vec3::new(0.0, -5.0, 1.0),
         origin + Vec3::new(0.0, 0.0, 1.0),
@@ -3823,46 +3779,6 @@ fn opt_in_cpu_bvh_raycasts_snaps_and_refines_gpu_picks_at_utm_coordinates() {
         0.05,
     );
     let center_px = Vec2::new(vp.x * 0.5, vp.y * 0.5);
-    let through = scene.select_screen(
-        &level_cam,
-        center_px,
-        vp,
-        SelectionFilter {
-            mask: SelectionMask::PART,
-            policy: SelectionPolicy::Through,
-            ..SelectionFilter::default()
-        },
-    );
-    assert_eq!(through.len(), 2, "Through-select must pierce both parts");
-    assert_eq!(through[0].chunk_id, Some(chunk_a));
-    assert_eq!(through[0].candidate.pick_id, PickId::new(1, 10, 0));
-    assert_eq!(through[1].chunk_id, Some(chunk_b));
-    assert_eq!(through[1].candidate.pick_id, PickId::new(1, 20, 0));
-
-    // 6. Section clip plane slices geometry and creates exact Intersection snap on the cut edge!
-    let mut clipped_cam = cam.clone();
-    let clip =
-        Plane::from_normal_point(-Vec3::X, origin + Vec3::new(0.25, 0.0, 0.0)).expect("clip plane");
-    clipped_cam.set_clip_planes(&[clip]);
-    let cut_pt = origin + Vec3::new(0.25, -1.0, 2.0);
-    let cut_px = clipped_cam
-        .world_to_screen_3d(cut_pt, vp)
-        .expect("project cut");
-    let cut_snap = scene
-        .snap_screen(
-            &clipped_cam,
-            cut_px,
-            vp,
-            SnapConfig {
-                mask: SnapMask::INTERSECTION,
-                ..SnapConfig::default()
-            },
-        )
-        .expect("section plane intersection snap");
-    assert_eq!(cut_snap.snap.kind, SnapKind::Intersection);
-    assert!(cut_snap.snap.position.approx_eq(cut_pt, 1e-6));
-
-    // 7. Chunk lifecycle mutations (set_visible, set_origin, set_chunk_bvh, remove, disable).
     scene.set_visible(chunk_a, false);
     let hit_after_hide = scene
         .raycast_screen(&level_cam, center_px, vp)
@@ -3873,7 +3789,6 @@ fn opt_in_cpu_bvh_raycasts_snaps_and_refines_gpu_picks_at_utm_coordinates() {
     scene.set_origin(chunk_b, shifted);
     assert!(scene.raycast_screen(&level_cam, center_px, vp).is_none());
 
-    // Re-attaching a shared Arc<TriangleBvh> updates cleanly without re-uploading GPU buffers.
     assert!(scene.set_chunk_bvh(chunk_b, shared_blas));
     scene.remove(chunk_b);
     assert_eq!(scene.cpu_bvh().map(|b| b.instance_count()), Some(1));
@@ -3882,178 +3797,4 @@ fn opt_in_cpu_bvh_raycasts_snaps_and_refines_gpu_picks_at_utm_coordinates() {
     assert!(!scene.cpu_bvh_enabled());
     assert!(scene.cpu_bvh().is_none());
     assert!(scene.raycast_screen(&cam, top_px, vp).is_none());
-}
-
-#[test]
-fn viewcube_and_sdf_annotations_render_cleanly_at_utm_and_2d() {
-    let Some((device, queue)) = create_headless_device() else {
-        return;
-    };
-    let vp_u32 = [320u32, 240u32];
-    let vp = Vec2::new(f64::from(vp_u32[0]), f64::from(vp_u32[1]));
-    let origin = Vec3::new(661_858.0, 4_491_159.0, 120.0);
-
-    let mut host = ViewportHost::new(
-        &device,
-        ViewportConfig {
-            color_format: wgpu::TextureFormat::Rgba8Unorm,
-            msaa_samples: 4,
-            clear_color: [0.05, 0.06, 0.08, 1.0],
-            initial_px: vp_u32,
-            upload_budget: iletki_core::UploadBudget::UNLIMITED,
-            ..ViewportConfig::default()
-        },
-    )
-    .expect("viewport host");
-
-    let cam = Camera::perspective_3d(
-        origin + Vec3::new(5.0, -7.0, 5.5),
-        origin + Vec3::new(0.0, 0.0, 1.0),
-        Vec3::Z,
-        45.0_f64.to_radians(),
-        0.05,
-    );
-    *host.camera_mut() = cam.clone();
-
-    let mut scene = Scene3DLayer::new(1);
-    let mut box_mesh = Mesh3D::at_origin(origin);
-    box_mesh.push_box_with_edges(
-        Vec3::new(-1.0, -1.0, 0.0),
-        Vec3::new(1.0, 1.0, 2.0),
-        [150, 165, 180, 255],
-        [20, 25, 35, 255],
-        PickId::new(1, 1, 0),
-        true,
-    );
-    scene.insert(box_mesh);
-
-    let vc_cfg = ViewCubeConfig {
-        size_px: 96.0,
-        margin_px: 10.0,
-        ..ViewCubeConfig::default()
-    };
-    let mut viewcube = ViewCubeLayer::new(2, vc_cfg);
-    let mut annotations = AnnotationLayer::new(3);
-
-    // 1. Baseline: scene + ViewCube (annotations empty = strictly zero-tax).
-    assert!(annotations.is_empty());
-    let render_img = |host: &mut ViewportHost,
-                      scene: &mut Scene3DLayer,
-                      vc: &mut ViewCubeLayer,
-                      ann: &mut AnnotationLayer| {
-        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        let mut layers: [&mut dyn ViewportLayer<()>; 3] = [scene, vc, ann];
-        host.render_to_texture(&device, &queue, &mut enc, &(), &mut layers);
-        queue.submit(std::iter::once(enc.finish()));
-        host.readback_rgba_blocking(&device, &queue)
-            .expect("readback")
-    };
-
-    let img_base = render_img(&mut host, &mut scene, &mut viewcube, &mut annotations);
-    let vc_rect = viewcube_rect(vc_cfg, vp).expect("viewcube rect");
-    let count_lit_in_rect = |img: &iletki_wgpu::RgbaImage, x0: u32, y0: u32, x1: u32, y1: u32| {
-        let mut lit = 0usize;
-        for y in y0..y1.min(img.height) {
-            for x in x0..x1.min(img.width) {
-                if let Some(px) = img.pixel(x, y)
-                    && (px[0] > 40 || px[1] > 40 || px[2] > 40)
-                {
-                    lit += 1;
-                }
-            }
-        }
-        lit
-    };
-    let vc_lit = count_lit_in_rect(
-        &img_base,
-        vc_rect.min.x as u32,
-        vc_rect.min.y as u32,
-        vc_rect.max.x as u32,
-        vc_rect.max.y as u32,
-    );
-    assert!(
-        vc_lit > 400,
-        "ViewCube must render visibly in top-right corner (vc_lit={vc_lit})"
-    );
-
-    // 2. Hovering ViewCube TOP face changes rendered corner pixels to accent blue highlight.
-    let vc_center = (vc_rect.min + vc_rect.max) * 0.5;
-    let hit = viewcube.on_pointer_move(&cam, vc_center, vp);
-    assert!(hit.is_some(), "ViewCube center must hit under 3D camera");
-    viewcube.set_hovered(Some(ViewCubeRegion::TOP));
-    let img_hover = render_img(&mut host, &mut scene, &mut viewcube, &mut annotations);
-    assert_ne!(
-        img_base.pixels, img_hover.pixels,
-        "ViewCube hover highlight must visibly update the cube facet"
-    );
-
-    // Clicking ViewCube produces a valid CameraTransition.
-    let bounds = Bounds3::from_corners(origin - Vec3::splat(2.0), origin + Vec3::splat(2.0));
-    let (mut tr, pivot, region) = viewcube
-        .transition_for_click(&cam, bounds, vc_center, vp)
-        .expect("ViewCube click transition");
-    assert!(pivot.approx_eq(origin, 1e-6));
-    assert!(!region.label().is_empty());
-    let mut anim_cam = cam.clone();
-    assert!(tr.tick(0.5, &mut anim_cam));
-
-    // 3. Add full suite of UTM-anchored M7.2 SDF dimensions & callouts and verify visible output.
-    let id_dim = annotations.insert(Annotation::linear_dimension(
-        origin + Vec3::new(-1.0, -1.0, 2.0),
-        origin + Vec3::new(1.0, -1.0, 2.0),
-        Vec3::new(0.0, 0.0, 0.5),
-    ));
-    annotations.insert(Annotation::angular_dimension(
-        origin + Vec3::new(-1.0, -1.0, 0.0),
-        origin + Vec3::new(1.0, -1.0, 0.0),
-        origin + Vec3::new(-1.0, -1.0, 2.0),
-        0.75,
-    ));
-    annotations.insert(Annotation::callout(
-        origin + Vec3::new(1.0, 1.0, 2.0),
-        "ROOF",
-        Vec2::new(26.0, -20.0),
-    ));
-    annotations.insert(Annotation::spot_coordinate(origin, Vec2::new(-40.0, 24.0)));
-
-    let img_ann = render_img(&mut host, &mut scene, &mut viewcube, &mut annotations);
-    let diff_px = img_hover
-        .pixels
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .zip(img_ann.pixels.as_chunks::<4>().0.iter())
-        .filter(|(a, b)| a != b)
-        .count();
-    assert!(
-        diff_px > 250,
-        "SDF annotations and dimensions must render crisply over 3D scene (diff_px={diff_px})"
-    );
-
-    // 4. Hiding ViewCube and clearing annotations restores clean baseline.
-    assert!(annotations.remove(id_dim));
-    annotations.clear();
-    viewcube.set_visible(false);
-    let img_clean = render_img(&mut host, &mut scene, &mut viewcube, &mut annotations);
-    let vc_after_hide = count_lit_in_rect(
-        &img_clean,
-        vc_rect.min.x as u32,
-        vc_rect.min.y as u32,
-        vc_rect.max.x as u32,
-        vc_rect.max.y as u32,
-    );
-    assert_eq!(
-        vc_after_hide, 0,
-        "hidden ViewCube must draw zero pixels in top-right corner"
-    );
-
-    // 5. Verify 2D Ortho2D camera renders SDF text annotations cleanly at UTM coordinates.
-    *host.camera_mut() = Camera::ortho_2d(Vec2::new(origin.x, origin.y), 25.0);
-    annotations.insert(Annotation::label(origin, "2D UTM 12.50 m"));
-    let img_2d = render_img(&mut host, &mut scene, &mut viewcube, &mut annotations);
-    let lit_2d = count_lit_in_rect(&img_2d, 0, 0, vp_u32[0], vp_u32[1]);
-    assert!(
-        lit_2d > 40,
-        "2D Ortho2D SDF text annotation must render visibly (lit_2d={lit_2d})"
-    );
 }

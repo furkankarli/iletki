@@ -5,13 +5,20 @@
 //! single-view and multi-viewport Quad-View hosts, including national-grid / UTM coordinates.
 //! Strictly zero-tax when empty or hidden (`0 B` GPU buffers, `0` draw calls).
 
+use crate::measure::{
+    DistanceUnit, format_angle_deg, measure_angle, measure_distance, measure_polygon,
+};
+use crate::sdf_font::{GlyphQuad, SdfFontAtlas};
 use bytemuck::{Pod, Zeroable};
 use iletki_core::{
-    Camera, DistanceUnit, DrawPhase, DrawPhaseMask, GlyphQuad, Projection, SdfFontAtlas, Vec2,
-    Vec3, ViewportId, format_angle_deg, measure_angle, measure_distance, measure_polygon,
+    Camera, DirtyFlags, DrawPhase, DrawPhaseMask, KeyCode, OperatorCtx, OperatorOutcome,
+    PRIORITY_TOOL, PointerButton, Projection, Vec2, Vec3, ViewportId, ViewportInput,
 };
 use iletki_wgpu::wgpu;
-use iletki_wgpu::{LayerRevision, PaintCtx, PrepareCtx, ViewportLayer, ViewportLifetime};
+use iletki_wgpu::{
+    LayerRevision, PaintCtx, PrepareCtx, ViewportLayer, ViewportLifetime, ViewportPlugin,
+};
+use std::any::Any;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_ANNOTATION_GEN: AtomicU64 = AtomicU64::new(1);
@@ -1458,6 +1465,321 @@ fn push_badge(
             color: style.text_color,
         };
         glyphs.extend_from_slice(&[tl, tr, br, tl, br, bl]);
+    }
+}
+
+/// Interactive measurement tool mode driven by [`AnnotationPlugin`].
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub enum MeasureMode {
+    /// Display-only mode: renders stored annotations with zero input overhead.
+    #[default]
+    Off,
+    /// Two-click linear distance dimension tool with live rubber-band preview.
+    Linear {
+        /// First clicked `f64` world point, if set.
+        start: Option<Vec3>,
+    },
+    /// Three-click angular dimension tool (`vertex -> ray1 -> ray2`) with live arc preview.
+    Angle {
+        /// Corner vertex in `f64` world space, if set.
+        vertex: Option<Vec3>,
+        /// First leg reference point in `f64` world space, if set.
+        first: Option<Vec3>,
+    },
+    /// Single-click coordinate spot callout tool (`X / Y / Z`).
+    Spot,
+}
+
+/// Composable zero-overhead [`ViewportPlugin`] wrapping [`AnnotationLayer`] with optional
+/// interactive linear, angular, and spot-coordinate measurement tools.
+///
+/// Runs at priority `PRIORITY_TOOL - 5` (immediately after [`crate::CadSnapPlugin`] at
+/// `PRIORITY_TOOL`) so interactive clicks automatically lock onto the live `f64` snapped anchor
+/// published on the viewport [`iletki_core::Blackboard`], falling back cleanly to
+/// [`iletki_core::SpatialQuery::raycast_screen`] when snapping is disabled or not compiled in.
+#[derive(Debug)]
+pub struct AnnotationPlugin {
+    layer: AnnotationLayer,
+    mode: MeasureMode,
+    default_style: AnnotationStyle,
+    preview_style: AnnotationStyle,
+    linear_offset: Vec3,
+    spot_offset_px: Vec2,
+    press_pos: Option<Vec2>,
+    last_placed: Option<AnnotationId>,
+}
+
+impl Default for AnnotationPlugin {
+    fn default() -> Self {
+        Self::new(7)
+    }
+}
+
+impl AnnotationPlugin {
+    /// Creates an empty display-only [`AnnotationPlugin`] with layer ID `layer_id`.
+    #[must_use]
+    pub fn new(layer_id: u16) -> Self {
+        Self {
+            layer: AnnotationLayer::new(layer_id),
+            mode: MeasureMode::Off,
+            default_style: AnnotationStyle::default(),
+            preview_style: AnnotationStyle {
+                line_color: [90, 240, 170, 245],
+                border_color: [90, 240, 170, 220],
+                ..AnnotationStyle::default()
+            },
+            linear_offset: Vec3::new(0.0, 0.0, 0.35),
+            spot_offset_px: Vec2::new(28.0, -24.0),
+            press_pos: None,
+            last_placed: None,
+        }
+    }
+
+    /// Returns a shared reference to the inner [`AnnotationLayer`].
+    #[must_use]
+    pub const fn layer(&self) -> &AnnotationLayer {
+        &self.layer
+    }
+
+    /// Returns a mutable reference to the inner [`AnnotationLayer`].
+    #[must_use]
+    pub fn layer_mut(&mut self) -> &mut AnnotationLayer {
+        &mut self.layer
+    }
+
+    /// Inserts a persistent [`Annotation`] into the inner layer.
+    pub fn insert(&mut self, annotation: Annotation) -> AnnotationId {
+        self.layer.insert(annotation)
+    }
+
+    /// Clears all annotations, active previews, and resets any in-progress measurement step.
+    pub fn clear(&mut self) {
+        self.layer.clear();
+        self.mode = MeasureMode::Off;
+        self.press_pos = None;
+    }
+
+    /// Returns the active interactive [`MeasureMode`].
+    #[must_use]
+    pub const fn mode(&self) -> MeasureMode {
+        self.mode
+    }
+
+    /// Switches the interactive [`MeasureMode`], clearing any stale rubber-band preview.
+    pub fn set_mode(&mut self, mode: MeasureMode) {
+        self.mode = mode;
+        self.press_pos = None;
+        self.layer.set_preview(None);
+    }
+
+    /// Returns whether the annotation layer is currently visible.
+    #[must_use]
+    pub const fn is_visible(&self) -> bool {
+        self.layer.is_visible()
+    }
+
+    /// Shows or hides all annotations cleanly.
+    pub fn set_visible(&mut self, visible: bool) {
+        self.layer.set_visible(visible);
+    }
+
+    /// Sets the default style applied to newly placed interactive measurements.
+    pub fn set_default_style(&mut self, style: AnnotationStyle) {
+        self.default_style = style.sanitized();
+    }
+
+    /// Sets the world-space displacement vector applied to interactive linear dimensions.
+    pub fn set_linear_offset(&mut self, offset: Vec3) {
+        if offset.is_finite() {
+            self.linear_offset = offset;
+        }
+    }
+
+    /// Takes the most recently placed interactive [`AnnotationId`], if any.
+    pub fn take_last_placed(&mut self) -> Option<AnnotationId> {
+        self.last_placed.take()
+    }
+
+    fn resolve_point(ctx: &mut OperatorCtx<'_>, pos: Vec2) -> Option<Vec3> {
+        #[cfg(feature = "snap")]
+        if let Some(pt) = ctx
+            .blackboard
+            .get::<crate::snap::SnapState>()
+            .and_then(|s| s.hovered)
+            .map(|s| s.position)
+        {
+            return Some(pt);
+        }
+        ctx.raycast_screen(pos).map(|h| h.point)
+    }
+
+    fn update_preview(&mut self, cur_pt: Option<Vec3>) {
+        let Some(cur_pt) = cur_pt else {
+            self.layer.set_preview(None);
+            return;
+        };
+        match self.mode {
+            MeasureMode::Linear { start: Some(a) } => {
+                self.layer.set_preview(Some(
+                    Annotation::linear_dimension(a, cur_pt, self.linear_offset)
+                        .with_style(self.preview_style),
+                ));
+            }
+            MeasureMode::Angle {
+                vertex: Some(v),
+                first: Some(a),
+            } => {
+                let r = ((a - v).length().min((cur_pt - v).length()) * 0.45).max(0.35);
+                self.layer.set_preview(Some(
+                    Annotation::angular_dimension(v, a, cur_pt, r).with_style(self.preview_style),
+                ));
+            }
+            MeasureMode::Off
+            | MeasureMode::Linear { start: None }
+            | MeasureMode::Angle { .. }
+            | MeasureMode::Spot => {
+                self.layer.set_preview(None);
+            }
+        }
+    }
+
+    fn commit_point(&mut self, pt: Vec3) {
+        match self.mode {
+            MeasureMode::Off => {}
+            MeasureMode::Linear { start: None } => {
+                self.mode = MeasureMode::Linear { start: Some(pt) };
+            }
+            MeasureMode::Linear { start: Some(a) } => {
+                let id = self.layer.insert(
+                    Annotation::linear_dimension(a, pt, self.linear_offset)
+                        .with_style(self.default_style),
+                );
+                self.last_placed = Some(id);
+                self.layer.set_preview(None);
+                self.mode = MeasureMode::Linear { start: None };
+            }
+            MeasureMode::Angle { vertex: None, .. } => {
+                self.mode = MeasureMode::Angle {
+                    vertex: Some(pt),
+                    first: None,
+                };
+            }
+            MeasureMode::Angle {
+                vertex: Some(v),
+                first: None,
+            } => {
+                self.mode = MeasureMode::Angle {
+                    vertex: Some(v),
+                    first: Some(pt),
+                };
+            }
+            MeasureMode::Angle {
+                vertex: Some(v),
+                first: Some(a),
+            } => {
+                let r = ((a - v).length().min((pt - v).length()) * 0.45).max(0.35);
+                let id = self.layer.insert(
+                    Annotation::angular_dimension(v, a, pt, r).with_style(self.default_style),
+                );
+                self.last_placed = Some(id);
+                self.layer.set_preview(None);
+                self.mode = MeasureMode::Angle {
+                    vertex: None,
+                    first: None,
+                };
+            }
+            MeasureMode::Spot => {
+                let id = self.layer.insert(
+                    Annotation::spot_coordinate(pt, self.spot_offset_px)
+                        .with_style(self.default_style),
+                );
+                self.last_placed = Some(id);
+            }
+        }
+    }
+}
+
+impl<W: 'static> ViewportPlugin<W> for AnnotationPlugin {
+    fn id(&self) -> &'static str {
+        "iletki.annotations"
+    }
+
+    fn priority(&self) -> i32 {
+        PRIORITY_TOOL - 5
+    }
+
+    fn enabled(&self) -> bool {
+        self.layer.is_visible()
+    }
+
+    fn on_input(&mut self, input: &ViewportInput, ctx: &mut OperatorCtx<'_>) -> OperatorOutcome {
+        if self.mode == MeasureMode::Off || !self.layer.is_visible() {
+            return OperatorOutcome::ignored();
+        }
+        match input {
+            ViewportInput::PointerMove { pos, .. } => {
+                let pt = Self::resolve_point(ctx, *pos);
+                let prev_rev = ViewportLayer::<W>::revision(&self.layer);
+                self.update_preview(pt);
+                if ViewportLayer::<W>::revision(&self.layer) != prev_rev {
+                    OperatorOutcome::observed(DirtyFlags::OVERLAY)
+                } else {
+                    OperatorOutcome::ignored()
+                }
+            }
+            ViewportInput::PointerDown {
+                pos,
+                button: PointerButton::Primary,
+                modifiers,
+            } if !modifiers.shift && !modifiers.alt && !modifiers.ctrl => {
+                self.press_pos = Some(*pos);
+                OperatorOutcome::consumed(DirtyFlags::NONE)
+            }
+            ViewportInput::PointerUp {
+                pos,
+                button: PointerButton::Primary,
+                ..
+            } => {
+                if let Some(down) = self.press_pos.take()
+                    && (*pos - down).length() < 5.0
+                {
+                    if let Some(pt) = Self::resolve_point(ctx, *pos) {
+                        self.commit_point(pt);
+                        return OperatorOutcome::consumed(DirtyFlags::OVERLAY);
+                    }
+                    return OperatorOutcome::consumed(DirtyFlags::NONE);
+                }
+                OperatorOutcome::ignored()
+            }
+            ViewportInput::KeyDown {
+                key: KeyCode::Escape,
+                ..
+            } => {
+                self.set_mode(MeasureMode::Off);
+                OperatorOutcome::consumed(DirtyFlags::OVERLAY)
+            }
+            ViewportInput::FocusLost => {
+                self.press_pos = None;
+                OperatorOutcome::ignored()
+            }
+            _ => OperatorOutcome::ignored(),
+        }
+    }
+
+    fn layer(&self) -> Option<&dyn ViewportLayer<W>> {
+        Some(&self.layer)
+    }
+
+    fn layer_mut(&mut self) -> Option<&mut dyn ViewportLayer<W>> {
+        Some(&mut self.layer)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
     }
 }
 

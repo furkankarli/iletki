@@ -40,20 +40,19 @@
 mod assembly_fixture;
 mod latency;
 mod preview;
-mod snap_overlay;
 
 use iletki::gpu::wgpu;
 use iletki::{
-    Annotation, AnnotationLayer, AnnotationStyle, Bounds2, Bounds3, Cad2DRig, Camera,
-    CameraTransition, Chunk3DId, DiagnosticView, DirtyFlags, DrawStyle2D, Grid3DConfig, GridStyle,
-    GtaoConfig, InfiniteGrid3DLayer, Instance3D, InstancedMesh3DLayer, Mesh2D, Mesh3D, Modifiers,
+    Annotation, AnnotationPlugin, AnnotationStyle, Blackboard, Bounds2, Bounds3, Cad2DRig,
+    CadSnapPlugin, Camera, CameraTransition, Chunk3DId, DiagnosticView, DirtyFlags, DrawStyle2D,
+    Grid3DConfig, GridStyle, GtaoConfig, InfiniteGrid3DLayer, Instance3D, InstancedMesh3DLayer,
+    MeasureMode, Mesh2D, Mesh3D, Modifiers, OperatorCtx, OperatorOutcome, OrbitPivotTarget,
     OrbitRig, OutlineConfig, PassTargetDesc, PendingPick, PendingSlotPreview, PickHit, PickId,
-    Plane, PointerButton, Projection, Scene2DLayer, Scene3DLayer, SceneSelectionHit,
-    SceneSnapResult, ScrollUnit, SectionCapConfig, SectionCapPattern, SelectionFilter,
-    SelectionGeometry, SelectionLevel, SelectionMask, SelectionPolicy, SnapConfig, SnapKind,
-    SnapMask, StandardView, TransformGizmoLayer, Vec2, Vec3, ViewCubeConfig, ViewCubeLayer,
-    ViewportConfig, ViewportHost, ViewportInput, ViewportLayer, ViewportMode, VisualStyle,
-    order_to_depth,
+    Plane, PointerButton, Projection, Scene2DLayer, Scene3DLayer, ScrollUnit, SectionCapConfig,
+    SectionCapPattern, SelectionCandidate, SelectionFilter, SelectionLevel, SelectionMask,
+    SelectionPolicy, SnapConfig, SnapKind, SnapMask, StandardView, TransformGizmoLayer, Vec2, Vec3,
+    ViewCubeConfig, ViewCubePlugin, ViewportConfig, ViewportHost, ViewportInput, ViewportLayer,
+    ViewportMode, ViewportPlugin, VisualStyle, order_to_depth, refine_gpu_pick, select_scene,
 };
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -209,28 +208,15 @@ fn snap_kind_label(kind: SnapKind) -> &'static str {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum MeasureTool {
-    None,
-    Linear {
-        start: Option<Vec3>,
-    },
-    Angle {
-        vertex: Option<Vec3>,
-        first: Option<Vec3>,
-    },
-}
-
-impl MeasureTool {
-    fn label(self) -> &'static str {
-        match self {
-            Self::None => "",
-            Self::Linear { start: None } => " | Tool:Linear(pt1)",
-            Self::Linear { start: Some(_) } => " | Tool:Linear(pt2)",
-            Self::Angle { vertex: None, .. } => " | Tool:Angle(vertex)",
-            Self::Angle { first: None, .. } => " | Tool:Angle(ray1)",
-            Self::Angle { .. } => " | Tool:Angle(ray2)",
-        }
+fn measure_mode_label(mode: MeasureMode) -> &'static str {
+    match mode {
+        MeasureMode::Off => "",
+        MeasureMode::Linear { start: None } => " | Tool:Linear(pt1)",
+        MeasureMode::Linear { start: Some(_) } => " | Tool:Linear(pt2)",
+        MeasureMode::Angle { vertex: None, .. } => " | Tool:Angle(vertex)",
+        MeasureMode::Angle { first: None, .. } => " | Tool:Angle(ray1)",
+        MeasureMode::Angle { .. } => " | Tool:Angle(ray2)",
+        MeasureMode::Spot => " | Tool:Spot",
     }
 }
 
@@ -327,9 +313,10 @@ struct GpuState {
     preview_view: Option<(PickView, Instant)>,
     grid_3d: InfiniteGrid3DLayer,
     gizmo_3d: TransformGizmoLayer,
-    viewcube_3d: ViewCubeLayer,
-    annotations_3d: AnnotationLayer,
-    measure_tool: MeasureTool,
+    viewcube_3d: ViewCubePlugin,
+    annotations_3d: AnnotationPlugin,
+    snap_plugin: CadSnapPlugin,
+    blackboard: Blackboard,
     instanced_3d: InstancedMesh3DLayer,
     scene_2d: Scene2DLayer,
     origin_2d: Vec2,
@@ -344,14 +331,9 @@ struct GpuState {
     marquee_origin: Option<Vec2>,
     marquee_rect: Option<[u32; 4]>,
     marquee_border: wgpu::RenderPipeline,
-    snap_overlay: snap_overlay::SnapOverlay,
-    snap_enabled: bool,
-    snap_hover: Option<SceneSnapResult>,
     snap_elapsed_us: f64,
-    snap_reference_point: Option<Vec3>,
     selection_preset: SelectionPreset,
     selection_policy: SelectionPolicy,
-    active_selection_geom: Option<SelectionGeometry>,
     through_cycle: (Option<Vec2>, usize),
     last_click_logical: Vec2,
     pick_epoch: u64,
@@ -550,10 +532,23 @@ impl GpuState {
         let grid_3d = InfiniteGrid3DLayer::new(2, Grid3DConfig::default());
         let mut gizmo_3d = TransformGizmoLayer::new(3, 1);
         gizmo_3d.origin = Some(Vec3::new(-0.8, 0.4, 3.0));
-        let mut viewcube_3d = ViewCubeLayer::new(6, ViewCubeConfig::default());
+        let mut viewcube_3d = ViewCubePlugin::new(6, ViewCubeConfig::default());
         viewcube_3d.set_visible(interactive_bvh);
-        let mut annotations_3d = AnnotationLayer::new(7);
+        let mut annotations_3d = AnnotationPlugin::new(7);
         annotations_3d.set_visible(interactive_bvh);
+        let grid_z = bench_fit.map_or(0.0, |(c, _)| c.z);
+        let mut snap_plugin = CadSnapPlugin::new(
+            8,
+            SnapConfig {
+                mask: SnapMask::ALL,
+                tolerance_px: 14.0,
+                visible_only: true,
+                reference_point: None,
+                construction_plane: Plane::from_normal_point(Vec3::Z, Vec3::new(0.0, 0.0, grid_z)),
+                grid_spacing: Some(0.5),
+            },
+        );
+        snap_plugin.set_enabled(interactive_bvh);
         if interactive_bvh && bench_fit.is_none() {
             annotations_3d.insert(Annotation::linear_dimension(
                 Vec3::new(-4.0, -3.0, 4.45),
@@ -601,7 +596,6 @@ impl GpuState {
             .collect();
         let visible_selection = committed_selection.clone();
         let marquee_border = marquee_pipeline(&device, format);
-        let snap_overlay = snap_overlay::SnapOverlay::new(&device, format);
         let preview_pacing = preview::PreviewPacing::new(
             window
                 .current_monitor()
@@ -640,7 +634,8 @@ impl GpuState {
             gizmo_3d,
             viewcube_3d,
             annotations_3d,
-            measure_tool: MeasureTool::None,
+            snap_plugin,
+            blackboard: Blackboard::new(),
             instanced_3d,
             scene_2d,
             origin_2d,
@@ -653,14 +648,9 @@ impl GpuState {
             marquee_origin: None,
             marquee_rect: None,
             marquee_border,
-            snap_overlay,
-            snap_enabled: interactive_bvh,
-            snap_hover: None,
             snap_elapsed_us: 0.0,
-            snap_reference_point: None,
             selection_preset: SelectionPreset::All,
             selection_policy: SelectionPolicy::VisibleOnly,
-            active_selection_geom: None,
             through_cycle: (None, 0),
             last_click_logical: Vec2::ZERO,
             pick_epoch: 0,
@@ -946,212 +936,131 @@ impl GpuState {
         }
     }
 
-    fn update_measure_preview(&mut self) {
-        let Some(cur_pt) = self.snap_hover.map(|s| s.snap.position) else {
-            self.annotations_3d.set_preview(None);
-            return;
-        };
-        let preview_style = AnnotationStyle {
-            line_color: [90, 240, 170, 245],
-            border_color: [90, 240, 170, 220],
-            ..AnnotationStyle::default()
-        };
-        match self.measure_tool {
-            MeasureTool::None => self.annotations_3d.set_preview(None),
-            MeasureTool::Linear { start: Some(a) } => {
-                self.annotations_3d.set_preview(Some(
-                    Annotation::linear_dimension(a, cur_pt, Vec3::new(0.0, 0.0, 0.35))
-                        .with_style(preview_style),
-                ));
-            }
-            MeasureTool::Linear { start: None } => self.annotations_3d.set_preview(None),
-            MeasureTool::Angle {
-                vertex: Some(v),
-                first: Some(a),
-            } => {
-                let r = ((a - v).length().min((cur_pt - v).length()) * 0.45).max(0.35);
-                self.annotations_3d.set_preview(Some(
-                    Annotation::angular_dimension(v, a, cur_pt, r).with_style(preview_style),
-                ));
-            }
-            MeasureTool::Angle { .. } => self.annotations_3d.set_preview(None),
-        }
-    }
-
-    fn handle_measure_click(&mut self, logical_pos: Vec2) -> bool {
-        if self.measure_tool == MeasureTool::None {
-            return false;
-        }
-        let logical = self.vp_main.logical_size();
-        let cam = self.vp_main.camera().clone();
-        let pt = self.snap_hover.map(|s| s.snap.position).or_else(|| {
-            self.scene_3d
-                .raycast_screen(&cam, logical_pos, logical)
-                .map(|r| r.hit.point)
-        });
-        let Some(pt) = pt else {
-            return true;
-        };
-        match self.measure_tool {
-            MeasureTool::None => return false,
-            MeasureTool::Linear { start: None } => {
-                self.measure_tool = MeasureTool::Linear { start: Some(pt) };
-                self.snap_reference_point = Some(pt);
-                self.last_pick_text = format!(
-                    "Linear dim start ({:.2}, {:.2}, {:.2}) — click end point",
-                    pt.x, pt.y, pt.z
-                );
-            }
-            MeasureTool::Linear { start: Some(a) } => {
-                self.annotations_3d.insert(Annotation::linear_dimension(
-                    a,
-                    pt,
-                    Vec3::new(0.0, 0.0, 0.35),
-                ));
-                self.annotations_3d.set_preview(None);
-                self.measure_tool = MeasureTool::Linear { start: None };
-                let dist = (pt - a).length();
-                self.last_pick_text = format!("Measured {dist:.3} m (click new start or L/Esc)");
-            }
-            MeasureTool::Angle { vertex: None, .. } => {
-                self.measure_tool = MeasureTool::Angle {
-                    vertex: Some(pt),
-                    first: None,
-                };
-                self.snap_reference_point = Some(pt);
-                self.last_pick_text = String::from("Angle vertex set — click first ray point");
-            }
-            MeasureTool::Angle {
-                vertex: Some(v),
-                first: None,
-            } => {
-                self.measure_tool = MeasureTool::Angle {
-                    vertex: Some(v),
-                    first: Some(pt),
-                };
-                self.last_pick_text = String::from("Angle ray 1 set — click second ray point");
-            }
-            MeasureTool::Angle {
-                vertex: Some(v),
-                first: Some(a),
-            } => {
-                let r = ((a - v).length().min((pt - v).length()) * 0.45).max(0.35);
-                self.annotations_3d
-                    .insert(Annotation::angular_dimension(v, a, pt, r));
-                self.annotations_3d.set_preview(None);
-                self.measure_tool = MeasureTool::Angle {
-                    vertex: None,
-                    first: None,
-                };
-                self.last_pick_text =
-                    String::from("Angle dimension placed (click new vertex or P/Esc)");
-            }
-        }
-        self.update_title();
-        self.window.request_redraw();
-        true
-    }
-
-    fn update_snap_hover(&mut self, cursor_logical: Vec2) {
+    fn route_arch_plugins(&mut self, input: &ViewportInput) -> OperatorOutcome {
         if self.active_scene != DemoScene::Arch3D
             || self.quad_view
             || self.bench_dual
             || self.latency.is_some()
         {
-            if self.snap_hover.take().is_some() {
-                self.window.request_redraw();
-            }
-            return;
+            return OperatorOutcome::ignored();
         }
-        let logical = self.vp_main.logical_size();
-        let cam = self.vp_main.camera().clone();
-        // Check ViewCube hover first so CAD snaps do not bleed through the navigation cube.
-        let prev_vc = self.viewcube_3d.hovered();
-        let vc_hit = self
-            .viewcube_3d
-            .on_pointer_move(&cam, cursor_logical, logical);
-        if vc_hit.is_some() {
-            let cleared_snap = self.snap_hover.take().is_some();
-            if prev_vc != self.viewcube_3d.hovered() || cleared_snap {
-                self.update_title();
-                self.window.request_redraw();
+        let viewport_size = self.vp_main.logical_size();
+        let scene_bounds = self.arch_scene_bounds();
+        let mut cam = self.vp_main.camera().clone();
+        let cam_before = cam.clone();
+        let mut combined = OperatorOutcome::ignored();
+
+        {
+            let mut ctx = OperatorCtx {
+                camera: &mut cam,
+                transition: &mut self.transition,
+                viewport_size,
+                scene_bounds,
+                spatial: Some(&mut self.scene_3d),
+                blackboard: &mut self.blackboard,
+            };
+
+            // 1. ViewCubePlugin (PRIORITY_HUD_WIDGET = 100)
+            if ViewportPlugin::<()>::enabled(&self.viewcube_3d) {
+                let out = ViewportPlugin::<()>::on_input(&mut self.viewcube_3d, input, &mut ctx);
+                let consumed = out.is_consumed();
+                combined.merge(out);
+                if consumed {
+                    self.snap_plugin.clear_hover();
+                }
             }
-            return;
-        } else if prev_vc.is_some() {
-            self.window.request_redraw();
-        }
-        if !self.snap_enabled || !self.scene_3d.cpu_bvh_enabled() {
-            if self.snap_hover.take().is_some() {
-                self.window.request_redraw();
+
+            // 2. CadSnapPlugin (PRIORITY_TOOL = 50)
+            if !combined.is_consumed() && ViewportPlugin::<()>::enabled(&self.snap_plugin) {
+                let t0 = Instant::now();
+                let out = ViewportPlugin::<()>::on_input(&mut self.snap_plugin, input, &mut ctx);
+                if matches!(input, ViewportInput::PointerMove { .. }) {
+                    self.snap_elapsed_us = t0.elapsed().as_secs_f64() * 1e6;
+                }
+                combined.merge(out);
             }
-            return;
-        }
-        let grid_z = self.bench_fit.map_or(0.0, |(c, _)| c.z);
-        let cfg = SnapConfig {
-            mask: SnapMask::ALL,
-            tolerance_px: 14.0,
-            visible_only: self.selection_policy == SelectionPolicy::VisibleOnly,
-            reference_point: self.snap_reference_point,
-            construction_plane: Plane::from_normal_point(Vec3::Z, Vec3::new(0.0, 0.0, grid_z)),
-            grid_spacing: Some(0.5),
-        };
-        let t0 = Instant::now();
-        let next = self
-            .scene_3d
-            .snap_screen(&cam, cursor_logical, logical, cfg);
-        self.snap_elapsed_us = t0.elapsed().as_secs_f64() * 1e6;
-        let changed = match (self.snap_hover, next) {
-            (None, None) => false,
-            (Some(a), Some(b)) => {
-                a.snap.kind != b.snap.kind
-                    || !a.snap.position.approx_eq(b.snap.position, 1e-6)
-                    || a.chunk_id != b.chunk_id
+
+            // 3. AnnotationPlugin (PRIORITY_TOOL - 5 = 45)
+            if !combined.is_consumed() && ViewportPlugin::<()>::enabled(&self.annotations_3d) {
+                let out = ViewportPlugin::<()>::on_input(&mut self.annotations_3d, input, &mut ctx);
+                combined.merge(out);
             }
-            _ => true,
-        };
-        self.snap_hover = next;
-        if self.measure_tool != MeasureTool::None {
-            self.update_measure_preview();
         }
-        if changed {
+
+        if cam != cam_before {
+            *self.vp_main.camera_mut() = cam;
+        }
+        if let Some(OrbitPivotTarget(pivot)) = self.blackboard.remove::<OrbitPivotTarget>()
+            && pivot.is_finite()
+        {
+            self.orbit_rig.pivot = pivot;
+        }
+        if let Some(region) = self.viewcube_3d.take_last_clicked() {
+            self.last_frame_time = Instant::now();
+            self.last_pick_text = format!("ViewCube -> {}", region.label());
+            self.update_title();
+        }
+        if self.annotations_3d.take_last_placed().is_some() {
+            self.last_pick_text = format!(
+                "Placed annotation ({} total)",
+                self.annotations_3d.layer().len()
+            );
+            self.update_title();
+        }
+        if !combined.dirty.is_empty() {
+            self.vp_main.mark_dirty(combined.dirty);
             self.update_title();
             self.window.request_redraw();
         }
+        combined
+    }
+
+    fn update_snap_hover(&mut self, cursor_logical: Vec2) {
+        let ev = ViewportInput::PointerMove {
+            pos: cursor_logical,
+            delta: Vec2::ZERO,
+            modifiers: self.modifiers,
+        };
+        let _ = self.route_arch_plugins(&ev);
     }
 
     fn apply_analytical_selection(
         &mut self,
-        sel: SceneSelectionHit,
+        candidate: SelectionCandidate,
         through_tag: Option<(usize, usize)>,
     ) {
         self.preview_view = None;
         self.committed_selection.clear();
-        self.active_selection_geom = Some(sel.candidate.geometry);
+        self.snap_plugin
+            .set_selection_geometry(Some(candidate.geometry));
         let mut name = "Object";
-        if let Some(chunk_id) = sel.chunk_id {
+        let chunk_id = candidate
+            .instance_id
+            .and_then(|slot| self.scene_3d.chunk_id_at_slot(slot as usize));
+        if let Some(chunk_id) = chunk_id {
             self.committed_selection.insert(chunk_id);
             if let Some(meta) = self.chunks_3d.iter().find(|m| m.chunk_id == chunk_id) {
                 name = meta.name;
             }
         } else if let Some(meta) = self
             .chunk_by_object
-            .get(&sel.candidate.raw_pick_id.object)
+            .get(&candidate.raw_pick_id.object)
             .and_then(|&idx| self.chunks_3d.get(idx))
         {
             self.committed_selection.insert(meta.chunk_id);
             name = meta.name;
         }
-        self.gizmo_3d.origin = Some(sel.candidate.world_pos);
+        self.gizmo_3d.origin = Some(candidate.world_pos);
         self.sync_highlights(None);
         self.vp_main.mark_dirty(DirtyFlags::GIZMO);
-        let p = sel.candidate.world_pos;
-        let lvl = selection_level_label(sel.candidate.level);
+        let p = candidate.world_pos;
+        let lvl = selection_level_label(candidate.level);
         if let Some((idx, total)) = through_tag {
             self.last_pick_text = format!(
                 "[{}/{total}] {lvl} {name} (obj={} sub={}) @ ({:.2}, {:.2}, {:.2})",
                 idx + 1,
-                sel.candidate.pick_id.object,
-                sel.candidate.pick_id.sub,
+                candidate.pick_id.object,
+                candidate.pick_id.sub,
                 p.x,
                 p.y,
                 p.z
@@ -1159,7 +1068,7 @@ impl GpuState {
         } else {
             self.last_pick_text = format!(
                 "{lvl}: {name} (obj={} sub={}) @ ({:.2}, {:.2}, {:.2})",
-                sel.candidate.pick_id.object, sel.candidate.pick_id.sub, p.x, p.y, p.z
+                candidate.pick_id.object, candidate.pick_id.sub, p.x, p.y, p.z
             );
         }
         self.update_title();
@@ -1170,14 +1079,14 @@ impl GpuState {
         let logical = self.vp_main.logical_size();
         let cam = self.vp_main.camera().clone();
         let filter = self.active_selection_filter();
-        let hits = self
-            .scene_3d
-            .select_screen(&cam, logical_pos, logical, filter);
+        let hits = self.scene_3d.cpu_bvh_mut().map_or_else(Vec::new, |bvh| {
+            select_scene(bvh, &cam, logical_pos, logical, filter)
+        });
         if hits.is_empty() {
             self.through_cycle = (None, 0);
             self.preview_view = None;
             self.committed_selection.clear();
-            self.active_selection_geom = None;
+            self.snap_plugin.set_selection_geometry(None);
             self.sync_highlights(None);
             self.gizmo_3d.origin = None;
             self.vp_main.mark_dirty(DirtyFlags::GIZMO);
@@ -1207,36 +1116,16 @@ impl GpuState {
             && self.latency.is_none()
             && !self.quad_view
             && !self.bench_dual
+            && self.scene_3d.cpu_bvh_enabled()
         {
-            let logical = self.vp_main.logical_size();
-            let bounds = self.arch_scene_bounds();
-            if let Some((tr, pivot, region)) = self.viewcube_3d.transition_for_click(
-                self.vp_main.camera(),
-                bounds,
-                logical_pos,
-                logical,
-            ) {
-                self.transition = tr;
-                self.orbit_rig.pivot = pivot;
-                self.last_frame_time = Instant::now();
-                self.last_pick_text = format!("ViewCube -> {}", region.label());
-                self.update_title();
-                self.window.request_redraw();
-                return;
+            if self.snap_plugin.is_enabled()
+                && let Some(snapped) = self.snap_plugin.hovered()
+            {
+                self.snap_plugin.set_reference_point(Some(snapped.position));
             }
-            if self.scene_3d.cpu_bvh_enabled() {
-                if self.handle_measure_click(logical_pos) {
-                    return;
-                }
-                if self.snap_enabled
-                    && let Some(snapped) = self.snap_hover
-                {
-                    self.snap_reference_point = Some(snapped.snap.position);
-                }
-                if self.selection_policy == SelectionPolicy::Through {
-                    self.handle_through_click(logical_pos);
-                    return;
-                }
+            if self.selection_policy == SelectionPolicy::Through {
+                self.handle_through_click(logical_pos);
+                return;
             }
         }
         let now = Instant::now();
@@ -1800,7 +1689,6 @@ impl GpuState {
         } else if let Some(hit) = hits.first() {
             if self.active_scene == DemoScene::Arch3D
                 && self.latency.is_none()
-                && self.scene_3d.cpu_bvh_enabled()
                 && !self.quad_view
                 && !self.bench_dual
                 && hit.id.layer == 1
@@ -1808,13 +1696,10 @@ impl GpuState {
                 let logical = self.vp_main.logical_size();
                 let cam = self.vp_main.camera().clone();
                 let filter = self.active_selection_filter();
-                if let Some(refined) = self.scene_3d.refine_gpu_pick(
-                    &cam,
-                    self.last_click_logical,
-                    logical,
-                    *hit,
-                    filter,
-                ) {
+                let refined = self.scene_3d.cpu_bvh_mut().and_then(|bvh| {
+                    refine_gpu_pick(bvh, &cam, self.last_click_logical, logical, *hit, filter)
+                });
+                if let Some(refined) = refined {
                     self.apply_analytical_selection(refined, None);
                     return;
                 }
@@ -1822,7 +1707,7 @@ impl GpuState {
             if self.active_scene == DemoScene::Arch3D && hit.id.layer == 1 {
                 self.preview_view = None;
                 self.committed_selection.clear();
-                self.active_selection_geom = None;
+                self.snap_plugin.set_selection_geometry(None);
                 if let Some(meta) = self
                     .chunk_by_object
                     .get(&hit.id.object)
@@ -1838,7 +1723,7 @@ impl GpuState {
                 self.sync_highlights(None);
                 self.vp_main.mark_dirty(DirtyFlags::GIZMO);
             } else {
-                self.active_selection_geom = None;
+                self.snap_plugin.set_selection_geometry(None);
                 self.last_pick_text = format!(
                     "Picked layer={} obj={} sub={}",
                     hit.id.layer, hit.id.object, hit.id.sub
@@ -1847,19 +1732,18 @@ impl GpuState {
         } else {
             if self.active_scene == DemoScene::Arch3D
                 && self.latency.is_none()
-                && self.scene_3d.cpu_bvh_enabled()
                 && !self.quad_view
                 && !self.bench_dual
             {
                 let logical = self.vp_main.logical_size();
                 let cam = self.vp_main.camera().clone();
                 let filter = self.active_selection_filter();
-                if let Some(sel) = self
-                    .scene_3d
-                    .select_screen(&cam, self.last_click_logical, logical, filter)
-                    .into_iter()
-                    .next()
-                {
+                let first = self.scene_3d.cpu_bvh_mut().and_then(|bvh| {
+                    select_scene(bvh, &cam, self.last_click_logical, logical, filter)
+                        .into_iter()
+                        .next()
+                });
+                if let Some(sel) = first {
                     self.apply_analytical_selection(sel, None);
                     return;
                 }
@@ -1867,8 +1751,8 @@ impl GpuState {
             if self.active_scene == DemoScene::Arch3D {
                 self.preview_view = None;
                 self.committed_selection.clear();
-                self.active_selection_geom = None;
-                self.snap_reference_point = None;
+                self.snap_plugin.set_selection_geometry(None);
+                self.snap_plugin.set_reference_point(None);
                 self.sync_highlights(None);
                 self.gizmo_3d.origin = None;
                 self.vp_main.mark_dirty(DirtyFlags::GIZMO);
@@ -1934,13 +1818,13 @@ impl GpuState {
         };
         let snap_tag = if self.active_scene == DemoScene::Arch3D && self.scene_3d.cpu_bvh_enabled()
         {
-            if !self.snap_enabled {
+            if !self.snap_plugin.is_enabled() {
                 String::from(" | Snap:OFF")
-            } else if let Some(s) = self.snap_hover {
-                let p = s.snap.position;
+            } else if let Some(s) = self.snap_plugin.hovered() {
+                let p = s.position;
                 format!(
                     " | Snap:{} ({:.2},{:.2},{:.2}) {:.1}µs",
-                    snap_kind_label(s.snap.kind),
+                    snap_kind_label(s.kind),
                     p.x,
                     p.y,
                     p.z,
@@ -1962,7 +1846,7 @@ impl GpuState {
         } else {
             String::new()
         };
-        let tool_tag = self.measure_tool.label();
+        let tool_tag = measure_mode_label(self.annotations_3d.mode());
         let vc_tag = match self.viewcube_3d.hovered() {
             Some(r) => format!(" | Cube:{}", r.label()),
             None => String::new(),
@@ -2352,8 +2236,8 @@ impl GpuState {
                             &mut self.scene_3d,
                             &mut self.grid_3d,
                             &mut self.gizmo_3d,
-                            &mut self.annotations_3d,
-                            &mut self.viewcube_3d,
+                            self.annotations_3d.layer_mut(),
+                            self.viewcube_3d.layer_mut(),
                         ],
                         self.pass_desc,
                     )?
@@ -2367,7 +2251,7 @@ impl GpuState {
                             &mut self.scene_3d,
                             &mut self.grid_3d,
                             &mut self.gizmo_3d,
-                            &mut self.annotations_3d,
+                            self.annotations_3d.layer_mut(),
                         ],
                         self.pass_desc,
                     )?
@@ -2398,12 +2282,13 @@ impl GpuState {
         } else {
             let stats = match self.active_scene {
                 DemoScene::Arch3D => {
-                    let mut layers: [&mut dyn ViewportLayer<()>; 5] = [
+                    let mut layers: [&mut dyn ViewportLayer<()>; 6] = [
                         &mut self.scene_3d,
                         &mut self.grid_3d,
                         &mut self.gizmo_3d,
-                        &mut self.annotations_3d,
-                        &mut self.viewcube_3d,
+                        self.annotations_3d.layer_mut(),
+                        self.snap_plugin.overlay_mut(),
+                        self.viewcube_3d.layer_mut(),
                     ];
                     self.vp_main.prepare_for_pass(
                         &self.device,
@@ -2456,28 +2341,6 @@ impl GpuState {
                 multiview_mask: None,
             });
             self.vp_main.paint_into_pass(&mut pass, self.pass_desc);
-            if self.active_scene == DemoScene::Arch3D
-                && self.latency.is_none()
-                && self.scene_3d.cpu_bvh_enabled()
-            {
-                let logical_vp = self.vp_main.logical_size();
-                let dpi = self.window.scale_factor();
-                self.snap_overlay.update_and_draw(
-                    &self.queue,
-                    &mut pass,
-                    self.vp_main.camera(),
-                    logical_vp,
-                    [w, h],
-                    dpi,
-                    if self.snap_enabled {
-                        self.snap_hover.map(|s| s.snap)
-                    } else {
-                        None
-                    },
-                    self.snap_reference_point,
-                    self.active_selection_geom,
-                );
-            }
             if let Some(rect) = self.marquee_rect {
                 marquee_border(&mut pass, &self.marquee_border, rect);
             }
@@ -2744,6 +2607,7 @@ impl ApplicationHandler for DemoApp {
             WindowEvent::Focused(false) if !replay => {
                 s.press_pos = None;
                 s.cancel_selection();
+                let _ = s.route_arch_plugins(&ViewportInput::FocusLost);
                 s.dispatch_input(&ViewportInput::FocusLost);
             }
             WindowEvent::ModifiersChanged(m) if !replay => {
@@ -2776,17 +2640,16 @@ impl ApplicationHandler for DemoApp {
                         {
                             s.cancel_selection()
                         }
-                        KeyCode::Escape if s.measure_tool != MeasureTool::None => {
-                            s.measure_tool = MeasureTool::None;
-                            s.annotations_3d.set_preview(None);
+                        KeyCode::Escape if s.annotations_3d.mode() != MeasureMode::Off => {
+                            s.annotations_3d.set_mode(MeasureMode::Off);
                             s.last_pick_text = String::from("Measurement tool cancelled");
                         }
                         KeyCode::Escape
-                            if s.snap_reference_point.is_some()
-                                || s.active_selection_geom.is_some() =>
+                            if s.snap_plugin.reference_point().is_some()
+                                || s.snap_plugin.selection_geometry().is_some() =>
                         {
-                            s.snap_reference_point = None;
-                            s.active_selection_geom = None;
+                            s.snap_plugin.set_reference_point(None);
+                            s.snap_plugin.set_selection_geometry(None);
                             s.through_cycle = (None, 0);
                         }
                         KeyCode::Escape => event_loop.exit(),
@@ -2923,11 +2786,9 @@ impl ApplicationHandler for DemoApp {
                         }
                         KeyCode::KeyN => {
                             if s.active_scene == DemoScene::Arch3D && s.scene_3d.cpu_bvh_enabled() {
-                                s.snap_enabled = !s.snap_enabled;
-                                if !s.snap_enabled {
-                                    s.snap_hover = None;
-                                    s.snap_reference_point = None;
-                                } else {
+                                let next = !s.snap_plugin.is_enabled();
+                                s.snap_plugin.set_enabled(next);
+                                if next {
                                     s.update_snap_hover(s.last_cursor);
                                 }
                             }
@@ -2944,6 +2805,8 @@ impl ApplicationHandler for DemoApp {
                                     SelectionPolicy::VisibleOnly => SelectionPolicy::Through,
                                     SelectionPolicy::Through => SelectionPolicy::VisibleOnly,
                                 };
+                                s.snap_plugin.config_mut().visible_only =
+                                    s.selection_policy == SelectionPolicy::VisibleOnly;
                                 s.through_cycle = (None, 0);
                                 s.update_snap_hover(s.last_cursor);
                             }
@@ -2952,52 +2815,49 @@ impl ApplicationHandler for DemoApp {
                             if s.active_scene == DemoScene::Arch3D {
                                 let next = !s.viewcube_3d.is_visible();
                                 s.viewcube_3d.set_visible(next);
-                                if !next {
-                                    s.viewcube_3d.set_hovered(None);
-                                }
                             }
                         }
                         KeyCode::KeyL => {
                             if s.active_scene == DemoScene::Arch3D && s.scene_3d.cpu_bvh_enabled() {
-                                s.annotations_3d.set_preview(None);
-                                s.measure_tool = match s.measure_tool {
-                                    MeasureTool::Linear { .. } => MeasureTool::None,
+                                let next = match s.annotations_3d.mode() {
+                                    MeasureMode::Linear { .. } => MeasureMode::Off,
                                     _ => {
-                                        s.snap_enabled = true;
+                                        s.snap_plugin.set_enabled(true);
                                         s.last_pick_text = String::from(
                                             "Linear Dimension: click start point (snapped)",
                                         );
-                                        MeasureTool::Linear { start: None }
+                                        MeasureMode::Linear { start: None }
                                     }
                                 };
+                                s.annotations_3d.set_mode(next);
                             }
                         }
                         KeyCode::KeyP => {
                             if s.active_scene == DemoScene::Arch3D && s.scene_3d.cpu_bvh_enabled() {
-                                s.annotations_3d.set_preview(None);
-                                s.measure_tool = match s.measure_tool {
-                                    MeasureTool::Angle { .. } => MeasureTool::None,
+                                let next = match s.annotations_3d.mode() {
+                                    MeasureMode::Angle { .. } => MeasureMode::Off,
                                     _ => {
-                                        s.snap_enabled = true;
+                                        s.snap_plugin.set_enabled(true);
                                         s.last_pick_text =
                                             String::from("Angular Dimension: click corner vertex");
-                                        MeasureTool::Angle {
+                                        MeasureMode::Angle {
                                             vertex: None,
                                             first: None,
                                         }
                                     }
                                 };
+                                s.annotations_3d.set_mode(next);
                             }
                         }
                         KeyCode::KeyB => {
                             if s.active_scene == DemoScene::Arch3D
-                                && let Some(snapped) = s.snap_hover
+                                && let Some(snapped) = s.snap_plugin.hovered()
                             {
                                 s.annotations_3d.insert(Annotation::spot_coordinate(
-                                    snapped.snap.position,
+                                    snapped.position,
                                     Vec2::new(28.0, -24.0),
                                 ));
-                                let p = snapped.snap.position;
+                                let p = snapped.position;
                                 s.last_pick_text = format!(
                                     "Placed Spot Coordinate ({:.2}, {:.2}, {:.2})",
                                     p.x, p.y, p.z
@@ -3007,7 +2867,6 @@ impl ApplicationHandler for DemoApp {
                         KeyCode::Backspace | KeyCode::Delete => {
                             if s.active_scene == DemoScene::Arch3D {
                                 s.annotations_3d.clear();
-                                s.measure_tool = MeasureTool::None;
                                 s.last_pick_text = String::from("Cleared all annotations");
                             }
                         }
@@ -3038,6 +2897,18 @@ impl ApplicationHandler for DemoApp {
                     _ => None,
                 };
                 if let Some(btn) = mapped {
+                    let ev = match state {
+                        ElementState::Pressed => ViewportInput::PointerDown {
+                            pos: s.last_cursor,
+                            button: btn,
+                            modifiers: s.modifiers,
+                        },
+                        ElementState::Released => ViewportInput::PointerUp {
+                            pos: s.last_cursor,
+                            button: btn,
+                            modifiers: s.modifiers,
+                        },
+                    };
                     if btn == PointerButton::Middle && state == ElementState::Pressed {
                         s.transition.cancel();
                     }
@@ -3060,6 +2931,11 @@ impl ApplicationHandler for DemoApp {
                             s.update_marquee(origin, PickKind::Commit, Instant::now());
                             return;
                         }
+                        if s.route_arch_plugins(&ev).is_consumed() {
+                            s.press_pos = None;
+                            s.window.request_redraw();
+                            return;
+                        }
                         match state {
                             ElementState::Pressed => s.press_pos = Some(s.last_cursor),
                             ElementState::Released => {
@@ -3070,19 +2946,9 @@ impl ApplicationHandler for DemoApp {
                                 }
                             }
                         }
+                    } else {
+                        let _ = s.route_arch_plugins(&ev);
                     }
-                    let ev = match state {
-                        ElementState::Pressed => ViewportInput::PointerDown {
-                            pos: s.last_cursor,
-                            button: btn,
-                            modifiers: s.modifiers,
-                        },
-                        ElementState::Released => ViewportInput::PointerUp {
-                            pos: s.last_cursor,
-                            button: btn,
-                            modifiers: s.modifiers,
-                        },
-                    };
                     s.dispatch_input(&ev);
                     s.window.request_redraw();
                 }

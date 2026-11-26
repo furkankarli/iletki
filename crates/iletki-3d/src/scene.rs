@@ -2,7 +2,7 @@
 //! planes, *Shaded with Edges* depth-offset wireframe overlays, Jump-Flood selection outline masks,
 //! 64-bit sub-object GPU picking and simultaneous multi-viewport sharing.
 
-use crate::bvh::{SceneRayHit, SceneSelectionHit, SceneSnapResult, triangle_bvh_from_mesh3d};
+use crate::bvh::{SceneRayHit, triangle_bvh_from_mesh3d};
 use crate::face_batch::{
     self, GeometryPage, PageBuilder, PageKind, PaintPipelines, VertexBuffers, VertexRange,
 };
@@ -33,8 +33,8 @@ use crate::style::{
 use crate::vertex::Mesh3D;
 use bytemuck::{Pod, Zeroable};
 use iletki_core::{
-    Bounds3, Camera, DrawPhase, DrawPhaseMask, PickHit, Plane, Ray, SceneBvh, SelectionFilter,
-    SnapConfig, TriangleBvh, Vec2, Vec3, ViewportId, refine_gpu_pick, select_scene, snap_scene,
+    Bounds3, Camera, DrawPhase, DrawPhaseMask, Plane, Ray, RayHit, SceneBvh, SpatialQuery,
+    TriangleBvh, Vec2, Vec3, ViewportId,
 };
 use iletki_wgpu::wgpu;
 use iletki_wgpu::wgpu::util::DeviceExt;
@@ -883,6 +883,28 @@ impl Scene3DLayer {
         self.cpu_bvh.as_ref()
     }
 
+    /// Returns a mutable reference to the internal [`SceneBvh`] when enabled, allowing
+    /// scene-agnostic plugins (such as `iletki-kit` CAD snapping and topological selection) to
+    /// query triangles and feature edges directly.
+    #[must_use]
+    pub fn cpu_bvh_mut(&mut self) -> Option<&mut SceneBvh> {
+        self.cpu_bvh.as_mut()
+    }
+
+    /// Computes the conservative `f64` world-space bounding box covering all currently visible
+    /// chunks (`Bounds3::EMPTY` if no visible chunks exist).
+    #[must_use]
+    pub fn world_bounds(&self) -> Bounds3 {
+        let mut bounds = Bounds3::EMPTY;
+        for entry in self.chunks.iter().flatten() {
+            if entry.visible && entry.origin.is_finite() && !entry.local_bounds.is_empty() {
+                bounds.include(entry.origin + entry.local_bounds.min);
+                bounds.include(entry.origin + entry.local_bounds.max);
+            }
+        }
+        bounds
+    }
+
     /// Attaches or replaces a shared [`TriangleBvh`] BLAS for a live chunk `id`.
     ///
     /// Enables the CPU-BVH automatically if it was disabled and allows repeated CAD parts to share
@@ -943,92 +965,6 @@ impl Scene3DLayer {
     ) -> Option<SceneRayHit> {
         let ray = camera.screen_ray(screen_pos, viewport_size)?;
         self.raycast(ray, camera.clip_planes(), f64::MAX)
-    }
-
-    /// Resolves the highest-priority precision `f64` CAD snap (`Endpoint > Intersection >
-    /// Midpoint > Center > Perpendicular > NearestEdge > FacePlane > Grid`) at `screen_pos`.
-    ///
-    /// Returns `None` if the CPU-BVH is disabled or no enabled snap anchor falls within
-    /// `config.tolerance_px`.
-    #[must_use]
-    pub fn snap_screen(
-        &mut self,
-        camera: &Camera,
-        screen_pos: Vec2,
-        viewport_size: Vec2,
-        config: SnapConfig,
-    ) -> Option<SceneSnapResult> {
-        let snap = snap_scene(
-            self.cpu_bvh.as_mut()?,
-            camera,
-            screen_pos,
-            viewport_size,
-            config,
-        )?;
-        let chunk_id = snap
-            .instance_id
-            .and_then(|slot| self.chunk_id_at_slot(slot as usize));
-        Some(SceneSnapResult { chunk_id, snap })
-    }
-
-    /// Resolves hierarchical CAD selection candidates (`Vertex > Edge > Face > Part > Assembly`)
-    /// at `screen_pos` with [`iletki_core::SelectionPolicy::VisibleOnly`] or
-    /// [`iletki_core::SelectionPolicy::Through`].
-    #[must_use]
-    pub fn select_screen(
-        &mut self,
-        camera: &Camera,
-        screen_pos: Vec2,
-        viewport_size: Vec2,
-        filter: SelectionFilter,
-    ) -> Vec<SceneSelectionHit> {
-        let Some(bvh) = self.cpu_bvh.as_mut() else {
-            return Vec::new();
-        };
-        let candidates = select_scene(bvh, camera, screen_pos, viewport_size, filter);
-        candidates
-            .into_iter()
-            .map(|candidate| SceneSelectionHit {
-                chunk_id: candidate
-                    .instance_id
-                    .and_then(|slot| self.chunk_id_at_slot(slot as usize)),
-                candidate,
-            })
-            .collect()
-    }
-
-    /// Hybrid GPU + CPU-BVH selection resolver: refines a GPU [`PickHit`] with analytical `f64`
-    /// `Vertex`/`Edge`/`Face` resolution when the CPU-BVH is enabled, or gracefully normalizes
-    /// `gpu_hit` according to `filter` for unindexed layers (such as gizmos or instanced clouds).
-    #[must_use]
-    pub fn refine_gpu_pick(
-        &mut self,
-        camera: &Camera,
-        screen_pos: Vec2,
-        viewport_size: Vec2,
-        gpu_hit: PickHit,
-        filter: SelectionFilter,
-    ) -> Option<SceneSelectionHit> {
-        let candidate = if let Some(bvh) = self.cpu_bvh.as_mut() {
-            refine_gpu_pick(bvh, camera, screen_pos, viewport_size, gpu_hit, filter)?
-        } else {
-            let mut empty = SceneBvh::new();
-            refine_gpu_pick(
-                &mut empty,
-                camera,
-                screen_pos,
-                viewport_size,
-                gpu_hit,
-                filter,
-            )?
-        };
-        let chunk_id = candidate
-            .instance_id
-            .and_then(|slot| self.chunk_id_at_slot(slot as usize));
-        Some(SceneSelectionHit {
-            chunk_id,
-            candidate,
-        })
     }
 
     /// Inserts a persistent [`Material3D`] into the scene's GPU material table and returns its
@@ -5550,6 +5486,26 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
             }
             _ => {}
         }
+    }
+}
+
+impl SpatialQuery for Scene3DLayer {
+    fn world_bounds(&self) -> Bounds3 {
+        Scene3DLayer::world_bounds(self)
+    }
+
+    fn raycast(&mut self, ray: Ray, clip_planes: &[Plane], max_t: f64) -> Option<RayHit> {
+        self.cpu_bvh.as_mut()?.raycast(ray, clip_planes, max_t)
+    }
+
+    fn raycast_all(&mut self, ray: Ray, clip_planes: &[Plane], max_t: f64) -> Vec<RayHit> {
+        self.cpu_bvh
+            .as_mut()
+            .map_or_else(Vec::new, |bvh| bvh.raycast_all(ray, clip_planes, max_t))
+    }
+
+    fn scene_bvh_mut(&mut self) -> Option<&mut SceneBvh> {
+        self.cpu_bvh.as_mut()
     }
 }
 

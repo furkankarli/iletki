@@ -21,6 +21,7 @@ pub mod host;
 pub mod layer;
 mod outline;
 mod pass_graph;
+pub mod plugin;
 #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
 pub mod profiling;
 mod selection_preview;
@@ -35,6 +36,7 @@ pub use layer::{
     UploadTracker, ViewportLayer, ViewportLifetime,
 };
 pub use outline::OUTLINE_MASK_FORMAT;
+pub use plugin::{LayerPlugin, SpatialLayerPlugin, Viewport, ViewportBuilder, ViewportPlugin};
 pub use selection_preview::{PendingSlotPreview, SelectionPreviewSnapshot, SelectionPreviewStats};
 pub use target::{
     DEPTH_FORMAT, DEPTH_STENCIL_FORMAT, PICK_ID_FORMAT, SELECTION_ID_FORMAT, ViewportConfig,

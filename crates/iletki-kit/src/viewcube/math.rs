@@ -4,8 +4,9 @@
 //! Covers all 26 interactive regions of a standard CAD ViewCube (6 cardinal faces, 12 chamfered
 //! edges, and 8 chamfered corners) in pure `f64` with zero GPU readback latency.
 
-use crate::camera::{Camera, CameraTransition, Projection, StandardView};
-use crate::math::{Bounds2, Bounds3, Ray, Vec2, Vec3};
+use iletki_core::{
+    Bounds2, Bounds3, Camera, CameraTransition, Projection, Ray, StandardView, Vec2, Vec3,
+};
 
 /// Viewport corner where a ViewCube navigation widget is anchored.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -525,7 +526,7 @@ mod tests {
 
         // Transition builds smoothly while preserving clip planes.
         let mut cam_clip = cam_front.clone();
-        let clip = crate::math::Plane::from_normal_point(Vec3::Z, Vec3::ZERO).unwrap();
+        let clip = iletki_core::Plane::from_normal_point(Vec3::Z, Vec3::ZERO).unwrap();
         cam_clip.set_clip_planes(&[clip]);
         let bounds = Bounds3::from_corners(Vec3::new(-4.0, -4.0, 0.0), Vec3::new(4.0, 4.0, 4.0));
         let (mut tr, pivot) =

@@ -1,21 +1,19 @@
-//! Opt-in `f64` CPU-BVH builders and [`crate::Scene3DLayer`] query result types.
+//! Opt-in `f64` CPU-BVH builders and [`crate::Scene3DLayer`] analytical raycast result types.
 //!
 //! Converts chunk-local [`Mesh3D`] geometry into zero-dependency [`TriangleBvh`] BLAS instances
-//! suitable for sub-10-microsecond analytical `f64` raycasting, CAD snapping, and hierarchical
-//! topological selection.
+//! suitable for sub-10-microsecond analytical `f64` raycasting and scene-agnostic
+//! [`iletki_core::SpatialQuery`] consumers (such as `iletki-kit` CAD snapping and measurement
+//! plugins).
 
 use std::collections::HashMap;
 
-use iletki_core::{
-    BvhEdge, BvhTriangle, PickId, RayHit, SelectionCandidate, SnapResult, TriangleBvh, Vec3,
-};
+use iletki_core::{BvhEdge, BvhTriangle, PickId, RayHit, TriangleBvh, Vec3};
 
 use crate::scene::Chunk3DId;
 use crate::vertex::Mesh3D;
 
 /// Maximum triangle count per single chunk for automatic feature-edge derivation when a mesh has
-/// no explicit CAD wireframe edges (`mesh.edges.is_empty()`). Larger edge-less meshes still snap
-/// cleanly via cone-filtered triangle edges inside `iletki_core::snap_scene`.
+/// no explicit CAD wireframe edges (`mesh.edges.is_empty()`).
 const MAX_AUTO_EDGE_TRIS: usize = 200_000;
 
 /// Dihedral cosine threshold (`cos(~31.8°)`) below which an edge shared by two triangles is
@@ -29,25 +27,6 @@ pub struct SceneRayHit {
     pub chunk_id: Chunk3DId,
     /// Exact `f64` world-space ray-triangle intersection details.
     pub hit: RayHit,
-}
-
-/// Result of a precision `f64` CAD snap query against [`crate::Scene3DLayer`].
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct SceneSnapResult {
-    /// Owning chunk handle when snapped to scene geometry, or `None` for construction-grid snaps.
-    pub chunk_id: Option<Chunk3DId>,
-    /// Exact `f64` CAD snap result.
-    pub snap: SnapResult,
-}
-
-/// Result of a hierarchical topological selection query against [`crate::Scene3DLayer`].
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct SceneSelectionHit {
-    /// Owning chunk handle when resolved against an indexed scene chunk, or `None` for GPU
-    /// fallback hits originating from another layer (e.g. gizmos or instanced clouds).
-    pub chunk_id: Option<Chunk3DId>,
-    /// Resolved CAD selection candidate (`Vertex > Edge > Face > Part > Assembly`).
-    pub candidate: SelectionCandidate,
 }
 
 #[derive(Clone, Copy)]

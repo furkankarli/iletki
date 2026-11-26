@@ -1,7 +1,13 @@
 //! `iletki` — a fast, framework-agnostic `wgpu` viewport for 2D/3D CAD, game editors, GIS and
 //! visualization.
 //!
-//! This top-level crate re-exports the workspace layers behind feature flags.
+//! This top-level facade re-exports the workspace layers behind granular Cargo features:
+//! - `wgpu`: [`ViewportHost`], [`Viewport`], [`ViewportBuilder`], [`ViewportPlugin`], and GPU
+//!   pass/pick infrastructure.
+//! - `cad2d`: `iletki-2d` split `hi/lo` 2D vector/CAD layer kit.
+//! - `cad3d`: `iletki-3d` camera-relative Reversed-Z 3D scene, grid, gizmo, and instancing kit.
+//! - `kit-viewcube` / `kit-snap` / `kit-annotations` (or combined `kit` / `full`): optional
+//!   first-party plugins from `iletki-kit` (`ViewCubePlugin`, `CadSnapPlugin`, `AnnotationPlugin`).
 
 pub use iletki_core as core;
 pub use iletki_core::*;
@@ -11,10 +17,11 @@ pub use iletki_wgpu as gpu;
 #[cfg(feature = "wgpu")]
 pub use iletki_wgpu::{
     CAMERA_WGSL, CameraUniformsGpu, DEPTH_FORMAT, DEPTH_STENCIL_FORMAT, FrameOutput, FrameStats,
-    GpuCullCtx, LayerRevision, OUTLINE_MASK_FORMAT, PICK_ID_FORMAT, PaintCtx, PassHookCtx,
-    PassHookMask, PassHookStage, PassTargetDesc, PendingPick, PendingSlotPreview, PrepareCtx,
-    RgbaImage, SELECTION_ID_FORMAT, SelectionPreviewSnapshot, SelectionPreviewStats, UploadTracker,
-    ViewportConfig, ViewportError, ViewportHost, ViewportLayer, ViewportLifetime,
+    GpuCullCtx, LayerPlugin, LayerRevision, OUTLINE_MASK_FORMAT, PICK_ID_FORMAT, PaintCtx,
+    PassHookCtx, PassHookMask, PassHookStage, PassTargetDesc, PendingPick, PendingSlotPreview,
+    PrepareCtx, RgbaImage, SELECTION_ID_FORMAT, SelectionPreviewSnapshot, SelectionPreviewStats,
+    SpatialLayerPlugin, UploadTracker, Viewport, ViewportBuilder, ViewportConfig, ViewportError,
+    ViewportHost, ViewportLayer, ViewportLifetime, ViewportPlugin,
 };
 
 #[cfg(feature = "cad2d")]
@@ -29,9 +36,21 @@ pub use iletki_2d::{
 pub use iletki_3d as cad3d;
 #[cfg(feature = "cad3d")]
 pub use iletki_3d::{
-    Annotation, AnnotationId, AnnotationKind, AnnotationLayer, AnnotationStyle, Chunk3DId,
-    DiagnosticView, GizmoAxis, Grid3DConfig, GridPlane, GtaoConfig, InfiniteGrid3DLayer,
+    Chunk3DId, DiagnosticView, GizmoAxis, Grid3DConfig, GridPlane, GtaoConfig, InfiniteGrid3DLayer,
     Instance3D, InstancedMesh3DLayer, Material3D, MaterialFlags, MaterialId, Mesh3D, Scene3DLayer,
-    SceneRayHit, SceneSelectionHit, SceneSnapResult, SectionCapConfig, SectionCapPattern,
-    TransformGizmoLayer, Vertex3D, ViewCubeLayer, VisualStyle, triangle_bvh_from_mesh3d,
+    SceneRayHit, SectionCapConfig, SectionCapPattern, TransformGizmoLayer, Vertex3D, VisualStyle,
+    triangle_bvh_from_mesh3d,
 };
+
+#[cfg(any(
+    feature = "kit-viewcube",
+    feature = "kit-snap",
+    feature = "kit-annotations"
+))]
+pub use iletki_kit as kit;
+#[cfg(any(
+    feature = "kit-viewcube",
+    feature = "kit-snap",
+    feature = "kit-annotations"
+))]
+pub use iletki_kit::*;

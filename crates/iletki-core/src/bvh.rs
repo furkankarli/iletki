@@ -1016,6 +1016,18 @@ impl SceneBvh {
         self.instances.iter().flatten().count()
     }
 
+    /// Conservative world-space bounding box of all visible instances.
+    #[must_use]
+    pub fn world_bounds(&self) -> Bounds3 {
+        let mut bounds = Bounds3::EMPTY;
+        for inst in self.instances.iter().flatten() {
+            if inst.visible {
+                bounds.include_bounds(inst.world_bounds());
+            }
+        }
+        bounds
+    }
+
     /// Rebuilds the top-level acceleration structure if any instance changed.
     pub fn ensure_built(&mut self) {
         if !self.tlas_dirty {

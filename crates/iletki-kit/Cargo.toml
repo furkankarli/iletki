@@ -1,0 +1,30 @@
+[package]
+name = "iletki-kit"
+description = "Optional zero-overhead first-party plugins for iletki: ViewCube, CAD snapping, and SDF annotations"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/iletki-kit"
+keywords = ["viewport", "wgpu", "cad", "viewcube", "snapping"]
+categories = ["graphics", "rendering"]
+
+[features]
+default = ["viewcube", "snap", "annotations"]
+viewcube = []
+snap = []
+annotations = []
+
+[dependencies]
+iletki-core.workspace = true
+iletki-wgpu.workspace = true
+bytemuck.workspace = true
+
+[dev-dependencies]
+iletki-2d.workspace = true
+iletki-3d.workspace = true
+
+[lints]
+workspace = true

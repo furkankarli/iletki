@@ -6,7 +6,7 @@
 //! (`512×256`, `128 KB`). Callers may also supply their own external SDF/MSDF atlas via
 //! [`SdfFontAtlas::from_raw`].
 
-use crate::math::Vec2;
+use iletki_core::Vec2;
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 /// Metrics for a single glyph stored inside an [`SdfFontAtlas`].

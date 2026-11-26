@@ -1,18 +1,29 @@
-//! Framework-agnostic 3D Orientation Gizmo / ViewCube [`ViewportLayer`] with crisp SDF face
-//! labels (`TOP`, `BOT`, `FRONT`, `BACK`, `LEFT`, `RIGHT`), 26-region hover highlights, RGB
-//! orientation axes, and animated [`CameraTransition`] helpers.
+//! Framework-agnostic 3D Orientation Gizmo / ViewCube math, [`ViewCubeLayer`], and composable
+//! [`ViewCubePlugin`] with crisp SDF face labels (`TOP`, `BOT`, `FRONT`, `BACK`, `LEFT`, `RIGHT`),
+//! 26-region hover highlights, RGB orientation axes, and animated [`CameraTransition`] navigation.
 
-use crate::vertex::Mesh3D;
+mod math;
+
+pub use math::{
+    VIEWCUBE_CAMERA_DIST, VIEWCUBE_CHAMFER_FRAC, VIEWCUBE_HALF_EXTENT, VIEWCUBE_TAN_HALF_FOV,
+    ViewCubeConfig, ViewCubeCorner, ViewCubeHit, ViewCubeRegion, ViewCubeRegionKind,
+    viewcube_camera_basis, viewcube_hit_test, viewcube_rect, viewcube_target_camera,
+    viewcube_transition,
+};
+
+use crate::sdf_font::SdfFontAtlas;
 use bytemuck::{Pod, Zeroable};
 use iletki_core::{
-    Bounds3, Camera, CameraTransition, DrawPhase, DrawPhaseMask, PickId, SdfFontAtlas,
-    VIEWCUBE_CAMERA_DIST, VIEWCUBE_CHAMFER_FRAC, VIEWCUBE_HALF_EXTENT, VIEWCUBE_TAN_HALF_FOV, Vec2,
-    Vec3, ViewCubeConfig, ViewCubeHit, ViewCubeRegion, ViewportId, viewcube_camera_basis,
-    viewcube_hit_test, viewcube_rect, viewcube_transition,
+    Bounds3, Camera, CameraTransition, CursorKind, DirtyFlags, DrawPhase, DrawPhaseMask,
+    OperatorCtx, OperatorOutcome, OrbitPivotTarget, PRIORITY_HUD_WIDGET, PointerButton, Vec2, Vec3,
+    ViewportCommand, ViewportId, ViewportInput,
 };
 use iletki_wgpu::wgpu;
 use iletki_wgpu::wgpu::util::DeviceExt;
-use iletki_wgpu::{LayerRevision, PaintCtx, PrepareCtx, ViewportLayer, ViewportLifetime};
+use iletki_wgpu::{
+    LayerRevision, PaintCtx, PrepareCtx, ViewportLayer, ViewportLifetime, ViewportPlugin,
+};
+use std::any::Any;
 
 const REGION_AXIS: u32 = 255;
 
@@ -218,7 +229,7 @@ impl ViewCubeLayer {
 
         let atlas = SdfFontAtlas::cad_default();
         let atlas_tex = ctx.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("iletki-3d viewcube sdf font"),
+            label: Some("iletki-kit viewcube sdf font"),
             size: wgpu::Extent3d {
                 width: atlas.width(),
                 height: atlas.height(),
@@ -247,7 +258,7 @@ impl ViewCubeLayer {
         );
         let atlas_view = atlas_tex.create_view(&wgpu::TextureViewDescriptor::default());
         let atlas_sampler = ctx.device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("iletki-3d viewcube sdf sampler"),
+            label: Some("iletki-kit viewcube sdf sampler"),
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             ..wgpu::SamplerDescriptor::default()
@@ -260,21 +271,21 @@ impl ViewCubeLayer {
         let cube_buf = ctx
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("iletki-3d viewcube mesh"),
+                label: Some("iletki-kit viewcube mesh"),
                 contents: bytemuck::cast_slice(&cube_verts),
                 usage: wgpu::BufferUsages::VERTEX,
             });
         let axis_buf = ctx
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("iletki-3d viewcube axes"),
+                label: Some("iletki-kit viewcube axes"),
                 contents: bytemuck::cast_slice(&axis_verts),
                 usage: wgpu::BufferUsages::VERTEX,
             });
         let label_buf = ctx
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("iletki-3d viewcube labels"),
+                label: Some("iletki-kit viewcube labels"),
                 contents: bytemuck::cast_slice(&label_verts),
                 usage: wgpu::BufferUsages::VERTEX,
             });
@@ -282,13 +293,13 @@ impl ViewCubeLayer {
         let shader = ctx
             .device
             .create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("iletki-3d viewcube shader"),
-                source: wgpu::ShaderSource::Wgsl(include_str!("shaders/viewcube.wgsl").into()),
+                label: Some("iletki-kit viewcube shader"),
+                source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/viewcube.wgsl").into()),
             });
         let bgl = ctx
             .device
             .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("iletki-3d viewcube bgl"),
+                label: Some("iletki-kit viewcube bgl"),
                 entries: &[
                     wgpu::BindGroupLayoutEntry {
                         binding: 0,
@@ -324,7 +335,7 @@ impl ViewCubeLayer {
         let layout = ctx
             .device
             .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("iletki-3d viewcube layout"),
+                label: Some("iletki-kit viewcube layout"),
                 bind_group_layouts: &[Some(&bgl)],
                 immediate_size: 0,
             });
@@ -343,7 +354,7 @@ impl ViewCubeLayer {
         let cube_pipe = ctx
             .device
             .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("iletki-3d viewcube solid pipe"),
+                label: Some("iletki-kit viewcube solid pipe"),
                 layout: Some(&layout),
                 vertex: wgpu::VertexState {
                     module: &shader,
@@ -380,7 +391,7 @@ impl ViewCubeLayer {
         let label_pipe = ctx
             .device
             .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("iletki-3d viewcube label pipe"),
+                label: Some("iletki-kit viewcube label pipe"),
                 layout: Some(&layout),
                 vertex: wgpu::VertexState {
                     module: &shader,
@@ -486,13 +497,13 @@ impl<W> ViewportLayer<W> for ViewCubeLayer {
             idx
         } else {
             let uniform_buf = ctx.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("iletki-3d viewcube uniform"),
+                label: Some("iletki-kit viewcube uniform"),
                 size: std::mem::size_of::<ViewCubeUniform>() as u64,
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
             let bind_group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("iletki-3d viewcube bg"),
+                label: Some("iletki-kit viewcube bg"),
                 layout: &gpu.bgl,
                 entries: &[
                     wgpu::BindGroupEntry {
@@ -582,6 +593,185 @@ impl<W> ViewportLayer<W> for ViewCubeLayer {
         pass.set_viewport(0.0, 0.0, aw as f32, ah as f32, 0.0, 1.0);
         pass.set_scissor_rect(0, 0, aw, ah);
         pass.set_bind_group(0, ctx.camera_bind_group, &[]);
+    }
+}
+
+/// Composable zero-overhead [`ViewportPlugin`] wrapping [`ViewCubeLayer`] at
+/// [`PRIORITY_HUD_WIDGET`].
+///
+/// Automatically handles hover highlighting (blocking snap/tool bleed-through beneath the cube),
+/// primary-click standard-view [`CameraTransition`] animation, and [`OrbitPivotTarget`]
+/// synchronization on the shared viewport blackboard.
+#[derive(Debug)]
+pub struct ViewCubePlugin {
+    layer: ViewCubeLayer,
+    pressed_region: Option<ViewCubeRegion>,
+    last_clicked: Option<ViewCubeRegion>,
+}
+
+impl Default for ViewCubePlugin {
+    fn default() -> Self {
+        Self::new(6, ViewCubeConfig::default())
+    }
+}
+
+impl ViewCubePlugin {
+    /// Creates a new ViewCube plugin using `layer_id` and `config`.
+    #[must_use]
+    pub fn new(layer_id: u16, config: ViewCubeConfig) -> Self {
+        Self {
+            layer: ViewCubeLayer::new(layer_id, config),
+            pressed_region: None,
+            last_clicked: None,
+        }
+    }
+
+    /// Creates a ViewCube plugin with default layer ID `6` and `config`.
+    #[must_use]
+    pub fn with_config(config: ViewCubeConfig) -> Self {
+        Self::new(6, config)
+    }
+
+    /// Returns a shared reference to the inner [`ViewCubeLayer`].
+    #[must_use]
+    pub const fn layer(&self) -> &ViewCubeLayer {
+        &self.layer
+    }
+
+    /// Returns a mutable reference to the inner [`ViewCubeLayer`].
+    #[must_use]
+    pub fn layer_mut(&mut self) -> &mut ViewCubeLayer {
+        &mut self.layer
+    }
+
+    /// Returns whether the ViewCube plugin is currently visible and active.
+    #[must_use]
+    pub const fn is_visible(&self) -> bool {
+        self.layer.is_visible()
+    }
+
+    /// Shows or hides the ViewCube plugin cleanly (zero draw/CPU cost when hidden).
+    pub fn set_visible(&mut self, visible: bool) {
+        self.layer.set_visible(visible);
+        if !visible {
+            self.layer.set_hovered(None);
+            self.pressed_region = None;
+        }
+    }
+
+    /// Returns the currently hovered [`ViewCubeRegion`], if any.
+    #[must_use]
+    pub const fn hovered(&self) -> Option<ViewCubeRegion> {
+        self.layer.hovered()
+    }
+
+    /// Takes the most recently clicked [`ViewCubeRegion`], if any.
+    pub fn take_last_clicked(&mut self) -> Option<ViewCubeRegion> {
+        self.last_clicked.take()
+    }
+}
+
+impl<W: 'static> ViewportPlugin<W> for ViewCubePlugin {
+    fn id(&self) -> &'static str {
+        "iletki.viewcube"
+    }
+
+    fn priority(&self) -> i32 {
+        PRIORITY_HUD_WIDGET
+    }
+
+    fn enabled(&self) -> bool {
+        self.layer.is_visible()
+    }
+
+    fn on_input(&mut self, input: &ViewportInput, ctx: &mut OperatorCtx<'_>) -> OperatorOutcome {
+        if !self.layer.is_visible() {
+            return OperatorOutcome::ignored();
+        }
+        match input {
+            ViewportInput::PointerMove { pos, .. } => {
+                let prev = self.layer.hovered();
+                let hit = self
+                    .layer
+                    .on_pointer_move(ctx.camera, *pos, ctx.viewport_size);
+                let dirty = if prev != self.layer.hovered() {
+                    DirtyFlags::OVERLAY
+                } else {
+                    DirtyFlags::NONE
+                };
+                if hit.is_some() {
+                    OperatorOutcome::consumed(dirty)
+                        .with_command(ViewportCommand::SetCursor(CursorKind::Pointer))
+                } else if prev.is_some() {
+                    OperatorOutcome::observed(DirtyFlags::OVERLAY)
+                        .with_command(ViewportCommand::SetCursor(CursorKind::Default))
+                } else {
+                    OperatorOutcome::ignored()
+                }
+            }
+            ViewportInput::PointerDown {
+                pos,
+                button: PointerButton::Primary,
+                ..
+            } => {
+                if let Some(hit) = self.layer.hit_test(ctx.camera, *pos, ctx.viewport_size) {
+                    self.pressed_region = Some(hit.region);
+                    self.layer.set_hovered(Some(hit.region));
+                    OperatorOutcome::consumed(DirtyFlags::OVERLAY)
+                } else {
+                    OperatorOutcome::ignored()
+                }
+            }
+            ViewportInput::PointerUp {
+                pos,
+                button: PointerButton::Primary,
+                ..
+            } => {
+                if self.pressed_region.take().is_some() {
+                    if let Some((tr, pivot, region)) = self.layer.transition_for_click(
+                        ctx.camera,
+                        ctx.scene_bounds,
+                        *pos,
+                        ctx.viewport_size,
+                    ) {
+                        *ctx.transition = tr;
+                        ctx.blackboard.insert(OrbitPivotTarget(pivot));
+                        self.last_clicked = Some(region);
+                        return OperatorOutcome::consumed(
+                            DirtyFlags::CAMERA.union(DirtyFlags::OVERLAY),
+                        );
+                    }
+                    return OperatorOutcome::consumed(DirtyFlags::NONE);
+                }
+                OperatorOutcome::ignored()
+            }
+            ViewportInput::FocusLost => {
+                self.pressed_region = None;
+                if self.layer.hovered().is_some() {
+                    self.layer.set_hovered(None);
+                    OperatorOutcome::observed(DirtyFlags::OVERLAY)
+                } else {
+                    OperatorOutcome::ignored()
+                }
+            }
+            _ => OperatorOutcome::ignored(),
+        }
+    }
+
+    fn layer(&self) -> Option<&dyn ViewportLayer<W>> {
+        Some(&self.layer)
+    }
+
+    fn layer_mut(&mut self) -> Option<&mut dyn ViewportLayer<W>> {
+        Some(&mut self.layer)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
     }
 }
 
@@ -680,7 +870,6 @@ const CUBE_FACES: [FaceSpec; 6] = [
 fn build_cube_vertices() -> Vec<ViewCubeVertex> {
     let half = VIEWCUBE_HALF_EXTENT;
     let c = VIEWCUBE_CHAMFER_FRAC;
-    // 3x3 grid boundaries along each face in [-1, 1] matching VIEWCUBE_CHAMFER_FRAC (0.70 -> UV 0.15..0.85).
     let bands = [(-1.0, -c, -1i8), (-c, c, 0i8), (c, 1.0, 1i8)];
     let mut verts = Vec::with_capacity(6 * 9 * 6);
 
@@ -694,7 +883,6 @@ fn build_cube_vertices() -> Vec<ViewCubeVertex> {
                 let region_id = ViewCubeRegion::from_dir(sx, sy, sz)
                     .map_or(REGION_AXIS, ViewCubeRegion::region_index);
 
-                // Subtle contrast tint on edge/corner bands for CAD bevel readability.
                 let mut col = face.color;
                 if us != 0 || vs != 0 {
                     col[0] = col[0].saturating_sub(14);
@@ -745,36 +933,127 @@ fn build_cube_vertices() -> Vec<ViewCubeVertex> {
     verts
 }
 
+/// Local axis-arrow mesh generator (shaft + conical head) keeping `iletki-kit` 100% independent of
+/// `iletki-3d`.
+fn push_axis_arrow_verts(
+    out: &mut Vec<ViewCubeVertex>,
+    origin: Vec3,
+    axis: Vec3,
+    len: f64,
+    shaft_r: f64,
+    head_r: f64,
+    color: [u8; 4],
+) {
+    let Some(dir) = axis.normalized() else {
+        return;
+    };
+    let helper = if dir.z.abs() < 0.9 { Vec3::Z } else { Vec3::X };
+    let Some(u) = dir.cross(helper).normalized() else {
+        return;
+    };
+    let v = dir.cross(u);
+    let shaft_len = len * 0.78;
+    let tip = origin + dir * len;
+    let head_base = origin + dir * shaft_len;
+    const SIDES: usize = 10;
+
+    let make_v = |p: Vec3, n: Vec3| ViewCubeVertex {
+        pos: p.to_f32(),
+        normal: n.to_f32(),
+        uv: [0.5, 0.5],
+        color,
+        region_id: REGION_AXIS,
+    };
+
+    for i in 0..SIDES {
+        let a0 = (i as f64) * std::f64::consts::TAU / (SIDES as f64);
+        let a1 = ((i + 1) as f64) * std::f64::consts::TAU / (SIDES as f64);
+        let r0 = u * a0.cos() + v * a0.sin();
+        let r1 = u * a1.cos() + v * a1.sin();
+        let n_mid = (r0 + r1).normalized().unwrap_or(r0);
+
+        // Shaft quad.
+        let s00 = origin + r0 * shaft_r;
+        let s10 = origin + r1 * shaft_r;
+        let s11 = head_base + r1 * shaft_r;
+        let s01 = head_base + r0 * shaft_r;
+        out.extend_from_slice(&[
+            make_v(s00, r0),
+            make_v(s10, r1),
+            make_v(s11, r1),
+            make_v(s00, r0),
+            make_v(s11, r1),
+            make_v(s01, r0),
+        ]);
+
+        // Cone head triangle + base cap.
+        let c0 = head_base + r0 * head_r;
+        let c1 = head_base + r1 * head_r;
+        let cone_n = (n_mid * (len - shaft_len) + dir * head_r)
+            .normalized()
+            .unwrap_or(n_mid);
+        out.extend_from_slice(&[make_v(c0, cone_n), make_v(c1, cone_n), make_v(tip, cone_n)]);
+        out.extend_from_slice(&[make_v(head_base, -dir), make_v(c1, -dir), make_v(c0, -dir)]);
+    }
+}
+
+fn push_small_box_verts(out: &mut Vec<ViewCubeVertex>, center: Vec3, half: f64, color: [u8; 4]) {
+    for face in &CUBE_FACES {
+        let n = face.normal.to_f32();
+        let pt = |u: f64, v: f64| -> ViewCubeVertex {
+            let p =
+                center + face.normal * half + face.u_axis * (u * half) + face.v_axis * (v * half);
+            ViewCubeVertex {
+                pos: p.to_f32(),
+                normal: n,
+                uv: [0.5, 0.5],
+                color,
+                region_id: REGION_AXIS,
+            }
+        };
+        let bl = pt(-1.0, -1.0);
+        let br = pt(1.0, -1.0);
+        let tr = pt(1.0, 1.0);
+        let tl = pt(-1.0, 1.0);
+        out.extend_from_slice(&[bl, br, tr, bl, tr, tl]);
+    }
+}
+
 fn build_axis_vertices() -> Vec<ViewCubeVertex> {
-    let mut mesh = Mesh3D::at_origin(Vec3::ZERO);
     let corner = Vec3::splat(-VIEWCUBE_HALF_EXTENT - 0.14);
     let len = 1.18;
     let shaft = 0.036;
     let head = 0.095;
-    mesh.push_axis_arrow(Vec3::X, len, shaft, head, [235, 72, 72, 255], PickId::NONE);
-    mesh.push_axis_arrow(Vec3::Y, len, shaft, head, [68, 212, 92, 255], PickId::NONE);
-    mesh.push_axis_arrow(Vec3::Z, len, shaft, head, [72, 146, 245, 255], PickId::NONE);
-    mesh.push_box(
-        Vec3::splat(-0.075),
-        Vec3::splat(0.075),
-        [232, 236, 242, 255],
-        PickId::NONE,
-        false,
+    let mut out = Vec::with_capacity(3 * 10 * 12 + 36);
+    push_axis_arrow_verts(
+        &mut out,
+        corner,
+        Vec3::X,
+        len,
+        shaft,
+        head,
+        [235, 72, 72, 255],
     );
-    mesh.vertices
-        .into_iter()
-        .map(|v| ViewCubeVertex {
-            pos: [
-                v.position[0] + corner.x as f32,
-                v.position[1] + corner.y as f32,
-                v.position[2] + corner.z as f32,
-            ],
-            normal: v.normal,
-            uv: [0.5, 0.5],
-            color: v.color,
-            region_id: REGION_AXIS,
-        })
-        .collect()
+    push_axis_arrow_verts(
+        &mut out,
+        corner,
+        Vec3::Y,
+        len,
+        shaft,
+        head,
+        [68, 212, 92, 255],
+    );
+    push_axis_arrow_verts(
+        &mut out,
+        corner,
+        Vec3::Z,
+        len,
+        shaft,
+        head,
+        [72, 146, 245, 255],
+    );
+    push_small_box_verts(&mut out, corner, 0.075, [232, 236, 242, 255]);
+    out
 }
 
 fn build_label_vertices(atlas: &SdfFontAtlas) -> Vec<ViewCubeVertex> {
@@ -790,7 +1069,6 @@ fn build_label_vertices(atlas: &SdfFontAtlas) -> Vec<ViewCubeVertex> {
                 .map_or(REGION_AXIS, ViewCubeRegion::region_index);
         let n = face.normal.to_f32();
 
-        // Scale label text so "FRONT" / "RIGHT" fits comfortably inside the center face panel.
         let raw_size = atlas.measure_text(face.label, 1.0);
         let max_w = half * VIEWCUBE_CHAMFER_FRAC * 1.62;
         let max_h = half * VIEWCUBE_CHAMFER_FRAC * 0.62;
@@ -810,7 +1088,6 @@ fn build_label_vertices(atlas: &SdfFontAtlas) -> Vec<ViewCubeVertex> {
             &mut quads,
         );
         for q in &quads {
-            // layout_text uses +Y down, so map local y -> -v_axis so text reads right-side-up!
             let x0 = f64::from(q.rect[0]);
             let y0 = f64::from(q.rect[1]);
             let x1 = f64::from(q.rect[2]);
@@ -873,6 +1150,9 @@ mod tests {
             seen[v.region_id as usize] = true;
         }
         assert!(seen.iter().all(|&b| b));
+
+        let axes = build_axis_vertices();
+        assert!(!axes.is_empty());
 
         let atlas = SdfFontAtlas::cad_default();
         let labels = build_label_vertices(&atlas);

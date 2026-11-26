@@ -4,7 +4,7 @@
 //! (`10^6..10^7 m`) preserve sub-millimeter accuracy without cancellation. Every entry point
 //! guards against `NaN`, `Inf`, and degenerate inputs.
 
-use crate::math::Vec3;
+use iletki_core::Vec3;
 
 /// Engineering length unit used for formatting distances and areas.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]

@@ -429,6 +429,12 @@ impl ViewportHost {
         &mut self.camera
     }
 
+    /// Internal mutable camera access without eagerly marking `DirtyFlags::CAMERA` (used by
+    /// [`crate::Viewport`] so non-mutating hover passes keep `OnDemand` static caches clean).
+    pub(crate) fn camera_raw_mut(&mut self) -> &mut Camera {
+        &mut self.camera
+    }
+
     /// Marks the given dirty flags so the next render updates the affected passes.
     pub fn mark_dirty(&mut self, flags: DirtyFlags) {
         self.dirty.insert(flags);

@@ -1,15 +1,14 @@
 //! Precision `f64` CAD snapping (endpoint, midpoint, center, intersection, perpendicular, edge,
 //! face plane and construction grid) and hierarchical topological selection filters
-//! (`Vertex > Edge > Face > Part > Assembly`) built on top of [`crate::bvh::SceneBvh`].
+//! (`Vertex > Edge > Face > Part > Assembly`) built on top of [`iletki_core::SceneBvh`].
 //!
 //! Zero external dependencies, `wasm32`-compatible, and fully section-clip-plane aware:
 //! edges sliced by active [`Plane`]s automatically expose exact `f64` cut intersections while
 //! discarding clipped-away geometry.
 
-use crate::bvh::{BvhEdge, RayCone, RayHit, SceneBvh};
-use crate::camera::{Camera, Projection};
-use crate::math::{Plane, Ray, Vec2, Vec3};
-use crate::mode::{PickHit, PickId};
+use iletki_core::{
+    BvhEdge, Camera, PickHit, PickId, Plane, Projection, Ray, RayCone, RayHit, SceneBvh, Vec2, Vec3,
+};
 
 const CLIP_EPS: f64 = 1e-9;
 const MAX_CONE_EDGES: usize = 512;
@@ -1323,7 +1322,7 @@ pub fn refine_gpu_pick(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bvh::{BvhTriangle, TriangleBvh};
+    use iletki_core::{BvhTriangle, TriangleBvh};
     use std::sync::Arc;
 
     fn make_box_scene(origin: Vec3) -> SceneBvh {

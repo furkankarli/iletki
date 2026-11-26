@@ -745,6 +745,7 @@ dependencies = [
  "iletki-2d",
  "iletki-3d",
  "iletki-core",
+ "iletki-kit",
  "iletki-wgpu",
 ]
 
@@ -787,6 +788,17 @@ version = "0.1.1"
 dependencies = [
  "egui",
  "egui-wgpu",
+ "iletki-core",
+ "iletki-wgpu",
+]
+
+[[package]]
+name = "iletki-kit"
+version = "0.1.1"
+dependencies = [
+ "bytemuck",
+ "iletki-2d",
+ "iletki-3d",
  "iletki-core",
  "iletki-wgpu",
 ]
