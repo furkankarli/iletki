@@ -10,14 +10,20 @@
 //! - UI-agnostic pointer/keyboard/touch/pen input and host commands ([`input`]).
 //! - Pluggable camera controllers for 2D CAD, 3D orbit and 3D fly navigation ([`rig`]).
 //! - 256-pixel block-aligned offscreen target sizing with shrink hysteresis ([`target`]).
+//! - Optional zero-dependency double-precision (`f64`) SAH BVH for sub-10 µs analytical
+//!   raycasting ([`bvh`]).
+//! - Precision CAD snapping and hierarchical topological selection filters ([`snap`]).
 
+pub mod bvh;
 pub mod camera;
 pub mod input;
 pub mod math;
 pub mod mode;
 pub mod rig;
+pub mod snap;
 pub mod target;
 
+pub use bvh::{BvhEdge, BvhTriangle, RayCone, RayHit, SceneBvh, SceneInstance, TriangleBvh};
 pub use camera::{
     Camera, CameraTransition, CameraUniformData, MAX_CLIP_PLANES, MAX_ZOOM, MIN_ZOOM, Projection,
     StandardView,
@@ -33,4 +39,9 @@ pub use mode::{
     ViewportMode,
 };
 pub use rig::{Cad2DRig, CameraRig, FlyRig, OrbitMode, OrbitRig, RigOutcome};
+pub use snap::{
+    SelectionCandidate, SelectionFilter, SelectionGeometry, SelectionLevel, SelectionMask,
+    SelectionPolicy, SnapConfig, SnapKind, SnapMask, SnapResult, camera_pick_cone, refine_gpu_pick,
+    select_scene, snap_scene,
+};
 pub use target::{BLOCK_ALIGN_PX, BlockSizing, MAX_TARGET_DIM, TargetSize};

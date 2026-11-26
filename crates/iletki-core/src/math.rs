@@ -202,6 +202,16 @@ impl Vec3 {
         Self { x, y, z }
     }
 
+    /// Creates a 3D vector with all components set to `value`.
+    #[must_use]
+    pub const fn splat(value: f64) -> Self {
+        Self {
+            x: value,
+            y: value,
+            z: value,
+        }
+    }
+
     /// Returns `true` if all components are finite.
     #[must_use]
     pub fn is_finite(self) -> bool {
@@ -1027,6 +1037,119 @@ impl Bounds3 {
     pub fn radius(self) -> f64 {
         self.size().length() * 0.5
     }
+
+    /// Returns the union of two 3D bounding boxes.
+    #[must_use]
+    pub fn union(self, other: Self) -> Self {
+        if self.is_empty() {
+            other
+        } else if other.is_empty() {
+            self
+        } else {
+            Self {
+                min: self.min.min(other.min),
+                max: self.max.max(other.max),
+            }
+        }
+    }
+
+    /// Expands `self` to include every point inside `other`.
+    pub fn include_bounds(&mut self, other: Self) {
+        *self = self.union(other);
+    }
+
+    /// Returns `true` if `self` and `other` overlap (touching faces count).
+    #[must_use]
+    pub fn intersects(self, other: Self) -> bool {
+        !self.is_empty()
+            && !other.is_empty()
+            && self.min.x <= other.max.x
+            && self.max.x >= other.min.x
+            && self.min.y <= other.max.y
+            && self.max.y >= other.min.y
+            && self.min.z <= other.max.z
+            && self.max.z >= other.min.z
+    }
+
+    /// Surface area of the box (used for SAH BVH splitting), or `0.0` if empty.
+    #[must_use]
+    pub fn surface_area(self) -> f64 {
+        if self.is_empty() {
+            return 0.0;
+        }
+        let s = self.max - self.min;
+        2.0 * (s.x * s.y + s.y * s.z + s.z * s.x)
+    }
+
+    /// Squared Euclidean distance from `point` to the closest point inside or on the box.
+    ///
+    /// Returns `f64::INFINITY` if the box is empty or `point` is non-finite.
+    #[must_use]
+    pub fn distance_sq_to_point(self, point: Vec3) -> f64 {
+        if self.is_empty() || !point.is_finite() {
+            return f64::INFINITY;
+        }
+        let dx = if point.x < self.min.x {
+            self.min.x - point.x
+        } else if point.x > self.max.x {
+            point.x - self.max.x
+        } else {
+            0.0
+        };
+        let dy = if point.y < self.min.y {
+            self.min.y - point.y
+        } else if point.y > self.max.y {
+            point.y - self.max.y
+        } else {
+            0.0
+        };
+        let dz = if point.z < self.min.z {
+            self.min.z - point.z
+        } else if point.z > self.max.z {
+            point.z - self.max.z
+        } else {
+            0.0
+        };
+        dx * dx + dy * dy + dz * dz
+    }
+
+    /// Slab intersection test against `ray` over `[0.0, t_max]`.
+    ///
+    /// Returns `Some((t_near, t_far))` when the ray hits the box within `[0.0, t_max]`.
+    #[must_use]
+    pub fn intersect_ray(self, ray: Ray, t_max: f64) -> Option<(f64, f64)> {
+        if self.is_empty() || !t_max.is_finite() || t_max < 0.0 {
+            return None;
+        }
+        let mut tmin = 0.0_f64;
+        let mut tmax = t_max;
+
+        let axes = [
+            (ray.origin.x, ray.direction.x, self.min.x, self.max.x),
+            (ray.origin.y, ray.direction.y, self.min.y, self.max.y),
+            (ray.origin.z, ray.direction.z, self.min.z, self.max.z),
+        ];
+        for (orig, dir, bmin, bmax) in axes {
+            if dir.abs() <= 1e-18 {
+                if orig < bmin || orig > bmax {
+                    return None;
+                }
+            } else {
+                let inv = 1.0 / dir;
+                let mut t0 = (bmin - orig) * inv;
+                let mut t1 = (bmax - orig) * inv;
+                if t0 > t1 {
+                    std::mem::swap(&mut t0, &mut t1);
+                }
+                tmin = tmin.max(t0);
+                tmax = tmax.min(t1);
+                if tmax < tmin {
+                    return None;
+                }
+            }
+        }
+        Some((tmin, tmax))
+    }
 }
 
 /// A 3D ray in `f64` world space.
@@ -1056,6 +1179,18 @@ impl Ray {
     #[must_use]
     pub fn at(self, t: f64) -> Vec3 {
         self.origin + self.direction * t
+    }
+
+    /// Intersects the ray with `plane`, returning signed parameter `t` (`>= 0` if in front of the
+    /// ray origin), or `None` when the ray is parallel to the plane.
+    #[must_use]
+    pub fn intersect_plane(self, plane: Plane) -> Option<f64> {
+        let denom = plane.normal.dot(self.direction);
+        if !denom.is_finite() || denom.abs() <= 1e-14 {
+            return None;
+        }
+        let t = -(plane.normal.dot(self.origin) + plane.d) / denom;
+        t.is_finite().then_some(t)
     }
 }
 

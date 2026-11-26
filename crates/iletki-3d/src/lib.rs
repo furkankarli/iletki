@@ -11,6 +11,7 @@
 //! - [`instanced`]: [`InstancedMesh3DLayer`] GPU-instanced 3D batching (100k+ instances in 1 draw
 //!   call) with per-instance 64-bit GPU picking and multi-viewport support.
 
+pub mod bvh;
 mod face_batch;
 pub mod gizmo;
 mod gpu_cull;
@@ -30,6 +31,7 @@ mod storage_batch;
 pub mod style;
 pub mod vertex;
 
+pub use bvh::{SceneRayHit, SceneSelectionHit, SceneSnapResult, triangle_bvh_from_mesh3d};
 pub use gizmo::{GizmoAxis, TransformGizmoLayer};
 pub use grid::{Grid3DConfig, GridPlane, InfiniteGrid3DLayer};
 pub use gtao::GtaoConfig;

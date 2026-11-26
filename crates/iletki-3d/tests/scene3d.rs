@@ -9,11 +9,12 @@
 use iletki_3d::{
     DiagnosticView, GizmoAxis, Grid3DConfig, GtaoConfig, InfiniteGrid3DLayer, Material3D,
     MaterialFlags, MaterialId, Mesh3D, Scene3DLayer, SectionCapConfig, SectionCapPattern,
-    TransformGizmoLayer, VisualStyle,
+    TransformGizmoLayer, VisualStyle, triangle_bvh_from_mesh3d,
 };
 use iletki_core::{
-    Bounds3, Camera, DirtyFlags, DrawPhase, DrawPhaseMask, PickId, Plane, Vec3, ViewportId,
-    ViewportMode,
+    Bounds3, Camera, DirtyFlags, DrawPhase, DrawPhaseMask, PickId, Plane, SelectionFilter,
+    SelectionLevel, SelectionMask, SelectionPolicy, SnapConfig, SnapKind, SnapMask, Vec2, Vec3,
+    ViewportId, ViewportMode,
 };
 use iletki_wgpu::{
     DEPTH_FORMAT, DEPTH_STENCIL_FORMAT, PaintCtx, PrepareCtx, ViewportConfig, ViewportHost,
@@ -3672,4 +3673,212 @@ fn antialiased_section_styles_render_cleanly_with_clip_distances_and_sampled_fal
     if let Some((device, queue)) = create_device_with_clip_distances() {
         verify_antialiased_section_styles_on_device(&device, &queue, "clip_distances");
     }
+}
+
+#[test]
+fn opt_in_cpu_bvh_raycasts_snaps_and_refines_gpu_picks_at_utm_coordinates() {
+    let Some((device, queue)) = create_headless_device() else {
+        return;
+    };
+    let origin = Vec3::new(661_858.0, 4_491_159.0, 120.0);
+    let vp_u32 = [256u32, 256u32];
+    let vp = Vec2::new(f64::from(vp_u32[0]), f64::from(vp_u32[1]));
+
+    let mut scene = Scene3DLayer::new(1);
+    // 1. Strictly opt-in zero-tax default.
+    assert!(!scene.cpu_bvh_enabled());
+    assert!(scene.cpu_bvh().is_none());
+
+    let mut mesh_a = Mesh3D::at_origin(origin);
+    mesh_a.push_box(
+        Vec3::new(-1.0, -1.0, 0.0),
+        Vec3::new(1.0, 1.0, 2.0),
+        [180, 195, 215, 255],
+        PickId::new(1, 10, 0),
+        true,
+    );
+    let chunk_a = scene.insert(mesh_a);
+
+    // Enabling before render indexes pending meshes automatically.
+    scene.set_cpu_bvh_enabled(true);
+    assert!(scene.cpu_bvh_enabled());
+    assert_eq!(scene.cpu_bvh().map(|b| b.instance_count()), Some(1));
+
+    // Second chunk behind chunk_a along the view ray.
+    let mut mesh_b = Mesh3D::at_origin(origin + Vec3::new(0.0, 4.0, 0.0));
+    mesh_b.push_box(
+        Vec3::new(-1.0, -1.0, 0.0),
+        Vec3::new(1.0, 1.0, 2.0),
+        [210, 170, 140, 255],
+        PickId::new(1, 20, 0),
+        true,
+    );
+    let shared_blas = std::sync::Arc::new(triangle_bvh_from_mesh3d(&mesh_b));
+    let chunk_b = scene.insert(mesh_b);
+
+    let mut host = ViewportHost::new(
+        &device,
+        ViewportConfig {
+            initial_px: vp_u32,
+            upload_budget: iletki_core::UploadBudget::UNLIMITED,
+            ..ViewportConfig::default()
+        },
+    )
+    .expect("viewport host creation");
+
+    let cam = Camera::perspective_3d(
+        origin + Vec3::new(0.0, -5.5, 4.2),
+        origin + Vec3::new(0.0, 0.0, 1.0),
+        Vec3::Z,
+        45.0_f64.to_radians(),
+        0.05,
+    );
+    *host.camera_mut() = cam.clone();
+
+    // Render frame (uploads and frees CPU pending_mesh buffers); CPU-BVH stays intact!
+    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    host.render_to_texture(&device, &queue, &mut enc, &(), &mut [&mut scene]);
+    queue.submit(std::iter::once(enc.finish()));
+
+    // 2. Real GPU pick on top face center matches analytical f64 CPU-BVH raycast!
+    let top_center = origin + Vec3::new(0.0, 0.0, 2.0);
+    let top_px = cam.world_to_screen_3d(top_center, vp).expect("project top");
+    let gpu_hits = host
+        .pick_rect_blocking(
+            &device,
+            &queue,
+            &(),
+            &mut [&mut scene],
+            [top_px.x as u32, top_px.y as u32, 1, 1],
+        )
+        .expect("gpu pick");
+    let gpu_top = gpu_hits
+        .into_iter()
+        .find(|h| !h.id.is_none())
+        .expect("top face GPU pick hit");
+
+    let ray_hit = scene
+        .raycast_screen(&cam, top_px, vp)
+        .expect("CPU-BVH screen raycast hit");
+    assert_eq!(ray_hit.chunk_id, chunk_a);
+    assert_eq!(ray_hit.hit.pick_id, gpu_top.id);
+    assert!(ray_hit.hit.point.approx_eq(top_center, 1e-6));
+
+    // 3. Edge-less chunk_a still resolves Endpoint / Midpoint / Center snaps cleanly via derived
+    //    feature edges without false interior face-diagonal snaps!
+    let corner = origin + Vec3::new(1.0, -1.0, 2.0);
+    let corner_px = cam.world_to_screen_3d(corner, vp).expect("project corner");
+    let snap_ep = scene
+        .snap_screen(
+            &cam,
+            corner_px + Vec2::new(2.0, -1.5),
+            vp,
+            SnapConfig::default(),
+        )
+        .expect("endpoint snap on edge-less chunk");
+    assert_eq!(snap_ep.chunk_id, Some(chunk_a));
+    assert_eq!(snap_ep.snap.kind, SnapKind::Endpoint);
+    assert!(snap_ep.snap.position.approx_eq(corner, 1e-6));
+
+    let mid = origin + Vec3::new(0.0, -1.0, 2.0);
+    let mid_px = cam.world_to_screen_3d(mid, vp).expect("project mid");
+    let snap_mid = scene
+        .snap_screen(
+            &cam,
+            mid_px + Vec2::new(1.5, 1.0),
+            vp,
+            SnapConfig::default(),
+        )
+        .expect("midpoint snap");
+    assert_eq!(snap_mid.snap.kind, SnapKind::Midpoint);
+    assert!(snap_mid.snap.position.approx_eq(mid, 1e-6));
+
+    let snap_ctr = scene
+        .snap_screen(&cam, top_px, vp, SnapConfig::default())
+        .expect("face center snap");
+    assert_eq!(snap_ctr.snap.kind, SnapKind::Center);
+    assert!(snap_ctr.snap.position.approx_eq(top_center, 1e-6));
+
+    // 4. Hybrid GPU + CPU refinement upgrades GPU face pick near corner to exact Vertex!
+    let refined = scene
+        .refine_gpu_pick(
+            &cam,
+            corner_px + Vec2::new(2.0, -1.5),
+            vp,
+            gpu_top,
+            SelectionFilter::default(),
+        )
+        .expect("refined GPU pick");
+    assert_eq!(refined.chunk_id, Some(chunk_a));
+    assert_eq!(refined.candidate.level, SelectionLevel::Vertex);
+    assert!(refined.candidate.world_pos.approx_eq(corner, 1e-6));
+
+    // 5. Through-selection pierces both chunk_a (front) and chunk_b (behind) along a level ray.
+    let level_cam = Camera::perspective_3d(
+        origin + Vec3::new(0.0, -5.0, 1.0),
+        origin + Vec3::new(0.0, 0.0, 1.0),
+        Vec3::Z,
+        45.0_f64.to_radians(),
+        0.05,
+    );
+    let center_px = Vec2::new(vp.x * 0.5, vp.y * 0.5);
+    let through = scene.select_screen(
+        &level_cam,
+        center_px,
+        vp,
+        SelectionFilter {
+            mask: SelectionMask::PART,
+            policy: SelectionPolicy::Through,
+            ..SelectionFilter::default()
+        },
+    );
+    assert_eq!(through.len(), 2, "Through-select must pierce both parts");
+    assert_eq!(through[0].chunk_id, Some(chunk_a));
+    assert_eq!(through[0].candidate.pick_id, PickId::new(1, 10, 0));
+    assert_eq!(through[1].chunk_id, Some(chunk_b));
+    assert_eq!(through[1].candidate.pick_id, PickId::new(1, 20, 0));
+
+    // 6. Section clip plane slices geometry and creates exact Intersection snap on the cut edge!
+    let mut clipped_cam = cam.clone();
+    let clip =
+        Plane::from_normal_point(-Vec3::X, origin + Vec3::new(0.25, 0.0, 0.0)).expect("clip plane");
+    clipped_cam.set_clip_planes(&[clip]);
+    let cut_pt = origin + Vec3::new(0.25, -1.0, 2.0);
+    let cut_px = clipped_cam
+        .world_to_screen_3d(cut_pt, vp)
+        .expect("project cut");
+    let cut_snap = scene
+        .snap_screen(
+            &clipped_cam,
+            cut_px,
+            vp,
+            SnapConfig {
+                mask: SnapMask::INTERSECTION,
+                ..SnapConfig::default()
+            },
+        )
+        .expect("section plane intersection snap");
+    assert_eq!(cut_snap.snap.kind, SnapKind::Intersection);
+    assert!(cut_snap.snap.position.approx_eq(cut_pt, 1e-6));
+
+    // 7. Chunk lifecycle mutations (set_visible, set_origin, set_chunk_bvh, remove, disable).
+    scene.set_visible(chunk_a, false);
+    let hit_after_hide = scene
+        .raycast_screen(&level_cam, center_px, vp)
+        .expect("hiding chunk_a must expose chunk_b");
+    assert_eq!(hit_after_hide.chunk_id, chunk_b);
+
+    let shifted = origin + Vec3::new(10.0, 4.0, 0.0);
+    scene.set_origin(chunk_b, shifted);
+    assert!(scene.raycast_screen(&level_cam, center_px, vp).is_none());
+
+    // Re-attaching a shared Arc<TriangleBvh> updates cleanly without re-uploading GPU buffers.
+    assert!(scene.set_chunk_bvh(chunk_b, shared_blas));
+    scene.remove(chunk_b);
+    assert_eq!(scene.cpu_bvh().map(|b| b.instance_count()), Some(1));
+
+    scene.set_cpu_bvh_enabled(false);
+    assert!(!scene.cpu_bvh_enabled());
+    assert!(scene.cpu_bvh().is_none());
+    assert!(scene.raycast_screen(&cam, top_px, vp).is_none());
 }

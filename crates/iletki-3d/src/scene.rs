@@ -2,6 +2,7 @@
 //! planes, *Shaded with Edges* depth-offset wireframe overlays, Jump-Flood selection outline masks,
 //! 64-bit sub-object GPU picking and simultaneous multi-viewport sharing.
 
+use crate::bvh::{SceneRayHit, SceneSelectionHit, SceneSnapResult, triangle_bvh_from_mesh3d};
 use crate::face_batch::{
     self, GeometryPage, PageBuilder, PageKind, PaintPipelines, VertexBuffers, VertexRange,
 };
@@ -31,7 +32,10 @@ use crate::style::{
 };
 use crate::vertex::Mesh3D;
 use bytemuck::{Pod, Zeroable};
-use iletki_core::{Bounds3, DrawPhase, DrawPhaseMask, Vec3, ViewportId};
+use iletki_core::{
+    Bounds3, Camera, DrawPhase, DrawPhaseMask, PickHit, Plane, Ray, SceneBvh, SelectionFilter,
+    SnapConfig, TriangleBvh, Vec2, Vec3, ViewportId, refine_gpu_pick, select_scene, snap_scene,
+};
 use iletki_wgpu::wgpu;
 use iletki_wgpu::wgpu::util::DeviceExt;
 use iletki_wgpu::{
@@ -290,6 +294,8 @@ pub struct Scene3DLayer {
     gpu_cull_built_rev: u64,
     views: Vec<ViewObjects>,
     dedup_scratch: DedupScratch,
+    cpu_bvh_enabled: bool,
+    cpu_bvh: Option<SceneBvh>,
     #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
     profile_batch_uniforms: bool,
     #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
@@ -387,6 +393,8 @@ impl Scene3DLayer {
             gpu_cull_built_rev: 0,
             views: Vec::new(),
             dedup_scratch: DedupScratch::default(),
+            cpu_bvh_enabled: false,
+            cpu_bvh: None,
             #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
             profile_batch_uniforms: true,
             #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
@@ -521,6 +529,11 @@ impl Scene3DLayer {
         let origin = mesh.origin;
         let local_bounds = mesh.local_bounds;
         let has_picks = !mesh.pick_ids.is_empty();
+        let cpu_blas = if self.cpu_bvh_enabled {
+            Some(Arc::new(triangle_bvh_from_mesh3d(&mesh)))
+        } else {
+            None
+        };
         let entry = ChunkEntry {
             generation,
             origin,
@@ -581,6 +594,11 @@ impl Scene3DLayer {
                 flags: SELECT_META_VISIBLE | bounds_flag,
                 bounds_rel,
             };
+        }
+        if let Some(blas) = cpu_blas {
+            self.cpu_bvh
+                .get_or_insert_with(SceneBvh::new)
+                .set_instance(index, origin, true, blas);
         }
         Chunk3DId { index, generation }
     }
@@ -648,6 +666,9 @@ impl Scene3DLayer {
                     env.bounds.include(origin, local_bounds);
                 }
             }
+            if let Some(bvh) = self.cpu_bvh.as_mut() {
+                bvh.set_origin(id.index, origin);
+            }
             self.revision.mark_static();
         }
     }
@@ -695,6 +716,9 @@ impl Scene3DLayer {
                 );
                 if is_direct {
                     self.geometry_revision = self.geometry_revision.wrapping_add(1);
+                }
+                if let Some(bvh) = self.cpu_bvh.as_mut() {
+                    bvh.set_visible(id.index, visible);
                 }
             }
             self.revision.mark_static();
@@ -769,6 +793,9 @@ impl Scene3DLayer {
                 *meta = ChunkSelectMeta::EMPTY;
             }
             self.transform_table.clear_chunk(id.index);
+            if let Some(bvh) = self.cpu_bvh.as_mut() {
+                bvh.remove_instance(id.index);
+            }
             self.selected_slots.remove(id.index);
             self.free_chunks.push(Reverse(id.index));
             if let Some(group) = self.section_groups.get_mut(id.index / SECTION_GROUP_SIZE) {
@@ -810,6 +837,198 @@ impl Scene3DLayer {
             .get_mut(id.index)?
             .as_mut()
             .filter(|entry| entry.generation == id.generation)
+    }
+
+    /// Enables or disables the opt-in `f64` CPU-BVH used for analytical raycasting, precision CAD
+    /// snapping, and hierarchical topological selection.
+    ///
+    /// Disabled by default (`0 B` heap memory and `0 ns` overhead on chunk mutations).
+    ///
+    /// - Enabling indexes any not-yet-uploaded pending meshes currently queued in the layer, and
+    ///   automatically indexes every future [`Self::insert`] call. Call this **before** inserting
+    ///   chunks (or before rendering uploads and frees CPU `Mesh3D` buffers), or attach retained
+    ///   [`TriangleBvh`] instances explicitly via [`Self::set_chunk_bvh`].
+    /// - Disabling immediately drops all CPU-BVH memory.
+    pub fn set_cpu_bvh_enabled(&mut self, enabled: bool) {
+        if self.cpu_bvh_enabled == enabled {
+            return;
+        }
+        self.cpu_bvh_enabled = enabled;
+        if !enabled {
+            self.cpu_bvh = None;
+            return;
+        }
+        let mut bvh = SceneBvh::new();
+        for (slot, entry) in self.chunks.iter().enumerate() {
+            let Some(entry) = entry else {
+                continue;
+            };
+            if let Some(mesh) = entry.pending_mesh.as_deref() {
+                let blas = Arc::new(triangle_bvh_from_mesh3d(mesh));
+                bvh.set_instance(slot, entry.origin, entry.visible, blas);
+            }
+        }
+        self.cpu_bvh = Some(bvh);
+    }
+
+    /// Returns whether the opt-in `f64` CPU-BVH is currently enabled.
+    #[must_use]
+    pub fn cpu_bvh_enabled(&self) -> bool {
+        self.cpu_bvh_enabled
+    }
+
+    /// Returns a read-only reference to the internal [`SceneBvh`] when enabled.
+    #[must_use]
+    pub fn cpu_bvh(&self) -> Option<&SceneBvh> {
+        self.cpu_bvh.as_ref()
+    }
+
+    /// Attaches or replaces a shared [`TriangleBvh`] BLAS for a live chunk `id`.
+    ///
+    /// Enables the CPU-BVH automatically if it was disabled and allows repeated CAD parts to share
+    /// a single immutable `Arc<TriangleBvh>` across many chunk placements. Returns `false` if `id`
+    /// is stale or removed.
+    pub fn set_chunk_bvh(&mut self, id: Chunk3DId, blas: Arc<TriangleBvh>) -> bool {
+        let Some((origin, visible)) = self
+            .chunks
+            .get(id.index)
+            .and_then(Option::as_ref)
+            .filter(|entry| entry.generation == id.generation)
+            .map(|entry| (entry.origin, entry.visible))
+        else {
+            return false;
+        };
+        self.cpu_bvh_enabled = true;
+        self.cpu_bvh
+            .get_or_insert_with(SceneBvh::new)
+            .set_instance(id.index, origin, visible, blas);
+        true
+    }
+
+    /// Performs an analytical `f64` raycast against the opt-in CPU-BVH, respecting `clip_planes`.
+    ///
+    /// Returns `None` if the CPU-BVH is disabled or no unclipped triangle is intersected within
+    /// `[0, max_t]`.
+    #[must_use]
+    pub fn raycast(&mut self, ray: Ray, clip_planes: &[Plane], max_t: f64) -> Option<SceneRayHit> {
+        let hit = self.cpu_bvh.as_mut()?.raycast(ray, clip_planes, max_t)?;
+        let chunk_id = self.chunk_id_at_slot(hit.instance_id as usize)?;
+        Some(SceneRayHit { chunk_id, hit })
+    }
+
+    /// Returns every unclipped analytical `f64` intersection along `ray` within `[0, max_t]`,
+    /// sorted front-to-back.
+    #[must_use]
+    pub fn raycast_all(&mut self, ray: Ray, clip_planes: &[Plane], max_t: f64) -> Vec<SceneRayHit> {
+        let Some(bvh) = self.cpu_bvh.as_mut() else {
+            return Vec::new();
+        };
+        let hits = bvh.raycast_all(ray, clip_planes, max_t);
+        hits.into_iter()
+            .filter_map(|hit| {
+                let chunk_id = self.chunk_id_at_slot(hit.instance_id as usize)?;
+                Some(SceneRayHit { chunk_id, hit })
+            })
+            .collect()
+    }
+
+    /// Casts an analytical `f64` ray through screen pixel `screen_pos` using `camera` (honoring
+    /// `camera.clip_planes()`).
+    #[must_use]
+    pub fn raycast_screen(
+        &mut self,
+        camera: &Camera,
+        screen_pos: Vec2,
+        viewport_size: Vec2,
+    ) -> Option<SceneRayHit> {
+        let ray = camera.screen_ray(screen_pos, viewport_size)?;
+        self.raycast(ray, camera.clip_planes(), f64::MAX)
+    }
+
+    /// Resolves the highest-priority precision `f64` CAD snap (`Endpoint > Intersection >
+    /// Midpoint > Center > Perpendicular > NearestEdge > FacePlane > Grid`) at `screen_pos`.
+    ///
+    /// Returns `None` if the CPU-BVH is disabled or no enabled snap anchor falls within
+    /// `config.tolerance_px`.
+    #[must_use]
+    pub fn snap_screen(
+        &mut self,
+        camera: &Camera,
+        screen_pos: Vec2,
+        viewport_size: Vec2,
+        config: SnapConfig,
+    ) -> Option<SceneSnapResult> {
+        let snap = snap_scene(
+            self.cpu_bvh.as_mut()?,
+            camera,
+            screen_pos,
+            viewport_size,
+            config,
+        )?;
+        let chunk_id = snap
+            .instance_id
+            .and_then(|slot| self.chunk_id_at_slot(slot as usize));
+        Some(SceneSnapResult { chunk_id, snap })
+    }
+
+    /// Resolves hierarchical CAD selection candidates (`Vertex > Edge > Face > Part > Assembly`)
+    /// at `screen_pos` with [`iletki_core::SelectionPolicy::VisibleOnly`] or
+    /// [`iletki_core::SelectionPolicy::Through`].
+    #[must_use]
+    pub fn select_screen(
+        &mut self,
+        camera: &Camera,
+        screen_pos: Vec2,
+        viewport_size: Vec2,
+        filter: SelectionFilter,
+    ) -> Vec<SceneSelectionHit> {
+        let Some(bvh) = self.cpu_bvh.as_mut() else {
+            return Vec::new();
+        };
+        let candidates = select_scene(bvh, camera, screen_pos, viewport_size, filter);
+        candidates
+            .into_iter()
+            .map(|candidate| SceneSelectionHit {
+                chunk_id: candidate
+                    .instance_id
+                    .and_then(|slot| self.chunk_id_at_slot(slot as usize)),
+                candidate,
+            })
+            .collect()
+    }
+
+    /// Hybrid GPU + CPU-BVH selection resolver: refines a GPU [`PickHit`] with analytical `f64`
+    /// `Vertex`/`Edge`/`Face` resolution when the CPU-BVH is enabled, or gracefully normalizes
+    /// `gpu_hit` according to `filter` for unindexed layers (such as gizmos or instanced clouds).
+    #[must_use]
+    pub fn refine_gpu_pick(
+        &mut self,
+        camera: &Camera,
+        screen_pos: Vec2,
+        viewport_size: Vec2,
+        gpu_hit: PickHit,
+        filter: SelectionFilter,
+    ) -> Option<SceneSelectionHit> {
+        let candidate = if let Some(bvh) = self.cpu_bvh.as_mut() {
+            refine_gpu_pick(bvh, camera, screen_pos, viewport_size, gpu_hit, filter)?
+        } else {
+            let mut empty = SceneBvh::new();
+            refine_gpu_pick(
+                &mut empty,
+                camera,
+                screen_pos,
+                viewport_size,
+                gpu_hit,
+                filter,
+            )?
+        };
+        let chunk_id = candidate
+            .instance_id
+            .and_then(|slot| self.chunk_id_at_slot(slot as usize));
+        Some(SceneSelectionHit {
+            chunk_id,
+            candidate,
+        })
     }
 
     /// Inserts a persistent [`Material3D`] into the scene's GPU material table and returns its

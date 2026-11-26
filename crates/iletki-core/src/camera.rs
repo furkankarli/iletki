@@ -434,6 +434,67 @@ impl Camera {
         Ray::new(cam_pos + near_rel, mid_rel - near_rel)
     }
 
+    /// Projects a world-space 3D point into viewport-local logical coordinates `(x, y)` (top-left
+    /// origin), returning `None` if the point lies behind the camera near plane or inputs are
+    /// invalid.
+    #[must_use]
+    pub fn world_to_screen_3d(&self, world: Vec3, viewport_size: Vec2) -> Option<Vec2> {
+        if !world.is_finite()
+            || !viewport_size.is_finite()
+            || viewport_size.x <= 0.0
+            || viewport_size.y <= 0.0
+        {
+            return None;
+        }
+        let vp = self.view_proj_relative(viewport_size);
+        let rel = world - self.position_3d();
+        let clip = vp.mul_vec4(Vec4::new(rel.x, rel.y, rel.z, 1.0));
+        if !clip.w.is_finite() || clip.w <= 1e-12 {
+            return None;
+        }
+        let ndc_x = clip.x / clip.w;
+        let ndc_y = clip.y / clip.w;
+        let ndc_z = clip.z / clip.w;
+        // Reversed-Z NDC: z <= 1.0 is behind near, z >= 0.0 is in front of far (perspective far=0).
+        if !ndc_x.is_finite() || !ndc_y.is_finite() || !ndc_z.is_finite() || ndc_z > 1.0 + 1e-9 {
+            return None;
+        }
+        if matches!(self.projection, Projection::Ortho3D { .. }) && ndc_z < -1e-9 {
+            return None;
+        }
+        Some(Vec2::new(
+            (ndc_x + 1.0) * 0.5 * viewport_size.x,
+            (1.0 - ndc_y) * 0.5 * viewport_size.y,
+        ))
+    }
+
+    /// Returns the world-space size (in scene units) of 1 logical viewport pixel at `world`.
+    ///
+    /// Useful for converting screen-space snap/pick tolerances (e.g. `10 px`) into exact world
+    /// tolerances in both `Perspective3D` and `Ortho3D`.
+    #[must_use]
+    pub fn world_units_per_pixel(&self, world: Vec3, viewport_size: Vec2) -> Option<f64> {
+        if !world.is_finite() || !viewport_size.is_finite() || viewport_size.y <= 0.0 {
+            return None;
+        }
+        match self.projection {
+            Projection::Ortho2D { zoom, .. } => {
+                (zoom.is_finite() && zoom > 0.0).then(|| 1.0 / zoom)
+            }
+            Projection::Ortho3D { view_height, .. } => (view_height.is_finite()
+                && view_height > 0.0)
+                .then(|| view_height / viewport_size.y),
+            Projection::Perspective3D { fov_y, near, .. } => {
+                let rel = world - self.position_3d();
+                let depth = rel.dot(self.forward_3d()).max(near.max(1e-6));
+                let fov = fov_y.clamp(1e-4, std::f64::consts::PI - 1e-4);
+                let world_h = 2.0 * depth * (0.5 * fov).tan();
+                let upp = world_h / viewport_size.y;
+                (upp.is_finite() && upp > 0.0).then_some(upp)
+            }
+        }
+    }
+
     /// Reconstructs the exact `f64` world-space position from a screen point and a Reversed-Z
     /// depth buffer sample (`depth ∈ (0.0, 1.0]`).
     ///
