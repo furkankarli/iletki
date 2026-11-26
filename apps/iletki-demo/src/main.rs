@@ -24,6 +24,11 @@
 //! - `N` : Toggle live `f64` CPU-BVH CAD Snapping (Endpoint/Intersection/Midpoint/Center/Perp/Edge/Face/Grid)
 //! - `X` : Cycle Hierarchical Selection Filter (`All` / `Vertex` / `Edge` / `Face` / `Part` / `Assembly`)
 //! - `H` : Toggle Through-Selection Policy (`VisibleOnly` vs `Through` — repeated clicks cycle rear hits)
+//! - `U` : Toggle 3D Orientation ViewCube (hover & click any of 26 faces/edges/corners)
+//! - `L` : Toggle Linear Distance Dimension tool (snaps to M7.1 `f64` anchors with live rubber-band preview)
+//! - `P` : Toggle Angular Dimension tool (3-point angle arc with live `°` preview)
+//! - `B` : Drop an `f64` Spot Coordinate callout (`X / Y / Z`) at the hovered snap point
+//! - `Backspace` / `Delete` : Clear placed dimensions & annotations
 //! - `M` : Toggle `OnDemand` (0 static draws on idle) vs `Continuous`
 //! - `R` : Reset camera
 //!
@@ -39,13 +44,14 @@ mod snap_overlay;
 
 use iletki::gpu::wgpu;
 use iletki::{
-    Bounds2, Bounds3, Cad2DRig, Camera, CameraTransition, Chunk3DId, DiagnosticView, DirtyFlags,
-    DrawStyle2D, Grid3DConfig, GridStyle, GtaoConfig, InfiniteGrid3DLayer, Instance3D,
-    InstancedMesh3DLayer, Mesh2D, Mesh3D, Modifiers, OrbitRig, OutlineConfig, PassTargetDesc,
-    PendingPick, PendingSlotPreview, PickHit, PickId, Plane, PointerButton, Projection,
-    Scene2DLayer, Scene3DLayer, SceneSelectionHit, SceneSnapResult, ScrollUnit, SectionCapConfig,
-    SectionCapPattern, SelectionFilter, SelectionGeometry, SelectionLevel, SelectionMask,
-    SelectionPolicy, SnapConfig, SnapKind, SnapMask, StandardView, TransformGizmoLayer, Vec2, Vec3,
+    Annotation, AnnotationLayer, AnnotationStyle, Bounds2, Bounds3, Cad2DRig, Camera,
+    CameraTransition, Chunk3DId, DiagnosticView, DirtyFlags, DrawStyle2D, Grid3DConfig, GridStyle,
+    GtaoConfig, InfiniteGrid3DLayer, Instance3D, InstancedMesh3DLayer, Mesh2D, Mesh3D, Modifiers,
+    OrbitRig, OutlineConfig, PassTargetDesc, PendingPick, PendingSlotPreview, PickHit, PickId,
+    Plane, PointerButton, Projection, Scene2DLayer, Scene3DLayer, SceneSelectionHit,
+    SceneSnapResult, ScrollUnit, SectionCapConfig, SectionCapPattern, SelectionFilter,
+    SelectionGeometry, SelectionLevel, SelectionMask, SelectionPolicy, SnapConfig, SnapKind,
+    SnapMask, StandardView, TransformGizmoLayer, Vec2, Vec3, ViewCubeConfig, ViewCubeLayer,
     ViewportConfig, ViewportHost, ViewportInput, ViewportLayer, ViewportMode, VisualStyle,
     order_to_depth,
 };
@@ -203,6 +209,31 @@ fn snap_kind_label(kind: SnapKind) -> &'static str {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum MeasureTool {
+    None,
+    Linear {
+        start: Option<Vec3>,
+    },
+    Angle {
+        vertex: Option<Vec3>,
+        first: Option<Vec3>,
+    },
+}
+
+impl MeasureTool {
+    fn label(self) -> &'static str {
+        match self {
+            Self::None => "",
+            Self::Linear { start: None } => " | Tool:Linear(pt1)",
+            Self::Linear { start: Some(_) } => " | Tool:Linear(pt2)",
+            Self::Angle { vertex: None, .. } => " | Tool:Angle(vertex)",
+            Self::Angle { first: None, .. } => " | Tool:Angle(ray1)",
+            Self::Angle { .. } => " | Tool:Angle(ray2)",
+        }
+    }
+}
+
 fn selection_level_label(level: SelectionLevel) -> &'static str {
     match level {
         SelectionLevel::Vertex => "Vertex",
@@ -296,6 +327,9 @@ struct GpuState {
     preview_view: Option<(PickView, Instant)>,
     grid_3d: InfiniteGrid3DLayer,
     gizmo_3d: TransformGizmoLayer,
+    viewcube_3d: ViewCubeLayer,
+    annotations_3d: AnnotationLayer,
+    measure_tool: MeasureTool,
     instanced_3d: InstancedMesh3DLayer,
     scene_2d: Scene2DLayer,
     origin_2d: Vec2,
@@ -516,6 +550,29 @@ impl GpuState {
         let grid_3d = InfiniteGrid3DLayer::new(2, Grid3DConfig::default());
         let mut gizmo_3d = TransformGizmoLayer::new(3, 1);
         gizmo_3d.origin = Some(Vec3::new(-0.8, 0.4, 3.0));
+        let mut viewcube_3d = ViewCubeLayer::new(6, ViewCubeConfig::default());
+        viewcube_3d.set_visible(interactive_bvh);
+        let mut annotations_3d = AnnotationLayer::new(7);
+        annotations_3d.set_visible(interactive_bvh);
+        if interactive_bvh && bench_fit.is_none() {
+            annotations_3d.insert(Annotation::linear_dimension(
+                Vec3::new(-4.0, -3.0, 4.45),
+                Vec3::new(4.0, -3.0, 4.45),
+                Vec3::new(0.0, -0.45, 0.45),
+            ));
+            annotations_3d.insert(
+                Annotation::callout(
+                    Vec3::new(1.8, -0.8, 5.65),
+                    "HVAC UNIT",
+                    Vec2::new(36.0, -26.0),
+                )
+                .with_style(AnnotationStyle {
+                    line_color: [110, 215, 255, 240],
+                    border_color: [110, 215, 255, 210],
+                    ..AnnotationStyle::default()
+                }),
+            );
+        }
 
         let instanced_3d = build_instanced_100k();
 
@@ -581,6 +638,9 @@ impl GpuState {
             preview_view: None,
             grid_3d,
             gizmo_3d,
+            viewcube_3d,
+            annotations_3d,
+            measure_tool: MeasureTool::None,
             instanced_3d,
             scene_2d,
             origin_2d,
@@ -877,13 +937,126 @@ impl GpuState {
         }
     }
 
+    fn arch_scene_bounds(&self) -> Bounds3 {
+        if let Some((center, radius)) = self.bench_fit {
+            let half = Vec3::splat((radius * 0.45).max(1.0));
+            Bounds3::from_corners(center - half, center + half)
+        } else {
+            Bounds3::from_corners(Vec3::new(-4.5, -3.5, 0.0), Vec3::new(4.5, 3.5, 5.7))
+        }
+    }
+
+    fn update_measure_preview(&mut self) {
+        let Some(cur_pt) = self.snap_hover.map(|s| s.snap.position) else {
+            self.annotations_3d.set_preview(None);
+            return;
+        };
+        let preview_style = AnnotationStyle {
+            line_color: [90, 240, 170, 245],
+            border_color: [90, 240, 170, 220],
+            ..AnnotationStyle::default()
+        };
+        match self.measure_tool {
+            MeasureTool::None => self.annotations_3d.set_preview(None),
+            MeasureTool::Linear { start: Some(a) } => {
+                self.annotations_3d.set_preview(Some(
+                    Annotation::linear_dimension(a, cur_pt, Vec3::new(0.0, 0.0, 0.35))
+                        .with_style(preview_style),
+                ));
+            }
+            MeasureTool::Linear { start: None } => self.annotations_3d.set_preview(None),
+            MeasureTool::Angle {
+                vertex: Some(v),
+                first: Some(a),
+            } => {
+                let r = ((a - v).length().min((cur_pt - v).length()) * 0.45).max(0.35);
+                self.annotations_3d.set_preview(Some(
+                    Annotation::angular_dimension(v, a, cur_pt, r).with_style(preview_style),
+                ));
+            }
+            MeasureTool::Angle { .. } => self.annotations_3d.set_preview(None),
+        }
+    }
+
+    fn handle_measure_click(&mut self, logical_pos: Vec2) -> bool {
+        if self.measure_tool == MeasureTool::None {
+            return false;
+        }
+        let logical = self.vp_main.logical_size();
+        let cam = self.vp_main.camera().clone();
+        let pt = self.snap_hover.map(|s| s.snap.position).or_else(|| {
+            self.scene_3d
+                .raycast_screen(&cam, logical_pos, logical)
+                .map(|r| r.hit.point)
+        });
+        let Some(pt) = pt else {
+            return true;
+        };
+        match self.measure_tool {
+            MeasureTool::None => return false,
+            MeasureTool::Linear { start: None } => {
+                self.measure_tool = MeasureTool::Linear { start: Some(pt) };
+                self.snap_reference_point = Some(pt);
+                self.last_pick_text = format!(
+                    "Linear dim start ({:.2}, {:.2}, {:.2}) — click end point",
+                    pt.x, pt.y, pt.z
+                );
+            }
+            MeasureTool::Linear { start: Some(a) } => {
+                self.annotations_3d.insert(Annotation::linear_dimension(
+                    a,
+                    pt,
+                    Vec3::new(0.0, 0.0, 0.35),
+                ));
+                self.annotations_3d.set_preview(None);
+                self.measure_tool = MeasureTool::Linear { start: None };
+                let dist = (pt - a).length();
+                self.last_pick_text = format!("Measured {dist:.3} m (click new start or L/Esc)");
+            }
+            MeasureTool::Angle { vertex: None, .. } => {
+                self.measure_tool = MeasureTool::Angle {
+                    vertex: Some(pt),
+                    first: None,
+                };
+                self.snap_reference_point = Some(pt);
+                self.last_pick_text = String::from("Angle vertex set — click first ray point");
+            }
+            MeasureTool::Angle {
+                vertex: Some(v),
+                first: None,
+            } => {
+                self.measure_tool = MeasureTool::Angle {
+                    vertex: Some(v),
+                    first: Some(pt),
+                };
+                self.last_pick_text = String::from("Angle ray 1 set — click second ray point");
+            }
+            MeasureTool::Angle {
+                vertex: Some(v),
+                first: Some(a),
+            } => {
+                let r = ((a - v).length().min((pt - v).length()) * 0.45).max(0.35);
+                self.annotations_3d
+                    .insert(Annotation::angular_dimension(v, a, pt, r));
+                self.annotations_3d.set_preview(None);
+                self.measure_tool = MeasureTool::Angle {
+                    vertex: None,
+                    first: None,
+                };
+                self.last_pick_text =
+                    String::from("Angle dimension placed (click new vertex or P/Esc)");
+            }
+        }
+        self.update_title();
+        self.window.request_redraw();
+        true
+    }
+
     fn update_snap_hover(&mut self, cursor_logical: Vec2) {
         if self.active_scene != DemoScene::Arch3D
-            || !self.snap_enabled
             || self.quad_view
             || self.bench_dual
             || self.latency.is_some()
-            || !self.scene_3d.cpu_bvh_enabled()
         {
             if self.snap_hover.take().is_some() {
                 self.window.request_redraw();
@@ -892,6 +1065,27 @@ impl GpuState {
         }
         let logical = self.vp_main.logical_size();
         let cam = self.vp_main.camera().clone();
+        // Check ViewCube hover first so CAD snaps do not bleed through the navigation cube.
+        let prev_vc = self.viewcube_3d.hovered();
+        let vc_hit = self
+            .viewcube_3d
+            .on_pointer_move(&cam, cursor_logical, logical);
+        if vc_hit.is_some() {
+            let cleared_snap = self.snap_hover.take().is_some();
+            if prev_vc != self.viewcube_3d.hovered() || cleared_snap {
+                self.update_title();
+                self.window.request_redraw();
+            }
+            return;
+        } else if prev_vc.is_some() {
+            self.window.request_redraw();
+        }
+        if !self.snap_enabled || !self.scene_3d.cpu_bvh_enabled() {
+            if self.snap_hover.take().is_some() {
+                self.window.request_redraw();
+            }
+            return;
+        }
         let grid_z = self.bench_fit.map_or(0.0, |(c, _)| c.z);
         let cfg = SnapConfig {
             mask: SnapMask::ALL,
@@ -916,6 +1110,9 @@ impl GpuState {
             _ => true,
         };
         self.snap_hover = next;
+        if self.measure_tool != MeasureTool::None {
+            self.update_measure_preview();
+        }
         if changed {
             self.update_title();
             self.window.request_redraw();
@@ -1008,18 +1205,38 @@ impl GpuState {
         self.last_click_logical = logical_pos;
         if self.active_scene == DemoScene::Arch3D
             && self.latency.is_none()
-            && self.scene_3d.cpu_bvh_enabled()
             && !self.quad_view
             && !self.bench_dual
         {
-            if self.snap_enabled
-                && let Some(snapped) = self.snap_hover
-            {
-                self.snap_reference_point = Some(snapped.snap.position);
-            }
-            if self.selection_policy == SelectionPolicy::Through {
-                self.handle_through_click(logical_pos);
+            let logical = self.vp_main.logical_size();
+            let bounds = self.arch_scene_bounds();
+            if let Some((tr, pivot, region)) = self.viewcube_3d.transition_for_click(
+                self.vp_main.camera(),
+                bounds,
+                logical_pos,
+                logical,
+            ) {
+                self.transition = tr;
+                self.orbit_rig.pivot = pivot;
+                self.last_frame_time = Instant::now();
+                self.last_pick_text = format!("ViewCube -> {}", region.label());
+                self.update_title();
+                self.window.request_redraw();
                 return;
+            }
+            if self.scene_3d.cpu_bvh_enabled() {
+                if self.handle_measure_click(logical_pos) {
+                    return;
+                }
+                if self.snap_enabled
+                    && let Some(snapped) = self.snap_hover
+                {
+                    self.snap_reference_point = Some(snapped.snap.position);
+                }
+                if self.selection_policy == SelectionPolicy::Through {
+                    self.handle_through_click(logical_pos);
+                    return;
+                }
             }
         }
         let now = Instant::now();
@@ -1745,13 +1962,18 @@ impl GpuState {
         } else {
             String::new()
         };
+        let tool_tag = self.measure_tool.label();
+        let vc_tag = match self.viewcube_3d.hovered() {
+            Some(r) => format!(" | Cube:{}", r.label()),
+            None => String::new(),
+        };
         let frame_label = if self.timing_samples == 1 {
             "Startup frame"
         } else {
             "Frame"
         };
         self.window.set_title(&format!(
-            "iletki-demo | {scene_name} | {mode}{clip}{gtao}{oit}{style_tag}{snap_tag}{sel_tag} | CPU {:.2} ms | {frame_label} {:.2} ms | {} | [N:Snap X:Sel H:Through A:GTAO K:Cap S:Style D:Diag C:Clip Q:Quad]",
+            "iletki-demo | {scene_name} | {mode}{clip}{gtao}{oit}{style_tag}{snap_tag}{sel_tag}{tool_tag}{vc_tag} | CPU {:.2} ms | {frame_label} {:.2} ms | {} | [L:Dim P:Angle B:Spot U:Cube N:Snap X:Sel H:Through]",
             self.smoothed_encode_ms, self.smoothed_frame_ms, self.last_pick_text
         ));
     }
@@ -2119,15 +2341,37 @@ impl GpuState {
                 (&mut self.vp_right, [qw, qh, rw, rh]),
             ];
             let count = if self.bench_dual { 2 } else { 4 };
-            for (viewport, _) in views.iter_mut().take(count) {
-                let stats = viewport.prepare_for_pass(
-                    &self.device,
-                    &self.queue,
-                    &mut enc,
-                    &(),
-                    &mut [&mut self.scene_3d, &mut self.grid_3d, &mut self.gizmo_3d],
-                    self.pass_desc,
-                )?;
+            for (idx, (viewport, _)) in views.iter_mut().take(count).enumerate() {
+                let stats = if idx == 1 && !self.bench_dual {
+                    viewport.prepare_for_pass(
+                        &self.device,
+                        &self.queue,
+                        &mut enc,
+                        &(),
+                        &mut [
+                            &mut self.scene_3d,
+                            &mut self.grid_3d,
+                            &mut self.gizmo_3d,
+                            &mut self.annotations_3d,
+                            &mut self.viewcube_3d,
+                        ],
+                        self.pass_desc,
+                    )?
+                } else {
+                    viewport.prepare_for_pass(
+                        &self.device,
+                        &self.queue,
+                        &mut enc,
+                        &(),
+                        &mut [
+                            &mut self.scene_3d,
+                            &mut self.grid_3d,
+                            &mut self.gizmo_3d,
+                            &mut self.annotations_3d,
+                        ],
+                        self.pass_desc,
+                    )?
+                };
                 streaming |= stats.streaming_pending;
                 dynamic_drawn |= stats.dynamic_drawn;
             }
@@ -2154,8 +2398,13 @@ impl GpuState {
         } else {
             let stats = match self.active_scene {
                 DemoScene::Arch3D => {
-                    let mut layers: [&mut dyn ViewportLayer<()>; 3] =
-                        [&mut self.scene_3d, &mut self.grid_3d, &mut self.gizmo_3d];
+                    let mut layers: [&mut dyn ViewportLayer<()>; 5] = [
+                        &mut self.scene_3d,
+                        &mut self.grid_3d,
+                        &mut self.gizmo_3d,
+                        &mut self.annotations_3d,
+                        &mut self.viewcube_3d,
+                    ];
                     self.vp_main.prepare_for_pass(
                         &self.device,
                         &self.queue,
@@ -2527,6 +2776,11 @@ impl ApplicationHandler for DemoApp {
                         {
                             s.cancel_selection()
                         }
+                        KeyCode::Escape if s.measure_tool != MeasureTool::None => {
+                            s.measure_tool = MeasureTool::None;
+                            s.annotations_3d.set_preview(None);
+                            s.last_pick_text = String::from("Measurement tool cancelled");
+                        }
                         KeyCode::Escape
                             if s.snap_reference_point.is_some()
                                 || s.active_selection_geom.is_some() =>
@@ -2692,6 +2946,69 @@ impl ApplicationHandler for DemoApp {
                                 };
                                 s.through_cycle = (None, 0);
                                 s.update_snap_hover(s.last_cursor);
+                            }
+                        }
+                        KeyCode::KeyU => {
+                            if s.active_scene == DemoScene::Arch3D {
+                                let next = !s.viewcube_3d.is_visible();
+                                s.viewcube_3d.set_visible(next);
+                                if !next {
+                                    s.viewcube_3d.set_hovered(None);
+                                }
+                            }
+                        }
+                        KeyCode::KeyL => {
+                            if s.active_scene == DemoScene::Arch3D && s.scene_3d.cpu_bvh_enabled() {
+                                s.annotations_3d.set_preview(None);
+                                s.measure_tool = match s.measure_tool {
+                                    MeasureTool::Linear { .. } => MeasureTool::None,
+                                    _ => {
+                                        s.snap_enabled = true;
+                                        s.last_pick_text = String::from(
+                                            "Linear Dimension: click start point (snapped)",
+                                        );
+                                        MeasureTool::Linear { start: None }
+                                    }
+                                };
+                            }
+                        }
+                        KeyCode::KeyP => {
+                            if s.active_scene == DemoScene::Arch3D && s.scene_3d.cpu_bvh_enabled() {
+                                s.annotations_3d.set_preview(None);
+                                s.measure_tool = match s.measure_tool {
+                                    MeasureTool::Angle { .. } => MeasureTool::None,
+                                    _ => {
+                                        s.snap_enabled = true;
+                                        s.last_pick_text =
+                                            String::from("Angular Dimension: click corner vertex");
+                                        MeasureTool::Angle {
+                                            vertex: None,
+                                            first: None,
+                                        }
+                                    }
+                                };
+                            }
+                        }
+                        KeyCode::KeyB => {
+                            if s.active_scene == DemoScene::Arch3D
+                                && let Some(snapped) = s.snap_hover
+                            {
+                                s.annotations_3d.insert(Annotation::spot_coordinate(
+                                    snapped.snap.position,
+                                    Vec2::new(28.0, -24.0),
+                                ));
+                                let p = snapped.snap.position;
+                                s.last_pick_text = format!(
+                                    "Placed Spot Coordinate ({:.2}, {:.2}, {:.2})",
+                                    p.x, p.y, p.z
+                                );
+                            }
+                        }
+                        KeyCode::Backspace | KeyCode::Delete => {
+                            if s.active_scene == DemoScene::Arch3D {
+                                s.annotations_3d.clear();
+                                s.measure_tool = MeasureTool::None;
+                                s.last_pick_text = String::from("Cleared all annotations");
                             }
                         }
                         KeyCode::KeyM => {
@@ -3017,7 +3334,7 @@ fn build_cad_2d(origin: Vec2, linear: bool) -> Mesh2D {
 
 fn main() {
     println!(
-        "iletki-demo controls:\n  Middle/Right drag: Orbit (3D) / Pan (2D), Shift+drag: Pan 3D\n  Scroll: Zoom/Dolly | Left-click: Hybrid GPU+BVH Pick | Shift+Left drag: Marquee select\n  [1] 3D Arch  [2] 2D 500k UTM CAD  [3] 100k 3D Instances\n  [N] CAD Snap (OSNAP glyphs)  [X] Selection Filter (All/Vertex/Edge/Face/Part/Asm)  [H] VisibleOnly/Through\n  [Q] 4-Way Quad-View  [C] Section Clip  [K] Section Caps (Solid/Hatch/Cross)  [A] GTAO\n  [S] VisualStyle (Shaded+Edges/Shaded/Technical/Wireframe/XRay)  [D] DiagnosticView\n  [G] Ghost Selected (WBOIT)  [O] WBOIT Translucency  [M] OnDemand/Continuous  [R] Reset"
+        "iletki-demo controls:\n  Middle/Right drag: Orbit (3D) / Pan (2D), Shift+drag: Pan 3D\n  Scroll: Zoom/Dolly | Left-click: Hybrid GPU+BVH Pick / ViewCube | Shift+Left drag: Marquee select\n  [1] 3D Arch  [2] 2D 500k UTM CAD  [3] 100k 3D Instances\n  [N] CAD Snap  [X] Selection Filter (All/Vertex/Edge/Face/Part/Asm)  [H] VisibleOnly/Through\n  [U] ViewCube  [L] Linear Dimension  [P] Angular Dimension  [B] Spot Coordinate  [Del/Bksp] Clear Annotations\n  [Q] 4-Way Quad-View  [C] Section Clip  [K] Section Caps (Solid/Hatch/Cross)  [A] GTAO\n  [S] VisualStyle (Shaded+Edges/Shaded/Technical/Wireframe/XRay)  [D] DiagnosticView\n  [G] Ghost Selected (WBOIT)  [O] WBOIT Translucency  [M] OnDemand/Continuous  [R] Reset"
     );
     let Ok(event_loop) = EventLoop::new() else {
         eprintln!("failed to create winit event loop");
