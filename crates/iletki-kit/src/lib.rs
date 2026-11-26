@@ -45,6 +45,8 @@ pub use snap::{
     SelectionLevel, SelectionMask, SelectionPolicy, SnapConfig, SnapKind, SnapMask, SnapResult,
     SnapState, camera_pick_cone, refine_gpu_pick, select_scene, snap_scene,
 };
+#[cfg(all(feature = "snap", feature = "profiling"))]
+pub use snap::{last_occlusion_raycast_count, reset_occlusion_raycast_count};
 
 #[cfg(feature = "annotations")]
 pub use measure::{

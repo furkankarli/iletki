@@ -10,7 +10,8 @@
 //! - All queries use iterative fixed-stack traversal (`0` heap allocations per raycast), honor
 //!   active world-space section [`Plane`]s and guard against non-finite or degenerate geometry.
 
-use crate::math::{Bounds3, Plane, Ray, Vec3};
+use crate::camera::{Camera, Projection};
+use crate::math::{Bounds3, Mat4, Plane, Ray, Vec2, Vec3, Vec4};
 use crate::mode::PickId;
 use std::sync::Arc;
 
@@ -216,6 +217,351 @@ impl RayCone {
         inflated
             .intersect_ray(self.ray, self.max_t)
             .map(|(t_near, _)| t_near)
+    }
+}
+
+/// Tight camera-relative 3D pick frustum corresponding to a screen-space box
+/// `[screen_pos.x ± half_extent_px] × [screen_pos.y ± half_extent_px]` clipped to `[0, max_t]`.
+///
+/// Uses division-free Gribb-Hartmann plane tests against BVH node AABBs, eliminating the wide
+/// conservative inflation and per-node divisions of [`RayCone`] while preserving exact `f64`
+/// camera-relative precision at UTM coordinates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PickFrustum {
+    /// Center pick ray in world space (`ray.origin` sits on the near plane).
+    pub ray: Ray,
+    /// Camera-relative reference origin subtracted from world AABBs (`Vec3::ZERO` once shifted
+    /// into a BLAS's local coordinate frame).
+    origin_ref: Vec3,
+    /// Ray origin relative to `origin_ref` (world `ray.origin - origin_ref`).
+    ray_orig_rel: Vec3,
+    /// Minimum depth along `ray.direction` (`>= 0.0`).
+    pub min_t: f64,
+    /// Maximum depth along `ray.direction` (`>= 0.0`).
+    pub max_t: f64,
+    /// Up to 6 inward-pointing planes `[nx, ny, nz, d]` in the `origin_ref` frame:
+    /// left, right, bottom, top, near, and optional seal plane.
+    planes: [[f64; 4]; 6],
+    plane_count: usize,
+    generation: u32,
+}
+
+impl PickFrustum {
+    /// Constructs a tight [`PickFrustum`] around `screen_pos` with half-width `half_extent_px`
+    /// logical pixels for a 3D perspective or orthographic [`Camera`].
+    #[must_use]
+    pub fn from_camera_box(
+        camera: &Camera,
+        screen_pos: Vec2,
+        viewport_size: Vec2,
+        half_extent_px: f64,
+    ) -> Option<Self> {
+        if matches!(camera.projection, Projection::Ortho2D { .. })
+            || !screen_pos.is_finite()
+            || !viewport_size.is_finite()
+            || viewport_size.x <= 0.0
+            || viewport_size.y <= 0.0
+            || !half_extent_px.is_finite()
+            || half_extent_px <= 0.0
+        {
+            return None;
+        }
+        let ray = camera.screen_ray(screen_pos, viewport_size)?;
+        let vp = camera.view_proj_relative(viewport_size);
+        let cam_pos = camera.position_3d();
+        let r0 = vp.row(0);
+        let r1 = vp.row(1);
+        let r2 = vp.row(2);
+        let r3 = vp.row(3);
+
+        let nx0 = (2.0 * (screen_pos.x - half_extent_px) / viewport_size.x) - 1.0;
+        let nx1 = (2.0 * (screen_pos.x + half_extent_px) / viewport_size.x) - 1.0;
+        let ny0 = 1.0 - (2.0 * (screen_pos.y + half_extent_px) / viewport_size.y);
+        let ny1 = 1.0 - (2.0 * (screen_pos.y - half_extent_px) / viewport_size.y);
+
+        let lin = |a: Vec4, sa: f64, b: Vec4, sb: f64| -> Option<[f64; 4]> {
+            let x = a.x * sa + b.x * sb;
+            let y = a.y * sa + b.y * sb;
+            let z = a.z * sa + b.z * sb;
+            let w = a.w * sa + b.w * sb;
+            if x.is_finite() && y.is_finite() && z.is_finite() && w.is_finite() {
+                Some([x, y, z, w])
+            } else {
+                None
+            }
+        };
+
+        let left = lin(r0, 1.0, r3, -nx0)?;
+        let right = lin(r3, nx1, r0, -1.0)?;
+        let bottom = lin(r1, 1.0, r3, -ny0)?;
+        let top = lin(r3, ny1, r1, -1.0)?;
+        let near = lin(r3, 1.0, r2, -1.0)?;
+
+        let max_t = match camera.projection {
+            Projection::Perspective3D { .. } => 1e12,
+            Projection::Ortho3D { near, far, .. } => (far - near).abs().max(1.0) * 2.0,
+            Projection::Ortho2D { .. } => return None,
+        };
+
+        Some(Self {
+            ray,
+            origin_ref: cam_pos,
+            ray_orig_rel: ray.origin - cam_pos,
+            min_t: 0.0,
+            max_t,
+            planes: [left, right, bottom, top, near, [0.0; 4]],
+            plane_count: 5,
+            generation: 0,
+        })
+    }
+
+    /// Sets the active `[min_t, max_t]` depth slab in place (for two-stage front-skin sweeps).
+    #[inline]
+    pub fn set_depth_range(&mut self, min_t: f64, max_t: f64) {
+        if min_t.is_finite() && max_t.is_finite() && min_t >= 0.0 && max_t >= min_t {
+            self.min_t = min_t;
+            self.max_t = max_t;
+            self.generation = self.generation.wrapping_add(1);
+        }
+    }
+
+    /// Returns the monotonic revision incremented whenever this frustum is tightened in place.
+    #[inline]
+    #[must_use]
+    pub const fn generation(&self) -> u32 {
+        self.generation
+    }
+
+    /// Tightens the four screen-space side planes of this frustum in place to
+    /// `[screen_pos ± half_extent_px]` using precomputed camera-relative `vp`, preserving the
+    /// near plane, optional seal plane, and `max_t`.
+    #[inline]
+    pub fn tighten_screen_box(
+        &mut self,
+        vp: Mat4,
+        screen_pos: Vec2,
+        viewport_size: Vec2,
+        half_extent_px: f64,
+    ) {
+        if !half_extent_px.is_finite()
+            || half_extent_px <= 0.0
+            || !viewport_size.is_finite()
+            || viewport_size.x <= 0.0
+            || viewport_size.y <= 0.0
+        {
+            return;
+        }
+        let r0 = vp.row(0);
+        let r1 = vp.row(1);
+        let r3 = vp.row(3);
+        let nx0 = (2.0 * (screen_pos.x - half_extent_px) / viewport_size.x) - 1.0;
+        let nx1 = (2.0 * (screen_pos.x + half_extent_px) / viewport_size.x) - 1.0;
+        let ny0 = 1.0 - (2.0 * (screen_pos.y + half_extent_px) / viewport_size.y);
+        let ny1 = 1.0 - (2.0 * (screen_pos.y - half_extent_px) / viewport_size.y);
+        let lin = |a: Vec4, sa: f64, b: Vec4, sb: f64| -> Option<[f64; 4]> {
+            let x = a.x * sa + b.x * sb;
+            let y = a.y * sa + b.y * sb;
+            let z = a.z * sa + b.z * sb;
+            let w = a.w * sa + b.w * sb;
+            if x.is_finite() && y.is_finite() && z.is_finite() && w.is_finite() {
+                Some([x, y, z, w])
+            } else {
+                None
+            }
+        };
+        if let (Some(l), Some(r), Some(b), Some(t)) = (
+            lin(r0, 1.0, r3, -nx0),
+            lin(r3, nx1, r0, -1.0),
+            lin(r1, 1.0, r3, -ny0),
+            lin(r3, ny1, r1, -1.0),
+        ) {
+            self.planes[0] = l;
+            self.planes[1] = r;
+            self.planes[2] = b;
+            self.planes[3] = t;
+            self.generation = self.generation.wrapping_add(1);
+        }
+    }
+
+    /// Returns a copy of this frustum clamped to `max_t` (no-op if `max_t` is invalid or larger).
+    #[inline]
+    #[must_use]
+    pub fn with_max_t(mut self, max_t: f64) -> Self {
+        if max_t.is_finite() && max_t > 0.0 && max_t < self.max_t {
+            self.max_t = max_t;
+        }
+        self
+    }
+
+    /// Appends an extra world-space half-space cull plane `(p - point) · normal + eps >= 0`
+    /// (for example a front-triangle seal plane pruning hidden rear geometry at every BVH node).
+    #[inline]
+    #[must_use]
+    pub fn with_world_half_space(mut self, point: Vec3, normal: Vec3, eps: f64) -> Self {
+        if self.plane_count < 6 && point.is_finite() && normal.is_finite() && eps.is_finite() {
+            let d = normal.dot(self.origin_ref - point) + eps;
+            if let Some(slot) = self.planes.get_mut(self.plane_count) {
+                *slot = [normal.x, normal.y, normal.z, d];
+                self.plane_count += 1;
+            }
+        }
+        self
+    }
+
+    /// Shifts this frustum into a BLAS's local coordinate space anchored at world `blas_origin`.
+    #[inline]
+    #[must_use]
+    pub fn shifted_to_local(&self, blas_origin: Vec3) -> Self {
+        let delta = blas_origin - self.origin_ref;
+        let mut planes = self.planes;
+        if let Some(active) = planes.get_mut(..self.plane_count) {
+            for p in active {
+                p[3] += p[0] * delta.x + p[1] * delta.y + p[2] * delta.z;
+            }
+        }
+        Self {
+            ray: self.ray,
+            origin_ref: Vec3::ZERO,
+            ray_orig_rel: self.ray.origin - blas_origin,
+            min_t: self.min_t,
+            max_t: self.max_t,
+            planes,
+            plane_count: self.plane_count,
+            generation: self.generation,
+        }
+    }
+
+    /// Fast local-space classification assuming `origin_ref == Vec3::ZERO` (after
+    /// [`Self::shifted_to_local`]). Returns `Some((t_near, fully_inside))` when `bounds` overlaps
+    /// this frustum, where `fully_inside == true` proves every descendant lies strictly inside
+    /// all frustum planes and depth bounds.
+    #[inline]
+    #[must_use]
+    pub fn classify_bounds_local(&self, bounds: Bounds3) -> Option<(f64, bool)> {
+        let bmin = bounds.min;
+        let bmax = bounds.max;
+        if bmin.x > bmax.x {
+            return None;
+        }
+        let mut inside = true;
+        if let Some(active) = self.planes.get(..self.plane_count) {
+            for p in active {
+                let (nx, px) = if p[0] >= 0.0 {
+                    (bmin.x, bmax.x)
+                } else {
+                    (bmax.x, bmin.x)
+                };
+                let (ny, py) = if p[1] >= 0.0 {
+                    (bmin.y, bmax.y)
+                } else {
+                    (bmax.y, bmin.y)
+                };
+                let (nz, pz) = if p[2] >= 0.0 {
+                    (bmin.z, bmax.z)
+                } else {
+                    (bmax.z, bmin.z)
+                };
+                if p[0] * px + p[1] * py + p[2] * pz + p[3] < -1e-9 {
+                    return None;
+                }
+                if inside && p[0] * nx + p[1] * ny + p[2] * nz + p[3] < 0.0 {
+                    inside = false;
+                }
+            }
+        }
+        let dir = self.ray.direction;
+        let (nx, px) = if dir.x >= 0.0 {
+            (bmin.x, bmax.x)
+        } else {
+            (bmax.x, bmin.x)
+        };
+        let (ny, py) = if dir.y >= 0.0 {
+            (bmin.y, bmax.y)
+        } else {
+            (bmax.y, bmin.y)
+        };
+        let (nz, pz) = if dir.z >= 0.0 {
+            (bmin.z, bmax.z)
+        } else {
+            (bmax.z, bmin.z)
+        };
+        let ro = self.ray_orig_rel;
+        let t_max_box = (px - ro.x) * dir.x + (py - ro.y) * dir.y + (pz - ro.z) * dir.z;
+        if t_max_box < self.min_t - 1e-6 {
+            return None;
+        }
+        let t_min_box = (nx - ro.x) * dir.x + (ny - ro.y) * dir.y + (nz - ro.z) * dir.z;
+        if t_min_box > self.max_t {
+            return None;
+        }
+        if t_min_box < self.min_t || t_max_box > self.max_t {
+            inside = false;
+        }
+        Some((t_min_box.max(self.min_t), inside))
+    }
+
+    /// Fast local-space variant of [`Self::intersects_bounds`] assuming `origin_ref == Vec3::ZERO`
+    /// (after [`Self::shifted_to_local`]), avoiding per-node reference-origin subtraction.
+    #[inline]
+    #[must_use]
+    pub fn intersects_bounds_local(&self, bounds: Bounds3) -> Option<f64> {
+        self.classify_bounds_local(bounds).map(|(t, _)| t)
+    }
+
+    /// Division-free intersection test against `bounds` in the frustum's coordinate frame
+    /// (world space when `origin_ref == cam_pos`, or BLAS-local space after [`Self::shifted_to_local`]).
+    ///
+    /// Tests the tight screen-space side planes first (rejecting ~95% of nodes in 1-2 dot
+    /// products) and returns the lower-bound entry distance `t_near >= 0.0` along
+    /// `ray.direction` for front-to-back child ordering.
+    #[inline]
+    #[must_use]
+    pub fn intersects_bounds(&self, bounds: Bounds3) -> Option<f64> {
+        if bounds.is_empty() {
+            return None;
+        }
+        let bmin = bounds.min - self.origin_ref;
+        let bmax = bounds.max - self.origin_ref;
+
+        // Exact Gribb-Hartmann pick-box planes (and optional front seal plane) first.
+        if let Some(active) = self.planes.get(..self.plane_count) {
+            for p in active {
+                let vx = if p[0] >= 0.0 { bmax.x } else { bmin.x };
+                let vy = if p[1] >= 0.0 { bmax.y } else { bmin.y };
+                let vz = if p[2] >= 0.0 { bmax.z } else { bmin.z };
+                if p[0] * vx + p[1] * vy + p[2] * vz + p[3] < -1e-9 {
+                    return None;
+                }
+            }
+        }
+
+        // Depth range along center pick ray: [t_min_box, t_max_box] vs [min_t, max_t].
+        let dir = self.ray.direction;
+        let (nx, px) = if dir.x >= 0.0 {
+            (bmin.x, bmax.x)
+        } else {
+            (bmax.x, bmin.x)
+        };
+        let (ny, py) = if dir.y >= 0.0 {
+            (bmin.y, bmax.y)
+        } else {
+            (bmax.y, bmin.y)
+        };
+        let (nz, pz) = if dir.z >= 0.0 {
+            (bmin.z, bmax.z)
+        } else {
+            (bmax.z, bmin.z)
+        };
+        let ro = self.ray_orig_rel;
+        let t_max_box = (px - ro.x) * dir.x + (py - ro.y) * dir.y + (pz - ro.z) * dir.z;
+        if t_max_box < self.min_t - 1e-6 {
+            return None;
+        }
+        let t_min_box = (nx - ro.x) * dir.x + (ny - ro.y) * dir.y + (nz - ro.z) * dir.z;
+        if t_min_box > self.max_t {
+            return None;
+        }
+        Some(t_min_box.max(self.min_t))
     }
 }
 
@@ -472,6 +818,7 @@ pub struct TriangleBvh {
     edges: Vec<BvhEdge>,
     edge_nodes: Vec<BvhNode>,
     bounds: Bounds3,
+    single_pick_centroid: Option<(PickId, Vec3)>,
 }
 
 impl TriangleBvh {
@@ -482,18 +829,44 @@ impl TriangleBvh {
     pub fn build(triangles: Vec<BvhTriangle>, edges: Vec<BvhEdge>) -> Self {
         let mut tri_prims = Vec::with_capacity(triangles.len());
         let mut overall = Bounds3::EMPTY;
+        let mut uniform_pick: Option<PickId> = None;
+        let mut single_pick = true;
+        let mut weighted = Vec3::ZERO;
+        let mut area_sum = 0.0_f64;
         for (i, tri) in triangles.iter().enumerate() {
             let b = tri.bounds();
             if b.is_empty() {
                 continue;
             }
             overall.include_bounds(b);
+            let centroid = tri.centroid();
+            if single_pick && !tri.pick_id.is_none() {
+                match uniform_pick {
+                    None => uniform_pick = Some(tri.pick_id),
+                    Some(prev) if prev != tri.pick_id => single_pick = false,
+                    Some(_) => {}
+                }
+                if single_pick {
+                    let area = tri.area_vector().length() * 0.5;
+                    if area.is_finite() && area > 1e-18 {
+                        weighted += centroid * area;
+                        area_sum += area;
+                    }
+                }
+            } else if tri.pick_id.is_none() && uniform_pick.is_some() {
+                single_pick = false;
+            }
             tri_prims.push(BuildPrim {
                 bounds: b,
-                centroid: tri.centroid(),
+                centroid,
                 index: i as u32,
             });
         }
+        let single_pick_centroid = if single_pick && area_sum > 1e-18 {
+            uniform_pick.map(|pid| (pid, weighted / area_sum))
+        } else {
+            None
+        };
         let (nodes, tri_order) = build_flat_bvh(tri_prims);
         let ordered_tris: Vec<BvhTriangle> = tri_order
             .into_iter()
@@ -525,6 +898,7 @@ impl TriangleBvh {
             edges: ordered_edges,
             edge_nodes,
             bounds: overall,
+            single_pick_centroid,
         }
     }
 
@@ -562,6 +936,109 @@ impl TriangleBvh {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.triangles.is_empty() && self.edges.is_empty()
+    }
+
+    /// Returns the world-space vertices `[a, b, c]` of the first unclipped triangle hit along
+    /// `world_ray` within `[0.0, max_t]`, or `None` if no triangle occludes the ray.
+    #[must_use]
+    pub fn raycast_any_tri(
+        &self,
+        world_ray: Ray,
+        origin: Vec3,
+        clip_planes: &[Plane],
+        max_t: f64,
+    ) -> Option<[Vec3; 3]> {
+        if self.nodes.is_empty() || !origin.is_finite() || !max_t.is_finite() || max_t < 0.0 {
+            return None;
+        }
+        let local_ray = Ray {
+            origin: world_ray.origin - origin,
+            direction: world_ray.direction,
+        };
+        let root = self.nodes.first()?;
+        root.bounds.intersect_ray(local_ray, max_t)?;
+        let mut stack = [0u32; TRAVERSAL_STACK_CAP];
+        let mut sp = 1usize;
+        while sp > 0 {
+            sp -= 1;
+            let Some(&node_idx) = stack.get(sp) else {
+                break;
+            };
+            let Some(node) = self.nodes.get(node_idx as usize) else {
+                continue;
+            };
+            if node.is_leaf() {
+                let first = node.second_or_first as usize;
+                let end = first.saturating_add(node.count as usize);
+                if let Some(leaf_tris) = self.triangles.get(first..end) {
+                    for tri in leaf_tris {
+                        if let Some((t, _, _, _)) =
+                            intersect_triangle_f64(local_ray, tri.a, tri.b, tri.c, max_t)
+                            && (clip_planes.is_empty()
+                                || point_passes_clip_planes(world_ray.at(t), clip_planes))
+                        {
+                            return Some([origin + tri.a, origin + tri.b, origin + tri.c]);
+                        }
+                    }
+                }
+            } else {
+                let left_idx = node_idx.saturating_add(1);
+                let right_idx = node.second_or_first;
+                let hit_l = self
+                    .nodes
+                    .get(left_idx as usize)
+                    .and_then(|n| n.bounds.intersect_ray(local_ray, max_t));
+                let hit_r = self
+                    .nodes
+                    .get(right_idx as usize)
+                    .and_then(|n| n.bounds.intersect_ray(local_ray, max_t));
+                match (hit_l, hit_r) {
+                    (Some((tl, _)), Some((tr, _))) => {
+                        let (near_i, far_i) = if tl <= tr {
+                            (left_idx, right_idx)
+                        } else {
+                            (right_idx, left_idx)
+                        };
+                        if let Some(slot) = stack.get_mut(sp) {
+                            *slot = far_i;
+                            sp += 1;
+                        }
+                        if let Some(slot) = stack.get_mut(sp) {
+                            *slot = near_i;
+                            sp += 1;
+                        }
+                    }
+                    (Some(_), None) => {
+                        if let Some(slot) = stack.get_mut(sp) {
+                            *slot = left_idx;
+                            sp += 1;
+                        }
+                    }
+                    (None, Some(_)) => {
+                        if let Some(slot) = stack.get_mut(sp) {
+                            *slot = right_idx;
+                            sp += 1;
+                        }
+                    }
+                    (None, None) => {}
+                }
+            }
+        }
+        None
+    }
+
+    /// Returns `true` if any unclipped triangle in this BLAS intersects `world_ray` within
+    /// `[0.0, max_t]` (early-exit occlusion / shadow ray).
+    #[must_use]
+    pub fn raycast_any(
+        &self,
+        world_ray: Ray,
+        origin: Vec3,
+        clip_planes: &[Plane],
+        max_t: f64,
+    ) -> bool {
+        self.raycast_any_tri(world_ray, origin, clip_planes, max_t)
+            .is_some()
     }
 
     /// Intersects `world_ray` against this BVH anchored at world `origin`, returning the closest
@@ -757,10 +1234,15 @@ impl TriangleBvh {
         }
     }
 
-    /// Visits every triangle whose bounding box intersects `world_cone` (shifted to local space).
-    pub fn visit_triangles_in_cone<F>(&self, world_cone: RayCone, origin: Vec3, mut visitor: F)
-    where
-        F: FnMut(&BvhTriangle),
+    /// Visits triangles whose bounding box intersects `world_cone` (shifted to local space) in
+    /// front-to-back child order, stopping immediately when `visitor` returns `false`.
+    pub fn visit_triangles_in_cone_while<F>(
+        &self,
+        world_cone: RayCone,
+        origin: Vec3,
+        mut visitor: F,
+    ) where
+        F: FnMut(&BvhTriangle) -> bool,
     {
         if self.nodes.is_empty() || !origin.is_finite() {
             return;
@@ -774,6 +1256,12 @@ impl TriangleBvh {
             tan_half_angle: world_cone.tan_half_angle,
             max_t: world_cone.max_t,
         };
+        let Some(root) = self.nodes.first() else {
+            return;
+        };
+        if local_cone.intersects_bounds(root.bounds).is_none() {
+            return;
+        }
         let mut stack = [0u32; TRAVERSAL_STACK_CAP];
         let mut sp = 1usize;
         while sp > 0 {
@@ -784,36 +1272,78 @@ impl TriangleBvh {
             let Some(node) = self.nodes.get(node_idx as usize) else {
                 continue;
             };
-            if local_cone.intersects_bounds(node.bounds).is_none() {
-                continue;
-            }
             if node.is_leaf() {
                 let first = node.second_or_first as usize;
                 let end = first.saturating_add(node.count as usize);
                 if let Some(leaf_tris) = self.triangles.get(first..end) {
                     for tri in leaf_tris {
-                        visitor(tri);
+                        if !visitor(tri) {
+                            return;
+                        }
                     }
                 }
             } else {
                 let left_idx = node_idx.saturating_add(1);
                 let right_idx = node.second_or_first;
-                if let Some(slot) = stack.get_mut(sp) {
-                    *slot = right_idx;
-                    sp += 1;
-                }
-                if let Some(slot) = stack.get_mut(sp) {
-                    *slot = left_idx;
-                    sp += 1;
+                let t_left = self
+                    .nodes
+                    .get(left_idx as usize)
+                    .and_then(|n| local_cone.intersects_bounds(n.bounds));
+                let t_right = self
+                    .nodes
+                    .get(right_idx as usize)
+                    .and_then(|n| local_cone.intersects_bounds(n.bounds));
+                match (t_left, t_right) {
+                    (Some(tl), Some(tr)) => {
+                        let (far, near) = if tl <= tr {
+                            (right_idx, left_idx)
+                        } else {
+                            (left_idx, right_idx)
+                        };
+                        if let Some(slot) = stack.get_mut(sp) {
+                            *slot = far;
+                            sp += 1;
+                        }
+                        if let Some(slot) = stack.get_mut(sp) {
+                            *slot = near;
+                            sp += 1;
+                        }
+                    }
+                    (Some(_), None) => {
+                        if let Some(slot) = stack.get_mut(sp) {
+                            *slot = left_idx;
+                            sp += 1;
+                        }
+                    }
+                    (None, Some(_)) => {
+                        if let Some(slot) = stack.get_mut(sp) {
+                            *slot = right_idx;
+                            sp += 1;
+                        }
+                    }
+                    (None, None) => {}
                 }
             }
         }
     }
 
-    /// Visits every CAD edge whose bounding box intersects `world_cone` (shifted to local space).
-    pub fn visit_edges_in_cone<F>(&self, world_cone: RayCone, origin: Vec3, mut visitor: F)
+    /// Visits every triangle whose bounding box intersects `world_cone` (shifted to local space) in
+    /// front-to-back child order.
+    pub fn visit_triangles_in_cone<F>(&self, world_cone: RayCone, origin: Vec3, mut visitor: F)
     where
-        F: FnMut(&BvhEdge),
+        F: FnMut(&BvhTriangle),
+    {
+        self.visit_triangles_in_cone_while(world_cone, origin, |tri| {
+            visitor(tri);
+            true
+        });
+    }
+
+    /// Visits CAD edges whose bounding box intersects `world_cone` (shifted to local space) in
+    /// front-to-back child order, stopping immediately when `visitor` returns `false`.
+    pub fn visit_edges_in_cone_while<F>(&self, world_cone: RayCone, origin: Vec3, mut visitor: F)
+    where
+        F: FnMut(&BvhEdge) -> bool,
     {
         if self.edge_nodes.is_empty() || !origin.is_finite() {
             return;
@@ -827,6 +1357,12 @@ impl TriangleBvh {
             tan_half_angle: world_cone.tan_half_angle,
             max_t: world_cone.max_t,
         };
+        let Some(root) = self.edge_nodes.first() else {
+            return;
+        };
+        if local_cone.intersects_bounds(root.bounds).is_none() {
+            return;
+        }
         let mut stack = [0u32; TRAVERSAL_STACK_CAP];
         let mut sp = 1usize;
         while sp > 0 {
@@ -837,7 +1373,219 @@ impl TriangleBvh {
             let Some(node) = self.edge_nodes.get(node_idx as usize) else {
                 continue;
             };
-            if local_cone.intersects_bounds(node.bounds).is_none() {
+            if node.is_leaf() {
+                let first = node.second_or_first as usize;
+                let end = first.saturating_add(node.count as usize);
+                if let Some(leaf_edges) = self.edges.get(first..end) {
+                    for edge in leaf_edges {
+                        if !visitor(edge) {
+                            return;
+                        }
+                    }
+                }
+            } else {
+                let left_idx = node_idx.saturating_add(1);
+                let right_idx = node.second_or_first;
+                let t_left = self
+                    .edge_nodes
+                    .get(left_idx as usize)
+                    .and_then(|n| local_cone.intersects_bounds(n.bounds));
+                let t_right = self
+                    .edge_nodes
+                    .get(right_idx as usize)
+                    .and_then(|n| local_cone.intersects_bounds(n.bounds));
+                match (t_left, t_right) {
+                    (Some(tl), Some(tr)) => {
+                        let (far, near) = if tl <= tr {
+                            (right_idx, left_idx)
+                        } else {
+                            (left_idx, right_idx)
+                        };
+                        if let Some(slot) = stack.get_mut(sp) {
+                            *slot = far;
+                            sp += 1;
+                        }
+                        if let Some(slot) = stack.get_mut(sp) {
+                            *slot = near;
+                            sp += 1;
+                        }
+                    }
+                    (Some(_), None) => {
+                        if let Some(slot) = stack.get_mut(sp) {
+                            *slot = left_idx;
+                            sp += 1;
+                        }
+                    }
+                    (None, Some(_)) => {
+                        if let Some(slot) = stack.get_mut(sp) {
+                            *slot = right_idx;
+                            sp += 1;
+                        }
+                    }
+                    (None, None) => {}
+                }
+            }
+        }
+    }
+
+    /// Visits triangles whose bounding box intersects `world_frustum` in front-to-back child
+    /// order, allowing `visitor` to tighten `world_frustum` dynamically during traversal and
+    /// stopping immediately when `visitor` returns `false`.
+    pub fn visit_triangles_in_frustum_dynamic<F>(
+        &self,
+        world_frustum: &mut PickFrustum,
+        origin: Vec3,
+        mut visitor: F,
+    ) where
+        F: FnMut(&BvhTriangle, &mut PickFrustum) -> bool,
+    {
+        if self.nodes.is_empty() || !origin.is_finite() {
+            return;
+        }
+        let mut local_frustum = world_frustum.shifted_to_local(origin);
+        let mut local_gen = world_frustum.generation();
+        let Some(root) = self.nodes.first() else {
+            return;
+        };
+        let Some((_, root_inside)) = local_frustum.classify_bounds_local(root.bounds) else {
+            return;
+        };
+        let mut stack = [(0u32, local_gen, root_inside); TRAVERSAL_STACK_CAP];
+        let mut sp = 1usize;
+        while sp > 0 {
+            sp -= 1;
+            let Some(&(node_idx, pushed_gen, mut fully_inside)) = stack.get(sp) else {
+                break;
+            };
+            let Some(node) = self.nodes.get(node_idx as usize) else {
+                continue;
+            };
+            if pushed_gen != local_gen {
+                let Some((_, ins)) = local_frustum.classify_bounds_local(node.bounds) else {
+                    continue;
+                };
+                fully_inside = ins;
+            }
+            if node.is_leaf() {
+                let first = node.second_or_first as usize;
+                let end = first.saturating_add(node.count as usize);
+                if let Some(leaf_tris) = self.triangles.get(first..end) {
+                    for tri in leaf_tris {
+                        let keep = visitor(tri, world_frustum);
+                        if world_frustum.generation() != local_gen {
+                            local_frustum = world_frustum.shifted_to_local(origin);
+                            local_gen = world_frustum.generation();
+                        }
+                        if !keep {
+                            return;
+                        }
+                    }
+                }
+            } else {
+                let left_idx = node_idx.saturating_add(1);
+                let right_idx = node.second_or_first;
+                if fully_inside {
+                    if let Some(slot) = stack.get_mut(sp) {
+                        *slot = (right_idx, local_gen, true);
+                        sp += 1;
+                    }
+                    if let Some(slot) = stack.get_mut(sp) {
+                        *slot = (left_idx, local_gen, true);
+                        sp += 1;
+                    }
+                    continue;
+                }
+                let t_left = self
+                    .nodes
+                    .get(left_idx as usize)
+                    .and_then(|n| local_frustum.classify_bounds_local(n.bounds));
+                let t_right = self
+                    .nodes
+                    .get(right_idx as usize)
+                    .and_then(|n| local_frustum.classify_bounds_local(n.bounds));
+                match (t_left, t_right) {
+                    (Some((tl, ins_l)), Some((tr, ins_r))) => {
+                        let ((far, far_ins), (near, near_ins)) = if tl <= tr {
+                            ((right_idx, ins_r), (left_idx, ins_l))
+                        } else {
+                            ((left_idx, ins_l), (right_idx, ins_r))
+                        };
+                        if let Some(slot) = stack.get_mut(sp) {
+                            *slot = (far, local_gen, far_ins);
+                            sp += 1;
+                        }
+                        if let Some(slot) = stack.get_mut(sp) {
+                            *slot = (near, local_gen, near_ins);
+                            sp += 1;
+                        }
+                    }
+                    (Some((_, ins_l)), None) => {
+                        if let Some(slot) = stack.get_mut(sp) {
+                            *slot = (left_idx, local_gen, ins_l);
+                            sp += 1;
+                        }
+                    }
+                    (None, Some((_, ins_r))) => {
+                        if let Some(slot) = stack.get_mut(sp) {
+                            *slot = (right_idx, local_gen, ins_r);
+                            sp += 1;
+                        }
+                    }
+                    (None, None) => {}
+                }
+            }
+        }
+    }
+
+    /// Visits triangles whose bounding box intersects `world_frustum` (shifted once to local
+    /// space) in front-to-back child order, stopping immediately when `visitor` returns `false`.
+    pub fn visit_triangles_in_frustum_while<F>(
+        &self,
+        world_frustum: &PickFrustum,
+        origin: Vec3,
+        mut visitor: F,
+    ) where
+        F: FnMut(&BvhTriangle) -> bool,
+    {
+        let mut f = *world_frustum;
+        self.visit_triangles_in_frustum_dynamic(&mut f, origin, |tri, _| visitor(tri));
+    }
+
+    /// Visits CAD edges whose bounding box intersects `world_frustum` in front-to-back child
+    /// order, allowing `visitor` to tighten `world_frustum` dynamically during traversal and
+    /// stopping immediately when `visitor` returns `false`.
+    pub fn visit_edges_in_frustum_dynamic<F>(
+        &self,
+        world_frustum: &mut PickFrustum,
+        origin: Vec3,
+        mut visitor: F,
+    ) where
+        F: FnMut(&BvhEdge, &mut PickFrustum) -> bool,
+    {
+        if self.edge_nodes.is_empty() || !origin.is_finite() {
+            return;
+        }
+        let mut local_frustum = world_frustum.shifted_to_local(origin);
+        let mut local_gen = world_frustum.generation();
+        let Some(root) = self.edge_nodes.first() else {
+            return;
+        };
+        if local_frustum.intersects_bounds_local(root.bounds).is_none() {
+            return;
+        }
+        let mut stack = [(0u32, local_gen); TRAVERSAL_STACK_CAP];
+        let mut sp = 1usize;
+        while sp > 0 {
+            sp -= 1;
+            let Some(&(node_idx, pushed_gen)) = stack.get(sp) else {
+                break;
+            };
+            let Some(node) = self.edge_nodes.get(node_idx as usize) else {
+                continue;
+            };
+            if pushed_gen != local_gen
+                && local_frustum.intersects_bounds_local(node.bounds).is_none()
+            {
                 continue;
             }
             if node.is_leaf() {
@@ -845,22 +1593,85 @@ impl TriangleBvh {
                 let end = first.saturating_add(node.count as usize);
                 if let Some(leaf_edges) = self.edges.get(first..end) {
                     for edge in leaf_edges {
-                        visitor(edge);
+                        let keep = visitor(edge, world_frustum);
+                        if world_frustum.generation() != local_gen {
+                            local_frustum = world_frustum.shifted_to_local(origin);
+                            local_gen = world_frustum.generation();
+                        }
+                        if !keep {
+                            return;
+                        }
                     }
                 }
             } else {
                 let left_idx = node_idx.saturating_add(1);
                 let right_idx = node.second_or_first;
-                if let Some(slot) = stack.get_mut(sp) {
-                    *slot = right_idx;
-                    sp += 1;
-                }
-                if let Some(slot) = stack.get_mut(sp) {
-                    *slot = left_idx;
-                    sp += 1;
+                let t_left = self
+                    .edge_nodes
+                    .get(left_idx as usize)
+                    .and_then(|n| local_frustum.intersects_bounds_local(n.bounds));
+                let t_right = self
+                    .edge_nodes
+                    .get(right_idx as usize)
+                    .and_then(|n| local_frustum.intersects_bounds_local(n.bounds));
+                match (t_left, t_right) {
+                    (Some(tl), Some(tr)) => {
+                        let (far, near) = if tl <= tr {
+                            (right_idx, left_idx)
+                        } else {
+                            (left_idx, right_idx)
+                        };
+                        if let Some(slot) = stack.get_mut(sp) {
+                            *slot = (far, local_gen);
+                            sp += 1;
+                        }
+                        if let Some(slot) = stack.get_mut(sp) {
+                            *slot = (near, local_gen);
+                            sp += 1;
+                        }
+                    }
+                    (Some(_), None) => {
+                        if let Some(slot) = stack.get_mut(sp) {
+                            *slot = (left_idx, local_gen);
+                            sp += 1;
+                        }
+                    }
+                    (None, Some(_)) => {
+                        if let Some(slot) = stack.get_mut(sp) {
+                            *slot = (right_idx, local_gen);
+                            sp += 1;
+                        }
+                    }
+                    (None, None) => {}
                 }
             }
         }
+    }
+
+    /// Visits CAD edges whose bounding box intersects `world_frustum` (shifted once to local
+    /// space) in front-to-back child order, stopping immediately when `visitor` returns `false`.
+    pub fn visit_edges_in_frustum_while<F>(
+        &self,
+        world_frustum: &PickFrustum,
+        origin: Vec3,
+        mut visitor: F,
+    ) where
+        F: FnMut(&BvhEdge) -> bool,
+    {
+        let mut f = *world_frustum;
+        self.visit_edges_in_frustum_dynamic(&mut f, origin, |edge, _| visitor(edge));
+    }
+
+    /// Visits every CAD edge whose bounding box intersects `world_cone` (shifted to local space) in
+    /// front-to-back child order.
+    pub fn visit_edges_in_cone<F>(&self, world_cone: RayCone, origin: Vec3, mut visitor: F)
+    where
+        F: FnMut(&BvhEdge),
+    {
+        self.visit_edges_in_cone_while(world_cone, origin, |edge| {
+            visitor(edge);
+            true
+        });
     }
 
     /// Computes the area-weighted world-space centroid of all triangles sharing `pick_id` (used
@@ -869,6 +1680,9 @@ impl TriangleBvh {
     pub fn face_centroid(&self, pick_id: PickId, origin: Vec3) -> Option<Vec3> {
         if !origin.is_finite() || pick_id.is_none() {
             return None;
+        }
+        if let Some((uniform_pid, local_centroid)) = self.single_pick_centroid {
+            return (uniform_pid == pick_id).then_some(origin + local_centroid);
         }
         let mut weighted = Vec3::ZERO;
         let mut area_sum = 0.0_f64;
@@ -918,6 +1732,81 @@ impl SceneInstance {
     }
 }
 
+const OCCLUDER_TRI_CACHE_CAP: usize = 12;
+
+/// Reusable per-query occlusion cache accelerating coherent shadow/visibility rays in
+/// [`SceneBvh::raycast_any_hinted`].
+///
+/// Stores the last occluding instance slot plus a 12-triangle world-space ring buffer so repeated
+/// occlusion tests behind the same faceted front surface resolve without re-traversing the BVH.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OccluderHint {
+    slot: Option<usize>,
+    tris: [[Vec3; 3]; OCCLUDER_TRI_CACHE_CAP],
+    tri_len: usize,
+    tri_next: usize,
+}
+
+impl OccluderHint {
+    /// Creates an empty occlusion cache.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            slot: None,
+            tris: [[Vec3::ZERO; 3]; OCCLUDER_TRI_CACHE_CAP],
+            tri_len: 0,
+            tri_next: 0,
+        }
+    }
+
+    /// Seeds the occlusion cache from an already confirmed front surface [`RayHit`].
+    #[must_use]
+    pub fn from_hit(hit: RayHit) -> Self {
+        let mut out = Self::new();
+        out.slot = Some(hit.instance_id as usize);
+        out.push_triangle(hit.vertices);
+        out
+    }
+
+    #[inline]
+    fn push_triangle(&mut self, tri: [Vec3; 3]) {
+        if let Some(existing) = self.tris.get(..self.tri_len) {
+            for &prev in existing {
+                if prev == tri {
+                    return;
+                }
+            }
+        }
+        if let Some(dst) = self.tris.get_mut(self.tri_next) {
+            *dst = tri;
+        }
+        self.tri_next = (self.tri_next + 1) % OCCLUDER_TRI_CACHE_CAP;
+        if self.tri_len < OCCLUDER_TRI_CACHE_CAP {
+            self.tri_len += 1;
+        }
+    }
+
+    /// Tests `ray` directly against the cached occluding triangles (`[0, max_t]`), returning
+    /// `true` if any cached triangle unclippedly blocks `ray`.
+    #[inline]
+    #[must_use]
+    pub fn test_cached_triangles(&self, ray: Ray, clip_planes: &[Plane], max_t: f64) -> bool {
+        if !max_t.is_finite() || max_t < 0.0 {
+            return false;
+        }
+        if let Some(cached) = self.tris.get(..self.tri_len) {
+            for &[a, b, c] in cached {
+                if let Some((t, _, _, _)) = intersect_triangle_f64(ray, a, b, c, max_t)
+                    && (clip_planes.is_empty() || point_passes_clip_planes(ray.at(t), clip_planes))
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
 /// Two-level `f64` scene BVH (TLAS over positioned [`TriangleBvh`] instances).
 ///
 /// Rebuilds the lightweight TLAS lazily on the first query after any instance insert, removal,
@@ -927,6 +1816,7 @@ pub struct SceneBvh {
     instances: Vec<Option<SceneInstance>>,
     tlas_nodes: Vec<BvhNode>,
     tlas_order: Vec<u32>,
+    tlas_inst_bounds: Vec<Bounds3>,
     tlas_dirty: bool,
 }
 
@@ -1001,6 +1891,7 @@ impl SceneBvh {
         self.instances.clear();
         self.tlas_nodes.clear();
         self.tlas_order.clear();
+        self.tlas_inst_bounds.clear();
         self.tlas_dirty = false;
     }
 
@@ -1053,8 +1944,160 @@ impl SceneBvh {
             });
         }
         let (nodes, order) = build_flat_bvh(prims);
+        let inst_bounds: Vec<Bounds3> = order
+            .iter()
+            .map(|&slot| {
+                self.instances
+                    .get(slot as usize)
+                    .and_then(Option::as_ref)
+                    .map_or(Bounds3::EMPTY, SceneInstance::world_bounds)
+            })
+            .collect();
         self.tlas_nodes = nodes;
         self.tlas_order = order;
+        self.tlas_inst_bounds = inst_bounds;
+    }
+
+    /// Read-only occlusion test on an already-built TLAS (caller must have called
+    /// [`Self::ensure_built`]), allowing simultaneous traversal and occlusion checks without
+    /// re-borrowing `&mut self`.
+    #[must_use]
+    pub fn raycast_any_hinted_built(
+        &self,
+        ray: Ray,
+        clip_planes: &[Plane],
+        max_t: f64,
+        hint: &mut OccluderHint,
+    ) -> bool {
+        if !max_t.is_finite() || max_t < 0.0 {
+            return false;
+        }
+        if hint.test_cached_triangles(ray, clip_planes, max_t) {
+            return true;
+        }
+        if self.tlas_nodes.is_empty() {
+            return false;
+        }
+        let hinted = hint.slot;
+        if let Some(slot) = hinted
+            && let Some(Some(inst)) = self.instances.get(slot)
+            && inst.visible
+            && let Some(tri) = inst
+                .blas
+                .raycast_any_tri(ray, inst.origin, clip_planes, max_t)
+        {
+            hint.push_triangle(tri);
+            return true;
+        }
+        let Some(root) = self.tlas_nodes.first() else {
+            return false;
+        };
+        if root.bounds.intersect_ray(ray, max_t).is_none() {
+            return false;
+        }
+        let mut stack = [0u32; TRAVERSAL_STACK_CAP];
+        let mut sp = 1usize;
+        while sp > 0 {
+            sp -= 1;
+            let Some(&node_idx) = stack.get(sp) else {
+                break;
+            };
+            let Some(node) = self.tlas_nodes.get(node_idx as usize) else {
+                continue;
+            };
+            if node.is_leaf() {
+                let first = node.second_or_first as usize;
+                let end = first.saturating_add(node.count as usize);
+                if let (Some(slots), Some(bounds_slice)) = (
+                    self.tlas_order.get(first..end),
+                    self.tlas_inst_bounds.get(first..end),
+                ) {
+                    for (&slot, &b) in slots.iter().zip(bounds_slice.iter()) {
+                        let slot_usize = slot as usize;
+                        if hinted == Some(slot_usize) || b.intersect_ray(ray, max_t).is_none() {
+                            continue;
+                        }
+                        let Some(Some(inst)) = self.instances.get(slot_usize) else {
+                            continue;
+                        };
+                        if !inst.visible {
+                            continue;
+                        }
+                        if let Some(tri) =
+                            inst.blas
+                                .raycast_any_tri(ray, inst.origin, clip_planes, max_t)
+                        {
+                            hint.slot = Some(slot_usize);
+                            hint.push_triangle(tri);
+                            return true;
+                        }
+                    }
+                }
+            } else {
+                let left_idx = node_idx.saturating_add(1);
+                let right_idx = node.second_or_first;
+                let hit_l = self
+                    .tlas_nodes
+                    .get(left_idx as usize)
+                    .and_then(|n| n.bounds.intersect_ray(ray, max_t));
+                let hit_r = self
+                    .tlas_nodes
+                    .get(right_idx as usize)
+                    .and_then(|n| n.bounds.intersect_ray(ray, max_t));
+                match (hit_l, hit_r) {
+                    (Some((tl, _)), Some((tr, _))) => {
+                        let (near_i, far_i) = if tl <= tr {
+                            (left_idx, right_idx)
+                        } else {
+                            (right_idx, left_idx)
+                        };
+                        if let Some(slot) = stack.get_mut(sp) {
+                            *slot = far_i;
+                            sp += 1;
+                        }
+                        if let Some(slot) = stack.get_mut(sp) {
+                            *slot = near_i;
+                            sp += 1;
+                        }
+                    }
+                    (Some(_), None) => {
+                        if let Some(slot) = stack.get_mut(sp) {
+                            *slot = left_idx;
+                            sp += 1;
+                        }
+                    }
+                    (None, Some(_)) => {
+                        if let Some(slot) = stack.get_mut(sp) {
+                            *slot = right_idx;
+                            sp += 1;
+                        }
+                    }
+                    (None, None) => {}
+                }
+            }
+        }
+        false
+    }
+
+    /// Returns `true` if any visible, unclipped triangle in the scene intersects `ray` within
+    /// `[0, max_t]`, testing cached occluding triangles and the last occluding instance slot in
+    /// `hint` first and updating `hint` on hit.
+    #[must_use]
+    pub fn raycast_any_hinted(
+        &mut self,
+        ray: Ray,
+        clip_planes: &[Plane],
+        max_t: f64,
+        hint: &mut OccluderHint,
+    ) -> bool {
+        if !max_t.is_finite() || max_t < 0.0 {
+            return false;
+        }
+        if hint.test_cached_triangles(ray, clip_planes, max_t) {
+            return true;
+        }
+        self.ensure_built();
+        self.raycast_any_hinted_built(ray, clip_planes, max_t, hint)
     }
 
     /// Returns the closest unclipped analytical `f64` intersection along `ray` within `[0, max_t]`.
@@ -1086,8 +2129,14 @@ impl SceneBvh {
             if node.is_leaf() {
                 let first = node.second_or_first as usize;
                 let end = first.saturating_add(node.count as usize);
-                if let Some(slots) = self.tlas_order.get(first..end) {
-                    for &slot in slots {
+                if let (Some(slots), Some(bounds_slice)) = (
+                    self.tlas_order.get(first..end),
+                    self.tlas_inst_bounds.get(first..end),
+                ) {
+                    for (&slot, &b) in slots.iter().zip(bounds_slice.iter()) {
+                        if b.intersect_ray(ray, best_t).is_none() {
+                            continue;
+                        }
                         let Some(Some(inst)) = self.instances.get(slot as usize) else {
                             continue;
                         };
@@ -1262,28 +2311,68 @@ impl SceneBvh {
         result
     }
 
-    /// Visits every visible instance whose world AABB intersects `cone`.
-    pub fn visit_instances_in_cone<F>(&mut self, cone: RayCone, mut visitor: F)
+    /// Visits visible instances whose world AABB intersects `cone` in global front-to-back order
+    /// (smallest entry `t_near` first), stopping immediately when `visitor` returns `false`.
+    pub fn visit_instances_in_cone_while<F>(&mut self, cone: RayCone, mut visitor: F)
     where
-        F: FnMut(&SceneInstance),
+        F: FnMut(&SceneInstance) -> bool,
     {
-        self.ensure_built();
-        if self.tlas_nodes.is_empty() {
-            return;
+        #[derive(Clone, Copy)]
+        struct ConeEntry {
+            t_near: f64,
+            is_instance: bool,
+            index: u32,
         }
-        let mut stack = [0u32; TRAVERSAL_STACK_CAP];
-        let mut sp = 1usize;
-        while sp > 0 {
-            sp -= 1;
-            let Some(&node_idx) = stack.get(sp) else {
-                break;
-            };
-            let Some(node) = self.tlas_nodes.get(node_idx as usize) else {
-                continue;
-            };
-            if cone.intersects_bounds(node.bounds).is_none() {
+        impl PartialEq for ConeEntry {
+            fn eq(&self, other: &Self) -> bool {
+                self.t_near.to_bits() == other.t_near.to_bits()
+                    && self.is_instance == other.is_instance
+                    && self.index == other.index
+            }
+        }
+        impl Eq for ConeEntry {}
+        impl PartialOrd for ConeEntry {
+            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+        impl Ord for ConeEntry {
+            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                // Min-heap: smaller `t_near` pops first; instances pop before nodes at equal `t`.
+                other
+                    .t_near
+                    .total_cmp(&self.t_near)
+                    .then_with(|| self.is_instance.cmp(&other.is_instance))
+                    .then_with(|| other.index.cmp(&self.index))
+            }
+        }
+
+        self.ensure_built();
+        let Some(root) = self.tlas_nodes.first() else {
+            return;
+        };
+        let Some(root_t) = cone.intersects_bounds(root.bounds) else {
+            return;
+        };
+        let mut heap = std::collections::BinaryHeap::with_capacity(32);
+        heap.push(ConeEntry {
+            t_near: root_t,
+            is_instance: false,
+            index: 0,
+        });
+        while let Some(entry) = heap.pop() {
+            if entry.is_instance {
+                if let Some(Some(inst)) = self.instances.get(entry.index as usize)
+                    && inst.visible
+                    && !visitor(inst)
+                {
+                    return;
+                }
                 continue;
             }
+            let Some(node) = self.tlas_nodes.get(entry.index as usize) else {
+                continue;
+            };
             if node.is_leaf() {
                 let first = node.second_or_first as usize;
                 let end = first.saturating_add(node.count as usize);
@@ -1291,25 +2380,183 @@ impl SceneBvh {
                     for &slot in slots {
                         if let Some(Some(inst)) = self.instances.get(slot as usize)
                             && inst.visible
-                            && cone.intersects_bounds(inst.world_bounds()).is_some()
+                            && let Some(t_inst) = cone.intersects_bounds(inst.world_bounds())
                         {
-                            visitor(inst);
+                            heap.push(ConeEntry {
+                                t_near: t_inst,
+                                is_instance: true,
+                                index: slot,
+                            });
+                        }
+                    }
+                }
+            } else {
+                let left_idx = entry.index.saturating_add(1);
+                let right_idx = node.second_or_first;
+                if let Some(left) = self.tlas_nodes.get(left_idx as usize)
+                    && let Some(tl) = cone.intersects_bounds(left.bounds)
+                {
+                    heap.push(ConeEntry {
+                        t_near: tl,
+                        is_instance: false,
+                        index: left_idx,
+                    });
+                }
+                if let Some(right) = self.tlas_nodes.get(right_idx as usize)
+                    && let Some(tr) = cone.intersects_bounds(right.bounds)
+                {
+                    heap.push(ConeEntry {
+                        t_near: tr,
+                        is_instance: false,
+                        index: right_idx,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Read-only zero-allocation front-to-back frustum traversal on an already-built TLAS (caller
+    /// must have called [`Self::ensure_built`]), allowing `visitor` to tighten `frustum`
+    /// dynamically during traversal and stopping immediately when `visitor` returns `false`.
+    pub fn visit_instances_in_frustum_built<F>(&self, frustum: &mut PickFrustum, mut visitor: F)
+    where
+        F: FnMut(&SceneInstance, &mut PickFrustum) -> bool,
+    {
+        let Some(root) = self.tlas_nodes.first() else {
+            return;
+        };
+        if frustum.intersects_bounds(root.bounds).is_none() {
+            return;
+        }
+        let mut stack = [(0u32, frustum.generation()); TRAVERSAL_STACK_CAP];
+        let mut sp = 1usize;
+        while sp > 0 {
+            sp -= 1;
+            let Some(&(node_idx, pushed_gen)) = stack.get(sp) else {
+                break;
+            };
+            let Some(node) = self.tlas_nodes.get(node_idx as usize) else {
+                continue;
+            };
+            let cur_gen = frustum.generation();
+            if pushed_gen != cur_gen && frustum.intersects_bounds(node.bounds).is_none() {
+                continue;
+            }
+            if node.is_leaf() {
+                let first = node.second_or_first as usize;
+                let end = first.saturating_add(node.count as usize);
+                if let (Some(slots), Some(bounds_slice)) = (
+                    self.tlas_order.get(first..end),
+                    self.tlas_inst_bounds.get(first..end),
+                ) {
+                    let mut hits = [(0.0_f64, 0u32); LEAF_MAX_PRIMS];
+                    let mut hit_len = 0usize;
+                    let mut overflow_start = None;
+                    for (idx, (&slot, &b)) in slots.iter().zip(bounds_slice.iter()).enumerate() {
+                        if let Some(t_inst) = frustum.intersects_bounds(b) {
+                            if let Some(dst) = hits.get_mut(hit_len) {
+                                *dst = (t_inst, slot);
+                                hit_len += 1;
+                            } else {
+                                overflow_start = Some(idx);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(active_hits) = hits.get_mut(..hit_len) {
+                        if active_hits.len() > 1 {
+                            active_hits.sort_by(|a, b| a.0.total_cmp(&b.0));
+                        }
+                        for &(_, slot) in active_hits.iter() {
+                            if let Some(Some(inst)) = self.instances.get(slot as usize)
+                                && inst.visible
+                                && !visitor(inst, frustum)
+                            {
+                                return;
+                            }
+                        }
+                    }
+                    if let Some(start_extra) = overflow_start
+                        && let (Some(extra_slots), Some(extra_bounds)) =
+                            (slots.get(start_extra..), bounds_slice.get(start_extra..))
+                    {
+                        for (&slot, &b) in extra_slots.iter().zip(extra_bounds.iter()) {
+                            if frustum.intersects_bounds(b).is_some()
+                                && let Some(Some(inst)) = self.instances.get(slot as usize)
+                                && inst.visible
+                                && !visitor(inst, frustum)
+                            {
+                                return;
+                            }
                         }
                     }
                 }
             } else {
                 let left_idx = node_idx.saturating_add(1);
                 let right_idx = node.second_or_first;
-                if let Some(slot) = stack.get_mut(sp) {
-                    *slot = right_idx;
-                    sp += 1;
-                }
-                if let Some(slot) = stack.get_mut(sp) {
-                    *slot = left_idx;
-                    sp += 1;
+                let t_left = self
+                    .tlas_nodes
+                    .get(left_idx as usize)
+                    .and_then(|n| frustum.intersects_bounds(n.bounds));
+                let t_right = self
+                    .tlas_nodes
+                    .get(right_idx as usize)
+                    .and_then(|n| frustum.intersects_bounds(n.bounds));
+                match (t_left, t_right) {
+                    (Some(tl), Some(tr)) => {
+                        let (far, near) = if tl <= tr {
+                            (right_idx, left_idx)
+                        } else {
+                            (left_idx, right_idx)
+                        };
+                        if let Some(slot) = stack.get_mut(sp) {
+                            *slot = (far, cur_gen);
+                            sp += 1;
+                        }
+                        if let Some(slot) = stack.get_mut(sp) {
+                            *slot = (near, cur_gen);
+                            sp += 1;
+                        }
+                    }
+                    (Some(_), None) => {
+                        if let Some(slot) = stack.get_mut(sp) {
+                            *slot = (left_idx, cur_gen);
+                            sp += 1;
+                        }
+                    }
+                    (None, Some(_)) => {
+                        if let Some(slot) = stack.get_mut(sp) {
+                            *slot = (right_idx, cur_gen);
+                            sp += 1;
+                        }
+                    }
+                    (None, None) => {}
                 }
             }
         }
+    }
+
+    /// Visits visible instances whose world AABB intersects `frustum` in global front-to-back
+    /// order (smallest entry `t_near` first), stopping immediately when `visitor` returns `false`.
+    pub fn visit_instances_in_frustum_while<F>(&mut self, frustum: &PickFrustum, mut visitor: F)
+    where
+        F: FnMut(&SceneInstance) -> bool,
+    {
+        self.ensure_built();
+        let mut f = *frustum;
+        self.visit_instances_in_frustum_built(&mut f, |inst, _| visitor(inst));
+    }
+
+    /// Visits every visible instance whose world AABB intersects `cone` in global front-to-back
+    /// order.
+    pub fn visit_instances_in_cone<F>(&mut self, cone: RayCone, mut visitor: F)
+    where
+        F: FnMut(&SceneInstance),
+    {
+        self.visit_instances_in_cone_while(cone, |inst| {
+            visitor(inst);
+            true
+        });
     }
 }
 

@@ -10,6 +10,8 @@ pub use math::{
     SelectionPolicy, SnapConfig, SnapKind, SnapMask, SnapResult, camera_pick_cone, refine_gpu_pick,
     select_scene, snap_scene,
 };
+#[cfg(feature = "profiling")]
+pub use math::{last_occlusion_raycast_count, reset_occlusion_raycast_count};
 pub use overlay::CadSnapOverlayLayer;
 
 use iletki_core::{DirtyFlags, OperatorCtx, OperatorOutcome, PRIORITY_TOOL, Vec3, ViewportInput};

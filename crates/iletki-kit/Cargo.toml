@@ -16,6 +16,7 @@ default = ["viewcube", "snap", "annotations"]
 viewcube = []
 snap = []
 annotations = []
+profiling = []
 
 [dependencies]
 iletki-core.workspace = true

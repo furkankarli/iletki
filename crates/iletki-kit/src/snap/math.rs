@@ -7,12 +7,73 @@
 //! discarding clipped-away geometry.
 
 use iletki_core::{
-    BvhEdge, Camera, PickHit, PickId, Plane, Projection, Ray, RayCone, RayHit, SceneBvh, Vec2, Vec3,
+    Bounds3, BvhEdge, Camera, Mat4, OccluderHint, PickFrustum, PickHit, PickId, Plane, Projection,
+    Ray, RayCone, RayHit, SceneBvh, Vec2, Vec3, Vec4,
 };
+use std::collections::HashSet;
+use std::hash::{BuildHasher, Hasher};
+
+#[derive(Default, Clone, Copy)]
+struct FastBuildHasher;
+
+struct FastHasher(u64);
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+impl BuildHasher for FastBuildHasher {
+    type Hasher = FastHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        FastHasher(0)
+    }
+}
+
+type FastHashSet<T> = HashSet<T, FastBuildHasher>;
 
 const CLIP_EPS: f64 = 1e-9;
 const MAX_CONE_EDGES: usize = 512;
 const MAX_PAIRWISE_EDGES: usize = 64;
+
+#[cfg(feature = "profiling")]
+static LAST_OCCLUSION_RAYCASTS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Resets the profiling counter tracking occlusion raycasts issued by [`snap_scene`] /
+/// [`select_scene`].
+#[cfg(feature = "profiling")]
+pub fn reset_occlusion_raycast_count() {
+    LAST_OCCLUSION_RAYCASTS.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Returns the number of `is_point_visible` BVH raycasts executed since the last reset.
+#[cfg(feature = "profiling")]
+#[must_use]
+pub fn last_occlusion_raycast_count() -> usize {
+    LAST_OCCLUSION_RAYCASTS.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Type of geometric snap anchor returned by [`snap_scene`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -406,6 +467,178 @@ struct ClippedSegment {
     b_clipped: bool,
     pick_id: PickId,
     instance_id: u32,
+    screen_dist_px: f64,
+    min_ray_t: f64,
+}
+
+#[inline]
+fn f64_canon_bits(v: f64) -> u64 {
+    if v == 0.0 { 0 } else { v.to_bits() }
+}
+
+/// Exact IEEE-754 bit key for deduplicating shared mesh vertices/edges without quantizing `f64`.
+#[inline]
+fn vec3_exact_key(v: Vec3) -> [u64; 3] {
+    [
+        f64_canon_bits(v.x),
+        f64_canon_bits(v.y),
+        f64_canon_bits(v.z),
+    ]
+}
+
+#[inline]
+fn edge_exact_key(a: Vec3, b: Vec3) -> ([u64; 3], [u64; 3]) {
+    let ka = vec3_exact_key(a);
+    let kb = vec3_exact_key(b);
+    if ka <= kb { (ka, kb) } else { (kb, ka) }
+}
+
+/// Exact 2D Euclidean distance from point `p` to finite segment `(a, b)`.
+#[inline]
+fn point_to_segment_dist_2d(p: Vec2, a: Vec2, b: Vec2) -> f64 {
+    let ab = b - a;
+    let len2 = ab.x * ab.x + ab.y * ab.y;
+    let t = if len2 > 1e-18 {
+        ((p.x - a.x) * ab.x + (p.y - a.y) * ab.y) / len2
+    } else {
+        0.0
+    };
+    let tc = t.clamp(0.0, 1.0);
+    let dx = p.x - (a.x + ab.x * tc);
+    let dy = p.y - (a.y + ab.y * tc);
+    (dx * dx + dy * dy).sqrt()
+}
+
+/// Precomputed `f64` camera projector avoiding repeated `view_proj_relative` matrix builds during
+/// dense triangle/edge snap evaluation.
+#[derive(Clone, Copy)]
+struct ScreenProjector {
+    vp: Mat4,
+    r0: Vec4,
+    r1: Vec4,
+    r2: Vec4,
+    r3: Vec4,
+    cam_pos: Vec3,
+    viewport_size: Vec2,
+    is_ortho: bool,
+}
+
+impl ScreenProjector {
+    fn new(camera: &Camera, viewport_size: Vec2) -> Option<Self> {
+        if !viewport_size.is_finite() || viewport_size.x <= 0.0 || viewport_size.y <= 0.0 {
+            return None;
+        }
+        let vp = camera.view_proj_relative(viewport_size);
+        Some(Self {
+            vp,
+            r0: vp.row(0),
+            r1: vp.row(1),
+            r2: vp.row(2),
+            r3: vp.row(3),
+            cam_pos: camera.position_3d(),
+            viewport_size,
+            is_ortho: matches!(camera.projection, Projection::Ortho3D { .. }),
+        })
+    }
+
+    /// Division-free clip-space reject followed by screen-space projection when `rel` falls inside
+    /// the NDC window `[nx0, nx1] × [ny0, ny1]`.
+    #[inline]
+    fn project_rel_in_ndc_box(
+        &self,
+        rel: Vec3,
+        nx0: f64,
+        nx1: f64,
+        ny0: f64,
+        ny1: f64,
+    ) -> Option<Vec2> {
+        let cw = self.r3.x * rel.x + self.r3.y * rel.y + self.r3.z * rel.z + self.r3.w;
+        if !cw.is_finite() || cw <= 1e-12 {
+            return None;
+        }
+        let cx = self.r0.x * rel.x + self.r0.y * rel.y + self.r0.z * rel.z + self.r0.w;
+        if cx < nx0 * cw || cx > nx1 * cw {
+            return None;
+        }
+        let cy = self.r1.x * rel.x + self.r1.y * rel.y + self.r1.z * rel.z + self.r1.w;
+        if cy < ny0 * cw || cy > ny1 * cw {
+            return None;
+        }
+        let cz = self.r2.x * rel.x + self.r2.y * rel.y + self.r2.z * rel.z + self.r2.w;
+        if cz > cw * (1.0 + 1e-9) || (self.is_ortho && cz < -1e-9 * cw) {
+            return None;
+        }
+        let inv_w = 1.0 / cw;
+        let ndc_x = cx * inv_w;
+        let ndc_y = cy * inv_w;
+        if !ndc_x.is_finite() || !ndc_y.is_finite() {
+            return None;
+        }
+        Some(Vec2::new(
+            (ndc_x + 1.0) * 0.5 * self.viewport_size.x,
+            (1.0 - ndc_y) * 0.5 * self.viewport_size.y,
+        ))
+    }
+
+    #[inline]
+    fn project_rel(&self, rel: Vec3) -> Option<Vec2> {
+        if !rel.is_finite() {
+            return None;
+        }
+        let clip = self.vp.mul_vec4(Vec4::new(rel.x, rel.y, rel.z, 1.0));
+        if !clip.w.is_finite() || clip.w <= 1e-12 {
+            return None;
+        }
+        let inv_w = 1.0 / clip.w;
+        let ndc_x = clip.x * inv_w;
+        let ndc_y = clip.y * inv_w;
+        let ndc_z = clip.z * inv_w;
+        if !ndc_x.is_finite() || !ndc_y.is_finite() || !ndc_z.is_finite() || ndc_z > 1.0 + 1e-9 {
+            return None;
+        }
+        if self.is_ortho && ndc_z < -1e-9 {
+            return None;
+        }
+        Some(Vec2::new(
+            (ndc_x + 1.0) * 0.5 * self.viewport_size.x,
+            (1.0 - ndc_y) * 0.5 * self.viewport_size.y,
+        ))
+    }
+
+    #[inline]
+    fn project(&self, world: Vec3) -> Option<Vec2> {
+        if !world.is_finite() {
+            return None;
+        }
+        self.project_rel(world - self.cam_pos)
+    }
+}
+
+/// Computes `(screen_dist_px, min_ray_t)` of 3D segment `(a, b)` relative to `proj` / `screen_pos`.
+#[inline]
+fn segment_screen_metrics(
+    proj: &ScreenProjector,
+    ray: Ray,
+    screen_pos: Vec2,
+    a: Vec3,
+    b: Vec3,
+    pa_opt: Option<Vec2>,
+    pb_opt: Option<Vec2>,
+) -> (f64, f64) {
+    let ta = (a - ray.origin).dot(ray.direction);
+    let tb = (b - ray.origin).dot(ray.direction);
+    let min_t = ta.min(tb).max(0.0);
+    if let (Some(pa), Some(pb)) = (pa_opt, pb_opt) {
+        let d = point_to_segment_dist_2d(screen_pos, pa, pb);
+        if d.is_finite() {
+            return (d, min_t);
+        }
+    }
+    let (pt, _, t_ray) = closest_ray_segment(ray, a, b);
+    let d = proj
+        .project(pt)
+        .map_or(f64::INFINITY, |p| (p - screen_pos).length());
+    (d, t_ray.max(0.0))
 }
 
 /// Clips segment `(a, b)` against `clip_planes` (`plane.signed_distance(p) >= 0` is kept).
@@ -456,6 +689,8 @@ fn clip_segment_planes(
         b_clipped,
         pick_id,
         instance_id,
+        screen_dist_px: f64::INFINITY,
+        min_ray_t: f64::INFINITY,
     })
 }
 
@@ -604,20 +839,23 @@ fn detect_arc_center(edges: &[ClippedSegment]) -> Option<(Vec3, PickId, u32)> {
         if len0 <= 1e-9 {
             continue;
         }
+        let eps_sq = (len0 * 1e-3) * (len0 * 1e-3);
+        let len_min_sq = (len0 * 0.95) * (len0 * 0.95);
+        let len_max_sq = (len0 * 1.05) * (len0 * 1.05);
         // Find two edges chained to e0.b (p0 -> p1 -> p2 -> p3) with matching chord lengths.
         for (j, e1) in sample.iter().enumerate() {
             if j == i || e1.instance_id != e0.instance_id {
                 continue;
             }
-            let p2 = if (e1.a - e0.b).length() <= len0 * 1e-3 {
+            let p2 = if (e1.a - e0.b).length_squared() <= eps_sq {
                 e1.b
-            } else if (e1.b - e0.b).length() <= len0 * 1e-3 {
+            } else if (e1.b - e0.b).length_squared() <= eps_sq {
                 e1.a
             } else {
                 continue;
             };
-            let len1 = (p2 - e0.b).length();
-            if (len1 - len0).abs() > len0 * 0.05 {
+            let len1_sq = (p2 - e0.b).length_squared();
+            if len1_sq < len_min_sq || len1_sq > len_max_sq {
                 continue;
             }
             let Some((center, radius)) = circumcenter_3d(e0.a, e0.b, p2) else {
@@ -631,19 +869,20 @@ fn detect_arc_center(edges: &[ClippedSegment]) -> Option<(Vec3, PickId, u32)> {
                 if k == i || k == j || e2.instance_id != e0.instance_id {
                     continue;
                 }
-                let p3 = if (e2.a - p2).length() <= len0 * 1e-3 {
+                let p3 = if (e2.a - p2).length_squared() <= eps_sq {
                     e2.b
-                } else if (e2.b - p2).length() <= len0 * 1e-3 {
+                } else if (e2.b - p2).length_squared() <= eps_sq {
                     e2.a
                 } else {
                     continue;
                 };
-                if (p3 - e0.a).length() <= len0 * 1e-3 {
+                if (p3 - e0.a).length_squared() <= eps_sq {
                     continue;
                 }
                 let in_plane = (p3 - e0.a).dot(plane_n).abs() <= radius * 1e-3;
                 let on_circle = ((p3 - center).length() - radius).abs() <= radius * 2e-3;
-                let chord_ok = ((p3 - p2).length() - len0).abs() <= len0 * 0.05;
+                let chord_sq = (p3 - p2).length_squared();
+                let chord_ok = chord_sq >= len_min_sq && chord_sq <= len_max_sq;
                 // Exclude right-angle square corners (chord / radius == sqrt(2) -> 4-gon).
                 let is_box_corner =
                     (len0 - radius * std::f64::consts::SQRT_2).abs() < radius * 0.02;
@@ -656,14 +895,16 @@ fn detect_arc_center(edges: &[ClippedSegment]) -> Option<(Vec3, PickId, u32)> {
     None
 }
 
-/// Checks whether candidate world point `pt` is unoccluded from `ray.origin` when `visible_only`
-/// is enabled.
-fn is_point_visible(
-    bvh: &mut SceneBvh,
+/// Checks whether candidate world point `pt` is unoccluded from `ray.origin` on an already-built
+/// `SceneBvh` when `visible_only` is enabled, resolving repeated shadow checks behind the same
+/// surface via `occluder_hint`.
+fn is_point_visible_built(
+    bvh: &SceneBvh,
     ray_origin: Vec3,
     pt: Vec3,
     clip_planes: &[Plane],
     visible_only: bool,
+    occluder_hint: &mut OccluderHint,
 ) -> bool {
     if !visible_only {
         return true;
@@ -681,68 +922,810 @@ fn is_point_visible(
     if max_t <= 0.0 {
         return true;
     }
-    bvh.raycast(test_ray, clip_planes, max_t).is_none()
+    if occluder_hint.test_cached_triangles(test_ray, clip_planes, max_t) {
+        return false;
+    }
+    #[cfg(feature = "profiling")]
+    LAST_OCCLUSION_RAYCASTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    !bvh.raycast_any_hinted_built(test_ray, clip_planes, max_t, occluder_hint)
 }
 
-/// Collects clipped candidate segments inside `cone` from explicit CAD edges (falling back to
-/// triangle boundary edges on chunks that have no authored wireframe edges).
-fn collect_cone_segments(
+/// Checks whether candidate world point `pt` is unoccluded from `ray.origin` when `visible_only`
+/// is enabled, resolving repeated shadow checks behind the same surface via `occluder_hint`.
+fn is_point_visible(
     bvh: &mut SceneBvh,
-    cone: RayCone,
+    ray_origin: Vec3,
+    pt: Vec3,
+    clip_planes: &[Plane],
+    visible_only: bool,
+    occluder_hint: &mut OccluderHint,
+) -> bool {
+    if !visible_only {
+        return true;
+    }
+    bvh.ensure_built();
+    is_point_visible_built(
+        bvh,
+        ray_origin,
+        pt,
+        clip_planes,
+        visible_only,
+        occluder_hint,
+    )
+}
+
+/// Exact front-triangle plane seal established when the unclipped center-hit triangle completely
+/// covers the entire screen pick disk (`tolerance_px * 1.15`). Any geometry strictly behind this
+/// plane inside the pick disk is mathematically guaranteed to be occluded.
+#[derive(Clone, Copy)]
+struct SealedPlane {
+    point: Vec3,
+    normal: Vec3,
+    eps: f64,
+    max_t: f64,
+}
+
+impl SealedPlane {
+    fn from_hit(
+        hit: RayHit,
+        proj: &ScreenProjector,
+        camera: &Camera,
+        screen_pos: Vec2,
+        viewport_size: Vec2,
+        tolerance_px: f64,
+        clip_planes: &[Plane],
+    ) -> Option<Self> {
+        let [v0, v1, v2] = hit.vertices;
+        if !clip_planes.is_empty() {
+            for plane in clip_planes {
+                if plane.signed_distance(v0) < -CLIP_EPS
+                    || plane.signed_distance(v1) < -CLIP_EPS
+                    || plane.signed_distance(v2) < -CLIP_EPS
+                {
+                    return None;
+                }
+            }
+        }
+        let sa = proj.project(v0)?;
+        let sb = proj.project(v1)?;
+        let sc = proj.project(v2)?;
+        let area2 = (sb.x - sa.x) * (sc.y - sa.y) - (sb.y - sa.y) * (sc.x - sa.x);
+        if !area2.is_finite() || area2.abs() <= 1e-6 {
+            return None;
+        }
+        let c0 = (sb.x - sa.x) * (screen_pos.y - sa.y) - (sb.y - sa.y) * (screen_pos.x - sa.x);
+        let c1 = (sc.x - sb.x) * (screen_pos.y - sb.y) - (sc.y - sb.y) * (screen_pos.x - sb.x);
+        let c2 = (sa.x - sc.x) * (screen_pos.y - sc.y) - (sa.y - sc.y) * (screen_pos.x - sc.x);
+        let inside = (c0 >= 0.0 && c1 >= 0.0 && c2 >= 0.0) || (c0 <= 0.0 && c1 <= 0.0 && c2 <= 0.0);
+        if !inside {
+            return None;
+        }
+        let margin_px = tolerance_px + 1e-3;
+        if point_to_segment_dist_2d(screen_pos, sa, sb) <= margin_px
+            || point_to_segment_dist_2d(screen_pos, sb, sc) <= margin_px
+            || point_to_segment_dist_2d(screen_pos, sc, sa) <= margin_px
+        {
+            return None;
+        }
+        let eps = (hit.t * 1e-4).max(1e-5);
+        let mut max_t = hit.t + eps;
+        let corners = [
+            Vec2::new(screen_pos.x - margin_px, screen_pos.y - margin_px),
+            Vec2::new(screen_pos.x + margin_px, screen_pos.y - margin_px),
+            Vec2::new(screen_pos.x - margin_px, screen_pos.y + margin_px),
+            Vec2::new(screen_pos.x + margin_px, screen_pos.y + margin_px),
+        ];
+        for corner in corners {
+            let Some(r) = camera.screen_ray(corner, viewport_size) else {
+                max_t = f64::INFINITY;
+                break;
+            };
+            let denom = r.direction.dot(hit.normal);
+            if denom.abs() <= 1e-3 {
+                max_t = f64::INFINITY;
+                break;
+            }
+            let tc = (hit.point - r.origin).dot(hit.normal) / denom;
+            if !tc.is_finite() || tc <= 0.0 {
+                max_t = f64::INFINITY;
+                break;
+            }
+            if tc + eps > max_t {
+                max_t = tc + eps;
+            }
+        }
+        Some(Self {
+            point: hit.point,
+            normal: hit.normal,
+            eps,
+            max_t,
+        })
+    }
+
+    #[inline]
+    fn is_point_behind(&self, p: Vec3) -> bool {
+        (p - self.point).dot(self.normal) < -self.eps
+    }
+
+    #[inline]
+    fn is_bounds_behind(&self, b: Bounds3) -> bool {
+        let p_max = Vec3::new(
+            if self.normal.x >= 0.0 {
+                b.max.x
+            } else {
+                b.min.x
+            },
+            if self.normal.y >= 0.0 {
+                b.max.y
+            } else {
+                b.min.y
+            },
+            if self.normal.z >= 0.0 {
+                b.max.z
+            } else {
+                b.min.z
+            },
+        );
+        (p_max - self.point).dot(self.normal) < -self.eps
+    }
+}
+
+/// Tightens `frustum` depth (and optional front-triangle seal plane) when `visible_only` is
+/// enabled and the center cursor ray hits a solid front surface at `hit.t`, pruning hidden rear
+/// rooms while preserving tilted corners and foreground silhouettes inside the pick box.
+#[inline]
+fn tightened_frustum(
+    mut frustum: PickFrustum,
+    camera: &Camera,
+    viewport_size: Vec2,
+    tolerance_px: f64,
+    center_hit: Option<RayHit>,
+    sealed: Option<SealedPlane>,
+    visible_only: bool,
+) -> PickFrustum {
+    if !visible_only {
+        return frustum;
+    }
+    let Some(hit) = center_hit else {
+        return frustum;
+    };
+    let r_px = match camera.projection {
+        Projection::Perspective3D { fov_y, .. } => {
+            let fov = fov_y.clamp(1e-4, std::f64::consts::PI - 1e-4);
+            let world_h_unit = 2.0 * (0.5 * fov).tan();
+            hit.t.max(0.0) * (world_h_unit / viewport_size.y) * tolerance_px
+        }
+        Projection::Ortho3D { view_height, .. } => {
+            (view_height.max(1e-9) / viewport_size.y) * tolerance_px
+        }
+        Projection::Ortho2D { .. } => 0.0,
+    };
+    let cos_theta = hit.normal.dot(frustum.ray.direction).abs().clamp(0.25, 1.0);
+    let tan_tilt = ((1.0 - cos_theta * cos_theta).max(0.0).sqrt() / cos_theta).clamp(0.5, 2.0);
+    let margin = (r_px * tan_tilt * 1.15).max(hit.t * 1e-3).max(1e-3);
+    frustum = frustum.with_max_t(hit.t + margin);
+    if let Some(s) = sealed {
+        frustum = frustum
+            .with_max_t(s.max_t)
+            .with_world_half_space(s.point, s.normal, s.eps);
+    }
+    frustum
+}
+
+enum FrontSweepResult {
+    Endpoint(SnapResult),
+    Segments(Vec<ClippedSegment>),
+}
+
+/// Sweeps `frustum` in global front-to-back order using a two-ring concentric screen-space
+/// refinement for highest-priority endpoints/vertices (`r0 = 0.30 * tolerance_px`, then full
+/// `tolerance_px`) with deferred globally-sorted visibility verification.
+///
+/// Because `Endpoint`/`Vertex` outranks all lower tiers and sorts strictly by
+/// `(screen_distance_px, ray_t, pick_id, instance_id)`, any visible endpoint found inside the
+/// tiny inner ring (`~15x` smaller frustum area) is mathematically guaranteed to be the exact
+/// global winner, avoiding wide-frustum traversal and redundant occlusion raycasts.
+#[allow(clippy::too_many_arguments)]
+fn sweep_frustum_segments_or_endpoint(
+    bvh: &mut SceneBvh,
+    proj: &ScreenProjector,
+    screen_pos: Vec2,
+    tolerance_px: f64,
+    frustum: PickFrustum,
     clip_planes: &[Plane],
     layer_filter: Option<u16>,
-) -> Vec<ClippedSegment> {
-    let mut out = Vec::new();
-    bvh.visit_instances_in_cone(cone, |inst| {
-        if out.len() >= MAX_CONE_EDGES {
+    require_non_none_pick: bool,
+    sealed: Option<SealedPlane>,
+    center_hit: Option<RayHit>,
+    visible_only: bool,
+    resolve_endpoints: bool,
+    collect_segments: bool,
+    occluder_hint: &mut OccluderHint,
+) -> FrontSweepResult {
+    bvh.ensure_built();
+    let bvh_ref: &SceneBvh = bvh;
+    let ray = frustum.ray;
+    let fallback_screen_limit = tolerance_px * 1.15;
+    let has_clips = !clip_planes.is_empty();
+
+    let accepts_pick = |pid: PickId| -> bool {
+        (!require_non_none_pick || !pid.is_none()) && layer_filter.is_none_or(|l| pid.layer == l)
+    };
+
+    let mut eps: Vec<SnapResult> = Vec::new();
+    let mut seen_endpoints: FastHashSet<(u32, [u64; 3])> = FastHashSet::default();
+
+    let push_ep = |pt: Vec3,
+                   p_opt: Option<Vec2>,
+                   pick_id: PickId,
+                   inst_id: u32,
+                   min_px_sq: f64,
+                   max_px_sq: f64,
+                   eps: &mut Vec<SnapResult>,
+                   seen_endpoints: &mut FastHashSet<(u32, [u64; 3])>| {
+        if !pt.is_finite() || !accepts_pick(pick_id) {
             return;
         }
+        let Some(p) = p_opt.or_else(|| proj.project(pt)) else {
+            return;
+        };
+        let dx = p.x - screen_pos.x;
+        let dy = p.y - screen_pos.y;
+        let d2 = dx * dx + dy * dy;
+        if !d2.is_finite() || d2 > max_px_sq || d2 < min_px_sq {
+            return;
+        }
+        let ray_t = (pt - ray.origin).dot(ray.direction);
+        if !ray_t.is_finite() || ray_t < 0.0 {
+            return;
+        }
+        if !seen_endpoints.insert((inst_id, vec3_exact_key(pt))) {
+            return;
+        }
+        eps.push(SnapResult {
+            kind: SnapKind::Endpoint,
+            position: pt,
+            normal: None,
+            screen_distance_px: d2.sqrt(),
+            ray_t,
+            pick_id,
+            instance_id: Some(inst_id),
+        });
+    };
+
+    let resolve_eps_sorted = |eps: &mut Vec<SnapResult>, occluder_hint: &mut OccluderHint| {
+        if eps.is_empty() {
+            return None;
+        }
+        eps.sort_by(cmp_snap_candidate);
+        eps.iter()
+            .find(|&&cand| {
+                is_point_visible_built(
+                    bvh_ref,
+                    ray.origin,
+                    cand.position,
+                    clip_planes,
+                    visible_only,
+                    occluder_hint,
+                )
+            })
+            .copied()
+    };
+
+    // Pass 0 (Concentric inner rings: 0.20x and 0.50x of tolerance_px): search only
+    // vertices/endpoints inside progressively wider frustums so dense scenes resolve near-cursor
+    // hits without building edge sets or traversing the full tolerance box.
+    let mut verified_inner_r = 0.0_f64;
+    if resolve_endpoints && tolerance_px > 1.0 {
+        let mut ring_radii = [0.0_f64; 2];
+        let mut ring_count = 0usize;
+        for frac in [0.20_f64, 0.50_f64] {
+            let r = (tolerance_px * frac).max(0.5);
+            if r < tolerance_px - 0.1
+                && (ring_count == 0
+                    || r > ring_radii
+                        .get(ring_count.saturating_sub(1))
+                        .copied()
+                        .unwrap_or(0.0)
+                        + 0.25)
+                && let Some(slot) = ring_radii.get_mut(ring_count)
+            {
+                *slot = r;
+                ring_count += 1;
+            }
+        }
+        if let Some(active_rings) = ring_radii.get(..ring_count) {
+            for &r_ring in active_rings {
+                let min_sq = if verified_inner_r > 0.0 {
+                    let m = (verified_inner_r - 1e-6).max(0.0);
+                    m * m
+                } else {
+                    0.0
+                };
+                let max_sq = r_ring * r_ring;
+                let r_box = r_ring + 0.05;
+                let nx0 = (2.0 * (screen_pos.x - r_box) / proj.viewport_size.x) - 1.0;
+                let nx1 = (2.0 * (screen_pos.x + r_box) / proj.viewport_size.x) - 1.0;
+                let ny0 = 1.0 - (2.0 * (screen_pos.y + r_box) / proj.viewport_size.y);
+                let ny1 = 1.0 - (2.0 * (screen_pos.y - r_box) / proj.viewport_size.y);
+                let mut ring = frustum;
+                ring.tighten_screen_box(proj.vp, screen_pos, proj.viewport_size, r_box);
+
+                bvh_ref.visit_instances_in_frustum_built(&mut ring, |inst, f_cur| {
+                    if let Some(s) = sealed
+                        && s.is_bounds_behind(inst.world_bounds())
+                    {
+                        return true;
+                    }
+                    let origin = inst.origin;
+                    let inst_rel = origin - proj.cam_pos;
+                    let inst_id = inst.instance_id;
+                    if inst.blas.edge_count() > 0 {
+                        inst.blas
+                            .visit_edges_in_frustum_while(f_cur, origin, |edge: &BvhEdge| {
+                                if !accepts_pick(edge.pick_id) {
+                                    return true;
+                                }
+                                let wa = origin + edge.a;
+                                let wb = origin + edge.b;
+                                if let Some(s) = sealed
+                                    && s.is_point_behind(wa)
+                                    && s.is_point_behind(wb)
+                                {
+                                    return true;
+                                }
+                                if let Some(seg) =
+                                    clip_segment_planes(wa, wb, edge.pick_id, inst_id, clip_planes)
+                                {
+                                    push_ep(
+                                        seg.a,
+                                        None,
+                                        seg.pick_id,
+                                        inst_id,
+                                        min_sq,
+                                        max_sq,
+                                        &mut eps,
+                                        &mut seen_endpoints,
+                                    );
+                                    push_ep(
+                                        seg.b,
+                                        None,
+                                        seg.pick_id,
+                                        inst_id,
+                                        min_sq,
+                                        max_sq,
+                                        &mut eps,
+                                        &mut seen_endpoints,
+                                    );
+                                }
+                                true
+                            });
+                    } else if !has_clips {
+                        inst.blas
+                            .visit_triangles_in_frustum_while(f_cur, origin, |tri| {
+                                if !accepts_pick(tri.pick_id) {
+                                    return true;
+                                }
+                                for local_v in [tri.a, tri.b, tri.c] {
+                                    if let Some(p) = proj.project_rel_in_ndc_box(
+                                        inst_rel + local_v,
+                                        nx0,
+                                        nx1,
+                                        ny0,
+                                        ny1,
+                                    ) {
+                                        let dx = p.x - screen_pos.x;
+                                        let dy = p.y - screen_pos.y;
+                                        let d2 = dx * dx + dy * dy;
+                                        if d2 <= max_sq && d2 >= min_sq {
+                                            let wv = origin + local_v;
+                                            if sealed.is_none_or(|s| !s.is_point_behind(wv)) {
+                                                push_ep(
+                                                    wv,
+                                                    Some(p),
+                                                    tri.pick_id,
+                                                    inst_id,
+                                                    min_sq,
+                                                    max_sq,
+                                                    &mut eps,
+                                                    &mut seen_endpoints,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                                true
+                            });
+                    } else {
+                        inst.blas
+                            .visit_triangles_in_frustum_while(f_cur, origin, |tri| {
+                                if !accepts_pick(tri.pick_id) {
+                                    return true;
+                                }
+                                let a = origin + tri.a;
+                                let b = origin + tri.b;
+                                let c = origin + tri.c;
+                                if let Some(s) = sealed
+                                    && s.is_point_behind(a)
+                                    && s.is_point_behind(b)
+                                    && s.is_point_behind(c)
+                                {
+                                    return true;
+                                }
+                                for (p0, p1) in [(a, b), (b, c), (c, a)] {
+                                    if let Some(seg) = clip_segment_planes(
+                                        p0,
+                                        p1,
+                                        tri.pick_id,
+                                        inst_id,
+                                        clip_planes,
+                                    ) {
+                                        push_ep(
+                                            seg.a,
+                                            None,
+                                            seg.pick_id,
+                                            inst_id,
+                                            min_sq,
+                                            max_sq,
+                                            &mut eps,
+                                            &mut seen_endpoints,
+                                        );
+                                        push_ep(
+                                            seg.b,
+                                            None,
+                                            seg.pick_id,
+                                            inst_id,
+                                            min_sq,
+                                            max_sq,
+                                            &mut eps,
+                                            &mut seen_endpoints,
+                                        );
+                                    }
+                                }
+                                true
+                            });
+                    }
+                    true
+                });
+
+                if let Some(win) = resolve_eps_sorted(&mut eps, occluder_hint) {
+                    return FrontSweepResult::Endpoint(win);
+                }
+                eps.clear();
+                verified_inner_r = r_ring;
+            }
+        }
+    }
+
+    // Pass 1 (Full tolerance frustum): collect remaining endpoints (skipping inner rings already
+    // verified occluded) and front-to-back candidate segments for lower tiers.
+    let min_ep_sq = if verified_inner_r > 0.0 {
+        let m = (verified_inner_r - 1e-6).max(0.0);
+        m * m
+    } else {
+        0.0
+    };
+    let max_ep_sq = tolerance_px * tolerance_px;
+    let mut active = frustum;
+    let mut out = Vec::new();
+    let mut seen_tri_edges: FastHashSet<([u64; 3], [u64; 3])> = FastHashSet::default();
+
+    let mut visit_full_instance = |inst: &iletki_core::SceneInstance,
+                                   f_cur: &PickFrustum|
+     -> bool {
+        if collect_segments && out.len() >= MAX_CONE_EDGES {
+            return false;
+        }
+        if let Some(s) = sealed
+            && s.is_bounds_behind(inst.world_bounds())
+        {
+            return true;
+        }
         let origin = inst.origin;
+        let inst_rel = origin - proj.cam_pos;
         let inst_id = inst.instance_id;
         if inst.blas.edge_count() > 0 {
             inst.blas
-                .visit_edges_in_cone(cone, origin, |edge: &BvhEdge| {
-                    if out.len() >= MAX_CONE_EDGES {
-                        return;
+                .visit_edges_in_frustum_while(f_cur, origin, |edge: &BvhEdge| {
+                    if collect_segments && out.len() >= MAX_CONE_EDGES {
+                        return false;
                     }
-                    if layer_filter.is_some_and(|l| edge.pick_id.layer != l) {
-                        return;
+                    if !accepts_pick(edge.pick_id) {
+                        return true;
                     }
-                    if let Some(seg) = clip_segment_planes(
-                        origin + edge.a,
-                        origin + edge.b,
-                        edge.pick_id,
-                        inst_id,
-                        clip_planes,
-                    ) {
-                        out.push(seg);
+                    let wa = origin + edge.a;
+                    let wb = origin + edge.b;
+                    if let Some(s) = sealed
+                        && s.is_point_behind(wa)
+                        && s.is_point_behind(wb)
+                    {
+                        return true;
                     }
+                    if let Some(mut seg) =
+                        clip_segment_planes(wa, wb, edge.pick_id, inst_id, clip_planes)
+                    {
+                        let pa = proj.project(seg.a);
+                        let pb = proj.project(seg.b);
+                        if resolve_endpoints {
+                            push_ep(
+                                seg.a,
+                                pa,
+                                seg.pick_id,
+                                inst_id,
+                                min_ep_sq,
+                                max_ep_sq,
+                                &mut eps,
+                                &mut seen_endpoints,
+                            );
+                            push_ep(
+                                seg.b,
+                                pb,
+                                seg.pick_id,
+                                inst_id,
+                                min_ep_sq,
+                                max_ep_sq,
+                                &mut eps,
+                                &mut seen_endpoints,
+                            );
+                        }
+                        if collect_segments {
+                            let (sdist, min_t) =
+                                segment_screen_metrics(proj, ray, screen_pos, seg.a, seg.b, pa, pb);
+                            seg.screen_dist_px = sdist;
+                            seg.min_ray_t = min_t;
+                            out.push(seg);
+                        }
+                    }
+                    !collect_segments || out.len() < MAX_CONE_EDGES
                 });
         } else {
-            inst.blas.visit_triangles_in_cone(cone, origin, |tri| {
-                if out.len() >= MAX_CONE_EDGES {
-                    return;
-                }
-                if layer_filter.is_some_and(|l| tri.pick_id.layer != l) {
-                    return;
-                }
-                let a = origin + tri.a;
-                let b = origin + tri.b;
-                let c = origin + tri.c;
-                for (p0, p1) in [(a, b), (b, c), (c, a)] {
-                    if out.len() >= MAX_CONE_EDGES {
-                        break;
+            if !seen_tri_edges.is_empty() {
+                seen_tri_edges.clear();
+            }
+            inst.blas
+                .visit_triangles_in_frustum_while(f_cur, origin, |tri| {
+                    if collect_segments && out.len() >= MAX_CONE_EDGES {
+                        return false;
                     }
-                    if let Some(seg) =
-                        clip_segment_planes(p0, p1, tri.pick_id, inst_id, clip_planes)
+                    if !accepts_pick(tri.pick_id) {
+                        return true;
+                    }
+                    let pa = proj.project_rel(inst_rel + tri.a);
+                    let pb = proj.project_rel(inst_rel + tri.b);
+                    let pc = proj.project_rel(inst_rel + tri.c);
+                    if let (Some(sa), Some(sb), Some(sc)) = (pa, pb, pc) {
+                        let min_x = sa.x.min(sb.x).min(sc.x);
+                        let max_x = sa.x.max(sb.x).max(sc.x);
+                        let min_y = sa.y.min(sb.y).min(sc.y);
+                        let max_y = sa.y.max(sb.y).max(sc.y);
+                        if screen_pos.x < min_x - fallback_screen_limit
+                            || screen_pos.x > max_x + fallback_screen_limit
+                            || screen_pos.y < min_y - fallback_screen_limit
+                            || screen_pos.y > max_y + fallback_screen_limit
+                        {
+                            return true;
+                        }
+                    }
+                    let a = origin + tri.a;
+                    let b = origin + tri.b;
+                    let c = origin + tri.c;
+                    if let Some(s) = sealed
+                        && s.is_point_behind(a)
+                        && s.is_point_behind(b)
+                        && s.is_point_behind(c)
                     {
-                        out.push(seg);
+                        return true;
                     }
-                }
-            });
+                    if !has_clips {
+                        if resolve_endpoints {
+                            for (wv, p_opt) in [(a, pa), (b, pb), (c, pc)] {
+                                push_ep(
+                                    wv,
+                                    p_opt,
+                                    tri.pick_id,
+                                    inst_id,
+                                    min_ep_sq,
+                                    max_ep_sq,
+                                    &mut eps,
+                                    &mut seen_endpoints,
+                                );
+                            }
+                        }
+                        if !collect_segments {
+                            return true;
+                        }
+                        let pairs = [
+                            (tri.a, tri.b, a, b, pa, pb),
+                            (tri.b, tri.c, b, c, pb, pc),
+                            (tri.c, tri.a, c, a, pc, pa),
+                        ];
+                        for (la, lb, p0, p1, s0, s1) in pairs {
+                            if out.len() >= MAX_CONE_EDGES {
+                                return false;
+                            }
+                            let (sdist, min_t) =
+                                segment_screen_metrics(proj, ray, screen_pos, p0, p1, s0, s1);
+                            if sdist > fallback_screen_limit {
+                                continue;
+                            }
+                            if !seen_tri_edges.insert(edge_exact_key(la, lb)) {
+                                continue;
+                            }
+                            out.push(ClippedSegment {
+                                a: p0,
+                                b: p1,
+                                a_clipped: false,
+                                b_clipped: false,
+                                pick_id: tri.pick_id,
+                                instance_id: inst_id,
+                                screen_dist_px: sdist,
+                                min_ray_t: min_t,
+                            });
+                        }
+                    } else {
+                        let pairs = [
+                            (tri.a, tri.b, a, b),
+                            (tri.b, tri.c, b, c),
+                            (tri.c, tri.a, c, a),
+                        ];
+                        for (la, lb, p0, p1) in pairs {
+                            if collect_segments && out.len() >= MAX_CONE_EDGES {
+                                return false;
+                            }
+                            if !seen_tri_edges.insert(edge_exact_key(la, lb)) {
+                                continue;
+                            }
+                            if let Some(mut seg) =
+                                clip_segment_planes(p0, p1, tri.pick_id, inst_id, clip_planes)
+                            {
+                                let qa = proj.project(seg.a);
+                                let qb = proj.project(seg.b);
+                                if resolve_endpoints {
+                                    push_ep(
+                                        seg.a,
+                                        qa,
+                                        seg.pick_id,
+                                        inst_id,
+                                        min_ep_sq,
+                                        max_ep_sq,
+                                        &mut eps,
+                                        &mut seen_endpoints,
+                                    );
+                                    push_ep(
+                                        seg.b,
+                                        qb,
+                                        seg.pick_id,
+                                        inst_id,
+                                        min_ep_sq,
+                                        max_ep_sq,
+                                        &mut eps,
+                                        &mut seen_endpoints,
+                                    );
+                                }
+                                if collect_segments {
+                                    let (sdist, min_t) = segment_screen_metrics(
+                                        proj, ray, screen_pos, seg.a, seg.b, qa, qb,
+                                    );
+                                    if sdist <= fallback_screen_limit {
+                                        seg.screen_dist_px = sdist;
+                                        seg.min_ray_t = min_t;
+                                        out.push(seg);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    !collect_segments || out.len() < MAX_CONE_EDGES
+                });
         }
+        !collect_segments || out.len() < MAX_CONE_EDGES
+    };
+
+    let mut skip_inst: Option<u32> = None;
+    let mut keep_going = true;
+    if let Some(hit) = center_hit
+        && let Some(inst) = bvh_ref.instance(hit.instance_id as usize)
+        && inst.visible
+    {
+        skip_inst = Some(inst.instance_id);
+        keep_going = visit_full_instance(inst, &active);
+    }
+
+    if keep_going {
+        bvh_ref.visit_instances_in_frustum_built(&mut active, |inst, f| {
+            if skip_inst == Some(inst.instance_id) {
+                return true;
+            }
+            visit_full_instance(inst, f)
+        });
+    }
+
+    if resolve_endpoints && let Some(win) = resolve_eps_sorted(&mut eps, occluder_hint) {
+        return FrontSweepResult::Endpoint(win);
+    }
+
+    // Order closest-to-cursor first so bounded pairwise intersections and arc-center sampling
+    // always inspect the nearest candidates first.
+    out.sort_by(|x, y| {
+        x.screen_dist_px
+            .total_cmp(&y.screen_dist_px)
+            .then_with(|| x.min_ray_t.total_cmp(&y.min_ray_t))
+            .then_with(|| x.pick_id.to_u64().cmp(&y.pick_id.to_u64()))
+            .then_with(|| x.instance_id.cmp(&y.instance_id))
     });
-    out
+    FrontSweepResult::Segments(out)
+}
+
+fn cmp_snap_candidate(a: &SnapResult, b: &SnapResult) -> std::cmp::Ordering {
+    a.kind
+        .priority_rank()
+        .cmp(&b.kind.priority_rank())
+        .then_with(|| a.screen_distance_px.total_cmp(&b.screen_distance_px))
+        .then_with(|| a.ray_t.total_cmp(&b.ray_t))
+        .then_with(|| a.pick_id.to_u64().cmp(&b.pick_id.to_u64()))
+        .then_with(|| a.instance_id.cmp(&b.instance_id))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_snap_candidate(
+    proj: &ScreenProjector,
+    ray: Ray,
+    screen_pos: Vec2,
+    tolerance_px: f64,
+    kind: SnapKind,
+    pos: Vec3,
+    normal: Option<Vec3>,
+    pick_id: PickId,
+    instance_id: Option<u32>,
+    enforce_screen_tol: bool,
+) -> Option<SnapResult> {
+    if !pos.is_finite() {
+        return None;
+    }
+    let p = proj.project(pos)?;
+    let sdist = (p - screen_pos).length();
+    if !sdist.is_finite() || (enforce_screen_tol && sdist > tolerance_px) {
+        return None;
+    }
+    let ray_t = (pos - ray.origin).dot(ray.direction);
+    if !ray_t.is_finite() || ray_t < 0.0 {
+        return None;
+    }
+    Some(SnapResult {
+        kind,
+        position: pos,
+        normal,
+        screen_distance_px: sdist,
+        ray_t,
+        pick_id,
+        instance_id,
+    })
+}
+
+fn resolve_tier(
+    tier: &mut [SnapResult],
+    bvh: &mut SceneBvh,
+    ray_origin: Vec3,
+    clip_planes: &[Plane],
+    visible_only: bool,
+    occluder_hint: &mut OccluderHint,
+) -> Option<SnapResult> {
+    if tier.is_empty() {
+        return None;
+    }
+    tier.sort_by(cmp_snap_candidate);
+    tier.iter()
+        .find(|&&cand| {
+            is_point_visible(
+                bvh,
+                ray_origin,
+                cand.position,
+                clip_planes,
+                visible_only,
+                occluder_hint,
+            )
+        })
+        .copied()
 }
 
 /// Computes the best precision `f64` CAD snap under `screen_pos` using `camera` and `bvh`.
@@ -762,130 +1745,279 @@ pub fn snap_scene(
     if cfg.mask.is_empty() {
         return None;
     }
-    let cone = camera_pick_cone(camera, screen_pos, viewport_size, cfg.tolerance_px)?;
-    let ray = cone.ray;
+    let proj = ScreenProjector::new(camera, viewport_size)?;
+    let frustum =
+        PickFrustum::from_camera_box(camera, screen_pos, viewport_size, cfg.tolerance_px * 1.15)?;
+    let ray = frustum.ray;
     let clip_planes = camera.clip_planes();
 
-    let mut best: Option<SnapResult> = None;
-    let mut consider = |kind: SnapKind,
-                        pos: Vec3,
-                        normal: Option<Vec3>,
-                        pick_id: PickId,
-                        instance_id: Option<u32>,
-                        enforce_screen_tol: bool,
-                        bvh_ref: &mut SceneBvh| {
-        if !cfg.mask.contains(kind) || !pos.is_finite() {
-            return;
-        }
-        let Some(proj) = camera.world_to_screen_3d(pos, viewport_size) else {
-            return;
-        };
-        let sdist = (proj - screen_pos).length();
-        if !sdist.is_finite() || (enforce_screen_tol && sdist > cfg.tolerance_px) {
-            return;
-        }
-        let ray_t = (pos - ray.origin).dot(ray.direction);
-        if !ray_t.is_finite() || ray_t < 0.0 {
-            return;
-        }
-        // Check if this candidate can beat the current winner before doing an occlusion raycast.
-        if let Some(cur) = best {
-            let new_rank = kind.priority_rank();
-            let cur_rank = cur.kind.priority_rank();
-            if new_rank > cur_rank {
-                return;
-            }
-            if new_rank == cur_rank
-                && sdist >= cur.screen_distance_px - 1e-6
-                && ((sdist - cur.screen_distance_px).abs() > 1e-6 || ray_t >= cur.ray_t)
-            {
-                return;
-            }
-        }
-        if kind != SnapKind::Grid
-            && kind != SnapKind::FacePlane
-            && !is_point_visible(bvh_ref, ray.origin, pos, clip_planes, cfg.visible_only)
-        {
-            return;
-        }
-        best = Some(SnapResult {
-            kind,
-            position: pos,
-            normal,
-            screen_distance_px: sdist,
-            ray_t,
-            pick_id,
-            instance_id,
-        });
-    };
-
-    // 1. Collect clipped edges inside the cursor pick cone for Endpoint / Midpoint / Intersection /
-    //    Perpendicular / NearestEdge / Arc-Center snaps.
     let need_edges = cfg.mask.contains(SnapKind::Endpoint)
         || cfg.mask.contains(SnapKind::Midpoint)
         || cfg.mask.contains(SnapKind::Intersection)
         || cfg.mask.contains(SnapKind::Perpendicular)
         || cfg.mask.contains(SnapKind::NearestEdge)
         || cfg.mask.contains(SnapKind::Center);
+    let need_face = cfg.mask.contains(SnapKind::FacePlane)
+        || cfg.mask.contains(SnapKind::Center)
+        || (cfg.mask.contains(SnapKind::Perpendicular) && cfg.reference_point.is_some());
+
+    // 0. Fire the single cheap center raycast first when needed (prunes occluded rear geometry
+    //    under `visible_only`, seeds the coherent occluder cache, and provides face candidates).
+    let center_hit = if need_face || (cfg.visible_only && need_edges) {
+        bvh.raycast(ray, clip_planes, frustum.max_t)
+    } else {
+        None
+    };
+    let mut occluder_hint = center_hit.map_or_else(OccluderHint::new, OccluderHint::from_hit);
+    let sealed = if cfg.visible_only {
+        center_hit.and_then(|hit| {
+            SealedPlane::from_hit(
+                hit,
+                &proj,
+                camera,
+                screen_pos,
+                viewport_size,
+                cfg.tolerance_px,
+                clip_planes,
+            )
+        })
+    } else {
+        None
+    };
+
+    // 1. Sweep the tightened front-to-back pick frustum with dynamic Tier-0 Endpoint
+    //    branch-and-bound (tightening the frustum on every closer visible endpoint and skipping
+    //    all lower-priority tiers immediately if any visible endpoint exists).
+    let need_lower_segments = cfg.mask.contains(SnapKind::Midpoint)
+        || cfg.mask.contains(SnapKind::Intersection)
+        || cfg.mask.contains(SnapKind::Perpendicular)
+        || cfg.mask.contains(SnapKind::NearestEdge)
+        || cfg.mask.contains(SnapKind::Center);
+    let edge_frustum = tightened_frustum(
+        frustum,
+        camera,
+        viewport_size,
+        cfg.tolerance_px,
+        center_hit,
+        sealed,
+        cfg.visible_only,
+    );
     let segments = if need_edges {
-        collect_cone_segments(bvh, cone, clip_planes, None)
+        match sweep_frustum_segments_or_endpoint(
+            bvh,
+            &proj,
+            screen_pos,
+            cfg.tolerance_px,
+            edge_frustum,
+            clip_planes,
+            None,
+            false,
+            sealed,
+            center_hit,
+            cfg.visible_only,
+            cfg.mask.contains(SnapKind::Endpoint),
+            need_lower_segments,
+            &mut occluder_hint,
+        ) {
+            FrontSweepResult::Endpoint(win) => return Some(win),
+            FrontSweepResult::Segments(segs) => segs,
+        }
     } else {
         Vec::new()
     };
 
-    for seg in &segments {
-        let inst = Some(seg.instance_id);
-        if cfg.mask.contains(SnapKind::Endpoint) {
-            consider(
-                SnapKind::Endpoint,
-                seg.a,
-                None,
-                seg.pick_id,
-                inst,
-                true,
-                bvh,
-            );
-            consider(
-                SnapKind::Endpoint,
-                seg.b,
-                None,
-                seg.pick_id,
-                inst,
-                true,
-                bvh,
-            );
-        }
-        if cfg.mask.contains(SnapKind::Intersection) {
-            if seg.a_clipped {
-                consider(
+    let mut tier: Vec<SnapResult> = Vec::new();
+
+    // Tier 1: Intersection (clip-plane cuts + pairwise 3D edge intersections).
+    if cfg.mask.contains(SnapKind::Intersection) && !segments.is_empty() {
+        for seg in &segments {
+            let inst = Some(seg.instance_id);
+            if seg.a_clipped
+                && let Some(c) = make_snap_candidate(
+                    &proj,
+                    ray,
+                    screen_pos,
+                    cfg.tolerance_px,
                     SnapKind::Intersection,
                     seg.a,
                     None,
                     seg.pick_id,
                     inst,
                     true,
-                    bvh,
-                );
+                )
+            {
+                tier.push(c);
             }
-            if seg.b_clipped {
-                consider(
+            if seg.b_clipped
+                && let Some(c) = make_snap_candidate(
+                    &proj,
+                    ray,
+                    screen_pos,
+                    cfg.tolerance_px,
                     SnapKind::Intersection,
                     seg.b,
                     None,
                     seg.pick_id,
                     inst,
                     true,
-                    bvh,
-                );
+                )
+            {
+                tier.push(c);
             }
         }
-        if cfg.mask.contains(SnapKind::Midpoint) {
-            let mid = (seg.a + seg.b) * 0.5;
-            consider(SnapKind::Midpoint, mid, None, seg.pick_id, inst, true, bvh);
+        if segments.len() >= 2 {
+            let limit = segments.len().min(MAX_PAIRWISE_EDGES);
+            let mut seg_boxes: [(Vec3, Vec3, f64); MAX_PAIRWISE_EDGES] =
+                [(Vec3::ZERO, Vec3::ZERO, 0.0); MAX_PAIRWISE_EDGES];
+            if let Some(sub) = segments.get(..limit) {
+                for (dst, s) in seg_boxes.iter_mut().zip(sub.iter()) {
+                    let len = (s.b - s.a).length();
+                    let pad = Vec3::splat((len * 1e-4).max(1e-6));
+                    *dst = (s.a.min(s.b) - pad, s.a.max(s.b) + pad, len);
+                }
+            }
+            for i in 0..limit {
+                let (Some(s0), Some(&(min0, max0, len0))) = (segments.get(i), seg_boxes.get(i))
+                else {
+                    continue;
+                };
+                for j in (i + 1)..limit {
+                    let (Some(s1), Some(&(min1, max1, len1))) = (segments.get(j), seg_boxes.get(j))
+                    else {
+                        continue;
+                    };
+                    if max0.x < min1.x
+                        || max1.x < min0.x
+                        || max0.y < min1.y
+                        || max1.y < min0.y
+                        || max0.z < min1.z
+                        || max1.z < min0.z
+                    {
+                        continue;
+                    }
+                    if s0.a == s1.a || s0.a == s1.b || s0.b == s1.a || s0.b == s1.b {
+                        continue;
+                    }
+                    let tol = (len0.min(len1) * 1e-4).max(1e-6);
+                    if let Some(ix) = segment_segment_intersection(s0.a, s0.b, s1.a, s1.b, tol)
+                        && let Some(c) = make_snap_candidate(
+                            &proj,
+                            ray,
+                            screen_pos,
+                            cfg.tolerance_px,
+                            SnapKind::Intersection,
+                            ix,
+                            None,
+                            s0.pick_id,
+                            Some(s0.instance_id),
+                            true,
+                        )
+                    {
+                        tier.push(c);
+                    }
+                }
+            }
         }
-        if cfg.mask.contains(SnapKind::Perpendicular)
-            && let Some(ref_pt) = cfg.reference_point
+        if let Some(win) = resolve_tier(
+            &mut tier,
+            bvh,
+            ray.origin,
+            clip_planes,
+            cfg.visible_only,
+            &mut occluder_hint,
+        ) {
+            return Some(win);
+        }
+        tier.clear();
+    }
+
+    // Tier 2: Midpoint.
+    if cfg.mask.contains(SnapKind::Midpoint) && !segments.is_empty() {
+        for seg in &segments {
+            let mid = (seg.a + seg.b) * 0.5;
+            if let Some(c) = make_snap_candidate(
+                &proj,
+                ray,
+                screen_pos,
+                cfg.tolerance_px,
+                SnapKind::Midpoint,
+                mid,
+                None,
+                seg.pick_id,
+                Some(seg.instance_id),
+                true,
+            ) {
+                tier.push(c);
+            }
+        }
+        if let Some(win) = resolve_tier(
+            &mut tier,
+            bvh,
+            ray.origin,
+            clip_planes,
+            cfg.visible_only,
+            &mut occluder_hint,
+        ) {
+            return Some(win);
+        }
+        tier.clear();
+    }
+
+    // Tier 3: Center (arc/circle rim center + planar face centroid).
+    if cfg.mask.contains(SnapKind::Center) {
+        if let Some((center, pid, inst_id)) = detect_arc_center(&segments)
+            && let Some(c) = make_snap_candidate(
+                &proj,
+                ray,
+                screen_pos,
+                cfg.tolerance_px,
+                SnapKind::Center,
+                center,
+                None,
+                pid,
+                Some(inst_id),
+                false,
+            )
         {
+            tier.push(c);
+        }
+        if let Some(hit) = center_hit
+            && let Some(centroid) = bvh
+                .instance(hit.instance_id as usize)
+                .and_then(|inst| inst.blas.face_centroid(hit.pick_id, inst.origin))
+            && let Some(c) = make_snap_candidate(
+                &proj,
+                ray,
+                screen_pos,
+                cfg.tolerance_px,
+                SnapKind::Center,
+                centroid,
+                Some(hit.normal),
+                hit.pick_id,
+                Some(hit.instance_id),
+                true,
+            )
+        {
+            tier.push(c);
+        }
+        if let Some(win) = resolve_tier(
+            &mut tier,
+            bvh,
+            ray.origin,
+            clip_planes,
+            cfg.visible_only,
+            &mut occluder_hint,
+        ) {
+            return Some(win);
+        }
+        tier.clear();
+    }
+
+    // Tier 4: Perpendicular (edge foot + face plane foot).
+    if cfg.mask.contains(SnapKind::Perpendicular)
+        && let Some(ref_pt) = cfg.reference_point
+    {
+        for seg in &segments {
             let v = seg.b - seg.a;
             let len2 = v.length_squared();
             if len2 > 1e-24 {
@@ -893,131 +2025,106 @@ pub fn snap_scene(
                 if (0.0..=1.0).contains(&s) {
                     let foot = seg.a + v * s;
                     let normal = (ref_pt - foot).normalized();
-                    consider(
+                    if let Some(c) = make_snap_candidate(
+                        &proj,
+                        ray,
+                        screen_pos,
+                        cfg.tolerance_px,
                         SnapKind::Perpendicular,
                         foot,
                         normal,
                         seg.pick_id,
-                        inst,
+                        Some(seg.instance_id),
                         true,
-                        bvh,
-                    );
+                    ) {
+                        tier.push(c);
+                    }
                 }
             }
         }
-        if cfg.mask.contains(SnapKind::NearestEdge) {
-            let (pt, _, _) = closest_ray_segment(ray, seg.a, seg.b);
-            consider(
-                SnapKind::NearestEdge,
-                pt,
-                None,
-                seg.pick_id,
-                inst,
-                true,
-                bvh,
-            );
-        }
-    }
-
-    // 2. Pairwise 3D edge-to-edge intersections inside the pick cone.
-    if cfg.mask.contains(SnapKind::Intersection) && segments.len() >= 2 {
-        let limit = segments.len().min(MAX_PAIRWISE_EDGES);
-        for i in 0..limit {
-            let Some(s0) = segments.get(i) else {
-                continue;
-            };
-            let len0 = (s0.b - s0.a).length();
-            for j in (i + 1)..limit {
-                let Some(s1) = segments.get(j) else {
-                    continue;
-                };
-                let tol = (len0.min((s1.b - s1.a).length()) * 1e-4).max(1e-6);
-                if let Some(ix) = segment_segment_intersection(s0.a, s0.b, s1.a, s1.b, tol) {
-                    consider(
-                        SnapKind::Intersection,
-                        ix,
-                        None,
-                        s0.pick_id,
-                        Some(s0.instance_id),
-                        true,
-                        bvh,
-                    );
-                }
-            }
-        }
-    }
-
-    // 3. Circular/arc edge-loop center detection.
-    //    In CAD workflows, hovering on an arc/circle's perimeter resolves its center even when
-    //    the center itself lies outside the cursor tolerance radius, provided the rim chords
-    //    were captured inside the pick cone and the center projects in front of the camera.
-    if cfg.mask.contains(SnapKind::Center)
-        && let Some((center, pid, inst_id)) = detect_arc_center(&segments)
-    {
-        consider(
-            SnapKind::Center,
-            center,
-            None,
-            pid,
-            Some(inst_id),
-            false,
-            bvh,
-        );
-    }
-
-    // 4. Direct raycast against solid faces (for FacePlane, planar face Center, and face-plane
-    //    Perpendicular foot).
-    let need_face = cfg.mask.contains(SnapKind::FacePlane)
-        || cfg.mask.contains(SnapKind::Center)
-        || (cfg.mask.contains(SnapKind::Perpendicular) && cfg.reference_point.is_some());
-    if need_face && let Some(hit) = bvh.raycast(ray, clip_planes, cone.max_t) {
-        if cfg.mask.contains(SnapKind::Center) {
-            let centroid = bvh
-                .instance(hit.instance_id as usize)
-                .and_then(|inst| inst.blas.face_centroid(hit.pick_id, inst.origin));
-            if let Some(c) = centroid {
-                consider(
-                    SnapKind::Center,
-                    c,
-                    Some(hit.normal),
-                    hit.pick_id,
-                    Some(hit.instance_id),
-                    true,
-                    bvh,
-                );
-            }
-        }
-        if cfg.mask.contains(SnapKind::Perpendicular)
-            && let Some(ref_pt) = cfg.reference_point
-        {
+        if let Some(hit) = center_hit {
             let signed = (ref_pt - hit.point).dot(hit.normal);
             let foot = ref_pt - hit.normal * signed;
-            consider(
+            if let Some(c) = make_snap_candidate(
+                &proj,
+                ray,
+                screen_pos,
+                cfg.tolerance_px,
                 SnapKind::Perpendicular,
                 foot,
                 Some(hit.normal),
                 hit.pick_id,
                 Some(hit.instance_id),
                 true,
-                bvh,
-            );
+            ) {
+                tier.push(c);
+            }
         }
-        if cfg.mask.contains(SnapKind::FacePlane) {
-            consider(
-                SnapKind::FacePlane,
-                hit.point,
-                Some(hit.normal),
-                hit.pick_id,
-                Some(hit.instance_id),
+        if let Some(win) = resolve_tier(
+            &mut tier,
+            bvh,
+            ray.origin,
+            clip_planes,
+            cfg.visible_only,
+            &mut occluder_hint,
+        ) {
+            return Some(win);
+        }
+        tier.clear();
+    }
+
+    // Tier 5: NearestEdge.
+    if cfg.mask.contains(SnapKind::NearestEdge) && !segments.is_empty() {
+        for seg in &segments {
+            let (pt, _, _) = closest_ray_segment(ray, seg.a, seg.b);
+            if let Some(c) = make_snap_candidate(
+                &proj,
+                ray,
+                screen_pos,
+                cfg.tolerance_px,
+                SnapKind::NearestEdge,
+                pt,
+                None,
+                seg.pick_id,
+                Some(seg.instance_id),
                 true,
-                bvh,
-            );
+            ) {
+                tier.push(c);
+            }
+        }
+        if let Some(win) = resolve_tier(
+            &mut tier,
+            bvh,
+            ray.origin,
+            clip_planes,
+            cfg.visible_only,
+            &mut occluder_hint,
+        ) {
+            return Some(win);
         }
     }
 
-    // 5. Optional construction-plane grid fallback (lowest priority).
-    if best.is_none()
-        && cfg.mask.contains(SnapKind::Grid)
+    // Tier 6: FacePlane (already confirmed visible by the frontmost center raycast).
+    if cfg.mask.contains(SnapKind::FacePlane)
+        && let Some(hit) = center_hit
+        && let Some(c) = make_snap_candidate(
+            &proj,
+            ray,
+            screen_pos,
+            cfg.tolerance_px,
+            SnapKind::FacePlane,
+            hit.point,
+            Some(hit.normal),
+            hit.pick_id,
+            Some(hit.instance_id),
+            true,
+        )
+    {
+        return Some(c);
+    }
+
+    // Tier 7: Optional construction-plane grid fallback (lowest priority).
+    if cfg.mask.contains(SnapKind::Grid)
         && let (Some(plane), Some(spacing)) = (cfg.construction_plane, cfg.grid_spacing)
         && let Some(t) = ray.intersect_plane(plane)
         && t >= 0.0
@@ -1035,11 +2142,11 @@ pub fn snap_scene(
             let gu = (rel.dot(u) / spacing).round() * spacing;
             let gv = (rel.dot(v) / spacing).round() * spacing;
             let snapped = plane_origin + u * gu + v * gv;
-            if let Some(proj) = camera.world_to_screen_3d(snapped, viewport_size) {
-                let sdist = (proj - screen_pos).length();
+            if let Some(p) = proj.project(snapped) {
+                let sdist = (p - screen_pos).length();
                 if sdist.is_finite() {
                     let ray_t = (snapped - ray.origin).dot(ray.direction).max(0.0);
-                    best = Some(SnapResult {
+                    return Some(SnapResult {
                         kind: SnapKind::Grid,
                         position: snapped,
                         normal: Some(plane.normal),
@@ -1053,7 +2160,7 @@ pub fn snap_scene(
         }
     }
 
-    best
+    None
 }
 
 /// Resolves hierarchical CAD selection candidates under `screen_pos` using strict
@@ -1075,35 +2182,196 @@ pub fn select_scene(
     if flt.mask.is_empty() {
         return Vec::new();
     }
-    let Some(cone) = camera_pick_cone(camera, screen_pos, viewport_size, flt.tolerance_px) else {
+    let Some(proj) = ScreenProjector::new(camera, viewport_size) else {
         return Vec::new();
     };
-    let ray = cone.ray;
+    let Some(frustum) =
+        PickFrustum::from_camera_box(camera, screen_pos, viewport_size, flt.tolerance_px * 1.15)
+    else {
+        return Vec::new();
+    };
+    let ray = frustum.ray;
     let clip_planes = camera.clip_planes();
     let visible_only = flt.policy == SelectionPolicy::VisibleOnly;
 
-    let mut candidates = Vec::new();
-
-    // 1. Vertex and Edge candidates inside cursor pick cone.
     let want_v = flt.mask.contains(SelectionLevel::Vertex);
     let want_e = flt.mask.contains(SelectionLevel::Edge);
+    let surface_level = if flt.mask.contains(SelectionLevel::Face) {
+        Some(SelectionLevel::Face)
+    } else if flt.mask.contains(SelectionLevel::Part) {
+        Some(SelectionLevel::Part)
+    } else if flt.mask.contains(SelectionLevel::Assembly) {
+        Some(SelectionLevel::Assembly)
+    } else {
+        None
+    };
+
+    // 0. Under `VisibleOnly`, run one center raycast first to tighten frustum depth, seed the
+    //    coherent occluder cache, and serve as the frontmost surface hit.
+    let center_hit = if visible_only && (surface_level.is_some() || want_v || want_e) {
+        bvh.raycast(ray, clip_planes, frustum.max_t)
+    } else {
+        None
+    };
+    let mut occluder_hint = center_hit.map_or_else(OccluderHint::new, OccluderHint::from_hit);
+    let sealed = if visible_only {
+        center_hit.and_then(|hit| {
+            SealedPlane::from_hit(
+                hit,
+                &proj,
+                camera,
+                screen_pos,
+                viewport_size,
+                flt.tolerance_px,
+                clip_planes,
+            )
+        })
+    } else {
+        None
+    };
+
+    let segments = if want_v || want_e {
+        let edge_frustum = tightened_frustum(
+            frustum,
+            camera,
+            viewport_size,
+            flt.tolerance_px,
+            center_hit,
+            sealed,
+            visible_only,
+        );
+        match sweep_frustum_segments_or_endpoint(
+            bvh,
+            &proj,
+            screen_pos,
+            flt.tolerance_px,
+            edge_frustum,
+            clip_planes,
+            flt.layer_filter,
+            true,
+            sealed,
+            center_hit,
+            visible_only,
+            visible_only && want_v,
+            !visible_only || want_e,
+            &mut occluder_hint,
+        ) {
+            FrontSweepResult::Endpoint(win) => {
+                return vec![SelectionCandidate {
+                    level: SelectionLevel::Vertex,
+                    pick_id: SelectionLevel::Vertex.normalize_pick_id(win.pick_id),
+                    raw_pick_id: win.pick_id,
+                    instance_id: win.instance_id,
+                    world_pos: win.position,
+                    normal: None,
+                    ray_t: win.ray_t,
+                    screen_distance_px: win.screen_distance_px,
+                    geometry: SelectionGeometry::Vertex(win.position),
+                }];
+            }
+            FrontSweepResult::Segments(segs) => segs,
+        }
+    } else {
+        Vec::new()
+    };
+
+    if visible_only {
+        // Tier 0 (Vertex) was already resolved via branch-and-bound in the frustum sweep above.
+
+        // Tier 1: Edge.
+        if want_e && !segments.is_empty() {
+            let mut e_cands: Vec<SelectionCandidate> = Vec::new();
+            for seg in &segments {
+                if !flt.accepts_pick(seg.pick_id) {
+                    continue;
+                }
+                let (pt, _, ray_t) = closest_ray_segment(ray, seg.a, seg.b);
+                if let Some(p) = proj.project(pt) {
+                    let sdist = (p - screen_pos).length();
+                    if sdist <= flt.tolerance_px && ray_t >= 0.0 {
+                        e_cands.push(SelectionCandidate {
+                            level: SelectionLevel::Edge,
+                            pick_id: SelectionLevel::Edge.normalize_pick_id(seg.pick_id),
+                            raw_pick_id: seg.pick_id,
+                            instance_id: Some(seg.instance_id),
+                            world_pos: pt,
+                            normal: None,
+                            ray_t,
+                            screen_distance_px: sdist,
+                            geometry: SelectionGeometry::Edge(seg.a, seg.b),
+                        });
+                    }
+                }
+            }
+            e_cands.sort_by(|a, b| {
+                a.screen_distance_px
+                    .total_cmp(&b.screen_distance_px)
+                    .then_with(|| a.ray_t.total_cmp(&b.ray_t))
+                    .then_with(|| a.raw_pick_id.to_u64().cmp(&b.raw_pick_id.to_u64()))
+                    .then_with(|| a.instance_id.cmp(&b.instance_id))
+            });
+            for cand in e_cands {
+                if is_point_visible(
+                    bvh,
+                    ray.origin,
+                    cand.world_pos,
+                    clip_planes,
+                    true,
+                    &mut occluder_hint,
+                ) {
+                    return vec![cand];
+                }
+            }
+        }
+
+        // Tier 2+: Face / Part / Assembly (already confirmed visible by center raycast).
+        if let (Some(level), Some(hit)) = (surface_level, center_hit)
+            && flt.accepts_pick(hit.pick_id)
+        {
+            let geometry = match level {
+                SelectionLevel::Face => SelectionGeometry::Face {
+                    normal: hit.normal,
+                    vertices: hit.vertices,
+                },
+                SelectionLevel::Part => SelectionGeometry::Part,
+                SelectionLevel::Assembly => SelectionGeometry::Assembly,
+                SelectionLevel::Vertex | SelectionLevel::Edge => SelectionGeometry::Part,
+            };
+            return vec![SelectionCandidate {
+                level,
+                pick_id: level.normalize_pick_id(hit.pick_id),
+                raw_pick_id: hit.pick_id,
+                instance_id: Some(hit.instance_id),
+                world_pos: hit.point,
+                normal: Some(hit.normal),
+                ray_t: hit.t,
+                screen_distance_px: 0.0,
+                geometry,
+            }];
+        }
+        return Vec::new();
+    }
+
+    // Through policy: keep all unclipped candidates sorted by `(level, depth, screen distance)`
+    // with duplicates merged.
+    let mut candidates: Vec<SelectionCandidate> = Vec::new();
     if want_v || want_e {
-        let segments = collect_cone_segments(bvh, cone, clip_planes, flt.layer_filter);
+        let mut seen_vertices: FastHashSet<(u32, [u64; 3])> = FastHashSet::default();
         for seg in &segments {
             if !flt.accepts_pick(seg.pick_id) {
                 continue;
             }
             if want_v {
                 for pt in [seg.a, seg.b] {
-                    let Some(proj) = camera.world_to_screen_3d(pt, viewport_size) else {
+                    if !seen_vertices.insert((seg.instance_id, vec3_exact_key(pt))) {
+                        continue;
+                    }
+                    let Some(p) = proj.project(pt) else {
                         continue;
                     };
-                    let sdist = (proj - screen_pos).length();
+                    let sdist = (p - screen_pos).length();
                     let ray_t = (pt - ray.origin).dot(ray.direction);
-                    if sdist <= flt.tolerance_px
-                        && ray_t >= 0.0
-                        && is_point_visible(bvh, ray.origin, pt, clip_planes, visible_only)
-                    {
+                    if sdist <= flt.tolerance_px && ray_t >= 0.0 {
                         candidates.push(SelectionCandidate {
                             level: SelectionLevel::Vertex,
                             pick_id: SelectionLevel::Vertex.normalize_pick_id(seg.pick_id),
@@ -1120,12 +2388,9 @@ pub fn select_scene(
             }
             if want_e {
                 let (pt, _, ray_t) = closest_ray_segment(ray, seg.a, seg.b);
-                if let Some(proj) = camera.world_to_screen_3d(pt, viewport_size) {
-                    let sdist = (proj - screen_pos).length();
-                    if sdist <= flt.tolerance_px
-                        && ray_t >= 0.0
-                        && is_point_visible(bvh, ray.origin, pt, clip_planes, visible_only)
-                    {
+                if let Some(p) = proj.project(pt) {
+                    let sdist = (p - screen_pos).length();
+                    if sdist <= flt.tolerance_px && ray_t >= 0.0 {
                         candidates.push(SelectionCandidate {
                             level: SelectionLevel::Edge,
                             pick_id: SelectionLevel::Edge.normalize_pick_id(seg.pick_id),
@@ -1142,22 +2407,10 @@ pub fn select_scene(
             }
         }
     }
-
-    // 2. Face / Part / Assembly candidates along the exact cursor ray.
-    let surface_level = if flt.mask.contains(SelectionLevel::Face) {
-        Some(SelectionLevel::Face)
-    } else if flt.mask.contains(SelectionLevel::Part) {
-        Some(SelectionLevel::Part)
-    } else if flt.mask.contains(SelectionLevel::Assembly) {
-        Some(SelectionLevel::Assembly)
-    } else {
-        None
-    };
-
     if let Some(level) = surface_level {
-        let mut push_hit = |hit: RayHit| {
+        for hit in bvh.raycast_all(ray, clip_planes, frustum.max_t) {
             if !flt.accepts_pick(hit.pick_id) {
-                return;
+                continue;
             }
             let geometry = match level {
                 SelectionLevel::Face => SelectionGeometry::Face {
@@ -1179,31 +2432,19 @@ pub fn select_scene(
                 screen_distance_px: 0.0,
                 geometry,
             });
-        };
-
-        if visible_only {
-            if let Some(hit) = bvh.raycast(ray, clip_planes, cone.max_t) {
-                push_hit(hit);
-            }
-        } else {
-            for hit in bvh.raycast_all(ray, clip_planes, cone.max_t) {
-                push_hit(hit);
-            }
         }
     }
 
-    // Sort by strict CAD priority (`Vertex > Edge > Face > Part > Assembly`), then screen
-    // proximity (for vertices/edges) and ray depth (front-to-back).
     candidates.sort_by(|a, b| {
         a.level
             .priority_rank()
             .cmp(&b.level.priority_rank())
             .then_with(|| a.ray_t.total_cmp(&b.ray_t))
             .then_with(|| a.screen_distance_px.total_cmp(&b.screen_distance_px))
+            .then_with(|| a.raw_pick_id.to_u64().cmp(&b.raw_pick_id.to_u64()))
+            .then_with(|| a.instance_id.cmp(&b.instance_id))
     });
 
-    // Deduplicate identical entities (e.g. shared vertices from adjacent edges or multiple
-    // triangles on the same face/part).
     let mut deduped: Vec<SelectionCandidate> = Vec::with_capacity(candidates.len());
     for cand in candidates {
         let duplicate = deduped.iter().any(|existing| {
@@ -1224,25 +2465,6 @@ pub fn select_scene(
         });
         if !duplicate {
             deduped.push(cand);
-        }
-    }
-
-    if visible_only {
-        // For VisibleOnly with multiple Vertex/Edge hits inside tolerance, prefer closest to cursor
-        // within the highest winning level.
-        if let Some(win_level) = deduped.first().map(|c| c.level) {
-            let mut best_in_level: Option<SelectionCandidate> = None;
-            for cand in deduped.into_iter().filter(|c| c.level == win_level) {
-                let better = best_in_level.is_none_or(|cur| {
-                    cand.screen_distance_px < cur.screen_distance_px - 1e-6
-                        || ((cand.screen_distance_px - cur.screen_distance_px).abs() <= 1e-6
-                            && cand.ray_t < cur.ray_t)
-                });
-                if better {
-                    best_in_level = Some(cand);
-                }
-            }
-            return best_in_level.into_iter().collect();
         }
     }
     deduped
@@ -1816,5 +3038,114 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    #[test]
+    fn box_corner_endpoint_snap_survives_many_hidden_rear_parts_both_directions() {
+        let make_unit_box = |half: f64, obj_id: u32| -> Arc<TriangleBvh> {
+            let p000 = Vec3::new(-half, -half, -half);
+            let p100 = Vec3::new(half, -half, -half);
+            let p110 = Vec3::new(half, half, -half);
+            let p010 = Vec3::new(-half, half, -half);
+            let p001 = Vec3::new(-half, -half, half);
+            let p101 = Vec3::new(half, -half, half);
+            let p111 = Vec3::new(half, half, half);
+            let p011 = Vec3::new(-half, half, half);
+            let quads = [
+                (p001, p101, p111, p011, 0u16),
+                (p010, p110, p100, p000, 1u16),
+                (p100, p110, p111, p101, 2u16),
+                (p010, p000, p001, p011, 3u16),
+                (p110, p010, p011, p111, 4u16),
+                (p000, p100, p101, p001, 5u16),
+            ];
+            let mut tris = Vec::new();
+            for (i, (a, b, c, d, sub)) in quads.into_iter().enumerate() {
+                let pid = PickId::new(1, obj_id, sub);
+                tris.push(BvhTriangle::new(a, b, c, pid, (i * 2) as u32).unwrap());
+                tris.push(BvhTriangle::new(a, c, d, pid, (i * 2 + 1) as u32).unwrap());
+            }
+            let segs = [
+                (p000, p100),
+                (p100, p110),
+                (p110, p010),
+                (p010, p000),
+                (p001, p101),
+                (p101, p111),
+                (p111, p011),
+                (p011, p001),
+                (p000, p001),
+                (p100, p101),
+                (p110, p111),
+                (p010, p011),
+            ];
+            let edges = segs
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, (a, b))| BvhEdge::new(a, b, PickId::new(1, obj_id, 0), i as u32))
+                .collect();
+            Arc::new(TriangleBvh::build(tris, edges))
+        };
+
+        let vp = Vec2::new(1920.0, 1080.0);
+        // Test BOTH opposite camera directions AND both instance-ID orderings so tree traversal
+        // order can never mask the MAX_CONE_EDGES truncation bug.
+        for &(dir_label, cam_sign) in &[("from_-Y", -1.0_f64), ("from_+Y", 1.0_f64)] {
+            let corner = Vec3::new(1.0, cam_sign * 1.0, 1.0);
+            let cam = Camera::perspective_3d(
+                Vec3::new(0.4, cam_sign * 6.0, 1.8),
+                Vec3::new(0.4, 0.0, 0.4),
+                Vec3::Z,
+                45.0_f64.to_radians(),
+                0.05,
+            );
+            let corner_px = cam.world_to_screen_3d(corner, vp).unwrap();
+            let probe_px = corner_px + Vec2::new(-3.0 * cam_sign.signum(), 3.0);
+            let ray = cam.screen_ray(probe_px, vp).unwrap();
+            let corner_t = (corner - ray.origin).dot(ray.direction);
+
+            for &hidden_count in &[0usize, 60, 120, 400] {
+                let mut scene = SceneBvh::new();
+                // Place `hidden_count` small boxes strictly behind the foreground box directly
+                // inside the cursor pick cone along `ray`.
+                let rear_proto = make_unit_box(0.06, 100);
+                for k in 0..hidden_count {
+                    let t = corner_t + 2.5 + (k as f64) * 0.04;
+                    let jitter_x = ((k % 5) as f64 - 2.0) * 0.01;
+                    let jitter_z = (((k / 5) % 5) as f64 - 2.0) * 0.01;
+                    let pos = ray.at(t) + Vec3::new(jitter_x, 0.0, jitter_z);
+                    scene.set_instance(k, pos, true, Arc::clone(&rear_proto));
+                }
+                // Large foreground occluding box at origin [-1..1]^3
+                scene.set_instance(hidden_count, Vec3::ZERO, true, make_unit_box(1.0, 1));
+
+                let res = snap_scene(
+                    &mut scene,
+                    &cam,
+                    probe_px,
+                    vp,
+                    SnapConfig {
+                        mask: SnapMask::ALL,
+                        tolerance_px: 14.0,
+                        visible_only: true,
+                        ..SnapConfig::default()
+                    },
+                )
+                .unwrap_or_else(|| {
+                    panic!("expected Endpoint snap ({dir_label}, hidden={hidden_count}), got None")
+                });
+                assert_eq!(
+                    res.kind,
+                    SnapKind::Endpoint,
+                    "expected Endpoint ({dir_label}, hidden={hidden_count}), got {:?}",
+                    res.kind
+                );
+                assert!(
+                    res.position.approx_eq(corner, 1e-9),
+                    "expected corner {corner:?} ({dir_label}, hidden={hidden_count}), got {:?}",
+                    res.position
+                );
+            }
+        }
     }
 }
