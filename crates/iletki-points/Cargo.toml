@@ -1,0 +1,19 @@
+[package]
+name = "iletki-points"
+description = "High-precision f64 octree 3D point cloud layer, scientific 1D colormaps, Eye-Dome Lighting and 64-bit GPU picking for iletki"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+documentation = "https://docs.rs/iletki-points"
+
+[dependencies]
+iletki-core.workspace = true
+iletki-wgpu.workspace = true
+bytemuck.workspace = true
+
+[lints]
+workspace = true

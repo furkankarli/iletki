@@ -746,6 +746,7 @@ dependencies = [
  "iletki-3d",
  "iletki-core",
  "iletki-kit",
+ "iletki-points",
  "iletki-wgpu",
 ]
 
@@ -799,6 +800,15 @@ dependencies = [
  "bytemuck",
  "iletki-2d",
  "iletki-3d",
+ "iletki-core",
+ "iletki-wgpu",
+]
+
+[[package]]
+name = "iletki-points"
+version = "0.1.1"
+dependencies = [
+ "bytemuck",
  "iletki-core",
  "iletki-wgpu",
 ]

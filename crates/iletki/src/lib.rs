@@ -57,3 +57,11 @@ pub use iletki_kit as kit;
     feature = "kit-annotations"
 ))]
 pub use iletki_kit::*;
+
+#[cfg(feature = "points")]
+pub use iletki_points as points;
+#[cfg(feature = "points")]
+pub use iletki_points::{
+    ColorMap, ColorMode, EdlConfig, ElevationAxis, Point3D, PointCloud, PointCloud3DLayer,
+    PointCloudConfig, PointCloudId, PointCloudPlugin, PointShape, PointSizeMode,
+};
