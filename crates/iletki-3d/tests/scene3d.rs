@@ -3798,3 +3798,369 @@ fn opt_in_cpu_bvh_and_spatial_query_match_gpu_picks_at_utm_coordinates() {
     assert!(scene.cpu_bvh().is_none());
     assert!(scene.raycast_screen(&cam, top_px, vp).is_none());
 }
+
+#[test]
+fn m8_1_clustered_gpu_culling_and_normal_cones_match_reference_and_respect_clip_planes() {
+    let instance =
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    let Ok(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::LowPower,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+        ..wgpu::RequestAdapterOptions::default()
+    }))
+    .or_else(|_| {
+        block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: None,
+            force_fallback_adapter: true,
+            ..wgpu::RequestAdapterOptions::default()
+        }))
+    }) else {
+        return;
+    };
+    let wanted = wgpu::Features::MULTI_DRAW_INDIRECT_COUNT
+        | wgpu::Features::DEPTH32FLOAT_STENCIL8
+        | wgpu::Features::CLIP_DISTANCES;
+    let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("iletki-3d m8.1 cluster cull test"),
+        required_features: adapter.features() & wanted,
+        ..wgpu::DeviceDescriptor::default()
+    })) else {
+        return;
+    };
+    let is_gl = device.adapter_info().backend == wgpu::Backend::Gl;
+    let expect_gpu_cull = !is_gl
+        && device
+            .features()
+            .contains(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT);
+
+    let make_uv_sphere = |origin: Vec3,
+                          lat_steps: usize,
+                          lon_steps: usize,
+                          radius: f64,
+                          obj_id: u32,
+                          color: [u8; 4]|
+     -> Mesh3D {
+        let mut mesh = Mesh3D::at_origin(origin).with_closed_solid(true);
+        let pt = |i: usize, j: usize| -> Vec3 {
+            let phi = std::f64::consts::PI * (i as f64) / (lat_steps as f64);
+            let theta = 2.0 * std::f64::consts::PI * (j as f64) / (lon_steps as f64);
+            Vec3::new(
+                radius * phi.sin() * theta.cos(),
+                radius * phi.sin() * theta.sin(),
+                radius * phi.cos(),
+            )
+        };
+        let pid = PickId::new(1, obj_id, 0);
+        for i in 0..lat_steps {
+            for j in 0..lon_steps {
+                let p00 = pt(i, j);
+                let p10 = pt(i + 1, j);
+                let p11 = pt(i + 1, (j + 1) % lon_steps);
+                let p01 = pt(i, (j + 1) % lon_steps);
+                if i + 1 < lat_steps {
+                    mesh.push_triangle(p00, p10, p11, color, pid);
+                }
+                if i > 0 {
+                    mesh.push_triangle(p00, p11, p01, color, pid);
+                }
+            }
+        }
+        mesh
+    };
+
+    // 18 closed-solid spheres (~7,920 tris = 62 128-tri clusters each -> 1,116 cluster cull items
+    // from only 18 chunks!) plus 1 open back-facing single-sided shell (closed_solid = false).
+    let mut scene = Scene3DLayer::new(1);
+    for idx in 0..18u32 {
+        let col = (idx % 6) as f64;
+        let row = (idx / 6) as f64;
+        let origin = Vec3::new((col - 2.5) * 4.2, (row - 1.0) * 4.2, 0.0);
+        let color = [
+            120u8.saturating_add((idx * 7) as u8),
+            165u8.saturating_sub((idx * 3) as u8),
+            210u8,
+            255,
+        ];
+        scene.insert(make_uv_sphere(origin, 56, 72, 1.5, 100 + idx, color));
+    }
+
+    // Open-shell back-facing sheet (outward normal points -Z, AWAY from camera at +Z) with 512 tris
+    // so it is clustered too, but closed_solid = false -> MUST NEVER be backface-culled!
+    let mut open_shell = Mesh3D::at_origin(Vec3::new(0.0, 0.0, 2.2));
+    assert!(!open_shell.closed_solid);
+    let cells = 16usize;
+    let step = 1.6 / (cells as f64);
+    for iy in 0..cells {
+        for ix in 0..cells {
+            let x0 = -0.8 + (ix as f64) * step;
+            let y0 = -0.8 + (iy as f64) * step;
+            let x1 = x0 + step;
+            let y1 = y0 + step;
+            // Winding chosen so geometric normal points +Z away from a camera on -Z, or -Z away from
+            // a camera on +Z: (p10 - p00) x (p01 - p00) = (+X) x (+Y) = +Z; flip to -Z!
+            open_shell.push_quad(
+                Vec3::new(x0, y0, 0.0),
+                Vec3::new(x0, y1, 0.0),
+                Vec3::new(x1, y1, 0.0),
+                Vec3::new(x1, y0, 0.0),
+                [240, 80, 50, 255],
+                PickId::new(1, 999, 0),
+            );
+        }
+    }
+    let open_id = scene.insert(open_shell);
+    assert!(!scene.is_chunk_closed_solid(open_id));
+
+    let mut host = ViewportHost::new(
+        &device,
+        ViewportConfig {
+            color_format: wgpu::TextureFormat::Rgba8Unorm,
+            msaa_samples: 1,
+            clear_color: [0.05, 0.07, 0.11, 1.0],
+            upload_budget: iletki_core::UploadBudget::UNLIMITED,
+            initial_px: [256, 160],
+            ..ViewportConfig::default()
+        },
+    )
+    .unwrap();
+
+    let render_two =
+        |host: &mut ViewportHost, scene: &mut Scene3DLayer| -> iletki_wgpu::RgbaImage {
+            for _ in 0..2 {
+                let mut enc = device.create_command_encoder(&Default::default());
+                host.render_to_texture(&device, &queue, &mut enc, &(), &mut [scene]);
+                queue.submit([enc.finish()]);
+            }
+            host.readback_rgba_blocking(&device, &queue).unwrap()
+        };
+
+    // 1. Perspective view: verify few-chunk clustered GPU culling activates and normal-cone
+    //    backface culling produces a pixel-identical render while keeping the open shell visible.
+    let persp_cam = Camera::perspective_3d(
+        Vec3::new(0.0, 0.0, 18.0),
+        Vec3::ZERO,
+        Vec3::Y,
+        45.0_f64.to_radians(),
+        0.1,
+    );
+    *host.camera_mut() = persp_cam.clone();
+    scene.set_backface_culling(false);
+    let persp_ref = render_two(&mut host, &mut scene);
+
+    if expect_gpu_cull {
+        assert!(
+            <Scene3DLayer as ViewportLayer<()>>::uses_gpu_culling(&scene, host.id()),
+            "18 clustered spheres (>1024 cluster items) must activate GPU culling"
+        );
+    }
+
+    scene.set_backface_culling(true);
+    assert!(scene.backface_culling());
+    let persp_bf = render_two(&mut host, &mut scene);
+    let diff_count = persp_ref
+        .pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(persp_bf.pixels.as_chunks::<4>().0)
+        .filter(|(a, b)| a != b)
+        .count();
+    let sample_diffs: Vec<_> = persp_ref
+        .pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(persp_bf.pixels.as_chunks::<4>().0)
+        .enumerate()
+        .filter(|(_, (a, b))| a != b)
+        .take(8)
+        .map(|(idx, (a, b))| (idx % 256, idx / 256, a.to_vec(), b.to_vec()))
+        .collect();
+    assert_eq!(
+        diff_count, 0,
+        "perspective normal-cone culling on closed solids must match reference pixel-for-pixel (diffs={diff_count}, samples={sample_diffs:?})"
+    );
+
+    // Center pixel hits the open back-facing red shell (must NOT have been culled!).
+    let center_px = persp_bf.pixel(128, 80).unwrap();
+    assert!(
+        center_px[0] > 140 && center_px[1] < 100 && center_px[2] < 90,
+        "open shell with closed_solid=false must never be backface-culled, got {center_px:?}"
+    );
+
+    // Exact 64-bit GPU pick parity with clustered GPU culling + backface culling enabled.
+    let picks = host
+        .pick_rect_blocking(&device, &queue, &(), &mut [&mut scene], [0, 0, 256, 160])
+        .unwrap();
+    let pick_objs: std::collections::HashSet<u32> = picks.iter().map(|h| h.id.object).collect();
+    assert!(
+        pick_objs.contains(&999) && pick_objs.contains(&108),
+        "GPU pick must hit open shell and clustered closed solids, got {pick_objs:?}"
+    );
+
+    // 2. Orthographic view: normal-cone culling also matches reference pixel-for-pixel.
+    let ortho_cam = Camera::ortho_3d(
+        Vec3::new(0.0, 0.0, 18.0),
+        Vec3::ZERO,
+        Vec3::Y,
+        16.0,
+        0.1,
+        40.0,
+    );
+    *host.camera_mut() = ortho_cam;
+    scene.set_backface_culling(false);
+    let ortho_ref = render_two(&mut host, &mut scene);
+    scene.set_backface_culling(true);
+    let ortho_bf = render_two(&mut host, &mut scene);
+    assert_eq!(
+        ortho_ref.pixels, ortho_bf.pixels,
+        "orthographic normal-cone culling on closed solids must match reference pixel-for-pixel"
+    );
+
+    // 3. Section clip plane slicing right through the spheres MUST auto-suspend normal-cone
+    //    culling so interior back faces remain completely visible!
+    let mut clipped_cam = persp_cam;
+    clipped_cam.set_clip_planes(&[Plane::from_normal_point(
+        Vec3::new(0.0, 0.0, -1.0),
+        Vec3::new(0.0, 0.0, 0.0),
+    )
+    .unwrap()]);
+    *host.camera_mut() = clipped_cam;
+    scene.set_backface_culling(false);
+    let cut_ref = render_two(&mut host, &mut scene);
+    scene.set_backface_culling(true);
+    let cut_bf = render_two(&mut host, &mut scene);
+    assert_eq!(
+        cut_ref.pixels, cut_bf.pixels,
+        "active section clip planes must suspend normal-cone culling so cut solid interiors stay visible"
+    );
+}
+
+#[test]
+fn m8_1_render_bundle_cache_matches_across_orbit_grid_and_invalidations() {
+    let Some((device, queue)) = create_headless_device() else {
+        return;
+    };
+
+    let mut scene = Scene3DLayer::new(1);
+    let custom_mat = scene.insert_material(Material3D::surface([0.86, 0.63, 0.27, 1.0], 0.4, 0.25));
+    let mut ids = Vec::new();
+    for ix in 0..4 {
+        for iy in 0..4 {
+            let mut mesh = Mesh3D::at_origin(Vec3::new(
+                (ix as f64 - 1.5) * 2.4,
+                (iy as f64 - 1.5) * 2.4,
+                0.0,
+            ));
+            let obj = (ix * 4 + iy + 1) as u32;
+            mesh.push_box_with_edges(
+                Vec3::new(-0.7, -0.7, 0.0),
+                Vec3::new(0.7, 0.7, 1.4),
+                [140, 175, 220, 255],
+                [25, 30, 40, 255],
+                PickId::new(1, obj, 0),
+                true,
+            );
+            let id = scene.insert(mesh);
+            if (ix + iy) % 3 == 0 {
+                scene.set_chunk_material(id, custom_mat);
+            }
+            ids.push(id);
+        }
+    }
+    // Pair with an InfiniteGrid3DLayer rendered AFTER Scene3DLayer in the same opaque pass
+    // to verify @group(0) camera bind group is restored immediately after execute_bundles().
+    let mut grid = InfiniteGrid3DLayer::new(2, Grid3DConfig::default());
+
+    let mut host = ViewportHost::new(
+        &device,
+        ViewportConfig {
+            color_format: wgpu::TextureFormat::Rgba8Unorm,
+            msaa_samples: 4,
+            clear_color: [0.05, 0.07, 0.10, 1.0],
+            upload_budget: iletki_core::UploadBudget::UNLIMITED,
+            initial_px: [240, 160],
+            ..ViewportConfig::default()
+        },
+    )
+    .unwrap();
+
+    let cam_a = Camera::perspective_3d(
+        Vec3::new(9.0, -10.0, 8.0),
+        Vec3::new(0.0, 0.0, 0.7),
+        Vec3::Z,
+        45.0_f64.to_radians(),
+        0.1,
+    );
+    let cam_b = Camera::perspective_3d(
+        Vec3::new(-9.0, -10.0, 8.5),
+        Vec3::new(0.0, 0.0, 0.7),
+        Vec3::Z,
+        45.0_f64.to_radians(),
+        0.1,
+    );
+
+    let render = |host: &mut ViewportHost,
+                  scene: &mut Scene3DLayer,
+                  grid: &mut InfiniteGrid3DLayer|
+     -> iletki_wgpu::RgbaImage {
+        let mut enc = device.create_command_encoder(&Default::default());
+        host.render_to_texture(&device, &queue, &mut enc, &(), &mut [scene, grid]);
+        queue.submit([enc.finish()]);
+        host.readback_rgba_blocking(&device, &queue).unwrap()
+    };
+
+    // Frame 1 & Frame 2 (orbit reuse of cached RenderBundle): both must render scene + grid cleanly.
+    *host.camera_mut() = cam_a.clone();
+    let frame_a = render(&mut host, &mut scene, &mut grid);
+    *host.camera_mut() = cam_b;
+    let frame_b = render(&mut host, &mut scene, &mut grid);
+    assert_ne!(
+        frame_a.pixels, frame_b.pixels,
+        "orbiting camera must update rendered image via camera UBO while reusing static bundle"
+    );
+
+    // Return to cam_a: cached RenderBundle must reproduce frame_a bit-for-bit!
+    *host.camera_mut() = cam_a.clone();
+    let frame_a_again = render(&mut host, &mut scene, &mut grid);
+    assert_eq!(
+        frame_a.pixels, frame_a_again.pixels,
+        "returning to cam_a with cached RenderBundle must reproduce exact pixels"
+    );
+
+    // Style toggle (Shaded hides authored edges) must invalidate bundle cleanly.
+    scene.set_visual_style(VisualStyle::Shaded);
+    let frame_shaded = render(&mut host, &mut scene, &mut grid);
+    assert_ne!(
+        frame_a.pixels, frame_shaded.pixels,
+        "toggling VisualStyle::Shaded must invalidate cached RenderBundle and hide edges"
+    );
+
+    // Clip plane toggle must invalidate bundle and switch to clipped pipelines.
+    let mut clipped = cam_a.clone();
+    clipped.set_clip_planes(&[Plane::from_normal_point(
+        Vec3::new(0.0, 0.0, -1.0),
+        Vec3::new(0.0, 0.0, 0.6),
+    )
+    .unwrap()]);
+    *host.camera_mut() = clipped;
+    let frame_clipped = render(&mut host, &mut scene, &mut grid);
+    assert_ne!(
+        frame_shaded.pixels, frame_clipped.pixels,
+        "adding a clip plane must invalidate cached RenderBundle and clip geometry"
+    );
+
+    // Removing chunks must invalidate bundle and update scene cleanly.
+    *host.camera_mut() = cam_a;
+    scene.set_visual_style(VisualStyle::ShadedWithEdges);
+    for id in ids.into_iter().take(8) {
+        scene.remove(id);
+    }
+    let frame_half = render(&mut host, &mut scene, &mut grid);
+    assert_ne!(
+        frame_a.pixels, frame_half.pixels,
+        "removing chunks must invalidate cached RenderBundle"
+    );
+}

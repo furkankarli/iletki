@@ -1036,6 +1036,7 @@ impl ViewportHost {
             queue,
             camera: &self.camera,
             camera_bind_group_layout: self.camera_gpu.layout(),
+            camera_bind_group: self.camera_gpu.bind_group(),
             world,
             active_px: size.active_px,
             logical_size: logical,

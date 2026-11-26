@@ -586,6 +586,18 @@ impl StorageDraws {
                 .any(|cmd| matches!(cmd, StorageDraw::Packed { .. }))
     }
 
+    pub(crate) fn has_direct(&self) -> bool {
+        !self.indirect.direct.is_empty()
+            || self
+                .commands
+                .iter()
+                .any(|cmd| matches!(cmd, StorageDraw::Direct(_)))
+    }
+
+    pub(crate) fn can_record_bundle(&self) -> bool {
+        !self.indirect.active && self.indirect.rep_groups.is_empty() && !self.has_direct()
+    }
+
     #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
     pub(crate) fn count(&self) -> usize {
         let base = if self.indirect.active {
@@ -1030,6 +1042,74 @@ impl StorageDraws {
         }
         self.indirect.rep_entries.clear();
         self.upload_repeated_instances(device, queue);
+    }
+
+    /// Records packed/repeated draws into a reusable [`wgpu::RenderBundleEncoder`] for static
+    /// opaque scenes (`can_record_bundle()` must hold). Caller must bind `@group(0)` on `enc`
+    /// prior to calling this method.
+    pub(crate) fn record_bundle<'a>(
+        &'a self,
+        enc: &mut wgpu::RenderBundleEncoder<'a>,
+        storage_bg: &'a wgpu::BindGroup,
+        pipelines: &PaintPipelines<'a>,
+    ) {
+        if self.commands.is_empty() || !self.can_record_bundle() {
+            return;
+        }
+        let mut group_bound = false;
+        let mut bound_page: Option<(*const GeometryPage, bool)> = None;
+        for command in &self.commands {
+            let StorageDraw::Packed {
+                geometry,
+                elements,
+                instances,
+            } = command
+            else {
+                continue;
+            };
+            if !group_bound {
+                enc.set_bind_group(1, storage_bg, &[]);
+                group_bound = true;
+            }
+            let is_repeated = instances.is_some();
+            let page_key = (Arc::as_ptr(geometry), is_repeated);
+            if bound_page != Some(page_key) {
+                let is_flat = geometry.kind() == PageKind::IndexedFlat;
+                let slots = if is_repeated {
+                    let pipeline = if is_flat {
+                        pipelines.repeated_flat.or(pipelines.repeated_smooth)
+                    } else {
+                        pipelines.repeated_smooth
+                    };
+                    let (Some(pipeline), Some(slots)) = (pipeline, geometry.repeated_chunk_ids())
+                    else {
+                        continue;
+                    };
+                    enc.set_pipeline(pipeline);
+                    slots
+                } else {
+                    let pipeline = if is_flat {
+                        pipelines.flat.unwrap_or(pipelines.smooth)
+                    } else {
+                        pipelines.smooth
+                    };
+                    enc.set_pipeline(pipeline);
+                    geometry.slots()
+                };
+                let slot_binding = geometry.bind_vertices_bundle(enc);
+                enc.set_vertex_buffer(slot_binding, slots.slice(..));
+                if let Some(indices) = geometry.indices() {
+                    enc.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint16);
+                }
+                bound_page = Some(page_key);
+            }
+            let inst_range = instances.clone().unwrap_or(0..1);
+            if geometry.indices().is_some() {
+                enc.draw_indexed(elements.clone(), 0, inst_range);
+            } else {
+                enc.draw(elements.clone(), inst_range);
+            }
+        }
     }
 
     /// Replays the retained draw list into `pass` with a single `@group(1)` storage binding.

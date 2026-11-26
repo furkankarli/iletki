@@ -1,5 +1,6 @@
 //! Per-viewport chunk draws and aligned object uniform pages.
 
+use crate::cluster::{ClusterInfo, compute_cluster_info};
 use crate::gpu_cull::GpuCullView;
 use crate::gtao::ViewGtaoState;
 use crate::oit::ViewOitState;
@@ -22,69 +23,106 @@ const PAGE_BYTES: usize = 1024 * 1024;
 const FACE_RANGE_VERTICES: usize = 1536;
 
 pub(crate) struct FaceRanges {
-    bounds: Box<[Bounds3]>,
+    clusters: Box<[ClusterInfo]>,
     vertex_count: u32,
 }
 
 impl FaceRanges {
+    pub(crate) fn from_clusters(clusters: Box<[ClusterInfo]>, vertex_count: u32) -> Self {
+        Self {
+            clusters,
+            vertex_count,
+        }
+    }
+
     pub(crate) fn new(vertices: &[Vertex3D]) -> Option<Self> {
         if vertices.len() < 4 * FACE_RANGE_VERTICES {
             return None;
         }
-        let bounds = vertices.chunks(FACE_RANGE_VERTICES).map(|vertices| {
-            let mut bounds = Bounds3::EMPTY;
-            for vertex in vertices {
-                let [x, y, z] = vertex.position.map(f64::from);
-                let position = Vec3::new(x, y, z);
-                if !position.is_finite() {
-                    // An uncertain range must always go through the rasterizer.
-                    return Bounds3::EMPTY;
-                }
-                bounds.include(position);
-            }
-            bounds
-        });
+        let vertex_count = u32::try_from(vertices.len()).ok()?;
+        let clusters: Box<[ClusterInfo]> = vertices
+            .chunks(FACE_RANGE_VERTICES)
+            .enumerate()
+            .map(|(block, verts)| {
+                let start = (block * FACE_RANGE_VERTICES) as u32;
+                compute_cluster_info(start, verts)
+            })
+            .collect();
         Some(Self {
-            bounds: bounds.collect(),
-            vertex_count: u32::try_from(vertices.len()).ok()?,
+            clusters,
+            vertex_count,
         })
     }
 
-    /// Emits adjacent visible blocks in a single draw and returns the number of omitted vertices.
+    /// Emits adjacent visible clusters in a single draw and returns the number of omitted vertices.
     pub(crate) fn visit_visible(
         &self,
-        mut visible: impl FnMut(Bounds3) -> bool,
+        mut visible: impl FnMut(&ClusterInfo) -> bool,
         mut emit: impl FnMut(Range<u32>),
     ) -> u32 {
-        let mut start = 0;
-        let mut omitted = 0;
-        for (block, &bounds) in self.bounds.iter().enumerate() {
-            if !visible(bounds) {
-                let end = (block * FACE_RANGE_VERTICES) as u32;
-                if start < end {
-                    emit(start..end);
+        let mut run_start: Option<u32> = None;
+        let mut run_end: u32 = 0;
+        let mut omitted = 0u32;
+        for cluster in self.clusters.iter() {
+            let end = cluster
+                .start
+                .saturating_add(cluster.count)
+                .min(self.vertex_count);
+            if visible(cluster) {
+                match run_start {
+                    Some(_) if run_end == cluster.start => {
+                        run_end = end;
+                    }
+                    Some(start) => {
+                        if start < run_end {
+                            emit(start..run_end);
+                        }
+                        run_start = Some(cluster.start);
+                        run_end = end;
+                    }
+                    None => {
+                        run_start = Some(cluster.start);
+                        run_end = end;
+                    }
                 }
-                start = end
-                    .saturating_add(FACE_RANGE_VERTICES as u32)
-                    .min(self.vertex_count);
-                omitted += start - end;
+            } else {
+                if let Some(start) = run_start.take()
+                    && start < run_end
+                {
+                    emit(start..run_end);
+                }
+                omitted = omitted.saturating_add(end.saturating_sub(cluster.start));
             }
         }
-        if start < self.vertex_count {
-            emit(start..self.vertex_count);
+        if let Some(start) = run_start
+            && start < run_end
+        {
+            emit(start..run_end);
         }
         omitted
     }
 
-    pub(crate) fn iter_ranges(&self) -> impl Iterator<Item = (Range<u32>, Bounds3)> + '_ {
-        self.bounds.iter().enumerate().map(|(block, &bounds)| {
-            let start = (block * FACE_RANGE_VERTICES) as u32;
-            let end = start
-                .saturating_add(FACE_RANGE_VERTICES as u32)
-                .min(self.vertex_count);
-            (start..end, bounds)
-        })
+    pub(crate) fn iter_clusters(&self) -> impl Iterator<Item = &ClusterInfo> + '_ {
+        self.clusters.iter()
     }
+}
+
+/// Cache key validating a pre-recorded static opaque [`wgpu::RenderBundle`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OpaqueBundleKey {
+    pub(crate) geometry_rev: u64,
+    pub(crate) pipelines_gen: u64,
+    pub(crate) transforms_gen: u64,
+    pub(crate) materials_gen: u64,
+    pub(crate) use_materials: bool,
+    pub(crate) use_select: bool,
+    pub(crate) has_clip_planes: bool,
+    pub(crate) section_aa: bool,
+    pub(crate) draws_edges: bool,
+    pub(crate) oit_active: bool,
+    pub(crate) color_format: wgpu::TextureFormat,
+    pub(crate) depth_format: wgpu::TextureFormat,
+    pub(crate) msaa_samples: u32,
 }
 
 pub(crate) struct PreparedObject {
@@ -118,6 +156,7 @@ pub(crate) struct ViewObjects {
     pub(crate) retained_geometry_rev: u64,
     pub(crate) retained_full_scene: bool,
     pub(crate) retained_has_edges: bool,
+    pub(crate) opaque_bundle: Option<(OpaqueBundleKey, wgpu::RenderBundle)>,
     pub(crate) outline_bounds: OutlineBounds,
     pub(crate) section_caps: Option<ViewSectionCaps>,
     pub(crate) oit: Option<ViewOitState>,
@@ -159,6 +198,7 @@ impl ViewObjects {
             retained_geometry_rev: 0,
             retained_full_scene: false,
             retained_has_edges: false,
+            opaque_bundle: None,
             outline_bounds: OutlineBounds::default(),
             section_caps: None,
             oit: None,

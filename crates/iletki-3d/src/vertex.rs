@@ -41,6 +41,12 @@ pub struct Mesh3D {
     pub pick_ids: Vec<[u32; 2]>,
     /// Local bounding box relative to [`Mesh3D::origin`].
     pub local_bounds: Bounds3,
+    /// Marks this mesh as a watertight outward-wound (CCW) closed solid eligible for opt-in
+    /// normal-cone cluster backface culling when [`crate::Scene3DLayer::set_backface_culling`] is
+    /// enabled and no section clip planes are active.
+    ///
+    /// Defaults to `false` so open CAD shells and double-sided surfaces are never culled.
+    pub closed_solid: bool,
 }
 
 impl Mesh3D {
@@ -57,7 +63,20 @@ impl Mesh3D {
             edges: Vec::new(),
             pick_ids: Vec::new(),
             local_bounds: Bounds3::EMPTY,
+            closed_solid: false,
         }
+    }
+
+    /// Marks whether this mesh represents a watertight outward-wound (CCW) closed solid.
+    pub fn set_closed_solid(&mut self, closed: bool) {
+        self.closed_solid = closed;
+    }
+
+    /// Builder-style helper marking whether this mesh is a watertight outward-wound closed solid.
+    #[must_use]
+    pub const fn with_closed_solid(mut self, closed: bool) -> Self {
+        self.closed_solid = closed;
+        self
     }
 
     /// World-space bounding box of this mesh.

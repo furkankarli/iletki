@@ -157,6 +157,23 @@ impl VertexBuffers {
             }
         }
     }
+
+    /// Binds mesh attributes into a [`wgpu::RenderBundleEncoder`] and returns the next available
+    /// vertex buffer slot.
+    fn bind_bundle<'a>(&'a self, enc: &mut wgpu::RenderBundleEncoder<'a>) -> u32 {
+        match self {
+            Self::Interleaved(buffer) => {
+                enc.set_vertex_buffer(0, buffer.slice(..));
+                1
+            }
+            Self::Separate(buffers) => {
+                let [positions, attrs] = buffers;
+                enc.set_vertex_buffer(0, positions.slice(..));
+                enc.set_vertex_buffer(1, attrs.slice(..));
+                2
+            }
+        }
+    }
 }
 
 fn bind_vertices(
@@ -210,6 +227,13 @@ impl GeometryPage {
 
     pub(crate) fn bind_vertices(&self, pass: &mut wgpu::RenderPass<'_>) -> u32 {
         self.vertices.bind(pass, None)
+    }
+
+    pub(crate) fn bind_vertices_bundle<'a>(
+        &'a self,
+        enc: &mut wgpu::RenderBundleEncoder<'a>,
+    ) -> u32 {
+        self.vertices.bind_bundle(enc)
     }
 
     pub(crate) fn bind_position(&self, pass: &mut wgpu::RenderPass<'_>) {

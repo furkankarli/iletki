@@ -4,6 +4,7 @@
 //! compute shaders and vertex-stage storage buffers. Scenes made solely of repeated instanced
 //! pages (or small scenes below [`MIN_GPU_CULL_CHUNKS`]) stay on the retained `StorageDraws` path.
 
+use crate::cluster::CONE_DISABLED_CUTOFF;
 use crate::face_batch::{GeometryPage, PageKind, PaintPipelines, VertexRange};
 use crate::objects::FaceRanges;
 use crate::storage_batch::{self, ChunkTransformGpu, ChunkTransformTable, ViewCameraOrigin};
@@ -15,7 +16,7 @@ use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
-const MIN_GPU_CULL_CHUNKS: usize = 1024;
+const MIN_GPU_CULL_ITEMS: usize = 1024;
 const P1_DEPTH_BANDS: u32 = 4;
 
 const FLAG_TRUSTED: u32 = 1 << 0;
@@ -26,12 +27,16 @@ const FLAG_HAS_EDGES: u32 = 1 << 4;
 const FLAG_EDGE_INDEXED: u32 = 1 << 5;
 const FLAG_FACE_REPEATED: u32 = 1 << 6;
 const FLAG_EDGE_REPEATED: u32 = 1 << 7;
+const FLAG_CLOSED_SOLID: u32 = 1 << 8;
+
+const CULL_FLAG_BACKFACE: u32 = 1 << 0;
+const CULL_FLAG_PERSPECTIVE: u32 = 1 << 1;
 
 const DRAW_INDEXED_STRIDE: u64 = 20;
 const DRAW_NON_INDEXED_STRIDE: u64 = 16;
 
 const PHASE1_SUFFIX: &str = r#"
-fn test_visible_phase1(item: ChunkCullItem, offset_rel: vec3<f32>) -> bool {
+fn test_visible_phase1(item: ChunkCullItem, offset_rel: vec3<f32>, t_scale: f32) -> bool {
     let bmin = item.local_min + offset_rel;
     let bmax = item.local_max + offset_rel;
     let mag_xyz = max(abs(bmin), abs(bmax));
@@ -61,6 +66,25 @@ fn test_visible_phase1(item: ChunkCullItem, offset_rel: vec3<f32>) -> bool {
             return false;
         }
     }
+    if ((u.cull_flags & CULL_FLAG_BACKFACE) != 0u
+        && u.clip_plane_count == 0u
+        && (item.flags & FLAG_CLOSED_SOLID) != 0u
+        && (item.flags & FLAG_HAS_EDGES) == 0u
+        && item.cone_cutoff < 1.0)
+    {
+        if ((u.cull_flags & CULL_FLAG_PERSPECTIVE) != 0u) {
+            let center_rel = (bmin + bmax) * 0.5;
+            if (dot(center_rel, item.cone_axis)
+                > length(center_rel) * item.cone_cutoff + item.cone_radius_cos * abs(t_scale))
+            {
+                return false;
+            }
+        } else {
+            if (dot(u.cam_forward.xyz, item.cone_axis) > item.cone_cutoff) {
+                return false;
+            }
+        }
+    }
     return true;
 }
 
@@ -78,7 +102,7 @@ fn cull_phase1_count(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let offset_rel = sub_q32_32(t.whole, t.frac, u.cam_whole, u.cam_frac);
     let trusted = (item.flags & FLAG_TRUSTED) != 0u;
-    if (trusted && !test_visible_phase1(item, offset_rel)) {
+    if (trusted && !test_visible_phase1(item, offset_rel, t.scale)) {
         vis_state[idx] = 0u;
         return;
     }
@@ -339,7 +363,7 @@ pub(crate) struct CullViewUniforms {
     pub(crate) bucket_count: u32,
     pub(crate) repeated_indexed_count: u32,
     pub(crate) repeated_non_indexed_count: u32,
-    pub(crate) _pad0: u32,
+    pub(crate) cull_flags: u32,
     pub(crate) _pad1: u32,
 }
 
@@ -352,6 +376,7 @@ impl CullViewUniforms {
         active_px: [u32; 2],
         anchor: Vec3,
         cull_sections: bool,
+        backface_culling: bool,
         scene: &GpuCullScene,
     ) -> Self {
         let item_count = scene.item_count;
@@ -403,6 +428,14 @@ impl CullViewUniforms {
             }
         }
 
+        let mut cull_flags = 0u32;
+        if backface_culling && camera.clip_planes().is_empty() {
+            cull_flags |= CULL_FLAG_BACKFACE;
+        }
+        if (cam_data.flags & 1) != 0 {
+            cull_flags |= CULL_FLAG_PERSPECTIVE;
+        }
+
         Self {
             view_proj: cam_data.view_proj_rel,
             frustum,
@@ -419,7 +452,7 @@ impl CullViewUniforms {
             bucket_count,
             repeated_indexed_count: scene.repeated_indexed_count,
             repeated_non_indexed_count: scene.repeated_non_indexed_count,
-            _pad0: 0,
+            cull_flags,
             _pad1: 0,
         }
     }
@@ -497,6 +530,12 @@ struct ChunkCullItem {
     edge_first: u32,
     edge_count: u32,
     edge_indirect_base: u32,
+    cone_axis: [f32; 3],
+    cone_cutoff: f32,
+    cone_radius_cos: f32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -681,6 +720,7 @@ pub(crate) struct CullChunkInput<'a> {
     pub(crate) local_bounds: Bounds3,
     pub(crate) trusted: bool,
     pub(crate) translucent: bool,
+    pub(crate) closed_solid: bool,
     pub(crate) vertex_buf: Option<&'a VertexRange>,
     pub(crate) face_ranges: Option<&'a FaceRanges>,
     pub(crate) edge_buf: Option<&'a VertexRange>,
@@ -804,9 +844,16 @@ impl GpuCullScene {
                         } else {
                             0
                         };
+                        let closed_flag = if input.closed_solid && !input.translucent {
+                            FLAG_CLOSED_SOLID
+                        } else {
+                            0
+                        };
                         has_packed_item = true;
                         if let Some(ranges) = input.face_ranges {
-                            for (sub_range, sub_bounds) in ranges.iter_ranges() {
+                            for cluster in ranges.iter_clusters() {
+                                let sub_range = cluster.range();
+                                let sub_bounds = cluster.bounds;
                                 let start = elements.start.saturating_add(sub_range.start);
                                 let count = sub_range.end.saturating_sub(sub_range.start);
                                 if count == 0 {
@@ -825,6 +872,7 @@ impl GpuCullScene {
                                 let flags = FLAG_HAS_FACES
                                     | indexed_flag
                                     | trans_flag
+                                    | closed_flag
                                     | if trusted { FLAG_TRUSTED } else { 0 };
                                 items.push(ChunkCullItem {
                                     local_min: sub_bounds.min.to_f32(),
@@ -834,6 +882,9 @@ impl GpuCullScene {
                                     face_bucket: bucket,
                                     face_first: start,
                                     face_count: count,
+                                    cone_axis: cluster.cone_axis,
+                                    cone_cutoff: cluster.cone_cutoff,
+                                    cone_radius_cos: cluster.cone_radius_cos,
                                     ..ChunkCullItem::default()
                                 });
                             }
@@ -861,6 +912,7 @@ impl GpuCullScene {
                                     face_bucket: bucket,
                                     face_first: elements.start,
                                     face_count: count,
+                                    cone_cutoff: CONE_DISABLED_CUTOFF,
                                     ..ChunkCullItem::default()
                                 });
                             }
@@ -929,6 +981,7 @@ impl GpuCullScene {
                                     edge_bucket: bucket,
                                     edge_first: elements.start,
                                     edge_count: count,
+                                    cone_cutoff: CONE_DISABLED_CUTOFF,
                                     ..ChunkCullItem::default()
                                 });
                             }
@@ -949,7 +1002,9 @@ impl GpuCullScene {
             }
         }
 
-        if packed_chunk_count < MIN_GPU_CULL_CHUNKS || items.is_empty() {
+        if (packed_chunk_count < MIN_GPU_CULL_ITEMS && items.len() < MIN_GPU_CULL_ITEMS)
+            || items.is_empty()
+        {
             return None;
         }
 

@@ -148,6 +148,9 @@ pub struct PrepareCtx<'a, W = ()> {
     pub camera: &'a Camera,
     /// Shared `@group(0)` bind group layout for [`crate::CAMERA_WGSL`].
     pub camera_bind_group_layout: &'a wgpu::BindGroupLayout,
+    /// Shared `@group(0)` camera uniform bind group for recording [`wgpu::RenderBundle`]s during
+    /// preparation.
+    pub camera_bind_group: &'a wgpu::BindGroup,
     /// Shared application world/scene reference.
     pub world: &'a W,
     /// Active viewport size in physical pixels.

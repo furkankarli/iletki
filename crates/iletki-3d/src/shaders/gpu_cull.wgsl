@@ -8,6 +8,10 @@ const FLAG_HAS_EDGES: u32 = 16u;
 const FLAG_EDGE_INDEXED: u32 = 32u;
 const FLAG_FACE_REPEATED: u32 = 64u;
 const FLAG_EDGE_REPEATED: u32 = 128u;
+const FLAG_CLOSED_SOLID: u32 = 256u;
+
+const CULL_FLAG_BACKFACE: u32 = 1u;
+const CULL_FLAG_PERSPECTIVE: u32 = 2u;
 
 const VIS_PREV: u32 = 1u;
 const VIS_DRAWN_P1: u32 = 2u;
@@ -33,7 +37,7 @@ struct CullViewUniforms {
     bucket_count: u32,
     repeated_indexed_count: u32,
     repeated_non_indexed_count: u32,
-    _pad0: u32,
+    cull_flags: u32,
     _pad1: u32,
 };
 
@@ -57,6 +61,12 @@ struct ChunkCullItem {
     edge_first: u32,
     edge_count: u32,
     edge_indirect_base: u32,
+    cone_axis: vec3<f32>,
+    cone_cutoff: f32,
+    cone_radius_cos: f32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 };
 
 struct DrawIndexedArgs {

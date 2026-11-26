@@ -14,6 +14,7 @@
 //!   call) with per-instance 64-bit GPU picking and multi-viewport support.
 
 pub mod bvh;
+mod cluster;
 mod face_batch;
 pub mod gizmo;
 mod gpu_cull;
