@@ -44,13 +44,14 @@ mod preview;
 use iletki::gpu::wgpu;
 use iletki::{
     Annotation, AnnotationPlugin, AnnotationStyle, Blackboard, Bounds2, Bounds3, Cad2DRig,
-    CadSnapPlugin, Camera, CameraTransition, Chunk3DId, DiagnosticView, DirtyFlags, DrawStyle2D,
-    Grid3DConfig, GridStyle, GtaoConfig, InfiniteGrid3DLayer, Instance3D, InstancedMesh3DLayer,
-    MeasureMode, Mesh2D, Mesh3D, Modifiers, OperatorCtx, OperatorOutcome, OrbitPivotTarget,
-    OrbitRig, OutlineConfig, PassTargetDesc, PendingPick, PendingSlotPreview, PickHit, PickId,
-    Plane, PointerButton, Projection, Scene2DLayer, Scene3DLayer, ScrollUnit, SectionCapConfig,
-    SectionCapPattern, SelectionCandidate, SelectionFilter, SelectionLevel, SelectionMask,
-    SelectionPolicy, SnapConfig, SnapKind, SnapMask, StandardView, TransformGizmoLayer, Vec2, Vec3,
+    CadSnapPlugin, Camera, CameraTransition, Chunk3DId, DashPattern, DiagnosticView, DirtyFlags,
+    DrawStyle2D, Grid3DConfig, GridStyle, GtaoConfig, HatchPattern, HatchStyle,
+    InfiniteGrid3DLayer, Instance3D, InstancedMesh3DLayer, LineCap, LineJoin, MeasureMode, Mesh2D,
+    Mesh3D, Modifiers, OperatorCtx, OperatorOutcome, OrbitPivotTarget, OrbitRig, OutlineConfig,
+    PassTargetDesc, PendingPick, PendingSlotPreview, PickHit, PickId, Plane, PointerButton,
+    Projection, Scene2DLayer, Scene3DLayer, ScrollUnit, SectionCapConfig, SectionCapPattern,
+    SelectionCandidate, SelectionFilter, SelectionLevel, SelectionMask, SelectionPolicy,
+    SnapConfig, SnapKind, SnapMask, StandardView, StrokeStyle2D, TransformGizmoLayer, Vec2, Vec3,
     ViewCubeConfig, ViewCubePlugin, ViewportConfig, ViewportHost, ViewportInput, ViewportLayer,
     ViewportMode, ViewportPlugin, VisualStyle, order_to_depth, refine_gpu_pick, select_scene,
 };
@@ -3195,6 +3196,158 @@ fn build_cad_2d(origin: Vec2, linear: bool) -> Mesh2D {
             mesh.push_line(p0, p1, style_grid);
         }
     }
+    // M7.3 CAD Vector Showcase right at the initial camera center (origin + (250, 250)):
+    // holed polygons with ANSI31 / ANSI37 / Brick / Dots parametric hatches, Bézier splines,
+    // circular & elliptical arcs, dashed centerlines, and Miter/Bevel/Round joins at UTM 661 km!
+    let c = origin + Vec2::new(250.0, 250.0);
+    let wall_outer = [
+        c + Vec2::new(-110.0, -55.0),
+        c + Vec2::new(-25.0, -55.0),
+        c + Vec2::new(-25.0, 20.0),
+        c + Vec2::new(-110.0, 20.0),
+    ];
+    let wall_hole = [
+        c + Vec2::new(-88.0, -35.0),
+        c + Vec2::new(-47.0, -35.0),
+        c + Vec2::new(-47.0, 0.0),
+        c + Vec2::new(-88.0, 0.0),
+    ];
+    mesh.push_hatch(
+        &wall_outer,
+        &[&wall_hole],
+        &HatchStyle::new(HatchPattern::Ansi31, 4.5)
+            .with_origin(c)
+            .with_line_width(1.2)
+            .with_background_fill([28, 46, 72, 230]),
+        DrawStyle2D::new(
+            [135, 205, 255, 240],
+            linear,
+            order_to_depth(55, 100),
+            PickId::new(4, 900_001, 0),
+        ),
+    );
+    mesh.push_polyline_styled(
+        &wall_outer,
+        true,
+        StrokeStyle2D::solid(3.0).with_join(LineJoin::Miter),
+        DrawStyle2D::new(
+            [235, 245, 255, 255],
+            linear,
+            order_to_depth(65, 100),
+            PickId::new(4, 900_002, 0),
+        ),
+    );
+    mesh.push_polyline_styled(
+        &wall_hole,
+        true,
+        StrokeStyle2D::solid(2.5).with_join(LineJoin::Bevel),
+        DrawStyle2D::new(
+            [255, 195, 90, 255],
+            linear,
+            order_to_depth(66, 100),
+            PickId::new(4, 900_003, 0),
+        ),
+    );
+
+    // Brick-hatched masonry room + ANSI37 cross-hatched core + Dots concrete pad.
+    let brick_poly = [
+        c + Vec2::new(-10.0, -55.0),
+        c + Vec2::new(65.0, -55.0),
+        c + Vec2::new(65.0, 10.0),
+        c + Vec2::new(-10.0, 10.0),
+    ];
+    mesh.push_hatch(
+        &brick_poly,
+        &[],
+        &HatchStyle::new(HatchPattern::Brick, 9.0)
+            .with_origin(c)
+            .with_line_width(1.1)
+            .with_background_fill([58, 34, 30, 225]),
+        DrawStyle2D::new(
+            [235, 145, 110, 235],
+            linear,
+            order_to_depth(56, 100),
+            PickId::new(4, 900_004, 0),
+        ),
+    );
+    mesh.push_hatch(
+        &[
+            c + Vec2::new(75.0, -55.0),
+            c + Vec2::new(135.0, -55.0),
+            c + Vec2::new(135.0, 10.0),
+            c + Vec2::new(75.0, 10.0),
+        ],
+        &[],
+        &HatchStyle::new(HatchPattern::Ansi37, 6.0)
+            .with_origin(c)
+            .with_line_width(1.0)
+            .with_background_fill([26, 56, 46, 225]),
+        DrawStyle2D::new(
+            [110, 235, 180, 235],
+            linear,
+            order_to_depth(57, 100),
+            PickId::new(4, 900_005, 0),
+        ),
+    );
+
+    // Smooth analytic-AA Cubic Bézier highway spline + dashed centerline + circular/elliptical arcs.
+    mesh.push_cubic_bezier_styled(
+        c + Vec2::new(-110.0, 55.0),
+        c + Vec2::new(-40.0, 125.0),
+        c + Vec2::new(40.0, 15.0),
+        c + Vec2::new(130.0, 85.0),
+        0.15,
+        StrokeStyle2D::solid(4.0)
+            .with_cap(LineCap::Round)
+            .with_join(LineJoin::Round),
+        DrawStyle2D::new(
+            [255, 165, 60, 255],
+            linear,
+            order_to_depth(70, 100),
+            PickId::new(4, 900_010, 0),
+        ),
+    );
+    mesh.push_cubic_bezier_styled(
+        c + Vec2::new(-110.0, 42.0),
+        c + Vec2::new(-40.0, 112.0),
+        c + Vec2::new(40.0, 2.0),
+        c + Vec2::new(130.0, 72.0),
+        0.15,
+        StrokeStyle2D::dashed(2.2, DashPattern::DASHED),
+        DrawStyle2D::new(
+            [115, 240, 255, 255],
+            linear,
+            order_to_depth(71, 100),
+            PickId::new(4, 900_011, 0),
+        ),
+    );
+    mesh.push_circle_styled(
+        c + Vec2::new(28.0, -22.0),
+        22.0,
+        0.1,
+        StrokeStyle2D::dashed(2.4, DashPattern::HIDDEN),
+        DrawStyle2D::new(
+            [255, 235, 110, 255],
+            linear,
+            order_to_depth(72, 100),
+            PickId::new(4, 900_012, 0),
+        ),
+    );
+    mesh.push_elliptical_arc_styled(
+        c + Vec2::new(-68.0, 70.0),
+        Vec2::new(34.0, 18.0),
+        0.35,
+        0.0,
+        std::f64::consts::PI * 1.4,
+        0.1,
+        StrokeStyle2D::solid(3.2).with_cap(LineCap::Square),
+        DrawStyle2D::new(
+            [215, 130, 255, 255],
+            linear,
+            order_to_depth(73, 100),
+            PickId::new(4, 900_013, 0),
+        ),
+    );
     mesh
 }
 
