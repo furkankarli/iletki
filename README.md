@@ -142,6 +142,58 @@ offscreen rendering, live section clipping, selection outlines, MRT selection pr
 and 64-bit picking. CI also runs the standalone egui example (compositing into an egui
 render pass) and the standalone Slint example (`--smoke`).
 
+## Troubleshooting
+
+### Random `SIGSEGV` in parallel GPU tests on Linux (Vulkan loader)
+
+**Symptom:** `cargo test` (or any program that creates Vulkan instances on several threads at
+once) occasionally crashes with `SIGSEGV`. A native backtrace stops in `libvulkan.so.1`:
+
+```text
+#0 loader_get_icd_and_device
+#1 terminator_SetDebugUtilsObjectNameEXT
+#2 SetDebugUtilsObjectNameEXT
+```
+
+Another thread is usually inside `vkEnumeratePhysicalDevices` or `vkCreateInstance` at the
+same moment.
+
+**Cause:** a cross-thread use-after-free in the Khronos Vulkan loader, not in iletki, wgpu or
+the GPU driver. One thread's instance setup frees loader bookkeeping while another thread looks
+up a device through the process-wide instance list. Upstream fixed it in
+[KhronosGroup/Vulkan-Loader#1866](https://github.com/KhronosGroup/Vulkan-Loader/pull/1866)
+(see also [#2018](https://github.com/KhronosGroup/Vulkan-Loader/issues/2018)). The fix first
+shipped in Vulkan SDK **1.4.350**.
+
+- **Without the fix:** loaders older than 1.4.350. The crash was reproduced with Fedora 44
+  `vulkan-loader-1.4.341`. Older loaders, such as Ubuntu 24.04 `libvulkan1 1.3.275`, also predate
+  the fix, but the crash has not been reproduced on them.
+- **Fixed:** 1.4.350 and later.
+
+Measured on Fedora 44 with 100 runs of the `iletki-3d` scene3d tests at the default parallelism:
+
+| Loader | Runs that crashed |
+|---|---|
+| 1.4.341 | 46/100 |
+| 1.4.363 | 0/100 |
+
+A standalone `ash` program shows the same split (10/10 vs 0/10).
+
+**Fix:** use a loader of 1.4.350 or newer. Update the distribution package when it is
+available, or point the dynamic linker at a newer `libvulkan.so.1` for the test run:
+
+```sh
+LD_LIBRARY_PATH=/path/to/vulkan-loader-1.4.363/lib64 cargo test --workspace --all-features
+```
+
+Check which loader a process loads with `LD_DEBUG=libs ... 2>&1 | grep libvulkan`.
+
+iletki does not enforce a loader version at runtime. Applications that create Vulkan devices on
+one thread at a time are not affected.
+
+Fixed loaders serialize concurrent instance creation behind a global lock. Parallel tests
+therefore stay correct but can run slower while other threads are creating instances.
+
 ## Support iletki
 
 If iletki helps your project, you can support its development through [GitHub Sponsors](https://github.com/sponsors/furkankarli).
