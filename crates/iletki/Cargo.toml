@@ -36,6 +36,10 @@ required-features = ["cad2d"]
 name = "assembly_bench"
 required-features = ["cad3d", "profiling"]
 
+[[example]]
+name = "extreme_bench"
+required-features = ["full", "profiling"]
+
 [dependencies]
 iletki-core.workspace = true
 iletki-wgpu = { workspace = true, optional = true }
