@@ -15,6 +15,7 @@
 //! repeated runs that record adapter, driver, revision and fixture hashes.
 //!
 //! Environment toggles: `PROFILE_PASSES=1` (GPU pass timings), `DUMP_FRAMES=1` (frame samples),
+//! `BENCH_WARMUP` / `BENCH_FRAMES` (warm-up and measured frames per orbit, default 15 / 60),
 //! `INST_HIZ=1` (instanced occlusion culling), `POINTS_GPU_CULL=0` (CPU point-leaf culling),
 //! `LIDAR_CASES=20M_pts,5M_pts` (subset of LiDAR cases).
 
@@ -55,8 +56,28 @@ mod native {
 
     const WIDTH: u32 = 1920;
     const HEIGHT: u32 = 1080;
-    const WARMUP: usize = 15;
-    const FRAMES: usize = 60;
+    /// Ray length used by every raycast query. Finite on purpose: older builds reject
+    /// `f64::INFINITY`, and a shared finite limit keeps hit counts comparable across versions.
+    const RAY_MAX_T: f64 = 1.0e9;
+
+    /// Reads a frame count from `name`, falling back to `default` (`0` is not allowed).
+    fn env_count(name: &str, default: usize) -> usize {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(default)
+    }
+
+    /// Warm-up frames per orbit (`BENCH_WARMUP`, default 15).
+    fn warmup() -> usize {
+        env_count("BENCH_WARMUP", 15)
+    }
+
+    /// Measured frames per orbit (`BENCH_FRAMES`, default 60).
+    fn frames() -> usize {
+        env_count("BENCH_FRAMES", 60)
+    }
 
     fn block_on<F: Future>(future: F) -> F::Output {
         let mut future = pin!(future);
@@ -401,7 +422,7 @@ mod native {
             gpu.frame(&mut host, &mut [&mut scene]);
             let upload_ms = ms(t_up);
             let vram = gpu.vram_mb();
-            let o = gpu.orbit(&mut host, &mut [&mut scene], &cam_fn, WARMUP, FRAMES);
+            let o = gpu.orbit(&mut host, &mut [&mut scene], &cam_fn, warmup(), frames());
             println!(
                 "[{label:9}] parts={part_count:5} tris={:.2}M | gen={gen_ms:6.0}ms upload={upload_ms:6.0}ms | VRAM={vram:6.1}MB ({:4.1} B/tri) | BF=ON  {}",
                 tris as f64 / 1e6,
@@ -410,7 +431,7 @@ mod native {
             );
             if both_cull {
                 scene.set_backface_culling(false);
-                let off = gpu.orbit(&mut host, &mut [&mut scene], &cam_fn, WARMUP, FRAMES);
+                let off = gpu.orbit(&mut host, &mut [&mut scene], &cam_fn, warmup(), frames());
                 println!(
                     "[{label:9}] same scene BF=OFF | {} | BF speedup={:.2}x",
                     off.line(),
@@ -473,7 +494,7 @@ mod native {
             let mut host = gpu.make_host(ViewportMode::Continuous)?;
             let rad = f64::from(half) * 1.35 + 25.0;
             let cam_fn = orbit_cam(rad, rad * 0.55, Vec3::new(0.0, 0.0, 2.0), 60, 0.2);
-            let o = gpu.orbit(&mut host, &mut [&mut layer], &cam_fn, WARMUP, FRAMES);
+            let o = gpu.orbit(&mut host, &mut [&mut layer], &cam_fn, warmup(), frames());
             println!(
                 "[inst {count:7}] tris={:5.2}M | VRAM={:6.1}MB | {}",
                 f64::from(count) * 12.0 / 1e6,
@@ -520,7 +541,7 @@ mod native {
                     1.5 + tau.cos() * 0.5,
                 )
             };
-            let o = gpu.orbit(&mut host, &mut [&mut layer], cam_fn, WARMUP, FRAMES);
+            let o = gpu.orbit(&mut host, &mut [&mut layer], cam_fn, warmup(), frames());
             println!(
                 "[2D {seg_count:7} segs] build={build_ms:6.1}ms up={up_ms:5.1}ms | VRAM={:6.1}MB | {}",
                 gpu.vram_mb(),
@@ -599,7 +620,7 @@ mod native {
             let t = (frame % 60) as f64 / 60.0;
             Camera::ortho_2d(utm + Vec2::new(450.0 + t * 400.0, 500.0), 2.5)
         };
-        let o = gpu.orbit(&mut host, &mut [&mut layer], cam_fn, WARMUP, FRAMES);
+        let o = gpu.orbit(&mut host, &mut [&mut layer], cam_fn, warmup(), frames());
         println!(
             "[2D 10k Bezier + 2.5k Hatch] build={build_ms:6.1}ms up={up_ms:5.1}ms | VRAM={:6.1}MB | {}",
             gpu.vram_mb(),
@@ -682,16 +703,17 @@ mod native {
         layer: &mut Timed<PointCloud3DLayer>,
         cam_fn: F,
     ) -> (Orbit, Stats) {
-        for i in 0..WARMUP {
+        let (warmup, frames) = (warmup(), frames());
+        for i in 0..warmup {
             *host.camera_mut() = cam_fn(i);
             gpu.frame(host, &mut [layer]);
         }
-        let mut layer_ms = Vec::with_capacity(FRAMES);
-        let mut wall = Vec::with_capacity(FRAMES);
-        let mut cpu = Vec::with_capacity(FRAMES);
+        let mut layer_ms = Vec::with_capacity(frames);
+        let mut wall = Vec::with_capacity(frames);
+        let mut cpu = Vec::with_capacity(frames);
         let _ = layer.take();
-        for i in 0..FRAMES {
-            *host.camera_mut() = cam_fn(WARMUP + i);
+        for i in 0..frames {
+            *host.camera_mut() = cam_fn(warmup + i);
             let t0 = Instant::now();
             let mut enc = gpu.device.create_command_encoder(&Default::default());
             host.render_to_texture(&gpu.device, &gpu.queue, &mut enc, &(), &mut [&mut *layer]);
@@ -846,7 +868,7 @@ mod native {
             let mut host = gpu.make_host(ViewportMode::Continuous)?;
             let rad = half * 1.9 + 6.0;
             let cam_fn = orbit_cam(rad, rad * 0.55, Vec3::ZERO, 60, 0.1);
-            let off = gpu.orbit(&mut host, &mut [&mut layer], &cam_fn, WARMUP, FRAMES);
+            let off = gpu.orbit(&mut host, &mut [&mut layer], &cam_fn, warmup(), frames());
             let vram_off = gpu.vram_mb();
             println!(
                 "[{label:9}] meshes={sphere_count} tris={:.2}M CSM=OFF | VRAM={vram_off:6.1}MB | {}",
@@ -860,7 +882,7 @@ mod native {
                 ..ShadowConfig::default()
             };
             layer.set_environment(env);
-            let on = gpu.orbit(&mut host, &mut [&mut layer], &cam_fn, WARMUP, FRAMES);
+            let on = gpu.orbit(&mut host, &mut [&mut layer], &cam_fn, warmup(), frames());
             let vram_on = gpu.vram_mb();
             println!(
                 "[{label:9}] meshes={sphere_count} tris={:.2}M CSM=1024 | VRAM={vram_on:6.1}MB (+{:.1}MB) | {}",
@@ -911,7 +933,7 @@ mod native {
                 radius / 1500.0,
             )
         };
-        let off = gpu.orbit(&mut host, &mut [&mut layer], cam_fn, 10, 30);
+        let off = gpu.orbit(&mut host, &mut [&mut layer], cam_fn, warmup(), frames());
         let vram_off = gpu.vram_mb();
         println!(
             "[Hospital PBR] meshes={meshes} tris={:.2}M glb_parse={parse_ms:.0}ms | CSM=OFF VRAM={vram_off:6.1}MB | {}",
@@ -930,7 +952,7 @@ mod native {
             ..ShadowConfig::default()
         };
         layer.set_environment(env);
-        let on = gpu.orbit(&mut host, &mut [&mut layer], cam_fn, 10, 30);
+        let on = gpu.orbit(&mut host, &mut [&mut layer], cam_fn, warmup(), frames());
         println!(
             "[Hospital PBR] meshes={meshes} tris={:.2}M CSM=1024 | CSM=ON  VRAM={:6.1}MB | {}",
             tris as f64 / 1e6,
@@ -1139,7 +1161,7 @@ mod native {
         for i in 0..500 {
             if let Some(r) = cam.screen_ray(point(i, 25, dy), vp) {
                 let t = Instant::now();
-                let hit = bvh.raycast(r, &[], f64::INFINITY);
+                let hit = bvh.raycast(r, &[], RAY_MAX_T);
                 ray.push(us(t));
                 ray_hits += usize::from(hit.is_some());
             }
