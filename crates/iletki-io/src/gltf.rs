@@ -20,6 +20,10 @@ const COMP_U32: u32 = 5125;
 const COMP_F32: u32 = 5126;
 
 /// Loads a binary `.glb` (glTF 2.0) byte slice into an `f64`-anchored [`ImportedScene`].
+///
+/// Invalid strides, misaligned accessors and out-of-range indices are errors. A non-finite
+/// vertex is excluded from the bounds but stays in the mesh at the world origin; see the crate
+/// README for the full sanitization table.
 pub fn load_glb_bytes(bytes: &[u8]) -> Result<ImportedScene, IoError> {
     if bytes.len() < 12 {
         return Err(IoError::UnexpectedEof);

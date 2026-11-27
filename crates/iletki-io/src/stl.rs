@@ -8,6 +8,10 @@ use iletki_core::{Bounds3, Vec3};
 ///
 /// Automatically disambiguates binary STLs whose 80-byte header happens to start with `"solid "`
 /// by validating the exact binary record length `84 + 50 * triangle_count`.
+///
+/// Triangles with non-finite corners are dropped, and bytes after the declared binary
+/// triangles are ignored unless the header starts with `solid` (then the file is read as ASCII).
+/// A file with no triangles is an error. See the crate README for the full sanitization table.
 pub fn load_stl_bytes(bytes: &[u8]) -> Result<ImportedScene, IoError> {
     if bytes.is_empty() {
         return Err(IoError::UnexpectedEof);
