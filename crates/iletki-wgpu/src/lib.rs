@@ -15,6 +15,7 @@
 //! - **64-bit ID + Reversed-Z depth picking** and **headless RGBA readback**.
 
 mod blit;
+pub mod cull;
 pub mod error;
 mod hiz;
 pub mod host;
@@ -24,6 +25,7 @@ mod pass_graph;
 pub mod plugin;
 #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
 pub mod profiling;
+pub mod provoking;
 mod selection_preview;
 pub mod target;
 mod trace;

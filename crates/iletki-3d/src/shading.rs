@@ -1557,8 +1557,13 @@ impl ScenePipelines {
                         bind_group_layouts: &[Some(ctx.camera_bind_group_layout), Some(&layout)],
                         immediate_size: 0,
                     });
+            let storage_wgsl = if is_storage {
+                crate::storage_batch::storage_wgsl()
+            } else {
+                String::new()
+            };
             let extra_wgsl = if is_storage {
-                include_str!("shaders/mesh3d_storage.wgsl")
+                storage_wgsl.as_str()
             } else {
                 include_str!("shaders/mesh3d_batched.wgsl")
             };
@@ -2188,9 +2193,9 @@ impl ScenePipelines {
         });
 
         let storage = self.storage.as_ref().map(|storage_pl| {
+            let storage_base = crate::storage_batch::storage_wgsl();
             let storage_src = format!(
-                "{base_wgsl}\n{}\n{}",
-                include_str!("shaders/mesh3d_storage.wgsl"),
+                "{base_wgsl}\n{storage_base}\n{}",
                 include_str!("shaders/mesh3d_storage_select.wgsl")
             );
             let shader = ctx
@@ -2201,8 +2206,7 @@ impl ScenePipelines {
                 });
             let flat_storage_src = flat_wgsl.as_ref().map(|fw| {
                 format!(
-                    "{fw}\n{}\n{}",
-                    include_str!("shaders/mesh3d_storage.wgsl"),
+                    "{fw}\n{storage_base}\n{}",
                     include_str!("shaders/mesh3d_storage_select.wgsl")
                 )
             });
@@ -2544,7 +2548,7 @@ impl ScenePipelines {
                         "{CAMERA_WGSL}\n{}\n{}\n{}\n{}",
                         include_str!("shaders/mesh3d.wgsl"),
                         include_str!("shaders/material3d.wgsl"),
-                        include_str!("shaders/mesh3d_storage.wgsl"),
+                        crate::storage_batch::storage_wgsl(),
                         include_str!("shaders/mesh3d_material_storage.wgsl")
                     ),
                     use_either,
@@ -2866,7 +2870,7 @@ impl ScenePipelines {
                     include_str!("shaders/mesh3d.wgsl"),
                     include_str!("shaders/material3d.wgsl"),
                     include_str!("shaders/mesh3d_select.wgsl"),
-                    include_str!("shaders/mesh3d_storage.wgsl"),
+                    crate::storage_batch::storage_wgsl(),
                     include_str!("shaders/mesh3d_storage_select.wgsl"),
                     include_str!("shaders/mesh3d_material_storage.wgsl"),
                     include_str!("shaders/mesh3d_material_storage_select.wgsl")

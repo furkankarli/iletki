@@ -626,7 +626,7 @@ impl SectionCapPipelines {
                          }}\n\
                          return cap_stencil_vertex(position, st.placement);\n\
                      }}\n",
-                    include_str!("shaders/mesh3d_storage.wgsl")
+                    crate::storage_batch::storage_wgsl()
                 );
                 let shader = ctx
                     .device

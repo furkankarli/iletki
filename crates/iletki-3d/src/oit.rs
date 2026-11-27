@@ -398,7 +398,7 @@ impl OitPipelines {
             };
             let suffix = format!(
                 "{}\n{mat_decl}{}",
-                include_str!("shaders/mesh3d_storage.wgsl"),
+                crate::storage_batch::storage_wgsl(),
                 storage_oit_suffix_wgsl(mat_fetch),
             );
             let smooth_src =

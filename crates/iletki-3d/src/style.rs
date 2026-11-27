@@ -1012,7 +1012,7 @@ impl StylePipelines {
                          }}\n\
                          return out;\n\
                      }}\n",
-                    include_str!("shaders/mesh3d_storage.wgsl")
+                    crate::storage_batch::storage_wgsl()
                 );
                 let modules = make_modules("storage", &helpers, SLOT_PARAMS, "v, slot");
                 let pl_layout =

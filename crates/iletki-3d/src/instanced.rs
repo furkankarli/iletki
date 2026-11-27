@@ -6,11 +6,15 @@
 
 use crate::provoking::{self, DedupScratch, FlatSupport};
 use crate::section::SectionAa;
-use crate::storage_batch;
 use crate::vertex::{Mesh3D, Vertex3D};
 use bytemuck::{Pod, Zeroable};
 use iletki_core::{
-    Bounds3, Camera, DrawPhase, DrawPhaseMask, Frustum, MAX_CLIP_PLANES, PickId, Vec3, ViewportId,
+    Bounds3, Camera, DrawPhase, DrawPhaseMask, MAX_CLIP_PLANES, PickId, Vec3, ViewportId,
+};
+use iletki_wgpu::cull::{
+    CULL_COMMON_WGSL, CULL_HIZ_WGSL, create_hiz_sample_bind_group, create_hiz_sample_layout,
+    dispatch_grid_2d, pack_clip_planes, pack_frustum_planes, pack_pick_subfrustum_planes,
+    supports_compute_cull,
 };
 use iletki_wgpu::wgpu;
 use iletki_wgpu::wgpu::util::DeviceExt;
@@ -264,7 +268,7 @@ fn cull_inst_phase1(
         if (!test_aabb_planes(u, bmin, bmax)) {
             vis_state[idx] = 0u;
         } else {
-            let prev_vis = (vis_state[idx] & VIS_PREV) != 0u;
+            let prev_vis = (vis_state[idx] & CULL_VIS_PREV) != 0u;
             if (prev_vis) {
                 emit = true;
                 if ((u.flags & INST_FLAG_SPLIT_MIRRORED) != 0u
@@ -272,9 +276,9 @@ fn cull_inst_phase1(
                 {
                     bucket = 1u;
                 }
-                vis_state[idx] = VIS_PREV | VIS_DRAWN_P1 | VIS_PASSED_FS;
+                vis_state[idx] = CULL_VIS_PREV | CULL_VIS_DRAWN_P1 | CULL_VIS_PASSED_FS;
             } else {
-                vis_state[idx] = VIS_PASSED_FS;
+                vis_state[idx] = CULL_VIS_PASSED_FS;
             }
         }
     }
@@ -296,7 +300,7 @@ fn cull_inst_phase2(
     var bucket: u32 = 0u;
     if (idx < u.instance_count) {
         let state = vis_state[idx];
-        if ((state & VIS_PASSED_FS) != 0u) {
+        if ((state & CULL_VIS_PASSED_FS) != 0u) {
             let ci = color_insts[idx];
             let scale = ci.scale_pad.xyz;
             var vis = true;
@@ -305,86 +309,19 @@ fn cull_inst_phase2(
                 let c = u.proto_max * scale;
                 let bmin = min(a, c) + ci.offset_color.xyz + u.batch_offset_rel;
                 let bmax = max(a, c) + ci.offset_color.xyz + u.batch_offset_rel;
-                if (bounds_finite(bmin, bmax)) {
-                    var near_or_behind = false;
-                    var min_x = 1e30;
-                    var max_x = -1e30;
-                    var min_y = 1e30;
-                    var max_y = -1e30;
-                    var max_z = -1e30;
-
-                    for (var corner_i: u32 = 0u; corner_i < 8u; corner_i = corner_i + 1u) {
-                        let corner = vec3<f32>(
-                            select(bmin.x, bmax.x, (corner_i & 1u) != 0u),
-                            select(bmin.y, bmax.y, (corner_i & 2u) != 0u),
-                            select(bmin.z, bmax.z, (corner_i & 4u) != 0u),
-                        );
-                        let clip = u.view_proj * vec4<f32>(corner, 1.0);
-                        if (clip.w <= 1e-6 || clip.z > clip.w) {
-                            near_or_behind = true;
-                            break;
-                        }
-                        let inv_w = 1.0 / clip.w;
-                        let nx = clip.x * inv_w;
-                        let ny = clip.y * inv_w;
-                        let nz = clip.z * inv_w;
-                        min_x = min(min_x, nx);
-                        max_x = max(max_x, nx);
-                        min_y = min(min_y, ny);
-                        max_y = max(max_y, ny);
-                        max_z = max(max_z, nz);
-                    }
-
-                    if (!near_or_behind) {
-                        if (max_x < -1.0 || min_x > 1.0 || max_y < -1.0 || min_y > 1.0 || max_z < 0.0) {
-                            vis = false;
-                        } else {
-                            let aw = u.active_w;
-                            let ah = u.active_h;
-                            let u0 = clamp(min_x * 0.5 + 0.5, 0.0, 1.0);
-                            let u1 = clamp(max_x * 0.5 + 0.5, 0.0, 1.0);
-                            let v0 = clamp(0.5 - max_y * 0.5, 0.0, 1.0);
-                            let v1 = clamp(0.5 - min_y * 0.5, 0.0, 1.0);
-                            let px0 = u32(max(floor(u0 * f32(aw) - 0.05), 0.0));
-                            let py0 = u32(max(floor(v0 * f32(ah) - 0.05), 0.0));
-                            let px1 = min(u32(floor(u1 * f32(aw) + 0.05)), aw - 1u);
-                            let py1 = min(u32(floor(v1 * f32(ah) + 0.05)), ah - 1u);
-
-                            let max_mip = max(textureNumLevels(hiz_tex), 1u) - 1u;
-                            let hx0 = px0;
-                            let hy0 = py0;
-                            let hx1 = px1;
-                            let hy1 = py1;
-                            let span = max(hx1 - hx0, hy1 - hy0);
-                            var mip: u32 = min(select(0u, 30u - countLeadingZeros(span), span > 3u), max_mip);
-                            if (mip < max_mip && (((hx1 >> mip) - (hx0 >> mip)) > 3u || ((hy1 >> mip) - (hy0 >> mip)) > 3u)) {
-                                mip = mip + 1u;
-                            }
-                            let tx0 = i32(hx0 >> mip);
-                            let tx1 = i32(hx1 >> mip);
-                            let ty0 = i32(hy0 >> mip);
-                            let ty1 = i32(hy1 >> mip);
-                            let obj_z = max(max_z, 0.0) * 1.0002 + 1e-6;
-                            var hiz_min = 1.0;
-                            for (var ty: i32 = ty0; ty <= ty1; ty = ty + 1) {
-                                for (var tx: i32 = tx0; tx <= tx1; tx = tx + 1) {
-                                    let d = textureLoad(hiz_tex, vec2<i32>(tx, ty), i32(mip)).r;
-                                    hiz_min = min(hiz_min, d);
-                                    if (hiz_min <= obj_z) {
-                                        break;
-                                    }
-                                }
-                                if (hiz_min <= obj_z) {
-                                    break;
-                                }
-                            }
-                            vis = obj_z >= hiz_min;
-                        }
-                    }
+                if (cull_bounds_finite(bmin, bmax)) {
+                    vis = cull_test_hiz_aabb(
+                        hiz_tex,
+                        u.view_proj,
+                        bmin,
+                        bmax,
+                        u.active_w,
+                        u.active_h,
+                    );
                 }
             }
-            vis_state[idx] = select(0u, VIS_PREV, vis);
-            if (vis && (state & VIS_DRAWN_P1) == 0u) {
+            vis_state[idx] = select(0u, CULL_VIS_PREV, vis);
+            if (vis && (state & CULL_VIS_DRAWN_P1) == 0u) {
                 emit = true;
                 if ((u.flags & INST_FLAG_SPLIT_MIRRORED) != 0u
                     && (scale.x * scale.y * scale.z) < 0.0)
@@ -472,27 +409,15 @@ impl Instance3D {
 }
 
 fn supports_gpu_cull(device: &wgpu::Device) -> bool {
-    if !storage_batch::supports(device) {
-        return false;
-    }
-    let limits = device.limits();
-    limits.max_compute_workgroups_per_dimension >= 1024
-        && limits.max_compute_invocations_per_workgroup >= WORKGROUP_SIZE
-        && limits.max_storage_buffers_per_shader_stage >= 5
+    supports_compute_cull(device, 5)
 }
 
 fn dispatch_grid(count: u32) -> (u32, u32, u32) {
-    let total_wgs = count.div_ceil(WORKGROUP_SIZE).max(1);
-    let wg_x = total_wgs.min(MAX_DISPATCH_X);
-    let wg_y = total_wgs.div_ceil(wg_x).max(1);
-    (wg_x, wg_y, wg_x.saturating_mul(WORKGROUP_SIZE))
+    dispatch_grid_2d(count, WORKGROUP_SIZE, MAX_DISPATCH_X)
 }
 
 fn tile_dispatch_grid(tile_count: u32, max_wg_x: u32) -> (u32, u32) {
-    let cap = max_wg_x.clamp(1, MAX_DISPATCH_X);
-    let total = tile_count.max(1);
-    let wg_x = total.min(cap);
-    let wg_y = total.div_ceil(wg_x).max(1);
+    let (wg_x, wg_y, _) = dispatch_grid_2d(tile_count, 1, max_wg_x);
     (wg_x, wg_y)
 }
 
@@ -514,8 +439,6 @@ fn build_cull_uniforms(
     pick_rect: Option<[u32; 4]>,
 ) -> InstCullUniforms {
     let cam_data = camera.to_uniform_data(logical_size, dpi_scale);
-    let cam_pos = camera.position_3d();
-    let projection = camera.view_proj_relative(logical_size);
     let fwd_v = camera.forward_3d();
     let axis_backwards = |axis: Option<[f32; 3]>| -> bool {
         if let Some(a) = axis
@@ -530,128 +453,11 @@ fn build_cull_uniforms(
     let reverse_tiles = axis_backwards(tile_axis);
     let reverse_lanes = axis_backwards(lane_axis);
 
-    let mut frustum = [[0.0_f32; 4]; 6];
-    let mut frustum_count = 0u32;
-
-    if let Some([rx, ry, rw, rh]) = pick_rect
-        && active_px[0] > 0
-        && active_px[1] > 0
-        && rw > 0
-        && rh > 0
-    {
-        let aw = f64::from(active_px[0]);
-        let ah = f64::from(active_px[1]);
-        let x0 = f64::from(rx.saturating_sub(1));
-        let y0 = f64::from(ry.saturating_sub(1));
-        let x1 = f64::from(rx.saturating_add(rw).saturating_add(1).min(active_px[0]));
-        let y1 = f64::from(ry.saturating_add(rh).saturating_add(1).min(active_px[1]));
-        let nx0 = (x0 / aw) * 2.0 - 1.0;
-        let nx1 = (x1 / aw) * 2.0 - 1.0;
-        let ny1 = 1.0 - (y0 / ah) * 2.0;
-        let ny0 = 1.0 - (y1 / ah) * 2.0;
-        let r0 = [
-            projection.c0.x,
-            projection.c1.x,
-            projection.c2.x,
-            projection.c3.x,
-        ];
-        let r1 = [
-            projection.c0.y,
-            projection.c1.y,
-            projection.c2.y,
-            projection.c3.y,
-        ];
-        let r2 = [
-            projection.c0.z,
-            projection.c1.z,
-            projection.c2.z,
-            projection.c3.z,
-        ];
-        let r3 = [
-            projection.c0.w,
-            projection.c1.w,
-            projection.c2.w,
-            projection.c3.w,
-        ];
-        let sub_planes = [
-            [
-                r0[0] - nx0 * r3[0],
-                r0[1] - nx0 * r3[1],
-                r0[2] - nx0 * r3[2],
-                r0[3] - nx0 * r3[3],
-            ],
-            [
-                nx1 * r3[0] - r0[0],
-                nx1 * r3[1] - r0[1],
-                nx1 * r3[2] - r0[2],
-                nx1 * r3[3] - r0[3],
-            ],
-            [
-                r1[0] - ny0 * r3[0],
-                r1[1] - ny0 * r3[1],
-                r1[2] - ny0 * r3[2],
-                r1[3] - ny0 * r3[3],
-            ],
-            [
-                ny1 * r3[0] - r1[0],
-                ny1 * r3[1] - r1[1],
-                ny1 * r3[2] - r1[2],
-                ny1 * r3[3] - r1[3],
-            ],
-            r2,
-            [r3[0] - r2[0], r3[1] - r2[1], r3[2] - r2[2], r3[3] - r2[3]],
-        ];
-        for p in sub_planes {
-            let len = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
-            if len.is_finite() && len > 1e-12 {
-                let inv = 1.0 / len;
-                let coeff = [
-                    (p[0] * inv) as f32,
-                    (p[1] * inv) as f32,
-                    (p[2] * inv) as f32,
-                    (p[3] * inv) as f32,
-                ];
-                if coeff.into_iter().all(f32::is_finite)
-                    && let Some(dst) = frustum.get_mut(frustum_count as usize)
-                {
-                    *dst = coeff;
-                    frustum_count += 1;
-                }
-            }
-        }
-    } else {
-        let raw_frustum = Frustum::from_view_proj_reverse_z(projection);
-        for plane in raw_frustum.planes.into_iter().flatten() {
-            let coeff = [
-                plane.normal.x as f32,
-                plane.normal.y as f32,
-                plane.normal.z as f32,
-                plane.d as f32,
-            ];
-            if coeff.into_iter().all(f32::is_finite)
-                && let Some(dst) = frustum.get_mut(frustum_count as usize)
-            {
-                *dst = coeff;
-                frustum_count += 1;
-            }
-        }
-    }
-
-    let mut clip_planes = [[0.0_f32; 4]; MAX_CLIP_PLANES];
-    let mut clip_plane_count = 0u32;
-    for plane in camera.clip_planes() {
-        let coeff = plane.to_camera_relative_f32(cam_pos);
-        let [x, y, z, d] = coeff;
-        if d.is_finite()
-            && [x, y, z]
-                .into_iter()
-                .all(|n| n == 0.0 || (n.is_normal() && n.abs() <= 1.0))
-            && let Some(dst) = clip_planes.get_mut(clip_plane_count as usize)
-        {
-            *dst = coeff;
-            clip_plane_count += 1;
-        }
-    }
+    let (frustum, frustum_count) = match pick_rect {
+        Some(rect) => pack_pick_subfrustum_planes(camera, logical_size, active_px, rect),
+        None => pack_frustum_planes(camera, logical_size),
+    };
+    let (clip_planes, clip_plane_count) = pack_clip_planes(camera);
 
     let (proto_min, proto_max, trusted_flag) = match proto_bounds {
         Some((min, max)) => (min, max, INST_FLAG_BOUNDS_TRUSTED),
@@ -1741,20 +1547,7 @@ impl InstancedMesh3DLayer {
                         ],
                     });
             let cull_hiz_layout =
-                ctx.device
-                    .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                        label: Some("iletki-3d inst cull hiz tex layout"),
-                        entries: &[wgpu::BindGroupLayoutEntry {
-                            binding: 0,
-                            visibility: wgpu::ShaderStages::COMPUTE,
-                            ty: wgpu::BindingType::Texture {
-                                sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                                view_dimension: wgpu::TextureViewDimension::D2,
-                                multisampled: false,
-                            },
-                            count: None,
-                        }],
-                    });
+                create_hiz_sample_layout(ctx.device, "iletki-3d inst cull hiz tex layout");
 
             let cull_common = include_str!("shaders/instanced3d_cull.wgsl");
             let single_mod = ctx
@@ -1762,7 +1555,8 @@ impl InstancedMesh3DLayer {
                 .create_shader_module(wgpu::ShaderModuleDescriptor {
                     label: Some("iletki-3d inst tile single cull shader"),
                     source: wgpu::ShaderSource::Wgsl(
-                        format!("{cull_common}\n{CULL_TILE_SINGLE_SUFFIX}").into(),
+                        format!("{CULL_COMMON_WGSL}\n{cull_common}\n{CULL_TILE_SINGLE_SUFFIX}")
+                            .into(),
                     ),
                 });
             let p1_mod = ctx
@@ -1770,8 +1564,10 @@ impl InstancedMesh3DLayer {
                 .create_shader_module(wgpu::ShaderModuleDescriptor {
                     label: Some("iletki-3d inst cull phase1 shader"),
                     source: wgpu::ShaderSource::Wgsl(
-                        format!("{cull_common}\n{CULL_HIZ_COMMON_SUFFIX}\n{CULL_PHASE1_SUFFIX}")
-                            .into(),
+                        format!(
+                            "{CULL_COMMON_WGSL}\n{cull_common}\n{CULL_HIZ_COMMON_SUFFIX}\n{CULL_PHASE1_SUFFIX}"
+                        )
+                        .into(),
                     ),
                 });
             let p2_mod = ctx
@@ -1779,8 +1575,10 @@ impl InstancedMesh3DLayer {
                 .create_shader_module(wgpu::ShaderModuleDescriptor {
                     label: Some("iletki-3d inst cull phase2 shader"),
                     source: wgpu::ShaderSource::Wgsl(
-                        format!("{cull_common}\n{CULL_HIZ_COMMON_SUFFIX}\n{CULL_PHASE2_SUFFIX}")
-                            .into(),
+                        format!(
+                            "{CULL_COMMON_WGSL}\n{CULL_HIZ_WGSL}\n{cull_common}\n{CULL_HIZ_COMMON_SUFFIX}\n{CULL_PHASE2_SUFFIX}"
+                        )
+                        .into(),
                     ),
                 });
 
@@ -2136,14 +1934,12 @@ impl<W> ViewportLayer<W> for InstancedMesh3DLayer {
             .as_ref()
             .is_none_or(|(cached_gen, _)| *cached_gen != hiz_generation);
         if rebuild_hiz {
-            let hiz_bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("iletki-3d inst cull hiz bg"),
-                layout: &st.cull_hiz_layout,
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(hiz_view),
-                }],
-            });
+            let hiz_bg = create_hiz_sample_bind_group(
+                ctx.device,
+                &st.cull_hiz_layout,
+                hiz_view,
+                "iletki-3d inst cull hiz bg",
+            );
             cull.cached_hiz = Some((hiz_generation, hiz_bg));
         }
         let (Some(hiz_bg0), Some((_, hiz_bg))) = (&cull.hiz_group0_bg, &cull.cached_hiz) else {

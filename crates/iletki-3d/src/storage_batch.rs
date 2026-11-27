@@ -8,48 +8,27 @@ use crate::face_batch::{GeometryPage, PageKind, PaintPipelines, VertexRange};
 use crate::material::{MAX_MATERIAL_ID, MaterialGpu, MaterialId, MaterialTable};
 use bytemuck::{Pod, Zeroable};
 use iletki_core::Vec3;
+use iletki_wgpu::cull::{
+    DRAW_INDEXED_INDIRECT_STRIDE as DRAW_INDEXED_STRIDE,
+    DRAW_INDIRECT_STRIDE as DRAW_NON_INDEXED_STRIDE, DrawIndexedIndirectArgs, DrawIndirectArgs,
+    in_q32_range, supports_vertex_storage, to_q32_32,
+};
 use iletki_wgpu::wgpu;
 use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::ops::Range;
 use std::sync::Arc;
 
+pub(crate) use iletki_wgpu::cull::ViewCameraOrigin;
+
 const MIN_TRANSFORM_CAPACITY: usize = 256;
 // Bound the extra vertex work bridged across clipped gaps in raster section mode.
 const MAX_SECTION_GAP_ELEMENTS: u32 = 256;
-// Safe range for Q32.32 signed differences without i32 overflow (+/- 536,870 km from anchor).
-const MAX_Q32_COORD: f64 = 536_870_912.0;
 // Merge nearby dirty transform writes (up to 16 entries = 512 B) to avoid many tiny queue writes
 // without turning sparse strided edits into multi-megabyte uploads.
 const DIRTY_SPAN_GAP: usize = 16;
 // Threshold at which unordered masks pack into per-page multi-draw indirect buffers.
 const MIN_INDIRECT_DRAWS: usize = 32;
-const DRAW_INDEXED_STRIDE: u64 = 20;
-const DRAW_NON_INDEXED_STRIDE: u64 = 16;
-
-/// Per-viewport Q32.32 fixed-point camera origin relative to the scene anchor (`@group(1) @binding(1)`).
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable, Default)]
-pub(crate) struct ViewCameraOrigin {
-    pub(crate) cam_whole: [i32; 3],
-    pub(crate) _pad0: u32,
-    pub(crate) cam_frac: [u32; 3],
-    pub(crate) _pad1: u32,
-}
-
-impl ViewCameraOrigin {
-    pub(crate) fn from_vec3(v: Vec3) -> Self {
-        let (wx, fx) = to_q32_32(v.x);
-        let (wy, fy) = to_q32_32(v.y);
-        let (wz, fz) = to_q32_32(v.z);
-        Self {
-            cam_whole: [wx, wy, wz],
-            _pad0: 0,
-            cam_frac: [fx, fy, fz],
-            _pad1: 0,
-        }
-    }
-}
 
 /// Chunk flag bit indicating per-chunk CAD ghost translucency.
 pub(crate) const CHUNK_FLAG_GHOST: u32 = 1 << 2;
@@ -102,38 +81,18 @@ impl ChunkTransformGpu {
     }
 }
 
-#[inline]
-fn in_q32_range(v: Vec3) -> bool {
-    v.is_finite()
-        && v.x.abs() < MAX_Q32_COORD
-        && v.y.abs() < MAX_Q32_COORD
-        && v.z.abs() < MAX_Q32_COORD
-}
-
-#[inline]
-fn to_q32_32(v: f64) -> (i32, u32) {
-    if !v.is_finite() || v.abs() >= MAX_Q32_COORD {
-        return (0, 0);
-    }
-    let floor = v.floor();
-    let scaled = ((v - floor) * 4_294_967_296.0).round();
-    if scaled >= 4_294_967_296.0 {
-        ((floor as i32).saturating_add(1), 0)
-    } else if scaled <= 0.0 {
-        (floor as i32, 0)
-    } else {
-        (floor as i32, scaled as u32)
-    }
+/// Returns the storage-transform WGSL source prepended with the shared Q32.32 subtraction helper.
+pub(crate) fn storage_wgsl() -> String {
+    format!(
+        "{}\n{}",
+        iletki_wgpu::cull::Q32_SUB_WGSL,
+        include_str!("shaders/mesh3d_storage.wgsl")
+    )
 }
 
 /// Returns whether `device` supports vertex-stage storage buffers for chunk transforms.
 pub(crate) fn supports(device: &wgpu::Device) -> bool {
-    let info = device.adapter_info();
-    let limits = device.limits();
-    info.backend != wgpu::Backend::Gl
-        && limits.max_storage_buffers_per_shader_stage >= 1
-        && limits.max_storage_buffer_binding_size >= (1024 * 1024)
-        && limits.max_buffer_size >= (1024 * 1024)
+    supports_vertex_storage(device)
 }
 
 pub(crate) fn bind_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
@@ -469,25 +428,6 @@ impl StorageViewBinding {
     pub(crate) fn material_bind_group(&self) -> Option<&wgpu::BindGroup> {
         self.material_bind_group.as_ref()
     }
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-struct DrawIndexedIndirectArgs {
-    index_count: u32,
-    instance_count: u32,
-    first_index: u32,
-    base_vertex: i32,
-    first_instance: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-struct DrawIndirectArgs {
-    vertex_count: u32,
-    instance_count: u32,
-    first_vertex: u32,
-    first_instance: u32,
 }
 
 struct IndirectPageGroup {
