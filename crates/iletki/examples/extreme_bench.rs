@@ -15,7 +15,8 @@
 //! repeated runs that record adapter, driver, revision and fixture hashes.
 //!
 //! Environment toggles: `PROFILE_PASSES=1` (GPU pass timings), `DUMP_FRAMES=1` (frame samples),
-//! `INST_HIZ=1` (instanced occlusion culling).
+//! `INST_HIZ=1` (instanced occlusion culling), `POINTS_GPU_CULL=0` (CPU point-leaf culling),
+//! `LIDAR_CASES=20M_pts,5M_pts` (subset of LiDAR cases).
 
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
@@ -156,6 +157,7 @@ mod native {
                 info.name, info.backend, info.driver, info.driver_info
             );
             let mut wanted = wgpu::Features::MULTI_DRAW_INDIRECT_COUNT
+                | wgpu::Features::INDIRECT_FIRST_INSTANCE
                 | wgpu::Features::CLIP_DISTANCES
                 | wgpu::Features::DEPTH32FLOAT_STENCIL8;
             if std::env::var_os("PROFILE_PASSES").is_some() {
@@ -606,6 +608,106 @@ mod native {
         Ok(())
     }
 
+    /// Delegating layer that accumulates CPU time spent in `prepare`, pass hooks and `paint`.
+    struct Timed<L> {
+        inner: L,
+        /// Accumulated nanoseconds (`Sync` because layers are shared across threads).
+        spent: std::sync::atomic::AtomicU64,
+    }
+
+    impl<L> Timed<L> {
+        fn add(&self, t: Instant) {
+            let ns = u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            self.spent
+                .fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+        }
+
+        /// Returns and resets the accumulated milliseconds.
+        fn take(&self) -> f64 {
+            self.spent.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6
+        }
+    }
+
+    impl<L: ViewportLayer<()>> ViewportLayer<()> for Timed<L> {
+        fn id(&self) -> u16 {
+            self.inner.id()
+        }
+
+        fn phases(&self) -> iletki::DrawPhaseMask {
+            self.inner.phases()
+        }
+
+        fn revision(&self) -> iletki::LayerRevision {
+            self.inner.revision()
+        }
+
+        fn pass_hooks(&self, viewport_id: iletki::ViewportId) -> iletki::PassHookMask {
+            self.inner.pass_hooks(viewport_id)
+        }
+
+        fn prepare(&mut self, ctx: &mut iletki::PrepareCtx<'_, ()>) -> bool {
+            let t = Instant::now();
+            let pending = self.inner.prepare(ctx);
+            self.add(t);
+            pending
+        }
+
+        fn encode_pass_hook(
+            &mut self,
+            stage: iletki::PassHookStage,
+            encoder: &mut wgpu::CommandEncoder,
+            ctx: &iletki::PassHookCtx<'_, ()>,
+        ) {
+            let t = Instant::now();
+            self.inner.encode_pass_hook(stage, encoder, ctx);
+            self.add(t);
+        }
+
+        fn paint(
+            &self,
+            phase: iletki::DrawPhase,
+            pass: &mut wgpu::RenderPass<'_>,
+            ctx: &iletki::PaintCtx<'_, ()>,
+        ) {
+            let t = Instant::now();
+            self.inner.paint(phase, pass, ctx);
+            self.add(t);
+        }
+    }
+
+    /// Orbit that also reports the wrapped layer's own CPU time per frame (p50/p95).
+    fn orbit_layer_cpu<F: Fn(usize) -> Camera>(
+        gpu: &Gpu,
+        host: &mut ViewportHost,
+        layer: &mut Timed<PointCloud3DLayer>,
+        cam_fn: F,
+    ) -> (Orbit, Stats) {
+        for i in 0..WARMUP {
+            *host.camera_mut() = cam_fn(i);
+            gpu.frame(host, &mut [layer]);
+        }
+        let mut layer_ms = Vec::with_capacity(FRAMES);
+        let mut wall = Vec::with_capacity(FRAMES);
+        let mut cpu = Vec::with_capacity(FRAMES);
+        let _ = layer.take();
+        for i in 0..FRAMES {
+            *host.camera_mut() = cam_fn(WARMUP + i);
+            let t0 = Instant::now();
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            host.render_to_texture(&gpu.device, &gpu.queue, &mut enc, &(), &mut [&mut *layer]);
+            let sub = gpu.queue.submit([enc.finish()]);
+            cpu.push(ms(t0));
+            gpu.wait(sub);
+            wall.push(ms(t0));
+            layer_ms.push(layer.take());
+        }
+        let orbit = Orbit {
+            wall: stats(&mut wall),
+            cpu: stats(&mut cpu),
+        };
+        (orbit, stats(&mut layer_ms))
+    }
+
     fn run_lidar(gpu: &Gpu) -> Result<(), Error> {
         gpu.header("SUITE 4: LIDAR POINT CLOUD CEILING (UTM 661 KM + EDL)");
         let utm = Vec3::new(661_858.0, 4_491_159.0, 120.0);
@@ -615,7 +717,14 @@ mod native {
             ("10M_pts", 10_000_000, Some(1_500_000)),
             ("20M_pts", 20_000_000, Some(2_000_000)),
         ];
+        let only = std::env::var("LIDAR_CASES").ok();
         for (label, count, lod_budget) in cases {
+            if only
+                .as_deref()
+                .is_some_and(|o| !o.split(',').any(|c| c == label))
+            {
+                continue;
+            }
             let t_gen = Instant::now();
             let mut cloud = PointCloud::with_capacity(utm, count);
             let side = (count as f64).sqrt().ceil() as usize;
@@ -640,6 +749,9 @@ mod native {
                 lod_point_budget,
             };
             let mut layer = PointCloud3DLayer::new(10);
+            layer.set_gpu_culling_enabled(
+                std::env::var_os("POINTS_GPU_CULL").is_none_or(|v| v != "0"),
+            );
             layer.set_config(config(None));
             layer.set_color_mode(ColorMode::Elevation {
                 map: ColorMap::Turbo,
@@ -649,6 +761,10 @@ mod native {
             });
             layer.set_edl(EdlConfig::default());
             let _ = layer.insert(cloud);
+            let mut layer = Timed {
+                inner: layer,
+                spent: std::sync::atomic::AtomicU64::new(0),
+            };
 
             let mut host = gpu.make_host(ViewportMode::Continuous)?;
             let cam_fn = |frame: usize| {
@@ -665,21 +781,29 @@ mod native {
             *host.camera_mut() = cam_fn(0);
             gpu.frame(&mut host, &mut [&mut layer]);
             let up_ms = ms(t_up);
+            let _ = layer.take();
             let vram = gpu.vram_mb();
-            let raw = gpu.orbit(&mut host, &mut [&mut layer], cam_fn, WARMUP, FRAMES);
+            let layer_line =
+                |s: Stats| format!("layer_cpu p50={:5.3}ms p95={:5.3}ms", s.p50, s.p95);
+            let (raw, raw_cpu) = orbit_layer_cpu(gpu, &mut host, &mut layer, cam_fn);
             println!(
-                "[{label:7}] gen={gen_ms:5.0}ms octree+up={up_ms:5.0}ms leaves={:4} | VRAM={vram:5.1}MB ({:4.1} B/pt) | EDL=OFF {}",
-                layer.leaf_count(),
+                "[{label:7}] gen={gen_ms:5.0}ms octree+up={up_ms:5.0}ms leaves={:4} | VRAM={vram:5.1}MB ({:4.1} B/pt) | EDL=OFF {} {}",
+                layer.inner.leaf_count(),
                 vram * 1024.0 * 1024.0 / count as f64,
-                raw.line()
+                raw.line(),
+                layer_line(raw_cpu)
             );
-            layer.set_edl(EdlConfig::enabled());
-            let edl = gpu.orbit(&mut host, &mut [&mut layer], cam_fn, WARMUP, FRAMES);
-            println!("[{label:7}] EDL=ON  {}", edl.line());
+            layer.inner.set_edl(EdlConfig::enabled());
+            let (edl, edl_cpu) = orbit_layer_cpu(gpu, &mut host, &mut layer, cam_fn);
+            println!("[{label:7}] EDL=ON  {} {}", edl.line(), layer_line(edl_cpu));
             if let Some(budget) = lod_budget {
-                layer.set_config(config(Some(budget)));
-                let lod = gpu.orbit(&mut host, &mut [&mut layer], cam_fn, WARMUP, FRAMES);
-                println!("[{label:7}] LOD budget={budget:7} + EDL=ON {}", lod.line());
+                layer.inner.set_config(config(Some(budget)));
+                let (lod, lod_cpu) = orbit_layer_cpu(gpu, &mut host, &mut layer, cam_fn);
+                println!(
+                    "[{label:7}] LOD budget={budget:7} + EDL=ON {} {}",
+                    lod.line(),
+                    layer_line(lod_cpu)
+                );
             }
         }
         Ok(())
