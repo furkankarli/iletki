@@ -12,6 +12,10 @@ use std::collections::HashMap;
 
 /// Corner index sentinel for an absent UV or normal.
 const NONE: u32 = u32::MAX;
+/// Placeholder for an unparsable or non-finite `v` / `vn` statement (keeps OBJ numbering).
+const INVALID3: Vec3 = Vec3::new(f64::NAN, f64::NAN, f64::NAN);
+/// Placeholder for an unparsable or non-finite `vt` statement (keeps OBJ numbering).
+const INVALID2: [f32; 2] = [f32::NAN, f32::NAN];
 
 /// One triangle as resolved corner indices: `[pos; 3]`, `[uv; 3]`, `[normal; 3]`.
 #[derive(Clone, Copy)]
@@ -130,6 +134,10 @@ fn parse3(t: &[&str]) -> Option<Vec3> {
 }
 
 /// Loads a Wavefront `.obj` byte slice into an `f64`-anchored [`ImportedScene`].
+///
+/// Unparsable or non-finite `v`/`vt`/`vn` statements keep their index; face corners using an
+/// invalid vertex are skipped, and invalid UVs or normals count as absent. See the crate README
+/// for the full sanitization table.
 pub fn load_obj_bytes(bytes: &[u8]) -> Result<ImportedScene, IoError> {
     let text = std::str::from_utf8(bytes).map_err(|_| IoError::InvalidUtf8)?;
     // Typical OBJ lines are 20-50 bytes; reserving up front avoids repeated regrowth.
@@ -155,26 +163,25 @@ pub fn load_obj_bytes(bytes: &[u8]) -> Result<ImportedScene, IoError> {
             continue;
         };
         match tag {
+            // Every `v`/`vn`/`vt` statement takes the next index, as the OBJ format numbers them.
+            // Unparsable or non-finite entries keep their slot as an invalid placeholder, so later
+            // indices still point at the right data; a face corner using one is skipped and a
+            // UV or normal using one counts as absent.
             "v" => {
-                if let Some(p) = parse3(args)
-                    && p.is_finite()
-                {
-                    all_pos.push(p);
-                }
+                all_pos.push(parse3(args).filter(|p| p.is_finite()).unwrap_or(INVALID3));
             }
             "vn" => {
-                if let Some(n) = parse3(args) {
-                    all_norm.push(n.normalized().unwrap_or(Vec3::Z));
-                }
+                all_norm.push(parse3(args).map_or(INVALID3, |n| n.normalized().unwrap_or(Vec3::Z)));
             }
             "vt" => {
-                if let [u, v, ..] = args
-                    && let (Ok(u), Ok(v)) = (u.parse::<f32>(), v.parse::<f32>())
-                    && u.is_finite()
-                    && v.is_finite()
-                {
-                    all_uv.push([u, v]);
-                }
+                let uv = match args {
+                    [u, v, ..] => match (u.parse::<f32>(), v.parse::<f32>()) {
+                        (Ok(u), Ok(v)) if u.is_finite() && v.is_finite() => [u, v],
+                        _ => INVALID2,
+                    },
+                    _ => INVALID2,
+                };
+                all_uv.push(uv);
             }
             "o" | "g" => {
                 let name = args.join(" ");
@@ -229,15 +236,24 @@ pub fn load_obj_bytes(bytes: &[u8]) -> Result<ImportedScene, IoError> {
                     let Some((vi, vti, vni)) = parse_face_token(tok) else {
                         continue;
                     };
-                    let Some(p) = resolve_obj_index(all_pos.len(), vi).and_then(to_u32) else {
+                    let Some(p) = resolve_obj_index(all_pos.len(), vi)
+                        .filter(|&i| all_pos.get(i).is_some_and(|p| p.is_finite()))
+                        .and_then(to_u32)
+                    else {
                         continue;
                     };
                     let uv = vti
                         .and_then(|i| resolve_obj_index(all_uv.len(), i))
+                        .filter(|&i| {
+                            all_uv
+                                .get(i)
+                                .is_some_and(|t| t.iter().all(|c| c.is_finite()))
+                        })
                         .and_then(to_u32)
                         .unwrap_or(NONE);
                     let n = vni
                         .and_then(|i| resolve_obj_index(all_norm.len(), i))
+                        .filter(|&i| all_norm.get(i).is_some_and(|n| n.is_finite()))
                         .and_then(to_u32)
                         .unwrap_or(NONE);
                     poly.push((p, uv, n));
@@ -604,7 +620,8 @@ mod tests {
             // v//vn, v/vt/vn, negative and out-of-range indices, n-gons, bad tokens.
             b"o a b\nusemtl m1\nv 1 2 3\nv 4 5 6\nv 7 8 10\nv 1 1 1\nvn 1 1 1\nvt 1 0\nf 1//1 2//1 3//1 4//1\nf 1/1/1 2/1/1 9 3/1/1\nf 0 1 2 3\nf -1/-1/-1 -2/-1 -3//-1\nusemtl m2\nf 1/x/1 2/1/y 3\ng\nf 1 2 3 4\ng\nf +1 +2 +3\nf 99999999999999999999 1 2 3\n",
             // Hostile numbers and Unicode whitespace (non-breaking space) in a line.
-            b"v nan 0 0\nv inf 1 1\nv 1e308 1e-308 -0\nv 0 0 0\nv 1 0 0\nv 0 1 0\nvn 0 0 0\nvt inf 0\nf 4 5 6\nv 2\xc2\xa03 4\nv 2 3\xc2\xa04 5\nf 1 2 3\nf -1 -2 -3\n",
+            // (Non-finite and malformed vertex statements are covered by the numbering test below.)
+            b"v 1e308 1e-308 -0\nv 0 0 0\nv 1 0 0\nv 0 1 0\nvn 0 0 0\nf 2 3 4\nv 2\xc2\xa03 4\nv 2 3\xc2\xa04 5\nf 1 2 3\nf -1 -2 -3\n",
             b"",
             b"# only a comment",
             b"f 1 2 3\n",
@@ -618,6 +635,45 @@ mod tests {
                 (a, b) => panic!("case {i}: {:?} vs {:?}", a.is_ok(), b.is_ok()),
             }
         }
+    }
+
+    #[test]
+    fn invalid_vertex_statements_keep_obj_numbering() {
+        // Statement 2 of each kind is invalid; faces still address entries by file number.
+        let obj = b"v 0 0 0\nv nan 0 0\nv 1 0 0\nv 0 1 0\nv 5 5 5\n\
+vt 0.25 0.5\nvt inf 0\nvt 0.75 1\nvn 0 0 1\nvn x\nvn 0 1 0\n\
+f 1/1/1 3/3/3 4/1/1\nf 1/2/2 3/3/3 4/1/1\nf 2 3 4 5\n";
+        let scene = load_obj_bytes(obj).unwrap();
+        let m = &scene.meshes[0];
+        let world: Vec<[f64; 3]> = m
+            .positions
+            .iter()
+            .map(|p| [0, 1, 2].map(|k| f64::from(p[k]) + [m.origin.x, m.origin.y, m.origin.z][k]))
+            .collect();
+        // Face 1 and 2: (0,0,0) (1,0,0) (0,1,0). Face 3 drops invalid vertex 2 -> (1,0,0) (0,1,0) (5,5,5).
+        let expected = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [5.0, 5.0, 5.0],
+        ];
+        assert_eq!(world.len(), expected.len());
+        for (got, want) in world.iter().zip(&expected) {
+            for k in 0..3 {
+                assert!((got[k] - want[k]).abs() < 1e-6, "{got:?} vs {want:?}");
+            }
+        }
+        // Valid UV 3 is (0.75, 1); invalid UV 2 counts as absent (0, 0). Normal 3 is +Y; the
+        // invalid normal 2 falls back to the face normal (+Z).
+        assert_eq!(m.uvs[1], [0.75, 1.0]);
+        assert_eq!(m.uvs[3], [0.0, 0.0]);
+        assert_eq!(m.normals[1], [0.0, 1.0, 0.0]);
+        assert_eq!(m.normals[3], [0.0, 0.0, 1.0]);
     }
 
     #[test]
