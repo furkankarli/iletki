@@ -115,7 +115,9 @@ pub fn imported_mesh_to_pbr(
     material: PbrMaterialId,
     pick_id: PickId,
 ) -> PbrMesh {
-    let mut out = PbrMesh::at_origin(mesh.origin).with_material(material);
+    let mut out = PbrMesh::at_origin(mesh.origin)
+        .with_material(material)
+        .with_closed_solid(mesh.closed_solid);
     out.local_bounds = mesh.local_bounds;
     out.vertices.reserve(mesh.positions.len());
     let packed_pick = pick_id.to_rg32u();

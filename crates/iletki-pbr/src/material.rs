@@ -167,6 +167,18 @@ impl PbrMaterial {
         if s.normal_tex.is_some() {
             flags |= 1 << 0;
         }
+        if s.base_color_tex.is_some() {
+            flags |= 1 << 1;
+        }
+        if s.metallic_roughness_tex.is_some() {
+            flags |= 1 << 2;
+        }
+        if s.occlusion_tex.is_some() {
+            flags |= 1 << 3;
+        }
+        if s.emissive_tex.is_some() {
+            flags |= 1 << 4;
+        }
         PbrMaterialUniform {
             base_color: s.base_color,
             emissive_and_normal_scale: [

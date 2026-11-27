@@ -170,6 +170,52 @@ pub(crate) fn compute_cascades(
     out
 }
 
+/// Conservative orthographic light-frustum AABB intersection test matching `pbr_cull.wgsl`.
+///
+/// `light_vp` is a column-major camera-relative orthographic projection mapping camera-relative
+/// positions into `[-1, 1] x [-1, 1] x [0, 1]`. Because [`compute_cascades`] spans the full scene
+/// depth along the light direction, no shadow caster between light and receiver is ever culled.
+#[inline]
+pub(crate) fn aabb_intersects_cascade(
+    light_vp: &[[f32; 4]; 4],
+    bmin: [f32; 3],
+    bmax: [f32; 3],
+) -> bool {
+    if !bmin.into_iter().all(f32::is_finite) || !bmax.into_iter().all(f32::is_finite) {
+        return true;
+    }
+    let cx = (bmin[0] + bmax[0]) * 0.5;
+    let cy = (bmin[1] + bmax[1]) * 0.5;
+    let cz = (bmin[2] + bmax[2]) * 0.5;
+    let ex = (bmax[0] - bmin[0]).abs() * 0.5;
+    let ey = (bmax[1] - bmin[1]).abs() * 0.5;
+    let ez = (bmax[2] - bmin[2]).abs() * 0.5;
+
+    let m0 = light_vp[0];
+    let m1 = light_vp[1];
+    let m2 = light_vp[2];
+    let m3 = light_vp[3];
+
+    let lcx = m0[0] * cx + m1[0] * cy + m2[0] * cz + m3[0];
+    let lcy = m0[1] * cx + m1[1] * cy + m2[1] * cz + m3[1];
+    let lcz = m0[2] * cx + m1[2] * cy + m2[2] * cz + m3[2];
+
+    let lex = m0[0].abs() * ex + m1[0].abs() * ey + m2[0].abs() * ez;
+    let ley = m0[1].abs() * ex + m1[1].abs() * ey + m2[1].abs() * ez;
+    let lez = m0[2].abs() * ex + m1[2].abs() * ey + m2[2].abs() * ez;
+
+    let eps_x = lex * 1e-4 + 1e-4;
+    let eps_y = ley * 1e-4 + 1e-4;
+    let eps_z = lez * 1e-4 + 1e-4;
+
+    (lcx + lex + eps_x) >= -1.0
+        && (lcx - lex - eps_x) <= 1.0
+        && (lcy + ley + eps_y) >= -1.0
+        && (lcy - ley - eps_y) <= 1.0
+        && (lcz + lez + eps_z) >= 0.0
+        && (lcz - lez - eps_z) <= 1.0
+}
+
 /// Per-viewport 3-tile horizontal 2D shadow atlas (`3 * resolution × resolution`, `Depth32Float`).
 pub(crate) struct ShadowAtlas {
     pub(crate) resolution: u32,

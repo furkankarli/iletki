@@ -348,3 +348,326 @@ fn pbr_csm_shadows_cast_clear_shadow_at_utm_and_zero_tax_when_disabled() {
         PassHookMask::NONE
     );
 }
+
+fn create_headless_device_with_mdi() -> Option<(wgpu::Device, wgpu::Queue)> {
+    let instance =
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::LowPower,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+        ..wgpu::RequestAdapterOptions::default()
+    }))
+    .or_else(|_| {
+        block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: None,
+            force_fallback_adapter: true,
+            ..wgpu::RequestAdapterOptions::default()
+        }))
+    })
+    .ok()?;
+    let required_features = adapter.features()
+        & (wgpu::Features::DEPTH32FLOAT_STENCIL8 | wgpu::Features::MULTI_DRAW_INDIRECT_COUNT);
+    block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("iletki-pbr mdi test device"),
+        required_features,
+        ..wgpu::DeviceDescriptor::default()
+    }))
+    .ok()
+}
+
+#[test]
+fn pbr_gpu_cull_hiz_and_csm_match_direct_reference_with_zero_wrong_culls() {
+    let Some((device, queue)) = create_headless_device_with_mdi() else {
+        return;
+    };
+
+    let build_scene = |gpu_cull: bool| -> PbrScene3DLayer {
+        let mut layer = PbrScene3DLayer::new(11);
+        layer.set_backface_culling(true);
+        layer.set_gpu_culling_enabled(gpu_cull);
+        let floor_mat = layer.insert_material(PbrMaterial::metallic_roughness(
+            [0.82, 0.82, 0.84, 1.0],
+            0.0,
+            0.85,
+        ));
+        let metal_mat = layer.insert_material(PbrMaterial::metallic_roughness(
+            [0.92, 0.72, 0.35, 1.0],
+            0.85,
+            0.22,
+        ));
+
+        let mut floor = PbrMesh::at_origin(Vec3::ZERO)
+            .with_material(floor_mat)
+            .with_closed_solid(true);
+        floor.push_box(
+            Vec3::new(-20.0, -20.0, -0.4),
+            Vec3::new(20.0, 20.0, 0.0),
+            PickId::new(11, 1, 0),
+        );
+        for v in &mut floor.vertices {
+            v.uv = [0.0, 0.0];
+            v.tangent = [1.0, 0.0, 0.0, 1.0];
+        }
+        layer.insert_mesh(floor);
+
+        // 48 spheres x 16 clusters (32x32 UV sphere = 1,984 tris) = 768 clusters >= MIN_GPU_CULL_ITEMS (512),
+        // arranged in 2 depth rows so front row occludes back row (exercises Phase 1 + Phase 2 Hi-Z!).
+        let mut proto = PbrMesh::at_origin(Vec3::ZERO)
+            .with_material(metal_mat)
+            .with_closed_solid(true);
+        proto.push_uv_sphere(Vec3::ZERO, 0.75, 32, 32, PickId::NONE);
+        for i in 0..48usize {
+            let col = (i % 8) as f64;
+            let row = (i / 8) as f64;
+            let mut m = proto.clone();
+            m.origin = Vec3::new((col - 3.5) * 2.2, (row - 2.5) * 2.4, 0.9);
+            m.pick_ids = vec![PickId::new(11, (i + 10) as u32, 0).to_rg32u(); m.vertices.len()];
+            layer.insert_mesh(m);
+        }
+
+        // Overhead shadow caster behind the camera to verify CSM never culls behind-camera casters.
+        let mut caster = PbrMesh::at_origin(Vec3::new(0.0, -6.0, 4.0))
+            .with_material(floor_mat)
+            .with_closed_solid(true);
+        caster.push_box(
+            Vec3::new(-2.0, -1.0, 0.0),
+            Vec3::new(2.0, 1.0, 0.5),
+            PickId::new(11, 900, 0),
+        );
+        for v in &mut caster.vertices {
+            v.uv = [0.0, 0.0];
+            v.tangent = [1.0, 0.0, 0.0, 1.0];
+        }
+        layer.insert_mesh(caster);
+
+        layer.set_environment(PbrEnvironment {
+            sun: DirectionalLight {
+                direction: Vec3::new(-0.25, 0.55, -0.80),
+                color: [1.0, 0.98, 0.95],
+                intensity: 4.0,
+            },
+            shadows: ShadowConfig {
+                enabled: true,
+                resolution: 512,
+                cascade_splits: [8.0, 24.0, 80.0],
+                depth_bias: 0.002,
+                normal_bias: 1.0,
+            },
+            ..PbrEnvironment::default()
+        });
+        layer
+    };
+
+    let mut gpu_layer = build_scene(true);
+    let mut ref_layer = build_scene(false);
+
+    let cfg = ViewportConfig {
+        color_format: wgpu::TextureFormat::Rgba8Unorm,
+        msaa_samples: 1,
+        clear_color: [0.04, 0.06, 0.09, 1.0],
+        upload_budget: UploadBudget::UNLIMITED,
+        initial_px: [256, 160],
+        ..ViewportConfig::default()
+    };
+    let mut gpu_host = ViewportHost::new(&device, cfg).unwrap();
+    let mut ref_host = ViewportHost::new(&device, cfg).unwrap();
+
+    let render = |host: &mut ViewportHost, layer: &mut PbrScene3DLayer| {
+        let mut enc = device.create_command_encoder(&Default::default());
+        host.render_to_texture(&device, &queue, &mut enc, &(), &mut [layer]);
+        queue.submit([enc.finish()]);
+        host.readback_rgba_blocking(&device, &queue).unwrap()
+    };
+
+    // Orbit across 3 angles (exercises cold frame 0, warm Hi-Z frame 1, disocclusion frame 2)
+    // plus a section-clipped frame.
+    let views = [
+        (Vec3::new(0.0, -14.0, 5.5), Vec3::new(0.0, 0.0, 0.8), false),
+        (Vec3::new(5.0, -13.0, 4.5), Vec3::new(0.0, 0.0, 0.8), false),
+        (Vec3::new(-6.0, -11.0, 3.8), Vec3::new(0.0, 0.0, 0.8), false),
+        (Vec3::new(0.0, -14.0, 5.5), Vec3::new(0.0, 0.0, 0.8), true),
+    ];
+
+    for (frame_idx, &(eye, target, clipped)) in views.iter().enumerate() {
+        let mut cam = Camera::perspective_3d(eye, target, Vec3::Z, 48.0_f64.to_radians(), 0.1);
+        if clipped {
+            cam.set_clip_planes(&[
+                Plane::from_normal_point(Vec3::new(-1.0, 0.0, 0.0), Vec3::ZERO).unwrap(),
+            ]);
+        }
+        *gpu_host.camera_mut() = cam.clone();
+        *ref_host.camera_mut() = cam;
+
+        let img_gpu = render(&mut gpu_host, &mut gpu_layer);
+        let img_ref = render(&mut ref_host, &mut ref_layer);
+
+        let mut diff_px = 0usize;
+        let mut max_ch_diff = 0u8;
+        for (a, b) in img_gpu
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(img_ref.pixels.as_chunks::<4>().0)
+        {
+            if a != b {
+                diff_px += 1;
+                for (ca, cb) in a.iter().zip(b) {
+                    max_ch_diff = max_ch_diff.max(ca.abs_diff(*cb));
+                }
+            }
+        }
+        assert_eq!(
+            diff_px, 0,
+            "frame {frame_idx} (clipped={clipped}): GPU Hi-Z + CSM cull diverged from reference ({diff_px} px, max_diff={max_ch_diff})"
+        );
+    }
+
+    let stats = gpu_layer.geometry_stats();
+    assert!(
+        stats.flat_provoking_triangles >= 24,
+        "flat untextured boxes must use provoking-vertex path: {stats:?}"
+    );
+    assert!(stats.gpu_vertices < stats.source_corners);
+
+    // Exact 64-bit pick parity between GPU-culled and reference layers.
+    let gpu_hits = gpu_host
+        .pick_rect_blocking(
+            &device,
+            &queue,
+            &(),
+            &mut [&mut gpu_layer],
+            [0, 0, 256, 160],
+        )
+        .unwrap();
+    let ref_hits = ref_host
+        .pick_rect_blocking(
+            &device,
+            &queue,
+            &(),
+            &mut [&mut ref_layer],
+            [0, 0, 256, 160],
+        )
+        .unwrap();
+    let gpu_ids: std::collections::BTreeSet<u32> = gpu_hits.iter().map(|h| h.id.object).collect();
+    let ref_ids: std::collections::BTreeSet<u32> = ref_hits.iter().map(|h| h.id.object).collect();
+    assert_eq!(gpu_ids, ref_ids);
+    assert!(gpu_ids.len() >= 10);
+}
+
+#[test]
+fn pbr_mirrored_closed_solid_backface_cull_and_varying_picks_parity() {
+    let Some((device, queue)) = create_headless_device() else {
+        return;
+    };
+
+    let build_layer = |backface_culling: bool| -> PbrScene3DLayer {
+        let mut layer = PbrScene3DLayer::new(12);
+        layer.set_backface_culling(backface_culling);
+        let mat = layer.insert_material(PbrMaterial::metallic_roughness(
+            [0.75, 0.32, 0.22, 1.0],
+            0.25,
+            0.35,
+        ));
+
+        // Normal closed solid box on the left.
+        let mut normal_box = PbrMesh::at_origin(Vec3::new(-1.8, 0.0, 0.0))
+            .with_material(mat)
+            .with_closed_solid(true);
+        normal_box.push_box(
+            Vec3::new(-0.9, -0.9, -0.9),
+            Vec3::new(0.9, 0.9, 0.9),
+            PickId::new(12, 1, 0),
+        );
+        layer.insert_mesh(normal_box);
+
+        // Mirrored closed solid box (`scale = [-1.0, 1.0, 1.0]`, det < 0) on the right with
+        // varying per-vertex PickIds (exercises both CullMode::Front and varying pick stream!).
+        let mut mirrored_box = PbrMesh::at_origin(Vec3::new(1.8, 0.0, 0.0))
+            .with_material(mat)
+            .with_closed_solid(true)
+            .with_scale([-1.0, 1.0, 1.0]);
+        mirrored_box.push_box(
+            Vec3::new(-0.9, -0.9, -0.9),
+            Vec3::new(0.9, 0.9, 0.9),
+            PickId::new(12, 2, 0),
+        );
+        // Assign distinct sub-IDs per face so picks are varying across the mesh.
+        for (vi, pid) in mirrored_box.pick_ids.iter_mut().enumerate() {
+            let face_sub = u16::try_from(vi / 4 + 1).unwrap_or(u16::MAX);
+            *pid = PickId::new(12, 2, face_sub).to_rg32u();
+        }
+        layer.insert_mesh(mirrored_box);
+        layer
+    };
+
+    let mut culled = build_layer(true);
+    let mut unculled = build_layer(false);
+
+    let cfg = ViewportConfig {
+        color_format: wgpu::TextureFormat::Rgba8Unorm,
+        msaa_samples: 1,
+        clear_color: [0.03, 0.04, 0.06, 1.0],
+        upload_budget: UploadBudget::UNLIMITED,
+        initial_px: [220, 140],
+        ..ViewportConfig::default()
+    };
+    let mut host_a = ViewportHost::new(&device, cfg).unwrap();
+    let mut host_b = ViewportHost::new(&device, cfg).unwrap();
+
+    let render = |host: &mut ViewportHost, layer: &mut PbrScene3DLayer| {
+        let mut enc = device.create_command_encoder(&Default::default());
+        host.render_to_texture(&device, &queue, &mut enc, &(), &mut [layer]);
+        queue.submit([enc.finish()]);
+        host.readback_rgba_blocking(&device, &queue).unwrap()
+    };
+
+    // 1. Unclipped view: CullMode::Back / CullMode::Front must match CullMode::None identically.
+    let cam = Camera::perspective_3d(
+        Vec3::new(0.0, -6.5, 2.2),
+        Vec3::ZERO,
+        Vec3::Z,
+        45.0_f64.to_radians(),
+        0.1,
+    );
+    *host_a.camera_mut() = cam.clone();
+    *host_b.camera_mut() = cam.clone();
+    let img_cull = render(&mut host_a, &mut culled);
+    let img_none = render(&mut host_b, &mut unculled);
+    assert_eq!(
+        img_cull.pixels, img_none.pixels,
+        "mirrored closed-solid backface culling must produce identical pixels to unculling"
+    );
+
+    // 2. Section-clipped view slicing through both boxes: backface culling must suspend so interior
+    // faces remain visible and identical to unculling!
+    let mut cam_clip = cam.clone();
+    cam_clip.set_clip_planes(&[
+        Plane::from_normal_point(Vec3::new(0.0, 1.0, 0.0), Vec3::ZERO).unwrap(),
+    ]);
+    *host_a.camera_mut() = cam_clip.clone();
+    *host_b.camera_mut() = cam_clip;
+    let img_cull_clip = render(&mut host_a, &mut culled);
+    let img_none_clip = render(&mut host_b, &mut unculled);
+    assert_eq!(
+        img_cull_clip.pixels, img_none_clip.pixels,
+        "section-clipped mirrored solids must suspend backface culling identically"
+    );
+
+    // 3. Varying per-vertex PickId parity on mirrored box.
+    *host_a.camera_mut() = cam;
+    let hits = host_a
+        .pick_rect_blocking(&device, &queue, &(), &mut [&mut culled], [0, 0, 220, 140])
+        .unwrap();
+    let subs: std::collections::BTreeSet<u16> = hits
+        .iter()
+        .filter(|h| h.id.object == 2)
+        .map(|h| h.id.sub)
+        .collect();
+    assert!(
+        subs.len() >= 2,
+        "varying per-vertex PickIds on mirrored box must resolve distinct face sub-IDs, got {subs:?}"
+    );
+}

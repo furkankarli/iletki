@@ -61,6 +61,12 @@ pub struct PbrMesh {
     pub local_bounds: Bounds3,
     /// Material assigned to this mesh (`PbrMaterialId::DEFAULT` by default).
     pub material: PbrMaterialId,
+    /// Whether this mesh is a watertight closed solid eligible for opt-in hardware backface and
+    /// normal-cone culling when no section clip planes are active.
+    pub closed_solid: bool,
+    /// Per-axis local scale applied around [`PbrMesh::origin`] (default `[1.0, 1.0, 1.0]`).
+    /// Negative scale components (mirrored solids) are handled safely during backface culling.
+    pub scale: [f32; 3],
 }
 
 impl Default for PbrMesh {
@@ -84,6 +90,8 @@ impl PbrMesh {
             pick_ids: Vec::new(),
             local_bounds: Bounds3::EMPTY,
             material: PbrMaterialId::DEFAULT,
+            closed_solid: false,
+            scale: [1.0, 1.0, 1.0],
         }
     }
 
@@ -94,16 +102,39 @@ impl PbrMesh {
         self
     }
 
-    /// Returns the world-space `f64` bounding box of this mesh.
+    /// Builder-style helper marking this mesh as a watertight closed solid eligible for opt-in
+    /// backface and normal-cone culling when no section clip planes are active.
+    #[must_use]
+    pub const fn with_closed_solid(mut self, closed_solid: bool) -> Self {
+        self.closed_solid = closed_solid;
+        self
+    }
+
+    /// Builder-style helper setting non-uniform or mirrored per-axis local scale.
+    #[must_use]
+    pub fn with_scale(mut self, scale: [f32; 3]) -> Self {
+        self.scale = sanitize_scale(scale);
+        self
+    }
+
+    /// Returns the world-space `f64` bounding box of this mesh (accounting for [`PbrMesh::scale`]).
     #[must_use]
     pub fn world_bounds(&self) -> Bounds3 {
         if self.local_bounds.is_empty() {
             Bounds3::EMPTY
         } else {
-            Bounds3::from_corners(
-                self.origin + self.local_bounds.min,
-                self.origin + self.local_bounds.max,
-            )
+            let s = sanitize_scale(self.scale);
+            let a = Vec3::new(
+                self.local_bounds.min.x * f64::from(s[0]),
+                self.local_bounds.min.y * f64::from(s[1]),
+                self.local_bounds.min.z * f64::from(s[2]),
+            );
+            let b = Vec3::new(
+                self.local_bounds.max.x * f64::from(s[0]),
+                self.local_bounds.max.y * f64::from(s[1]),
+                self.local_bounds.max.z * f64::from(s[2]),
+            );
+            Bounds3::from_corners(self.origin + a, self.origin + b)
         }
     }
 
@@ -364,6 +395,12 @@ impl PbrMesh {
             v.tangent = [tf[0], tf[1], tf[2], handed];
         }
     }
+}
+
+#[inline]
+pub(crate) fn sanitize_scale(scale: [f32; 3]) -> [f32; 3] {
+    let clean = |v: f32| if v.is_finite() && v != 0.0 { v } else { 1.0 };
+    [clean(scale[0]), clean(scale[1]), clean(scale[2])]
 }
 
 #[cfg(test)]
