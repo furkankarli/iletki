@@ -10,6 +10,7 @@
 
 pub mod colormap;
 pub mod edl;
+mod gpu_cull;
 pub mod layer;
 mod octree;
 pub mod point;

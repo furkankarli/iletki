@@ -2,12 +2,17 @@
 
 use crate::colormap::{ColorMap, ColorMode};
 use crate::edl::{EdlConfig, EdlPipelines, EdlUniform, ViewEdlState, supports_edl};
+use crate::gpu_cull::{
+    ARGS_STRIDE, CHUNK_DRAWN, ChunkView, CullParams, CullPipelines, GpuDraw, LeafTable,
+    MIN_GPU_LEAVES, ViewCull,
+};
 use crate::octree::{OctreeLeaf, partition_point_octree};
 use crate::point::{Point3D, PointCloud};
 use bytemuck::{Pod, Zeroable};
 use iletki_core::{
-    Bounds3, Camera, DrawPhase, DrawPhaseMask, Frustum, Projection, Vec3, ViewportId,
+    Bounds3, Camera, DrawPhase, DrawPhaseMask, Mat4, Projection, Vec3, Vec4, ViewportId,
 };
+use iletki_wgpu::cull::pack_clip_planes;
 use iletki_wgpu::wgpu::util::DeviceExt;
 use iletki_wgpu::{
     CAMERA_WGSL, DEPTH_FORMAT, LayerRevision, PICK_ID_FORMAT, PaintCtx, PassHookCtx, PassHookMask,
@@ -454,6 +459,11 @@ struct ViewState {
     draws: Vec<PreparedDraw>,
     uniform_slots: Vec<ChunkUniformSlot>,
     edl: Option<ViewEdlState>,
+    /// GPU leaf-cull buffers (non-picking views on capable devices only).
+    gpu: Option<ViewCull>,
+    gpu_draws: Vec<GpuDraw>,
+    /// Whether this frame draws through the GPU cull path.
+    gpu_active: bool,
 }
 
 impl ViewState {
@@ -465,6 +475,9 @@ impl ViewState {
             draws: Vec::new(),
             uniform_slots: Vec::new(),
             edl: None,
+            gpu: None,
+            gpu_draws: Vec::new(),
+            gpu_active: false,
         }
     }
 
@@ -528,6 +541,15 @@ pub struct PointCloud3DLayer {
     free_chunks: BinaryHeap<Reverse<usize>>,
     pending_clouds: usize,
     views: Vec<ViewState>,
+    gpu_culling_enabled: bool,
+    /// `Some` once pipelines exist on a device that supports GPU leaf culling.
+    cull_pipelines: Option<CullPipelines>,
+    leaf_table: Option<LeafTable>,
+    leaf_table_dirty: bool,
+    leaf_table_generation: u64,
+    /// Test-only reference mode that draws every leaf with no culling or LOD.
+    #[cfg(test)]
+    draw_all_for_test: bool,
 }
 
 impl std::fmt::Debug for PointCloud3DLayer {
@@ -559,6 +581,13 @@ impl PointCloud3DLayer {
             free_chunks: BinaryHeap::new(),
             pending_clouds: 0,
             views: Vec::new(),
+            gpu_culling_enabled: true,
+            cull_pipelines: None,
+            leaf_table: None,
+            leaf_table_dirty: false,
+            leaf_table_generation: 0,
+            #[cfg(test)]
+            draw_all_for_test: false,
         }
     }
 
@@ -606,6 +635,7 @@ impl PointCloud3DLayer {
                 self.pending_clouds = self.pending_clouds.saturating_sub(1);
             }
             self.free_chunks.push(Reverse(id.index));
+            self.leaf_table_dirty = true;
             self.revision.mark_static();
             return true;
         }
@@ -644,6 +674,26 @@ impl PointCloud3DLayer {
     #[must_use]
     pub const fn config(&self) -> PointCloudConfig {
         self.config
+    }
+
+    /// Enables or disables GPU octree-leaf culling (enabled by default).
+    ///
+    /// The GPU path runs frustum, section-plane and LOD-budget culling in compute shaders and
+    /// draws every chunk with one indirect call while keeping the CPU path's draw order, so the
+    /// image is unchanged. It needs compute shaders and a device created with
+    /// [`wgpu::Features::INDIRECT_FIRST_INSTANCE`]; other devices (including OpenGL / WebGL2)
+    /// always use the CPU path. Picking always uses the CPU path.
+    pub fn set_gpu_culling_enabled(&mut self, enabled: bool) {
+        if self.gpu_culling_enabled != enabled {
+            self.gpu_culling_enabled = enabled;
+            self.revision.mark_static();
+        }
+    }
+
+    /// Returns whether GPU octree-leaf culling is allowed (see [`Self::set_gpu_culling_enabled`]).
+    #[must_use]
+    pub const fn gpu_culling_enabled(&self) -> bool {
+        self.gpu_culling_enabled
     }
 
     /// Switches point shading between vertex RGB, scalar 1D colormap LUT, or `f64` world elevation
@@ -749,6 +799,10 @@ impl PointCloud3DLayer {
             return;
         }
         self.views.clear();
+        self.cull_pipelines =
+            crate::gpu_cull::supports(ctx.device).then(|| CullPipelines::new(ctx.device));
+        self.leaf_table = None;
+        self.leaf_table_dirty = true;
         let mut built = Pipelines::build(ctx, &self.lut_bytes, self.lut_revision);
         if ctx.selection_id_attachment() {
             built.ensure_select(ctx);
@@ -792,38 +846,7 @@ impl PointCloud3DLayer {
             PointShape::Circle => 0u32,
             PointShape::Square => 1u32,
         };
-        let (size_mode_u, size_val, min_r, max_r) = match self.config.size {
-            PointSizeMode::Pixels(px) => {
-                let clean = if px.is_finite() {
-                    px.clamp(0.5, 256.0)
-                } else {
-                    3.0
-                };
-                (0u32, clean, 0.5_f32, 256.0_f32)
-            }
-            PointSizeMode::World {
-                diameter,
-                min_px,
-                max_px,
-            } => {
-                let d = if diameter.is_finite() && diameter > 0.0 {
-                    diameter
-                } else {
-                    0.05
-                };
-                let lo = if min_px.is_finite() {
-                    min_px.clamp(0.5, 256.0) * 0.5
-                } else {
-                    0.5
-                };
-                let hi = if max_px.is_finite() {
-                    max_px.clamp(lo * 2.0, 512.0) * 0.5
-                } else {
-                    32.0
-                };
-                (1u32, d, lo, hi)
-            }
-        };
+        let (size_mode_u, size_val, min_r, max_r) = size_params(self.config.size);
         let (proj_y_scale, is_persp) = match camera.projection {
             Projection::Perspective3D { fov_y, .. } => {
                 let half = (fov_y * 0.5).clamp(1e-4, std::f64::consts::FRAC_PI_2 - 1e-4);
@@ -848,6 +871,239 @@ impl PointCloud3DLayer {
             modes: [color_mode_u, shape_u, size_mode_u, is_persp],
         }
     }
+}
+
+impl PointCloud3DLayer {
+    /// Rebuilds the GPU leaf table after uploads or removals.
+    fn refresh_leaf_table(&mut self, device: &wgpu::Device) {
+        if !self.leaf_table_dirty && self.leaf_table.is_some() {
+            return;
+        }
+        self.leaf_table_dirty = false;
+        self.leaf_table_generation = self.leaf_table_generation.wrapping_add(1);
+        let chunks = self.chunks.iter().enumerate().filter_map(|(i, c)| {
+            c.as_ref()
+                .filter(|c| c.point_buf.is_some() && !c.leaves.is_empty())
+                .map(|c| (i, c.leaves.as_slice()))
+        });
+        self.leaf_table = LeafTable::build(device, chunks, self.leaf_table_generation);
+    }
+
+    /// Prepares a colour view on the GPU path: O(chunks) CPU work, leaves are culled on the GPU.
+    fn prepare_gpu_view<W>(
+        &mut self,
+        ctx: &PrepareCtx<'_, W>,
+        view_idx: usize,
+        vp: Mat4,
+        margin: [f64; 2],
+        lod_budget: Option<u32>,
+    ) {
+        let (Some(table), Some(cull), Some(pipelines)) = (
+            self.leaf_table.as_ref(),
+            self.cull_pipelines.as_ref(),
+            self.pipelines.as_ref(),
+        ) else {
+            return;
+        };
+        let cam_pos = ctx.camera.position_3d();
+        let clip = ctx.camera.clip_planes();
+        let mut chunk_views = vec![ChunkView::default(); table.chunks.len()];
+        let mut uniforms: Vec<PointUniforms> = Vec::new();
+        let mut draws: Vec<GpuDraw> = Vec::new();
+        for (dst, cl) in chunk_views.iter_mut().zip(&table.chunks) {
+            let Some(Some(chunk)) = self.chunks.get(cl.chunk_index) else {
+                continue;
+            };
+            if !chunk.visible || chunk.point_buf.is_none() {
+                continue;
+            }
+            let world = Bounds3::from_corners(
+                chunk.origin + chunk.local_bounds.min,
+                chunk.origin + chunk.local_bounds.max,
+            );
+            if !world.is_empty()
+                && (!splats_on_screen(world, cam_pos, vp, margin)
+                    || leaf_excluded_by_clip_planes(world, clip))
+            {
+                continue;
+            }
+            *dst = ChunkView {
+                offset_rel: (chunk.origin - cam_pos).to_f32(),
+                flags: CHUNK_DRAWN,
+            };
+            draws.push(GpuDraw {
+                chunk_index: cl.chunk_index,
+                uniform_slot: uniforms.len(),
+                leaf_base: cl.base,
+                leaf_count: cl.count,
+            });
+            uniforms.push(self.build_uniform(chunk, ctx.camera));
+        }
+        let (clip_planes, clip_count) = pack_clip_planes(ctx.camera);
+        let params = CullParams {
+            view_proj: vp.to_cols_array_f32(),
+            clip_planes,
+            ndc_margin: [margin[0] as f32, margin[1] as f32],
+            leaf_count: table.leaf_count,
+            clip_count,
+            dispatch_x_threads: 0,
+            lod_budget: lod_budget.unwrap_or(0),
+            _pad: [0; 2],
+        };
+        let Some(view) = self.views.get_mut(view_idx) else {
+            return;
+        };
+        if let Some(st) = view.edl.as_mut()
+            && draws.is_empty()
+        {
+            st.active = false;
+        }
+        for (slot, uniform) in uniforms.iter().enumerate() {
+            view.ensure_slot(slot, ctx.device, ctx.queue, pipelines, uniform);
+        }
+        let vc = ViewCull::ensure(&mut view.gpu, ctx.device, cull, table);
+        vc.update(ctx.queue, cull, &chunk_views, params);
+        view.draws.clear();
+        view.gpu_active = !draws.is_empty();
+        view.gpu_draws = draws;
+    }
+}
+
+/// Extra screen margin absorbing rounding in the conservative splat test.
+const SCREEN_SAFETY_PX: f64 = 1.0;
+
+/// NDC half-extent of `px` physical pixels across an axis of `axis_px` pixels.
+fn ndc_margin(px: f64, axis_px: u32) -> f64 {
+    if axis_px == 0 {
+        return f64::INFINITY;
+    }
+    px * 2.0 / f64::from(axis_px)
+}
+
+/// Conservative test that splats centred inside `world` can cover a viewport sample.
+///
+/// Projects the 8 corners of the camera-relative box and grows the NDC rectangle by `margin`
+/// (the largest splat half-extent). Boxes reaching the camera plane are kept.
+fn splats_on_screen(world: Bounds3, cam_pos: Vec3, vp: Mat4, margin: [f64; 2]) -> bool {
+    if world.is_empty() {
+        return false;
+    }
+    let lo = world.min - cam_pos;
+    let hi = world.max - cam_pos;
+    let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut all_near, mut all_far) = (true, true);
+    for c in 0..8u8 {
+        let corner = Vec4::new(
+            if c & 1 != 0 { hi.x } else { lo.x },
+            if c & 2 != 0 { hi.y } else { lo.y },
+            if c & 4 != 0 { hi.z } else { lo.z },
+            1.0,
+        );
+        let clip = vp.mul_vec4(corner);
+        // A corner at or behind the camera plane (or NaN from hostile input) is unbounded.
+        if clip.w.is_nan() || clip.w <= 1e-6 {
+            return true;
+        }
+        let (nx, ny) = (clip.x / clip.w, clip.y / clip.w);
+        min_x = min_x.min(nx);
+        max_x = max_x.max(nx);
+        min_y = min_y.min(ny);
+        max_y = max_y.max(ny);
+        // Reversed-Z depth stays in [0, w]; boxes entirely outside one side are clipped.
+        all_near &= clip.z > clip.w * (1.0 + 1e-9) + 1e-12;
+        all_far &= clip.z < -1e-12;
+    }
+    if all_near || all_far {
+        return false;
+    }
+    let [mx, my] = margin;
+    max_x + mx >= -1.0 && min_x - mx <= 1.0 && max_y + my >= -1.0 && min_y - my <= 1.0
+}
+
+/// Budgeted point count for one visible leaf.
+///
+/// Every visible leaf keeps one point while the budget allows it, and the rest of the budget is
+/// shared by `weighted / total_weight` with `floor`, so the sum over all visible leaves never
+/// exceeds `budget`.
+fn lod_draw_count(
+    weighted: f64,
+    total_weight: f64,
+    count: u32,
+    budget: u32,
+    visible_leaves: u64,
+) -> u32 {
+    // Absorbs f64 rounding in `total_weight` so the shares sum strictly below the budget.
+    const SAFETY: f64 = 1.0 - 1e-9;
+    let share = if total_weight > 0.0 && weighted.is_finite() {
+        (weighted / total_weight).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let draw = if u64::from(budget) >= visible_leaves {
+        let rest = (u64::from(budget) - visible_leaves) as f64 * SAFETY;
+        1.0 + (share * rest).floor()
+    } else {
+        (share * f64::from(budget) * SAFETY).floor()
+    };
+    (draw as u32).min(count)
+}
+
+/// Shader size parameters `(size_mode, size_value, min_radius_px, max_radius_px)` for `size`.
+fn size_params(size: PointSizeMode) -> (u32, f32, f32, f32) {
+    match size {
+        PointSizeMode::Pixels(px) => {
+            let clean = if px.is_finite() {
+                px.clamp(0.5, 256.0)
+            } else {
+                3.0
+            };
+            (0u32, clean, 0.5_f32, 256.0_f32)
+        }
+        PointSizeMode::World {
+            diameter,
+            min_px,
+            max_px,
+        } => {
+            let d = if diameter.is_finite() && diameter > 0.0 {
+                diameter
+            } else {
+                0.05
+            };
+            let lo = if min_px.is_finite() {
+                min_px.clamp(0.5, 256.0) * 0.5
+            } else {
+                0.5
+            };
+            let hi = if max_px.is_finite() {
+                max_px.clamp(lo * 2.0, 512.0) * 0.5
+            } else {
+                32.0
+            };
+            (1u32, d, lo, hi)
+        }
+    }
+}
+
+/// Largest on-screen splat half-extent in physical pixels, including the circle AA feather.
+fn max_splat_extent_px(config: PointCloudConfig, dpi_scale: f32) -> f64 {
+    let (mode, size, min_r, max_r) = size_params(config.size);
+    let dpi = if dpi_scale.is_finite() && dpi_scale > 0.0 {
+        dpi_scale
+    } else {
+        1.0
+    };
+    let radius = if mode == 0 {
+        (size * dpi * 0.5).clamp(min_r, max_r)
+    } else {
+        max_r
+    };
+    let feather = if config.shape == PointShape::Circle {
+        0.5
+    } else {
+        0.0
+    };
+    f64::from(radius) + feather
 }
 
 fn leaf_excluded_by_clip_planes(world_bounds: Bounds3, clip_planes: &[iletki_core::Plane]) -> bool {
@@ -905,17 +1161,25 @@ impl<W> ViewportLayer<W> for PointCloud3DLayer {
     }
 
     fn pass_hooks(&self, viewport_id: ViewportId) -> PassHookMask {
+        let Some(view) = self
+            .views
+            .iter()
+            .find(|v| v.id == viewport_id && !v.picking)
+        else {
+            return PassHookMask::NONE;
+        };
+        let mut mask = PassHookMask::NONE;
+        if view.gpu_active {
+            mask = mask.union(PassHookMask::PRE_SCENE);
+        }
         if self.edl.enabled
             && self.edl.strength > 0.0
             && self.edl_pipelines.is_some()
-            && self.views.iter().any(|v| {
-                v.id == viewport_id && !v.picking && v.edl.as_ref().is_some_and(|e| e.active)
-            })
+            && view.edl.as_ref().is_some_and(|e| e.active)
         {
-            PassHookMask::POST_SCENE_RESOLVED
-        } else {
-            PassHookMask::NONE
+            mask = mask.union(PassHookMask::POST_SCENE_RESOLVED);
         }
+        mask
     }
 
     fn prepare(&mut self, ctx: &mut PrepareCtx<'_, W>) -> bool {
@@ -970,6 +1234,7 @@ impl<W> ViewportLayer<W> for PointCloud3DLayer {
                         });
                         chunk.leaves = leaves;
                     }
+                    self.leaf_table_dirty = true;
                     ctx.uploads.finish_upload();
                 }
             }
@@ -1029,15 +1294,48 @@ impl<W> ViewportLayer<W> for PointCloud3DLayer {
             }
         }
 
-        let Some(pipelines) = self.pipelines.as_ref() else {
+        if self.pipelines.is_none() {
             return pending;
-        };
+        }
         let cam_pos = ctx.camera.position_3d();
         let vp = ctx.camera.view_proj_relative(ctx.logical_size);
-        let frustum = Frustum::from_view_proj_reverse_z(vp);
         let clip_planes = ctx.camera.clip_planes();
+        let extent_px = max_splat_extent_px(self.config, ctx.dpi_scale) + SCREEN_SAFETY_PX;
+        let margin = [
+            ndc_margin(extent_px, ctx.active_px[0]),
+            ndc_margin(extent_px, ctx.active_px[1]),
+        ];
+        let lod_budget = if picking {
+            None
+        } else {
+            self.config.lod_point_budget.filter(|&b| b > 0)
+        };
 
-        // Collect frustum + section visible leaves across all live chunks.
+        // GPU leaf culling for colour views; picking keeps the exact CPU path.
+        if !picking && self.gpu_culling_enabled && self.cull_pipelines.is_some() {
+            self.refresh_leaf_table(ctx.device);
+        }
+        let gpu_leaves = self
+            .leaf_table
+            .as_ref()
+            .map_or(0, |t| t.leaf_count as usize);
+        #[cfg(test)]
+        let gpu_leaves = if self.draw_all_for_test {
+            0
+        } else {
+            gpu_leaves
+        };
+        let use_gpu = !picking
+            && self.gpu_culling_enabled
+            && self.cull_pipelines.is_some()
+            && gpu_leaves >= MIN_GPU_LEAVES;
+
+        if use_gpu {
+            self.prepare_gpu_view(ctx, view_idx, vp, margin, lod_budget);
+            return pending;
+        }
+
+        // Collect visible leaves across all live chunks.
         struct CandidateLeaf {
             chunk_index: usize,
             leaf: OctreeLeaf,
@@ -1045,6 +1343,10 @@ impl<W> ViewportLayer<W> for PointCloud3DLayer {
         }
         let mut candidates: Vec<CandidateLeaf> = Vec::new();
         let mut total_visible_points = 0u64;
+        #[cfg(test)]
+        let draw_all = self.draw_all_for_test;
+        #[cfg(not(test))]
+        let draw_all = false;
         for (chunk_index, entry) in self.chunks.iter().enumerate() {
             let Some(chunk) = entry else { continue };
             if !chunk.visible || chunk.point_buf.is_none() || chunk.leaves.is_empty() {
@@ -1057,8 +1359,9 @@ impl<W> ViewportLayer<W> for PointCloud3DLayer {
                 chunk.origin + chunk.local_bounds.min,
                 chunk.origin + chunk.local_bounds.max,
             );
-            if !chunk_world.is_empty()
-                && (!frustum.intersects_bounds_world(chunk_world, cam_pos)
+            if !draw_all
+                && !chunk_world.is_empty()
+                && (!splats_on_screen(chunk_world, cam_pos, vp, margin)
                     || leaf_excluded_by_clip_planes(chunk_world, clip_planes))
             {
                 continue;
@@ -1068,8 +1371,9 @@ impl<W> ViewportLayer<W> for PointCloud3DLayer {
                     chunk.origin + leaf.local_bounds.min,
                     chunk.origin + leaf.local_bounds.max,
                 );
-                if !leaf_world.is_empty()
-                    && (!frustum.intersects_bounds_world(leaf_world, cam_pos)
+                if !draw_all
+                    && !leaf_world.is_empty()
+                    && (!splats_on_screen(leaf_world, cam_pos, vp, margin)
                         || leaf_excluded_by_clip_planes(leaf_world, clip_planes))
                 {
                     continue;
@@ -1084,13 +1388,9 @@ impl<W> ViewportLayer<W> for PointCloud3DLayer {
             }
         }
 
-        // Apply optional uniform-density screen-space LOD budget (skipped during exact picking).
-        let lod_budget = if picking {
-            None
-        } else {
-            self.config.lod_point_budget.filter(|&b| b > 0)
-        };
-        let total_weight: f64 = if lod_budget.is_some_and(|b| total_visible_points > u64::from(b)) {
+        // Optional uniform-density screen-space LOD budget (skipped during exact picking).
+        let lod_budget = lod_budget.filter(|&b| !draw_all && total_visible_points > u64::from(b));
+        let total_weight: f64 = if lod_budget.is_some() {
             candidates
                 .iter()
                 .map(|c| c.weight * f64::from(c.leaf.count))
@@ -1099,20 +1399,26 @@ impl<W> ViewportLayer<W> for PointCloud3DLayer {
         } else {
             0.0
         };
+        let visible_leaves = candidates.len() as u64;
 
         let mut uniforms_to_upload: Vec<(usize, PointUniforms)> = Vec::new();
         let mut draws: Vec<PreparedDraw> = Vec::new();
 
         for cand in &candidates {
-            let draw_count = if let Some(budget) = lod_budget
-                && total_weight > 0.0
-            {
-                let share =
-                    (cand.weight * f64::from(cand.leaf.count) / total_weight) * f64::from(budget);
-                (share.round() as u32).clamp(1, cand.leaf.count)
+            let draw_count = if let Some(budget) = lod_budget {
+                lod_draw_count(
+                    cand.weight * f64::from(cand.leaf.count),
+                    total_weight,
+                    cand.leaf.count,
+                    budget,
+                    visible_leaves,
+                )
             } else {
                 cand.leaf.count
             };
+            if draw_count == 0 {
+                continue;
+            }
             let range = cand.leaf.start..cand.leaf.start.saturating_add(draw_count);
             if let Some(last) = draws.last_mut()
                 && last.chunk_index == cand.chunk_index
@@ -1137,6 +1443,9 @@ impl<W> ViewportLayer<W> for PointCloud3DLayer {
             }
         }
 
+        let Some(pipelines) = self.pipelines.as_ref() else {
+            return pending;
+        };
         if let Some(view) = self.views.get_mut(view_idx) {
             if let Some(st) = view.edl.as_mut()
                 && draws.is_empty()
@@ -1147,6 +1456,8 @@ impl<W> ViewportLayer<W> for PointCloud3DLayer {
                 view.ensure_slot(*slot_idx, ctx.device, ctx.queue, pipelines, uniform);
             }
             view.draws = draws;
+            view.gpu_draws.clear();
+            view.gpu_active = false;
         }
         pending
     }
@@ -1157,6 +1468,18 @@ impl<W> ViewportLayer<W> for PointCloud3DLayer {
         encoder: &mut wgpu::CommandEncoder,
         ctx: &PassHookCtx<'_, W>,
     ) {
+        if stage == PassHookStage::PreScene {
+            if let Some(cull) = &self.cull_pipelines
+                && let Some(view) = self
+                    .views
+                    .iter()
+                    .find(|v| v.id == ctx.viewport_id && !v.picking && v.gpu_active)
+                && let Some(vc) = &view.gpu
+            {
+                vc.encode(encoder, cull);
+            }
+            return;
+        }
         if stage != PassHookStage::PostSceneResolved {
             return;
         }
@@ -1188,7 +1511,8 @@ impl<W> ViewportLayer<W> for PointCloud3DLayer {
         else {
             return;
         };
-        if view.draws.is_empty() {
+        let gpu = !picking && view.gpu_active;
+        if view.draws.is_empty() && !gpu {
             return;
         }
         let pipeline = if picking {
@@ -1202,6 +1526,30 @@ impl<W> ViewportLayer<W> for PointCloud3DLayer {
             &pipelines.color_pipeline
         };
         pass.set_pipeline(pipeline);
+        if gpu {
+            let Some(vc) = &view.gpu else {
+                return;
+            };
+            for draw in &view.gpu_draws {
+                let (Some(Some(chunk)), Some(slot)) = (
+                    self.chunks.get(draw.chunk_index),
+                    view.uniform_slots.get(draw.uniform_slot),
+                ) else {
+                    continue;
+                };
+                let Some(pt_buf) = &chunk.point_buf else {
+                    continue;
+                };
+                pass.set_bind_group(1, &slot.bg, &[]);
+                pass.set_vertex_buffer(0, pt_buf.slice(..));
+                pass.multi_draw_indirect(
+                    vc.args(),
+                    u64::from(draw.leaf_base) * ARGS_STRIDE,
+                    draw.leaf_count,
+                );
+            }
+            return;
+        }
         for draw in &view.draws {
             let Some(Some(chunk)) = self.chunks.get(draw.chunk_index) else {
                 continue;
@@ -1274,5 +1622,445 @@ impl<W> ViewportPlugin<W> for PointCloudPlugin {
 
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iletki_core::{PickId, Plane, UploadBudget};
+    use iletki_wgpu::{ViewportConfig, ViewportHost};
+    use std::future::Future;
+    use std::pin::pin;
+    use std::task::{Context, Poll, Waker};
+
+    fn block_on<F: Future>(future: F) -> F::Output {
+        let mut future = pin!(future);
+        let mut cx = Context::from_waker(Waker::noop());
+        loop {
+            if let Poll::Ready(v) = future.as_mut().poll(&mut cx) {
+                return v;
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    /// Device with `INDIRECT_FIRST_INSTANCE` so the GPU path can run (`None` without a GPU).
+    fn gpu_device() -> Option<(wgpu::Device, wgpu::Queue)> {
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            ..Default::default()
+        }))
+        .ok()?;
+        let wanted =
+            wgpu::Features::INDIRECT_FIRST_INSTANCE | wgpu::Features::DEPTH32FLOAT_STENCIL8;
+        block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features: adapter.features() & wanted,
+            ..Default::default()
+        }))
+        .ok()
+    }
+
+    fn mix(mut x: u32) -> u32 {
+        x = x.wrapping_add(0x9e37_79b9);
+        x = (x ^ (x >> 16)).wrapping_mul(0x85eb_ca6b);
+        x = (x ^ (x >> 13)).wrapping_mul(0xc2b2_ae35);
+        x ^ (x >> 16)
+    }
+
+    const UTM: Vec3 = Vec3::new(661_858.0, 4_491_159.0, 120.0);
+
+    /// Four overlapping chunks (~44 leaves) of hashed terrain with per-point pick IDs.
+    fn scene(config: PointCloudConfig, edl: bool) -> PointCloud3DLayer {
+        let mut layer = PointCloud3DLayer::new(9);
+        layer.set_config(config);
+        for c in 0..4u32 {
+            let origin = UTM + Vec3::new(f64::from(c) * 7.0, f64::from(c % 2) * 5.0, 0.0);
+            let mut cloud = PointCloud::with_capacity(origin, 150_000);
+            for i in 0..150_000u32 {
+                let h = mix(i ^ (c << 24));
+                let x = (f64::from(h & 0xffff) / 65_535.0 - 0.5) * 16.0;
+                let y = (f64::from(h >> 16) / 65_535.0 - 0.5) * 12.0;
+                let z = (x * 0.6).sin() + (y * 0.4).cos() * 0.7 + f64::from(mix(h) & 7) * 0.04;
+                let color = [
+                    (70 + (h & 0x7f)) as u8,
+                    (90 + ((h >> 8) & 0x7f)) as u8,
+                    (30 + c * 50) as u8,
+                    255,
+                ];
+                cloud.push_point_scalar(
+                    Vec3::new(x, y, z),
+                    color,
+                    z as f32,
+                    PickId::new(9, c * 1_000_000 + i + 1, 0),
+                );
+            }
+            layer.insert(cloud);
+        }
+        if edl {
+            layer.set_edl(EdlConfig::enabled());
+        }
+        layer
+    }
+
+    struct Rig {
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+    }
+
+    impl Rig {
+        fn host(&self, msaa: u32) -> ViewportHost {
+            ViewportHost::new(
+                &self.device,
+                ViewportConfig {
+                    color_format: wgpu::TextureFormat::Rgba8Unorm,
+                    msaa_samples: msaa,
+                    clear_color: [0.04, 0.06, 0.09, 1.0],
+                    upload_budget: UploadBudget::UNLIMITED,
+                    initial_px: [320, 200],
+                    ..ViewportConfig::default()
+                },
+            )
+            .unwrap()
+        }
+
+        fn render(
+            &self,
+            host: &mut ViewportHost,
+            layer: &mut PointCloud3DLayer,
+            cam: &Camera,
+        ) -> Vec<u8> {
+            *host.camera_mut() = cam.clone();
+            let mut enc = self.device.create_command_encoder(&Default::default());
+            host.render_to_texture(&self.device, &self.queue, &mut enc, &(), &mut [layer]);
+            self.queue.submit([enc.finish()]);
+            host.readback_rgba_blocking(&self.device, &self.queue)
+                .unwrap()
+                .pixels
+        }
+
+        fn picks(&self, host: &mut ViewportHost, layer: &mut PointCloud3DLayer) -> Vec<(u32, u32)> {
+            let mut ids: Vec<(u32, u32)> = host
+                .pick_rect_blocking(
+                    &self.device,
+                    &self.queue,
+                    &(),
+                    &mut [layer],
+                    [0, 0, 320, 200],
+                )
+                .unwrap()
+                .iter()
+                .map(|h| (h.id.object, h.depth.to_bits()))
+                .collect();
+            ids.sort_unstable();
+            ids
+        }
+
+        /// Sum of `instance_count` over a view's indirect args.
+        fn drawn_points(&self, layer: &PointCloud3DLayer) -> u64 {
+            let Some(vc) = layer
+                .views
+                .iter()
+                .find(|v| !v.picking)
+                .and_then(|v| v.gpu.as_ref())
+            else {
+                return 0;
+            };
+            let size = vc.args().size();
+            let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let mut enc = self.device.create_command_encoder(&Default::default());
+            enc.copy_buffer_to_buffer(vc.args(), 0, &staging, 0, size);
+            self.queue.submit([enc.finish()]);
+            staging.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+            let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+            let data = staging.slice(..).get_mapped_range().unwrap();
+            let args: &[[u32; 4]] = bytemuck::cast_slice(&data);
+            args.iter().map(|a| u64::from(a[1])).sum()
+        }
+    }
+
+    fn cameras() -> Vec<(&'static str, Camera)> {
+        let persp = |eye: Vec3, target: Vec3, fov: f64| {
+            Camera::perspective_3d(UTM + eye, UTM + target, Vec3::Z, fov.to_radians(), 0.1)
+        };
+        let mut clipped = persp(Vec3::new(10.0, -22.0, 9.0), Vec3::new(10.0, 2.0, 0.0), 50.0);
+        clipped.set_clip_planes(&[Plane::from_normal_point(
+            Vec3::new(1.0, 0.3, 0.0),
+            UTM + Vec3::new(9.0, 0.0, 0.0),
+        )
+        .unwrap()]);
+        vec![
+            (
+                "overview",
+                persp(Vec3::new(10.0, -22.0, 9.0), Vec3::new(10.0, 2.0, 0.0), 50.0),
+            ),
+            // Narrow view: most leaves lie just off-screen, so large splats straddle the border.
+            (
+                "narrow",
+                persp(Vec3::new(3.0, -9.0, 2.0), Vec3::new(5.0, 0.0, 0.0), 12.0),
+            ),
+            // Camera inside the cloud extent, looking along the terrain.
+            (
+                "inside",
+                persp(Vec3::new(4.0, 0.0, 1.5), Vec3::new(20.0, 3.0, 0.5), 70.0),
+            ),
+            ("clipped", clipped),
+            (
+                "ortho",
+                Camera::ortho_3d(
+                    UTM + Vec3::new(10.0, -30.0, 25.0),
+                    UTM + Vec3::new(14.0, 2.0, 0.0),
+                    Vec3::Z,
+                    9.0,
+                    0.1,
+                    500.0,
+                ),
+            ),
+        ]
+    }
+
+    fn diff(a: &[u8], b: &[u8]) -> (usize, u8) {
+        let mut n = 0;
+        let mut max = 0u8;
+        for (pa, pb) in a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0) {
+            if pa != pb {
+                n += 1;
+                for (x, y) in pa.iter().zip(pb) {
+                    max = max.max(x.abs_diff(*y));
+                }
+            }
+        }
+        (n, max)
+    }
+
+    #[test]
+    fn gpu_and_cpu_culling_are_bit_exact_with_drawing_every_leaf() {
+        let Some((device, queue)) = gpu_device() else {
+            return;
+        };
+        let rig = Rig { device, queue };
+        let gpu_capable = crate::gpu_cull::supports(&rig.device);
+        let configs = [
+            (
+                "circle4",
+                PointShape::Circle,
+                PointSizeMode::Pixels(4.0),
+                4,
+                false,
+            ),
+            (
+                "circle24",
+                PointShape::Circle,
+                PointSizeMode::Pixels(24.0),
+                1,
+                false,
+            ),
+            (
+                "square12",
+                PointShape::Square,
+                PointSizeMode::Pixels(12.0),
+                4,
+                false,
+            ),
+            (
+                "world",
+                PointShape::Circle,
+                PointSizeMode::World {
+                    diameter: 0.4,
+                    min_px: 1.0,
+                    max_px: 40.0,
+                },
+                1,
+                true,
+            ),
+        ];
+        for (name, shape, size, msaa, edl) in configs {
+            let config = PointCloudConfig {
+                shape,
+                size,
+                lod_point_budget: None,
+            };
+            let mut reference = scene(config, edl);
+            reference.draw_all_for_test = true;
+            let mut gpu = scene(config, edl);
+            let mut cpu = scene(config, edl);
+            cpu.set_gpu_culling_enabled(false);
+            let (mut h_ref, mut h_gpu, mut h_cpu) =
+                (rig.host(msaa), rig.host(msaa), rig.host(msaa));
+            for (view, cam) in cameras() {
+                let r = rig.render(&mut h_ref, &mut reference, &cam);
+                let g = rig.render(&mut h_gpu, &mut gpu, &cam);
+                let c = rig.render(&mut h_cpu, &mut cpu, &cam);
+                assert_eq!(
+                    gpu.views.iter().any(|v| !v.picking && v.gpu_active),
+                    gpu_capable,
+                    "{name}/{view}: GPU path activation"
+                );
+                assert_eq!(
+                    diff(&g, &r),
+                    (0, 0),
+                    "{name}/{view}: GPU culling changed pixels"
+                );
+                assert_eq!(
+                    diff(&c, &r),
+                    (0, 0),
+                    "{name}/{view}: CPU culling changed pixels"
+                );
+                assert!(
+                    r.iter().any(|&b| b > 40),
+                    "{name}/{view}: scene must draw something"
+                );
+                if view == "narrow" || view == "clipped" {
+                    let total = 4 * 150_000u64;
+                    let cpu_drawn: u64 = cpu
+                        .views
+                        .iter()
+                        .filter(|v| !v.picking)
+                        .flat_map(|v| v.draws.iter().flat_map(|d| d.ranges.iter()))
+                        .map(|r| u64::from(r.end - r.start))
+                        .sum();
+                    assert!(
+                        cpu_drawn < total * 9 / 10,
+                        "{name}/{view}: CPU culled nothing"
+                    );
+                    if gpu_capable {
+                        let gpu_drawn = rig.drawn_points(&gpu);
+                        assert!(
+                            gpu_drawn < total * 9 / 10,
+                            "{name}/{view}: GPU culled nothing"
+                        );
+                        assert!(
+                            gpu_drawn >= cpu_drawn,
+                            "{name}/{view}: GPU must stay as conservative"
+                        );
+                    }
+                }
+            }
+            // Picking always uses the CPU path: identical hits with or without GPU culling.
+            let cam = &cameras()[0].1;
+            *h_gpu.camera_mut() = cam.clone();
+            *h_ref.camera_mut() = cam.clone();
+            let pg = rig.picks(&mut h_gpu, &mut gpu);
+            let pr = rig.picks(&mut h_ref, &mut reference);
+            assert!(!pg.is_empty());
+            assert_eq!(pg, pr, "{name}: 64-bit pick parity");
+        }
+    }
+
+    #[test]
+    fn lod_budget_is_never_exceeded_and_gpu_matches_cpu_within_tolerance() {
+        let Some((device, queue)) = gpu_device() else {
+            return;
+        };
+        let rig = Rig { device, queue };
+        let budget = 50_000u32;
+        let config = PointCloudConfig {
+            shape: PointShape::Circle,
+            size: PointSizeMode::Pixels(3.0),
+            lod_point_budget: Some(budget),
+        };
+        let mut gpu = scene(config, false);
+        let mut cpu = scene(config, false);
+        cpu.set_gpu_culling_enabled(false);
+        let (mut h_gpu, mut h_cpu) = (rig.host(4), rig.host(4));
+        for (view, cam) in cameras() {
+            let g = rig.render(&mut h_gpu, &mut gpu, &cam);
+            let c = rig.render(&mut h_cpu, &mut cpu, &cam);
+            let cpu_points: u64 = cpu
+                .views
+                .iter()
+                .filter(|v| !v.picking)
+                .flat_map(|v| v.draws.iter().flat_map(|d| d.ranges.iter()))
+                .map(|r| u64::from(r.end - r.start))
+                .sum();
+            assert!(
+                cpu_points <= u64::from(budget),
+                "{view}: CPU drew {cpu_points} > {budget}"
+            );
+            if crate::gpu_cull::supports(&rig.device) {
+                let gpu_points = rig.drawn_points(&gpu);
+                assert!(
+                    gpu_points <= u64::from(budget),
+                    "{view}: GPU drew {gpu_points} > {budget}"
+                );
+                // f32 vs f64 shares move at most a few points per leaf.
+                let leaves = gpu.leaf_count() as u64;
+                assert!(
+                    cpu_points.abs_diff(gpu_points) <= 2 * leaves,
+                    "{view}: {gpu_points} vs {cpu_points}"
+                );
+                let (changed, _) = diff(&g, &c);
+                assert!(
+                    changed * 100 <= 320 * 200,
+                    "{view}: GPU LOD changed {changed} px (> 1%) against the CPU LOD"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn lod_draw_counts_sum_within_budget() {
+        let mut seed = 7u32;
+        for case in 0..400 {
+            seed = mix(seed);
+            let leaves = 1 + (seed % 300) as usize;
+            let budget = mix(seed) % 20_000;
+            let counts: Vec<u32> = (0..leaves)
+                .map(|i| 1 + mix(seed ^ i as u32) % 16_384)
+                .collect();
+            let weights: Vec<f64> = (0..leaves)
+                .map(|i| f64::from(mix(seed.wrapping_add(i as u32)) % 10_000 + 1) * 1e-3)
+                .collect();
+            let weighted: Vec<f64> = weights
+                .iter()
+                .zip(&counts)
+                .map(|(w, &c)| w * f64::from(c))
+                .collect();
+            let total: f64 = weighted.iter().sum();
+            let drawn: u64 = weighted
+                .iter()
+                .zip(&counts)
+                .map(|(&w, &c)| u64::from(lod_draw_count(w, total, c, budget, leaves as u64)))
+                .sum();
+            assert!(
+                drawn <= u64::from(budget),
+                "case {case}: {drawn} > {budget}"
+            );
+            if u64::from(budget) >= leaves as u64 {
+                assert!(
+                    drawn >= leaves as u64,
+                    "case {case}: every leaf keeps a point"
+                );
+            }
+        }
+        assert_eq!(lod_draw_count(f64::NAN, 1.0, 10, 100, 1), 1);
+        assert_eq!(lod_draw_count(5.0, 0.0, 10, 100, 1), 1);
+    }
+
+    #[test]
+    fn splat_test_keeps_boxes_through_the_camera_and_rejects_far_off_screen() {
+        let cam = Camera::perspective_3d(Vec3::ZERO, Vec3::new(0.0, 10.0, 0.0), Vec3::Z, 0.8, 0.1);
+        let vp = cam.view_proj_relative(iletki_core::Vec2::new(320.0, 200.0));
+        let m = [0.01, 0.01];
+        let around = Bounds3::from_corners(Vec3::new(-1.0, -1.0, -1.0), Vec3::new(1.0, 1.0, 1.0));
+        assert!(splats_on_screen(around, Vec3::ZERO, vp, m));
+        let behind =
+            Bounds3::from_corners(Vec3::new(-1.0, -20.0, -1.0), Vec3::new(1.0, -10.0, 1.0));
+        assert!(
+            splats_on_screen(behind, Vec3::ZERO, vp, m),
+            "w <= 0 corners stay conservative"
+        );
+        let side = Bounds3::from_corners(Vec3::new(500.0, 9.0, 0.0), Vec3::new(501.0, 10.0, 1.0));
+        assert!(!splats_on_screen(side, Vec3::ZERO, vp, m));
+        // A huge splat margin brings the same box back.
+        assert!(splats_on_screen(side, Vec3::ZERO, vp, [200.0, 200.0]));
+        assert!(!splats_on_screen(Bounds3::EMPTY, Vec3::ZERO, vp, m));
     }
 }
