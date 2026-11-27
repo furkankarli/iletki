@@ -2,7 +2,7 @@
 
 use crate::types::{
     ImportedPoint, ImportedPointCloud, IoError, MAX_IMPORT_POINTS, PointSink, read_f64_le,
-    read_i32_le, read_u16_le, read_u32_le, read_u64_le,
+    read_u16_le, read_u32_le, read_u64_le,
 };
 use iletki_core::{Bounds3, Vec3};
 
@@ -129,13 +129,30 @@ pub fn stream_las_bytes(bytes: &[u8], sink: &mut impl PointSink) -> Result<usize
         _ => 15,
     };
 
-    for i in 0..hdr.point_count {
-        let base = hdr.point_offset + i * hdr.record_len;
-        let xi = read_i32_le(bytes, base)?;
-        let yi = read_i32_le(bytes, base + 4)?;
-        let zi = read_i32_le(bytes, base + 8)?;
-        let intensity = read_u16_le(bytes, base + 12)?;
-        let class_raw = bytes.get(base + class_offset).copied().unwrap_or(0);
+    // The header parser checked `point_offset + point_count * record_len <= len`, so the records
+    // are validated once and each is decoded from its own fixed-size slice.
+    let end = hdr
+        .point_count
+        .checked_mul(hdr.record_len)
+        .and_then(|n| n.checked_add(hdr.point_offset))
+        .ok_or(IoError::UnexpectedEof)?;
+    let records = bytes
+        .get(hdr.point_offset..end)
+        .ok_or(IoError::UnexpectedEof)?;
+    let u16_at = |rec: &[u8], at: usize| -> Result<u16, IoError> {
+        rec.get(at..)
+            .and_then(<[u8]>::first_chunk::<2>)
+            .map(|b| u16::from_le_bytes(*b))
+            .ok_or(IoError::UnexpectedEof)
+    };
+    for rec in records.chunks_exact(hdr.record_len.max(1)) {
+        let [x0, x1, x2, x3, y0, y1, y2, y3, z0, z1, z2, z3, i0, i1] =
+            *rec.first_chunk::<14>().ok_or(IoError::UnexpectedEof)?;
+        let xi = i32::from_le_bytes([x0, x1, x2, x3]);
+        let yi = i32::from_le_bytes([y0, y1, y2, y3]);
+        let zi = i32::from_le_bytes([z0, z1, z2, z3]);
+        let intensity = u16::from_le_bytes([i0, i1]);
+        let class_raw = rec.get(class_offset).copied().unwrap_or(0);
         let classification = if hdr.point_format >= 6 {
             class_raw
         } else {
@@ -151,9 +168,9 @@ pub fn stream_las_bytes(bytes: &[u8], sink: &mut impl PointSink) -> Result<usize
             continue;
         }
         let color = if let Some(ro) = rgb_offset {
-            let r16 = read_u16_le(bytes, base + ro)?;
-            let g16 = read_u16_le(bytes, base + ro + 2)?;
-            let b16 = read_u16_le(bytes, base + ro + 4)?;
+            let r16 = u16_at(rec, ro)?;
+            let g16 = u16_at(rec, ro + 2)?;
+            let b16 = u16_at(rec, ro + 4)?;
             // Handle both 16-bit [0..65535] (ASPRS spec) and 8-bit-stored-in-low-byte producers.
             let scale_ch = |c: u16| -> u8 { if c > 255 { (c >> 8) as u8 } else { c as u8 } };
             [scale_ch(r16), scale_ch(g16), scale_ch(b16), 255]

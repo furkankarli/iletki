@@ -10,6 +10,10 @@ repository.workspace = true
 readme = "README.md"
 documentation = "https://docs.rs/iletki-io"
 
+[features]
+# Decode and transform large imports on scoped worker threads (native only, no new dependencies).
+threaded = []
+
 [dependencies]
 iletki-core.workspace = true
 

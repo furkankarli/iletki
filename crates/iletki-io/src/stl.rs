@@ -1,8 +1,7 @@
 //! Clean-room Binary & ASCII STL loader with `f64` centroid anchoring.
 
-use crate::types::{
-    ImportedMesh, ImportedScene, IoError, MAX_IMPORT_VERTICES, read_f32_le, read_u32_le,
-};
+use crate::par;
+use crate::types::{ImportedMesh, ImportedScene, IoError, MAX_IMPORT_VERTICES, read_u32_le};
 use iletki_core::{Bounds3, Vec3};
 
 /// Loads a Binary or ASCII STL byte slice into an `f64`-anchored [`ImportedScene`].
@@ -44,6 +43,9 @@ fn parse_binary_stl(bytes: &[u8]) -> Result<ImportedScene, IoError> {
         return Err(IoError::UnexpectedEof);
     }
     let tri_count = read_u32_le(bytes, 80)? as usize;
+    if tri_count == 0 {
+        return Err(IoError::InvalidFormat("STL contains no triangles"));
+    }
     let vert_count = tri_count
         .checked_mul(3)
         .ok_or(IoError::LimitExceeded("STL vertex count overflow"))?;
@@ -58,38 +60,75 @@ fn parse_binary_stl(bytes: &[u8]) -> Result<ImportedScene, IoError> {
         return Err(IoError::UnexpectedEof);
     }
 
-    let mut world_tris: Vec<([Vec3; 3], Vec3)> = Vec::with_capacity(tri_count);
-    let mut world_bounds = Bounds3::EMPTY;
-    for t in 0..tri_count {
-        let base = 84 + t * 50;
-        let nx = f64::from(read_f32_le(bytes, base)?);
-        let ny = f64::from(read_f32_le(bytes, base + 4)?);
-        let nz = f64::from(read_f32_le(bytes, base + 8)?);
-        let p0 = Vec3::new(
-            f64::from(read_f32_le(bytes, base + 12)?),
-            f64::from(read_f32_le(bytes, base + 16)?),
-            f64::from(read_f32_le(bytes, base + 20)?),
-        );
-        let p1 = Vec3::new(
-            f64::from(read_f32_le(bytes, base + 24)?),
-            f64::from(read_f32_le(bytes, base + 28)?),
-            f64::from(read_f32_le(bytes, base + 32)?),
-        );
-        let p2 = Vec3::new(
-            f64::from(read_f32_le(bytes, base + 36)?),
-            f64::from(read_f32_le(bytes, base + 40)?),
-            f64::from(read_f32_le(bytes, base + 44)?),
-        );
-        if !p0.is_finite() || !p1.is_finite() || !p2.is_finite() {
-            continue;
+    let records = bytes
+        .get(84..needed)
+        .ok_or(IoError::UnexpectedEof)?
+        .as_chunks::<50>()
+        .0;
+
+    // Pass 1: world bounds and finite-triangle counts per chunk (merged in chunk order).
+    let chunks: Vec<&[[u8; 50]]> = records.chunks(par::CHUNK).collect();
+    let pass1 = par::run(chunks.clone(), |chunk| {
+        let mut bounds = Bounds3::EMPTY;
+        let mut count = 0usize;
+        for rec in chunk {
+            if let Some(tri) = binary_tri(rec) {
+                for p in tri.corners {
+                    bounds.include(p);
+                }
+                count += 1;
+            }
         }
-        let geom_n = (p1 - p0).cross(p2 - p0).normalized();
-        let file_n = Vec3::new(nx, ny, nz).normalized();
-        let normal = geom_n.or(file_n).unwrap_or(Vec3::Z);
-        world_bounds.include(p0);
-        world_bounds.include(p1);
-        world_bounds.include(p2);
-        world_tris.push(([p0, p1, p2], normal));
+        (bounds, count)
+    });
+    let mut world_bounds = Bounds3::EMPTY;
+    let mut counts = Vec::with_capacity(pass1.len());
+    for part in pass1 {
+        let (bounds, count) =
+            part.ok_or(IoError::InvalidFormat("parallel decode did not complete"))?;
+        world_bounds = world_bounds.union(bounds);
+        counts.push(count);
+    }
+    let finite: usize = counts.iter().sum();
+    let origin = world_bounds.center().unwrap_or(Vec3::ZERO);
+
+    // Pass 2: each chunk writes its corners at its prefix offset.
+    let corners = finite.saturating_mul(3);
+    let mut positions = vec![[0.0_f32; 3]; corners];
+    let mut normals = vec![[0.0_f32; 3]; corners];
+    let mut jobs = Vec::with_capacity(chunks.len());
+    let (mut pos_rest, mut norm_rest) = (positions.as_mut_slice(), normals.as_mut_slice());
+    for (chunk, count) in chunks.into_iter().zip(counts) {
+        let n = count
+            .saturating_mul(3)
+            .min(pos_rest.len())
+            .min(norm_rest.len());
+        let (pos, pr) = pos_rest.split_at_mut(n);
+        let (norm, nr) = norm_rest.split_at_mut(n);
+        pos_rest = pr;
+        norm_rest = nr;
+        jobs.push((chunk, pos, norm));
+    }
+    let pass2 = par::run(jobs, |(chunk, pos, norm)| {
+        let mut local_bounds = Bounds3::EMPTY;
+        let mut out = pos.iter_mut().zip(norm.iter_mut());
+        for tri in chunk.iter().filter_map(binary_tri) {
+            let nf = tri.normal().to_f32();
+            for p in tri.corners {
+                let local = p - origin;
+                local_bounds.include(local);
+                if let Some((dp, dn)) = out.next() {
+                    *dp = local.to_f32();
+                    *dn = nf;
+                }
+            }
+        }
+        local_bounds
+    });
+    let mut local_bounds = Bounds3::EMPTY;
+    for part in pass2 {
+        local_bounds = local_bounds
+            .union(part.ok_or(IoError::InvalidFormat("parallel decode did not complete"))?);
     }
 
     let name = bytes
@@ -101,7 +140,45 @@ fn parse_binary_stl(bytes: &[u8]) -> Result<ImportedScene, IoError> {
         })
         .unwrap_or_default();
 
-    Ok(build_scene_from_world_tris(name, &world_tris, world_bounds))
+    Ok(scene(name, origin, positions, normals, local_bounds))
+}
+
+/// One finite binary STL triangle with its stored facet normal.
+struct BinaryTri {
+    corners: [Vec3; 3],
+    file_normal: Vec3,
+}
+
+impl BinaryTri {
+    /// Geometric normal, falling back to the stored normal for degenerate triangles.
+    fn normal(&self) -> Vec3 {
+        let [p0, p1, p2] = self.corners;
+        (p1 - p0)
+            .cross(p2 - p0)
+            .normalized()
+            .or_else(|| self.file_normal.normalized())
+            .unwrap_or(Vec3::Z)
+    }
+}
+
+/// Decodes a 50-byte binary STL record; `None` if any corner is not finite.
+#[inline]
+fn binary_tri(rec: &[u8; 50]) -> Option<BinaryTri> {
+    let (floats, _) = rec.as_chunks::<4>();
+    let mut v = [0.0_f64; 12];
+    for (dst, src) in v.iter_mut().zip(floats) {
+        *dst = f64::from(f32::from_le_bytes(*src));
+    }
+    let [nx, ny, nz, ax, ay, az, bx, by, bz, cx, cy, cz] = v;
+    let corners = [
+        Vec3::new(ax, ay, az),
+        Vec3::new(bx, by, bz),
+        Vec3::new(cx, cy, cz),
+    ];
+    corners.iter().all(|p| p.is_finite()).then_some(BinaryTri {
+        corners,
+        file_normal: Vec3::new(nx, ny, nz),
+    })
 }
 
 fn parse_ascii_stl(bytes: &[u8]) -> Result<ImportedScene, IoError> {
@@ -176,6 +253,9 @@ fn parse_ascii_stl(bytes: &[u8]) -> Result<ImportedScene, IoError> {
     if !saw_solid && world_tris.is_empty() {
         return Err(IoError::InvalidHeader("expected binary or ASCII STL"));
     }
+    if world_tris.is_empty() {
+        return Err(IoError::InvalidFormat("STL contains no triangles"));
+    }
     Ok(build_scene_from_world_tris(name, &world_tris, world_bounds))
 }
 
@@ -197,6 +277,16 @@ fn build_scene_from_world_tris(
             normals.push(nf);
         }
     }
+    scene(name, origin, positions, normals, local_bounds)
+}
+
+fn scene(
+    name: String,
+    origin: Vec3,
+    positions: Vec<[f32; 3]>,
+    normals: Vec<[f32; 3]>,
+    local_bounds: Bounds3,
+) -> ImportedScene {
     let mesh = ImportedMesh {
         name,
         origin,
@@ -245,5 +335,49 @@ mod tests {
 
         // Truncated binary rejected cleanly without panicking.
         assert!(load_stl_bytes(&bin[..100]).is_err());
+    }
+
+    #[test]
+    fn malformed_stl_inputs_return_errors_without_panicking() {
+        let header = |count: u32, body: usize| {
+            let mut b = vec![0u8; 84 + body];
+            b[80..84].copy_from_slice(&count.to_le_bytes());
+            b
+        };
+        // Zero triangles (binary and ASCII), declared count larger than the data, and a
+        // declared count whose byte size overflows on 32-bit targets.
+        for (name, bytes) in [
+            ("binary zero triangles", header(0, 0)),
+            ("declared count exceeds data", header(3, 100)),
+            ("huge declared count", header(u32::MAX, 50)),
+            (
+                "ascii zero facets",
+                b"solid empty\nendsolid empty\n".to_vec(),
+            ),
+            ("not stl", b"hello".to_vec()),
+        ] {
+            assert!(load_stl_bytes(&bytes).is_err(), "{name} must be rejected");
+        }
+
+        // A non-finite triangle is skipped; the finite one survives.
+        let mut bin = header(2, 100);
+        let put = |b: &mut Vec<u8>, off: usize, v: [f32; 3]| {
+            for (k, f) in v.iter().enumerate() {
+                b[off + k * 4..off + k * 4 + 4].copy_from_slice(&f.to_le_bytes());
+            }
+        };
+        put(&mut bin, 96, [f32::NAN, 0.0, 0.0]);
+        put(&mut bin, 146, [0.0, 0.0, 0.0]);
+        put(&mut bin, 158, [1.0, 0.0, 0.0]);
+        put(&mut bin, 170, [0.0, 1.0, 0.0]);
+        let scene = load_stl_bytes(&bin).unwrap();
+        assert_eq!(scene.total_triangles(), 1);
+        assert!(
+            scene.meshes[0]
+                .positions
+                .iter()
+                .flatten()
+                .all(|v| v.is_finite())
+        );
     }
 }

@@ -268,30 +268,12 @@ pub(crate) fn read_u32_le(bytes: &[u8], offset: usize) -> Result<u32, IoError> {
 }
 
 #[inline]
-pub(crate) fn read_i32_le(bytes: &[u8], offset: usize) -> Result<i32, IoError> {
-    let slice = bytes
-        .get(offset..offset.checked_add(4).ok_or(IoError::UnexpectedEof)?)
-        .ok_or(IoError::UnexpectedEof)?;
-    let arr: [u8; 4] = slice.try_into().map_err(|_| IoError::UnexpectedEof)?;
-    Ok(i32::from_le_bytes(arr))
-}
-
-#[inline]
 pub(crate) fn read_u64_le(bytes: &[u8], offset: usize) -> Result<u64, IoError> {
     let slice = bytes
         .get(offset..offset.checked_add(8).ok_or(IoError::UnexpectedEof)?)
         .ok_or(IoError::UnexpectedEof)?;
     let arr: [u8; 8] = slice.try_into().map_err(|_| IoError::UnexpectedEof)?;
     Ok(u64::from_le_bytes(arr))
-}
-
-#[inline]
-pub(crate) fn read_f32_le(bytes: &[u8], offset: usize) -> Result<f32, IoError> {
-    let slice = bytes
-        .get(offset..offset.checked_add(4).ok_or(IoError::UnexpectedEof)?)
-        .ok_or(IoError::UnexpectedEof)?;
-    let arr: [u8; 4] = slice.try_into().map_err(|_| IoError::UnexpectedEof)?;
-    Ok(f32::from_le_bytes(arr))
 }
 
 #[inline]

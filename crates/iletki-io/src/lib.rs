@@ -9,6 +9,7 @@ pub mod gltf;
 mod json;
 pub mod las;
 pub mod obj;
+mod par;
 pub mod stl;
 pub mod types;
 
