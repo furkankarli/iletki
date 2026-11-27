@@ -206,12 +206,43 @@ fn pack_select_bounds(origin: Vec3, local_bounds: Bounds3, anchor: Vec3) -> Opti
     ])
 }
 
+fn mesh_lazy_local_bounds(mesh: &Mesh3D) -> Bounds3 {
+    if !mesh.local_bounds.is_empty()
+        && mesh.local_bounds.min.is_finite()
+        && mesh.local_bounds.max.is_finite()
+    {
+        return mesh.local_bounds;
+    }
+    let mut bounds = Bounds3::EMPTY;
+    for v in &mesh.vertices {
+        let p = Vec3::new(
+            f64::from(v.position[0]),
+            f64::from(v.position[1]),
+            f64::from(v.position[2]),
+        );
+        if p.is_finite() {
+            bounds.include(p);
+        }
+    }
+    for v in &mesh.edges {
+        let p = Vec3::new(
+            f64::from(v.position[0]),
+            f64::from(v.position[1]),
+            f64::from(v.position[2]),
+        );
+        if p.is_finite() {
+            bounds.include(p);
+        }
+    }
+    bounds
+}
+
 struct ChunkEntry {
     generation: u64,
     origin: Vec3,
     local_bounds: Bounds3,
     visible: bool,
-    pending_mesh: Option<Box<Mesh3D>>,
+    pending_mesh: Option<Arc<Mesh3D>>,
     vertex_buf: Option<VertexRange>,
     vertex_count: u32,
     face_ranges: Option<Box<FaceRanges>>,
@@ -536,8 +567,10 @@ impl Scene3DLayer {
         let local_bounds = mesh.local_bounds;
         let has_picks = !mesh.pick_ids.is_empty();
         let closed_solid = mesh.closed_solid;
-        let cpu_blas = if self.cpu_bvh_enabled {
-            Some(Arc::new(triangle_bvh_from_mesh3d(&mesh)))
+        let pending_mesh = Arc::new(mesh);
+        let lazy_bvh_mesh = if self.cpu_bvh_enabled {
+            let bounds = mesh_lazy_local_bounds(&pending_mesh);
+            (!bounds.is_empty()).then(|| (bounds, Arc::clone(&pending_mesh)))
         } else {
             None
         };
@@ -546,7 +579,7 @@ impl Scene3DLayer {
             origin,
             local_bounds,
             visible: true,
-            pending_mesh: Some(Box::new(mesh)),
+            pending_mesh: Some(pending_mesh),
             vertex_buf: None,
             vertex_count: 0,
             face_ranges: None,
@@ -603,10 +636,12 @@ impl Scene3DLayer {
                 bounds_rel,
             };
         }
-        if let Some(blas) = cpu_blas {
+        if let Some((bounds, mesh_arc)) = lazy_bvh_mesh {
             self.cpu_bvh
                 .get_or_insert_with(SceneBvh::new)
-                .set_instance(index, origin, true, blas);
+                .set_lazy_instance(index, origin, true, bounds, move || {
+                    triangle_bvh_from_mesh3d(&mesh_arc)
+                });
         }
         Chunk3DId { index, generation }
     }
@@ -893,10 +928,13 @@ impl Scene3DLayer {
     ///
     /// Disabled by default (`0 B` heap memory and `0 ns` overhead on chunk mutations).
     ///
-    /// - Enabling indexes any not-yet-uploaded pending meshes currently queued in the layer, and
-    ///   automatically indexes every future [`Self::insert`] call. Call this **before** inserting
-    ///   chunks (or before rendering uploads and frees CPU `Mesh3D` buffers), or attach retained
-    ///   [`TriangleBvh`] instances explicitly via [`Self::set_chunk_bvh`].
+    /// - Enabling registers all not-yet-uploaded pending meshes lazily using their known local
+    ///   bounds (O(chunks), typically `< 5 ms` even for tens of thousands of parts) and registers
+    ///   future [`Self::insert`] calls lazily as well. Each chunk's triangle/edge BLAS is built on
+    ///   demand on the first query touching its world AABB, or incrementally via
+    ///   [`SceneBvh::warmup_blas_budget`] / [`SceneBvh::build_all_blas`]. Call this **before**
+    ///   rendering uploads and frees CPU `Mesh3D` buffers, or attach retained [`TriangleBvh`]
+    ///   instances explicitly via [`Self::set_chunk_bvh`].
     /// - Disabling immediately drops all CPU-BVH memory.
     pub fn set_cpu_bvh_enabled(&mut self, enabled: bool) {
         if self.cpu_bvh_enabled == enabled {
@@ -908,54 +946,19 @@ impl Scene3DLayer {
             return;
         }
         let mut bvh = SceneBvh::new();
-        #[cfg(all(feature = "threaded", not(target_arch = "wasm32")))]
-        {
-            let jobs: Vec<(usize, Vec3, bool, &Mesh3D)> = self
-                .chunks
-                .iter()
-                .enumerate()
-                .filter_map(|(slot, entry)| {
-                    let entry = entry.as_ref()?;
-                    let mesh = entry.pending_mesh.as_deref()?;
-                    Some((slot, entry.origin, entry.visible, mesh))
-                })
-                .collect();
-            let workers = std::thread::available_parallelism()
-                .map_or(1, std::num::NonZeroUsize::get)
-                .min(jobs.len());
-            if jobs.len() >= 8 && workers > 1 {
-                let mut results: Vec<(usize, Vec3, bool, Option<Arc<TriangleBvh>>)> = jobs
-                    .iter()
-                    .map(|&(slot, origin, visible, _)| (slot, origin, visible, None))
-                    .collect();
-                let chunk_size = jobs.len().div_ceil(workers);
-                std::thread::scope(|scope| {
-                    for (job_slice, out_slice) in
-                        jobs.chunks(chunk_size).zip(results.chunks_mut(chunk_size))
-                    {
-                        scope.spawn(move || {
-                            for (job, out) in job_slice.iter().zip(out_slice.iter_mut()) {
-                                out.3 = Some(Arc::new(triangle_bvh_from_mesh3d(job.3)));
-                            }
-                        });
-                    }
-                });
-                for (slot, origin, visible, blas) in results {
-                    if let Some(blas) = blas {
-                        bvh.set_instance(slot, origin, visible, blas);
-                    }
-                }
-                self.cpu_bvh = Some(bvh);
-                return;
-            }
-        }
         for (slot, entry) in self.chunks.iter().enumerate() {
             let Some(entry) = entry else {
                 continue;
             };
-            if let Some(mesh) = entry.pending_mesh.as_deref() {
-                let blas = Arc::new(triangle_bvh_from_mesh3d(mesh));
-                bvh.set_instance(slot, entry.origin, entry.visible, blas);
+            if let Some(mesh) = entry.pending_mesh.as_ref() {
+                let bounds = mesh_lazy_local_bounds(mesh);
+                if bounds.is_empty() {
+                    continue;
+                }
+                let mesh_arc = Arc::clone(mesh);
+                bvh.set_lazy_instance(slot, entry.origin, entry.visible, bounds, move || {
+                    triangle_bvh_from_mesh3d(&mesh_arc)
+                });
             }
         }
         self.cpu_bvh = Some(bvh);
@@ -3327,13 +3330,13 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
             struct PendingJob {
                 chunk_index: usize,
                 local_bounds: Bounds3,
-                mesh: Box<Mesh3D>,
+                mesh: Arc<Mesh3D>,
                 pack: bool,
                 pack_edges: bool,
             }
             struct PreprocessedJob {
                 chunk_index: usize,
-                mesh: Box<Mesh3D>,
+                mesh: Arc<Mesh3D>,
                 pack: bool,
                 pack_edges: bool,
                 face_bounds: bool,
@@ -3413,9 +3416,10 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                     let clusters = if !has_translucent
                         && job.mesh.vertices.len() >= cluster::MIN_CLUSTER_TRIS * 3
                     {
+                        let mesh_mut = Arc::make_mut(&mut job.mesh);
                         cluster::cluster_mesh_triangles(
-                            &mut job.mesh.vertices,
-                            &mut job.mesh.pick_ids,
+                            &mut mesh_mut.vertices,
+                            &mut mesh_mut.pick_ids,
                             job.local_bounds,
                         )
                     } else {
@@ -3475,12 +3479,35 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                     let mut job_opts: Vec<Option<PendingJob>> =
                         jobs.into_iter().map(Some).collect();
                     let chunk_size = job_opts.len().div_ceil(workers);
+                    type JobSlicePair<'a> = (
+                        &'a mut [Option<PendingJob>],
+                        &'a mut [Option<PreprocessedJob>],
+                    );
+                    let tasks: Vec<std::sync::Mutex<Option<JobSlicePair<'_>>>> = job_opts
+                        .chunks_mut(chunk_size)
+                        .zip(results.chunks_mut(chunk_size))
+                        .map(|pair| std::sync::Mutex::new(Some(pair)))
+                        .collect();
                     std::thread::scope(|scope| {
-                        for (in_slice, out_slice) in job_opts
-                            .chunks_mut(chunk_size)
-                            .zip(results.chunks_mut(chunk_size))
-                        {
-                            scope.spawn(move || {
+                        for task in &tasks {
+                            let spawned = std::thread::Builder::new().spawn_scoped(scope, || {
+                                if let Ok(mut guard) = task.lock()
+                                    && let Some((in_slice, out_slice)) = guard.take()
+                                {
+                                    let mut scratch = DedupScratch::default();
+                                    for (slot_in, slot_out) in
+                                        in_slice.iter_mut().zip(out_slice.iter_mut())
+                                    {
+                                        if let Some(job) = slot_in.take() {
+                                            *slot_out = Some(preprocess_one(job, &mut scratch));
+                                        }
+                                    }
+                                }
+                            });
+                            if spawned.is_err()
+                                && let Ok(mut guard) = task.lock()
+                                && let Some((in_slice, out_slice)) = guard.take()
+                            {
                                 let mut scratch = DedupScratch::default();
                                 for (slot_in, slot_out) in
                                     in_slice.iter_mut().zip(out_slice.iter_mut())
@@ -3489,9 +3516,10 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                                         *slot_out = Some(preprocess_one(job, &mut scratch));
                                     }
                                 }
-                            });
+                            }
                         }
                     });
+                    drop(tasks);
                 } else {
                     for (job, slot_out) in jobs.into_iter().zip(results.iter_mut()) {
                         *slot_out = Some(preprocess_one(job, &mut self.dedup_scratch));
@@ -3755,9 +3783,10 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                     let clusters = if !chunk.has_translucent
                         && mesh.vertices.len() >= cluster::MIN_CLUSTER_TRIS * 3
                     {
+                        let mesh_mut = Arc::make_mut(&mut mesh);
                         cluster::cluster_mesh_triangles(
-                            &mut mesh.vertices,
-                            &mut mesh.pick_ids,
+                            &mut mesh_mut.vertices,
+                            &mut mesh_mut.pick_ids,
                             chunk.local_bounds,
                         )
                     } else {
@@ -6228,6 +6257,7 @@ impl SpatialQuery for Scene3DLayer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iletki_core::PickId;
 
     #[test]
     fn insertion_reuses_the_lowest_vacant_slot_and_rejects_stale_handles() {
@@ -6275,5 +6305,70 @@ mod tests {
         scene.clear_selection();
         assert!(!scene.is_selected(second));
         assert!(scene.selected_slots.is_empty());
+    }
+
+    #[test]
+    fn cpu_bvh_enable_and_insert_are_lazy_until_queried() {
+        let mut scene = Scene3DLayer::new(1);
+        for i in 0..4 {
+            let mut m = Mesh3D::at_origin(Vec3::new(f64::from(i) * 10.0, 0.0, 0.0));
+            m.push_box(
+                Vec3::ZERO,
+                Vec3::splat(1.0),
+                [200, 200, 200, 255],
+                PickId::NONE,
+                false,
+            );
+            let _ = scene.insert(m);
+        }
+        scene.set_cpu_bvh_enabled(true);
+        {
+            let bvh = scene.cpu_bvh().expect("cpu_bvh enabled");
+            assert_eq!(bvh.built_blas_count(), 0);
+            assert_eq!(bvh.pending_blas_count(), 4);
+        }
+
+        let ray = Ray::new(Vec3::new(0.0, 0.0, 5.0), Vec3::new(0.0, 0.0, -1.0)).expect("ray");
+        let hit = scene.raycast(ray, &[], f64::INFINITY);
+        assert!(hit.is_some());
+        {
+            let bvh = scene.cpu_bvh().expect("cpu_bvh enabled");
+            assert_eq!(bvh.built_blas_count(), 1);
+            assert_eq!(bvh.pending_blas_count(), 3);
+        }
+
+        let mut extra = Mesh3D::at_origin(Vec3::new(40.0, 0.0, 0.0));
+        extra.push_box(
+            Vec3::ZERO,
+            Vec3::splat(1.0),
+            [200, 200, 200, 255],
+            PickId::NONE,
+            false,
+        );
+        let _ = scene.insert(extra);
+        {
+            let bvh = scene.cpu_bvh().expect("cpu_bvh enabled");
+            assert_eq!(bvh.built_blas_count(), 1);
+            assert_eq!(bvh.pending_blas_count(), 4);
+        }
+
+        let warmed = scene
+            .cpu_bvh_mut()
+            .expect("cpu_bvh enabled")
+            .warmup_blas_budget(2);
+        assert_eq!(warmed, 2);
+        {
+            let bvh = scene.cpu_bvh().expect("cpu_bvh enabled");
+            assert_eq!(bvh.built_blas_count(), 3);
+            assert_eq!(bvh.pending_blas_count(), 2);
+        }
+
+        scene
+            .cpu_bvh_mut()
+            .expect("cpu_bvh enabled")
+            .build_all_blas();
+        let bvh = scene.cpu_bvh().expect("cpu_bvh enabled");
+        assert_eq!(bvh.built_blas_count(), 5);
+        assert_eq!(bvh.pending_blas_count(), 0);
     }
 }

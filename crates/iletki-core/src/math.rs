@@ -1116,9 +1116,10 @@ impl Bounds3 {
     /// Slab intersection test against `ray` over `[0.0, t_max]`.
     ///
     /// Returns `Some((t_near, t_far))` when the ray hits the box within `[0.0, t_max]`.
+    /// Accepts `t_max = f64::INFINITY` as an unbounded ray while rejecting `NaN` or negative `t_max`.
     #[must_use]
     pub fn intersect_ray(self, ray: Ray, t_max: f64) -> Option<(f64, f64)> {
-        if self.is_empty() || !t_max.is_finite() || t_max < 0.0 {
+        if self.is_empty() || t_max.is_nan() || t_max < 0.0 {
             return None;
         }
         let mut tmin = 0.0_f64;
@@ -1146,6 +1147,72 @@ impl Bounds3 {
                 if tmax < tmin {
                     return None;
                 }
+            }
+        }
+        Some((tmin, tmax))
+    }
+
+    /// Slab intersection test using precomputed reciprocal ray direction `inv_dir`.
+    ///
+    /// Eliminates three `f64` divisions per BVH node during traversal.
+    #[inline]
+    #[must_use]
+    pub(crate) fn intersect_ray_precomputed(
+        self,
+        origin: Vec3,
+        dir: Vec3,
+        inv_dir: Vec3,
+        t_max: f64,
+    ) -> Option<(f64, f64)> {
+        let mut tmin = 0.0_f64;
+        let mut tmax = t_max;
+
+        if dir.x.abs() <= 1e-18 {
+            if origin.x < self.min.x || origin.x > self.max.x {
+                return None;
+            }
+        } else {
+            let mut t0 = (self.min.x - origin.x) * inv_dir.x;
+            let mut t1 = (self.max.x - origin.x) * inv_dir.x;
+            if t0 > t1 {
+                std::mem::swap(&mut t0, &mut t1);
+            }
+            tmin = tmin.max(t0);
+            tmax = tmax.min(t1);
+            if tmax < tmin {
+                return None;
+            }
+        }
+        if dir.y.abs() <= 1e-18 {
+            if origin.y < self.min.y || origin.y > self.max.y {
+                return None;
+            }
+        } else {
+            let mut t0 = (self.min.y - origin.y) * inv_dir.y;
+            let mut t1 = (self.max.y - origin.y) * inv_dir.y;
+            if t0 > t1 {
+                std::mem::swap(&mut t0, &mut t1);
+            }
+            tmin = tmin.max(t0);
+            tmax = tmax.min(t1);
+            if tmax < tmin {
+                return None;
+            }
+        }
+        if dir.z.abs() <= 1e-18 {
+            if origin.z < self.min.z || origin.z > self.max.z {
+                return None;
+            }
+        } else {
+            let mut t0 = (self.min.z - origin.z) * inv_dir.z;
+            let mut t1 = (self.max.z - origin.z) * inv_dir.z;
+            if t0 > t1 {
+                std::mem::swap(&mut t0, &mut t1);
+            }
+            tmin = tmin.max(t0);
+            tmax = tmax.min(t1);
+            if tmax < tmin {
+                return None;
             }
         }
         Some((tmin, tmax))

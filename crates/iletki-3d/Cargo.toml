@@ -12,7 +12,7 @@ documentation = "https://docs.rs/iletki-3d"
 
 [features]
 profiling = ["iletki-wgpu/profiling"]
-threaded = []
+threaded = ["iletki-core/threaded"]
 
 [dependencies]
 iletki-core.workspace = true
