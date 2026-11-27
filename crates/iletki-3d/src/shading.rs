@@ -5,7 +5,7 @@
 //! persistent [`crate::Material3D`] shading), and depth-format adaptation (`Depth32Float` vs.
 //! `Depth32FloatStencil8`) from scene geometry storage and culling.
 
-use crate::face_batch::{self, PageBuilder, VertexLayout};
+use crate::face_batch::{self, CullFacePipelines, PageBuilder, VertexLayout};
 use crate::material;
 use crate::provoking::{self, FlatSupport};
 use crate::scene::ObjectUniforms;
@@ -25,8 +25,10 @@ pub(crate) struct ColorPipelines {
 pub(crate) struct FaceShadingSet {
     pub(crate) base: wgpu::RenderPipeline,
     pub(crate) unclipped: wgpu::RenderPipeline,
+    pub(crate) unclipped_cull: wgpu::RenderPipeline,
     pub(crate) flat_base: Option<wgpu::RenderPipeline>,
     pub(crate) flat_unclipped: Option<wgpu::RenderPipeline>,
+    pub(crate) flat_unclipped_cull: Option<wgpu::RenderPipeline>,
     pub(crate) section: Option<wgpu::RenderPipeline>,
     pub(crate) flat_section: Option<wgpu::RenderPipeline>,
 }
@@ -36,9 +38,14 @@ impl FaceShadingSet {
         &self,
         has_clip_planes: bool,
         antialiased_section: bool,
+        backface_cull: bool,
     ) -> (&wgpu::RenderPipeline, Option<&wgpu::RenderPipeline>) {
         if !has_clip_planes {
-            (&self.unclipped, self.flat_unclipped.as_ref())
+            if backface_cull {
+                (&self.unclipped_cull, self.flat_unclipped_cull.as_ref())
+            } else {
+                (&self.unclipped, self.flat_unclipped.as_ref())
+            }
         } else {
             let smooth = self
                 .section
@@ -71,8 +78,10 @@ pub(crate) struct SectionSelectPipelines {
 pub(crate) struct RepeatedPipelines {
     pub(crate) base: ColorPipelines,
     pub(crate) unclipped: ColorPipelines,
+    pub(crate) unclipped_cull: wgpu::RenderPipeline,
     pub(crate) flat_base: Option<wgpu::RenderPipeline>,
     pub(crate) flat_unclipped: Option<wgpu::RenderPipeline>,
+    pub(crate) flat_unclipped_cull: Option<wgpu::RenderPipeline>,
     pub(crate) section: Option<ColorPipelines>,
     pub(crate) flat_section: Option<wgpu::RenderPipeline>,
     pub(crate) slots: wgpu::Buffer,
@@ -84,8 +93,10 @@ pub(crate) struct RepeatedPipelines {
 pub(crate) struct RepeatedSelectPipelines {
     pub(crate) base: ColorPipelines,
     pub(crate) unclipped: ColorPipelines,
+    pub(crate) unclipped_cull: wgpu::RenderPipeline,
     pub(crate) flat_base: Option<wgpu::RenderPipeline>,
     pub(crate) flat_unclipped: Option<wgpu::RenderPipeline>,
+    pub(crate) flat_unclipped_cull: Option<wgpu::RenderPipeline>,
     pub(crate) section: Option<ColorPipelines>,
     pub(crate) flat_section: Option<wgpu::RenderPipeline>,
 }
@@ -95,8 +106,10 @@ pub(crate) struct PackedPipelines {
     pub(crate) storage: bool,
     pub(crate) base: ColorPipelines,
     pub(crate) unclipped: ColorPipelines,
+    pub(crate) unclipped_cull: wgpu::RenderPipeline,
     pub(crate) flat_base: Option<wgpu::RenderPipeline>,
     pub(crate) flat_unclipped: Option<wgpu::RenderPipeline>,
+    pub(crate) flat_unclipped_cull: Option<wgpu::RenderPipeline>,
     pub(crate) section: Option<ColorPipelines>,
     pub(crate) flat_section: Option<wgpu::RenderPipeline>,
     pub(crate) pipeline_layout: wgpu::PipelineLayout,
@@ -115,8 +128,10 @@ pub(crate) struct PackedPipelines {
 pub(crate) struct StorageSelectPipelines {
     pub(crate) base: ColorPipelines,
     pub(crate) unclipped: ColorPipelines,
+    pub(crate) unclipped_cull: wgpu::RenderPipeline,
     pub(crate) flat_base: Option<wgpu::RenderPipeline>,
     pub(crate) flat_unclipped: Option<wgpu::RenderPipeline>,
+    pub(crate) flat_unclipped_cull: Option<wgpu::RenderPipeline>,
     pub(crate) section: Option<ColorPipelines>,
     pub(crate) flat_section: Option<wgpu::RenderPipeline>,
     pub(crate) shader: wgpu::ShaderModule,
@@ -129,8 +144,10 @@ pub(crate) struct StorageSelectPipelines {
 pub(crate) struct SelectPipelines {
     pub(crate) lit: wgpu::RenderPipeline,
     pub(crate) lit_unclipped: wgpu::RenderPipeline,
+    pub(crate) lit_unclipped_cull: wgpu::RenderPipeline,
     pub(crate) lit_flat: Option<wgpu::RenderPipeline>,
     pub(crate) lit_flat_unclipped: Option<wgpu::RenderPipeline>,
+    pub(crate) lit_flat_unclipped_cull: Option<wgpu::RenderPipeline>,
     pub(crate) edge: wgpu::RenderPipeline,
     pub(crate) edge_unclipped: wgpu::RenderPipeline,
     pub(crate) section: Option<SectionSelectPipelines>,
@@ -143,8 +160,10 @@ pub(crate) struct StorageMaterialPipelines {
     pub(crate) pipeline_layout: wgpu::PipelineLayout,
     pub(crate) base: ColorPipelines,
     pub(crate) unclipped: ColorPipelines,
+    pub(crate) unclipped_cull: wgpu::RenderPipeline,
     pub(crate) flat_base: Option<wgpu::RenderPipeline>,
     pub(crate) flat_unclipped: Option<wgpu::RenderPipeline>,
+    pub(crate) flat_unclipped_cull: Option<wgpu::RenderPipeline>,
     pub(crate) section: Option<ColorPipelines>,
     pub(crate) flat_section: Option<wgpu::RenderPipeline>,
     shader: wgpu::ShaderModule,
@@ -158,8 +177,10 @@ pub(crate) struct StorageMaterialPipelines {
 pub(crate) struct StorageMaterialSelectPipelines {
     pub(crate) base: ColorPipelines,
     pub(crate) unclipped: ColorPipelines,
+    pub(crate) unclipped_cull: wgpu::RenderPipeline,
     pub(crate) flat_base: Option<wgpu::RenderPipeline>,
     pub(crate) flat_unclipped: Option<wgpu::RenderPipeline>,
+    pub(crate) flat_unclipped_cull: Option<wgpu::RenderPipeline>,
     pub(crate) section: Option<ColorPipelines>,
     pub(crate) flat_section: Option<wgpu::RenderPipeline>,
     shader: wgpu::ShaderModule,
@@ -192,8 +213,10 @@ pub(crate) struct ScenePipelines {
     pub(crate) dynamic_uniforms: bool,
     pub(crate) lit: wgpu::RenderPipeline,
     pub(crate) lit_unclipped: wgpu::RenderPipeline,
+    pub(crate) lit_unclipped_cull: wgpu::RenderPipeline,
     pub(crate) lit_flat: Option<wgpu::RenderPipeline>,
     pub(crate) lit_flat_unclipped: Option<wgpu::RenderPipeline>,
+    pub(crate) lit_flat_unclipped_cull: Option<wgpu::RenderPipeline>,
     pub(crate) packed: Option<PackedPipelines>,
     pub(crate) storage: Option<PackedPipelines>,
     pub(crate) select: Option<SelectPipelines>,
@@ -215,6 +238,20 @@ fn color_select_pipeline<W>(
     layout: &wgpu::PipelineLayout,
     buffers: &[Option<wgpu::VertexBufferLayout<'_>>],
     edges: bool,
+) -> wgpu::RenderPipeline {
+    color_select_pipeline_with_cull(ctx, shader, vertex, fragment, layout, buffers, edges, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn color_select_pipeline_with_cull<W>(
+    ctx: &PrepareCtx<'_, W>,
+    shader: &wgpu::ShaderModule,
+    vertex: &str,
+    fragment: &str,
+    layout: &wgpu::PipelineLayout,
+    buffers: &[Option<wgpu::VertexBufferLayout<'_>>],
+    edges: bool,
+    cull_mode: Option<wgpu::Face>,
 ) -> wgpu::RenderPipeline {
     ctx.device
         .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -257,7 +294,7 @@ fn color_select_pipeline<W>(
                 } else {
                     wgpu::PrimitiveTopology::TriangleList
                 },
-                cull_mode: None,
+                cull_mode: if edges { None } else { cull_mode },
                 ..wgpu::PrimitiveState::default()
             },
             depth_stencil: Some(wgpu::DepthStencilState {
@@ -284,6 +321,20 @@ fn color_pipeline<W>(
     layout: &wgpu::PipelineLayout,
     buffers: &[Option<wgpu::VertexBufferLayout<'_>>],
     edges: bool,
+) -> wgpu::RenderPipeline {
+    color_pipeline_with_cull(ctx, shader, vertex, fragment, layout, buffers, edges, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn color_pipeline_with_cull<W>(
+    ctx: &PrepareCtx<'_, W>,
+    shader: &wgpu::ShaderModule,
+    vertex: &str,
+    fragment: &str,
+    layout: &wgpu::PipelineLayout,
+    buffers: &[Option<wgpu::VertexBufferLayout<'_>>],
+    edges: bool,
+    cull_mode: Option<wgpu::Face>,
 ) -> wgpu::RenderPipeline {
     ctx.device
         .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -315,8 +366,8 @@ fn color_pipeline<W>(
                 } else {
                     wgpu::PrimitiveTopology::TriangleList
                 },
-                // Keep back faces visible so section clip planes reveal solid interiors.
-                cull_mode: None,
+                // Back faces remain visible when cull_mode is None (open CAD shells or clip planes).
+                cull_mode: if edges { None } else { cull_mode },
                 ..wgpu::PrimitiveState::default()
             },
             depth_stencil: Some(wgpu::DepthStencilState {
@@ -481,6 +532,24 @@ impl StorageSelectPipelines {
         color_select_pipeline(ctx, shader, face, face_fragment, layout, buffers, false)
     }
 
+    fn face_only_cull<W>(
+        ctx: &PrepareCtx<'_, W>,
+        shader: &wgpu::ShaderModule,
+        layout: &wgpu::PipelineLayout,
+        buffers: &[Option<wgpu::VertexBufferLayout<'_>>],
+    ) -> wgpu::RenderPipeline {
+        color_select_pipeline_with_cull(
+            ctx,
+            shader,
+            "vs_mesh_storage_select",
+            "fs_lit_select_unclipped",
+            layout,
+            buffers,
+            false,
+            Some(wgpu::Face::Back),
+        )
+    }
+
     pub(crate) fn ensure_repeated<W>(
         &mut self,
         ctx: &PrepareCtx<'_, W>,
@@ -505,6 +574,7 @@ impl StorageSelectPipelines {
         self.repeated = Some(RepeatedSelectPipelines {
             base: color(&self.shader, None, false),
             unclipped: color(&self.shader, None, true),
+            unclipped_cull: Self::face_only_cull(ctx, &self.shader, pipeline_layout, &buffers),
             flat_base: self
                 .flat_shader
                 .as_ref()
@@ -513,6 +583,10 @@ impl StorageSelectPipelines {
                 .flat_shader
                 .as_ref()
                 .map(|shader| face_only(shader, None, true)),
+            flat_unclipped_cull: self
+                .flat_shader
+                .as_ref()
+                .map(|shader| Self::face_only_cull(ctx, shader, pipeline_layout, &buffers)),
             section: self
                 .section_shader
                 .as_ref()
@@ -522,6 +596,22 @@ impl StorageSelectPipelines {
                 .as_ref()
                 .map(|(aa, shader)| face_only(shader, Some(*aa), false)),
         });
+    }
+
+    pub(crate) fn select_cull_faces(
+        &self,
+        has_clip_planes: bool,
+        backface_culling: bool,
+    ) -> Option<CullFacePipelines<'_>> {
+        (!has_clip_planes && backface_culling).then(|| CullFacePipelines {
+            smooth: &self.unclipped_cull,
+            flat: self.flat_unclipped_cull.as_ref(),
+            repeated_smooth: self.repeated.as_ref().map(|r| &r.unclipped_cull),
+            repeated_flat: self
+                .repeated
+                .as_ref()
+                .and_then(|r| r.flat_unclipped_cull.as_ref()),
+        })
     }
 
     pub(crate) fn select_color(
@@ -632,6 +722,24 @@ impl StorageMaterialPipelines {
         color_pipeline(ctx, shader, face, face_fragment, layout, buffers, false)
     }
 
+    fn face_only_cull<W>(
+        ctx: &PrepareCtx<'_, W>,
+        shader: &wgpu::ShaderModule,
+        layout: &wgpu::PipelineLayout,
+        buffers: &[Option<wgpu::VertexBufferLayout<'_>>],
+    ) -> wgpu::RenderPipeline {
+        color_pipeline_with_cull(
+            ctx,
+            shader,
+            "vs_mesh_storage_mat",
+            "fs_lit_storage_mat_unclipped",
+            layout,
+            buffers,
+            false,
+            Some(wgpu::Face::Back),
+        )
+    }
+
     pub(crate) fn ensure_repeated<W>(
         &mut self,
         ctx: &PrepareCtx<'_, W>,
@@ -667,6 +775,12 @@ impl StorageMaterialPipelines {
             self.repeated = Some(RepeatedSelectPipelines {
                 base: color(&self.shader, None, false),
                 unclipped: color(&self.shader, None, true),
+                unclipped_cull: Self::face_only_cull(
+                    ctx,
+                    &self.shader,
+                    &self.pipeline_layout,
+                    &buffers,
+                ),
                 flat_base: self
                     .flat_shader
                     .as_ref()
@@ -675,6 +789,10 @@ impl StorageMaterialPipelines {
                     .flat_shader
                     .as_ref()
                     .map(|sh| face_only(sh, None, true)),
+                flat_unclipped_cull: self
+                    .flat_shader
+                    .as_ref()
+                    .map(|sh| Self::face_only_cull(ctx, sh, &self.pipeline_layout, &buffers)),
                 section: self
                     .section_shader
                     .as_ref()
@@ -688,6 +806,22 @@ impl StorageMaterialPipelines {
         if let Some(sel) = self.select.as_mut() {
             sel.ensure_repeated(ctx, vertex_layout, &self.pipeline_layout);
         }
+    }
+
+    pub(crate) fn select_cull_faces(
+        &self,
+        has_clip_planes: bool,
+        backface_culling: bool,
+    ) -> Option<CullFacePipelines<'_>> {
+        (!has_clip_planes && backface_culling).then(|| CullFacePipelines {
+            smooth: &self.unclipped_cull,
+            flat: self.flat_unclipped_cull.as_ref(),
+            repeated_smooth: self.repeated.as_ref().map(|r| &r.unclipped_cull),
+            repeated_flat: self
+                .repeated
+                .as_ref()
+                .and_then(|r| r.flat_unclipped_cull.as_ref()),
+        })
     }
 
     pub(crate) fn select_color(
@@ -803,6 +937,24 @@ impl StorageMaterialSelectPipelines {
         color_select_pipeline(ctx, shader, face, face_fragment, layout, buffers, false)
     }
 
+    fn face_only_cull<W>(
+        ctx: &PrepareCtx<'_, W>,
+        shader: &wgpu::ShaderModule,
+        layout: &wgpu::PipelineLayout,
+        buffers: &[Option<wgpu::VertexBufferLayout<'_>>],
+    ) -> wgpu::RenderPipeline {
+        color_select_pipeline_with_cull(
+            ctx,
+            shader,
+            "vs_mesh_storage_mat_select",
+            "fs_lit_storage_mat_select_unclipped",
+            layout,
+            buffers,
+            false,
+            Some(wgpu::Face::Back),
+        )
+    }
+
     fn ensure_repeated<W>(
         &mut self,
         ctx: &PrepareCtx<'_, W>,
@@ -827,6 +979,7 @@ impl StorageMaterialSelectPipelines {
         self.repeated = Some(RepeatedSelectPipelines {
             base: color(&self.shader, None, false),
             unclipped: color(&self.shader, None, true),
+            unclipped_cull: Self::face_only_cull(ctx, &self.shader, pipeline_layout, &buffers),
             flat_base: self
                 .flat_shader
                 .as_ref()
@@ -835,6 +988,10 @@ impl StorageMaterialSelectPipelines {
                 .flat_shader
                 .as_ref()
                 .map(|sh| face_only(sh, None, true)),
+            flat_unclipped_cull: self
+                .flat_shader
+                .as_ref()
+                .map(|sh| Self::face_only_cull(ctx, sh, pipeline_layout, &buffers)),
             section: self
                 .section_shader
                 .as_ref()
@@ -844,6 +1001,22 @@ impl StorageMaterialSelectPipelines {
                 .as_ref()
                 .map(|(aa, sh)| face_only(sh, Some(*aa), false)),
         });
+    }
+
+    pub(crate) fn select_cull_faces(
+        &self,
+        has_clip_planes: bool,
+        backface_culling: bool,
+    ) -> Option<CullFacePipelines<'_>> {
+        (!has_clip_planes && backface_culling).then(|| CullFacePipelines {
+            smooth: &self.unclipped_cull,
+            flat: self.flat_unclipped_cull.as_ref(),
+            repeated_smooth: self.repeated.as_ref().map(|r| &r.unclipped_cull),
+            repeated_flat: self
+                .repeated
+                .as_ref()
+                .and_then(|r| r.flat_unclipped_cull.as_ref()),
+        })
     }
 
     pub(crate) fn select_color(
@@ -970,6 +1143,30 @@ impl PackedPipelines {
         color_pipeline(ctx, shader, face, face_fragment, layout, buffers, false)
     }
 
+    fn face_only_cull<W>(
+        ctx: &PrepareCtx<'_, W>,
+        shader: &wgpu::ShaderModule,
+        layout: &wgpu::PipelineLayout,
+        buffers: &[Option<wgpu::VertexBufferLayout<'_>>],
+        storage: bool,
+    ) -> wgpu::RenderPipeline {
+        let face = if storage {
+            "vs_mesh_storage"
+        } else {
+            "vs_mesh_batched"
+        };
+        color_pipeline_with_cull(
+            ctx,
+            shader,
+            face,
+            "fs_lit_unclipped",
+            layout,
+            buffers,
+            false,
+            Some(wgpu::Face::Back),
+        )
+    }
+
     pub(crate) fn ensure_repeated<W>(
         &mut self,
         ctx: &PrepareCtx<'_, W>,
@@ -1059,6 +1256,13 @@ impl PackedPipelines {
         self.repeated = Some(RepeatedPipelines {
             base: color(&self.shader, None, false),
             unclipped: color(&self.shader, None, true),
+            unclipped_cull: Self::face_only_cull(
+                ctx,
+                &self.shader,
+                &self.pipeline_layout,
+                &buffers,
+                storage,
+            ),
             flat_base: self
                 .flat_shader
                 .as_ref()
@@ -1067,6 +1271,9 @@ impl PackedPipelines {
                 .flat_shader
                 .as_ref()
                 .map(|shader| face_only(shader, None, true)),
+            flat_unclipped_cull: self.flat_shader.as_ref().map(|shader| {
+                Self::face_only_cull(ctx, shader, &self.pipeline_layout, &buffers, storage)
+            }),
             section: self
                 .section_shader
                 .as_ref()
@@ -1086,6 +1293,22 @@ impl PackedPipelines {
             multisampled_mask,
             section_mask,
         });
+    }
+
+    pub(crate) fn select_cull_faces(
+        &self,
+        has_clip_planes: bool,
+        backface_culling: bool,
+    ) -> Option<CullFacePipelines<'_>> {
+        (!has_clip_planes && backface_culling).then(|| CullFacePipelines {
+            smooth: &self.unclipped_cull,
+            flat: self.flat_unclipped_cull.as_ref(),
+            repeated_smooth: self.repeated.as_ref().map(|r| &r.unclipped_cull),
+            repeated_flat: self
+                .repeated
+                .as_ref()
+                .and_then(|r| r.flat_unclipped_cull.as_ref()),
+        })
     }
 
     pub(crate) fn select_color(
@@ -1237,6 +1460,16 @@ impl ScenePipelines {
             &face_layout,
             false,
         );
+        let lit_unclipped_cull = color_pipeline_with_cull(
+            ctx,
+            &shader,
+            "vs_mesh",
+            "fs_lit_unclipped",
+            &pipeline_layout,
+            &face_layout,
+            false,
+            Some(wgpu::Face::Back),
+        );
         let lit_flat = flat_shader.as_ref().map(|shader| {
             color_pipeline(
                 ctx,
@@ -1257,6 +1490,18 @@ impl ScenePipelines {
                 &pipeline_layout,
                 &face_layout,
                 false,
+            )
+        });
+        let lit_flat_unclipped_cull = flat_shader.as_ref().map(|shader| {
+            color_pipeline_with_cull(
+                ctx,
+                shader,
+                "vs_mesh",
+                "fs_lit_unclipped",
+                &pipeline_layout,
+                &face_layout,
+                false,
+                Some(wgpu::Face::Back),
             )
         });
         let edge = color_pipeline(
@@ -1365,6 +1610,13 @@ impl ScenePipelines {
                 true,
                 is_storage,
             );
+            let unclipped_cull = PackedPipelines::face_only_cull(
+                ctx,
+                &shader,
+                &pipeline_layout,
+                &buffers,
+                is_storage,
+            );
             let flat_base = packed_flat_shader.as_ref().map(|sh| {
                 PackedPipelines::face_only(
                     ctx,
@@ -1386,6 +1638,9 @@ impl ScenePipelines {
                     true,
                     is_storage,
                 )
+            });
+            let flat_unclipped_cull = packed_flat_shader.as_ref().map(|sh| {
+                PackedPipelines::face_only_cull(ctx, sh, &pipeline_layout, &buffers, is_storage)
             });
             let mask_vs = if is_storage {
                 "vs_mask_storage"
@@ -1552,8 +1807,10 @@ impl ScenePipelines {
                 storage: is_storage,
                 base,
                 unclipped,
+                unclipped_cull,
                 flat_base,
                 flat_unclipped,
+                flat_unclipped_cull,
                 section,
                 flat_section,
                 pipeline_layout,
@@ -1707,8 +1964,10 @@ impl ScenePipelines {
             dynamic_uniforms,
             lit,
             lit_unclipped,
+            lit_unclipped_cull,
             lit_flat,
             lit_flat_unclipped,
+            lit_flat_unclipped_cull,
             packed,
             storage,
             select: None,
@@ -1778,6 +2037,16 @@ impl ScenePipelines {
             &face_layout,
             false,
         );
+        let lit_unclipped_cull = color_select_pipeline_with_cull(
+            ctx,
+            &shader,
+            "vs_mesh_select",
+            "fs_lit_select_unclipped",
+            &self.pipeline_layout,
+            &face_layout,
+            false,
+            Some(wgpu::Face::Back),
+        );
         let lit_flat = flat_shader.as_ref().map(|sh| {
             color_select_pipeline(
                 ctx,
@@ -1798,6 +2067,18 @@ impl ScenePipelines {
                 &self.pipeline_layout,
                 &face_layout,
                 false,
+            )
+        });
+        let lit_flat_unclipped_cull = flat_shader.as_ref().map(|sh| {
+            color_select_pipeline_with_cull(
+                ctx,
+                sh,
+                "vs_mesh_select",
+                "fs_lit_select_unclipped",
+                &self.pipeline_layout,
+                &face_layout,
+                false,
+                Some(wgpu::Face::Back),
             )
         });
         let edge = color_select_pipeline(
@@ -1954,6 +2235,12 @@ impl ScenePipelines {
                 None,
                 true,
             );
+            let unclipped_cull = StorageSelectPipelines::face_only_cull(
+                ctx,
+                &shader,
+                &storage_pl.pipeline_layout,
+                &buffers,
+            );
             let flat_base = flat_shader.as_ref().map(|sh| {
                 StorageSelectPipelines::face_only(
                     ctx,
@@ -1972,6 +2259,14 @@ impl ScenePipelines {
                     &buffers,
                     None,
                     true,
+                )
+            });
+            let flat_unclipped_cull = flat_shader.as_ref().map(|sh| {
+                StorageSelectPipelines::face_only_cull(
+                    ctx,
+                    sh,
+                    &storage_pl.pipeline_layout,
+                    &buffers,
                 )
             });
             let sampled_extra = concat!(
@@ -2029,8 +2324,10 @@ impl ScenePipelines {
             StorageSelectPipelines {
                 base,
                 unclipped,
+                unclipped_cull,
                 flat_base,
                 flat_unclipped,
+                flat_unclipped_cull,
                 section,
                 flat_section,
                 shader,
@@ -2044,8 +2341,10 @@ impl ScenePipelines {
         self.select = Some(SelectPipelines {
             lit,
             lit_unclipped,
+            lit_unclipped_cull,
             lit_flat,
             lit_flat_unclipped,
+            lit_flat_unclipped_cull,
             edge,
             edge_unclipped,
             section,
@@ -2158,6 +2457,16 @@ impl ScenePipelines {
                     &face_layout,
                     false,
                 ),
+                unclipped_cull: color_pipeline_with_cull(
+                    ctx,
+                    &direct_shader,
+                    "vs_mesh",
+                    "fs_lit_mat_unclipped",
+                    &direct_pipeline_layout,
+                    &face_layout,
+                    false,
+                    Some(wgpu::Face::Back),
+                ),
                 flat_base: direct_flat_shader.as_ref().map(|sh| {
                     color_pipeline(
                         ctx,
@@ -2178,6 +2487,18 @@ impl ScenePipelines {
                         &direct_pipeline_layout,
                         &face_layout,
                         false,
+                    )
+                }),
+                flat_unclipped_cull: direct_flat_shader.as_ref().map(|sh| {
+                    color_pipeline_with_cull(
+                        ctx,
+                        sh,
+                        "vs_mesh",
+                        "fs_lit_mat_unclipped",
+                        &direct_pipeline_layout,
+                        &face_layout,
+                        false,
+                        Some(wgpu::Face::Back),
                     )
                 }),
                 section: direct_sec_shader.as_ref().map(|(aa, sh)| {
@@ -2267,6 +2588,12 @@ impl ScenePipelines {
                     None,
                     true,
                 );
+                let unclipped_cull = StorageMaterialPipelines::face_only_cull(
+                    ctx,
+                    &shader,
+                    &pipeline_layout,
+                    &buffers,
+                );
                 let flat_base = flat_shader.as_ref().map(|sh| {
                     StorageMaterialPipelines::face_only(
                         ctx,
@@ -2286,6 +2613,9 @@ impl ScenePipelines {
                         None,
                         true,
                     )
+                });
+                let flat_unclipped_cull = flat_shader.as_ref().map(|sh| {
+                    StorageMaterialPipelines::face_only_cull(ctx, sh, &pipeline_layout, &buffers)
                 });
                 let sampled_extra = concat!(
                     include_str!("shaders/mesh3d_sampled.wgsl"),
@@ -2344,8 +2674,10 @@ impl ScenePipelines {
                     pipeline_layout,
                     base,
                     unclipped,
+                    unclipped_cull,
                     flat_base,
                     flat_unclipped,
+                    flat_unclipped_cull,
                     section,
                     flat_section,
                     shader,
@@ -2454,6 +2786,16 @@ impl ScenePipelines {
                     &face_layout,
                     false,
                 ),
+                unclipped_cull: color_select_pipeline_with_cull(
+                    ctx,
+                    &shader,
+                    "vs_mesh_select",
+                    "fs_lit_select_mat_unclipped",
+                    &mats.direct_pipeline_layout,
+                    &face_layout,
+                    false,
+                    Some(wgpu::Face::Back),
+                ),
                 flat_base: flat_shader.as_ref().map(|sh| {
                     color_select_pipeline(
                         ctx,
@@ -2474,6 +2816,18 @@ impl ScenePipelines {
                         &mats.direct_pipeline_layout,
                         &face_layout,
                         false,
+                    )
+                }),
+                flat_unclipped_cull: flat_shader.as_ref().map(|sh| {
+                    color_select_pipeline_with_cull(
+                        ctx,
+                        sh,
+                        "vs_mesh_select",
+                        "fs_lit_select_mat_unclipped",
+                        &mats.direct_pipeline_layout,
+                        &face_layout,
+                        false,
+                        Some(wgpu::Face::Back),
                     )
                 }),
                 section: sec_shader.as_ref().map(|(aa, sh)| {
@@ -2558,6 +2912,12 @@ impl ScenePipelines {
                 None,
                 true,
             );
+            let unclipped_cull = StorageMaterialSelectPipelines::face_only_cull(
+                ctx,
+                &shader,
+                &st.pipeline_layout,
+                &buffers,
+            );
             let flat_base = flat_shader.as_ref().map(|sh| {
                 StorageMaterialSelectPipelines::face_only(
                     ctx,
@@ -2576,6 +2936,14 @@ impl ScenePipelines {
                     &buffers,
                     None,
                     true,
+                )
+            });
+            let flat_unclipped_cull = flat_shader.as_ref().map(|sh| {
+                StorageMaterialSelectPipelines::face_only_cull(
+                    ctx,
+                    sh,
+                    &st.pipeline_layout,
+                    &buffers,
                 )
             });
             let sampled_extra = concat!(
@@ -2637,8 +3005,10 @@ impl ScenePipelines {
             st.select = Some(StorageMaterialSelectPipelines {
                 base,
                 unclipped,
+                unclipped_cull,
                 flat_base,
                 flat_unclipped,
+                flat_unclipped_cull,
                 section,
                 flat_section,
                 shader,

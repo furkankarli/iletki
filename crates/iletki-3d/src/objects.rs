@@ -118,6 +118,7 @@ pub(crate) struct OpaqueBundleKey {
     pub(crate) use_select: bool,
     pub(crate) has_clip_planes: bool,
     pub(crate) section_aa: bool,
+    pub(crate) backface_cull: bool,
     pub(crate) draws_edges: bool,
     pub(crate) oit_active: bool,
     pub(crate) color_format: wgpu::TextureFormat,

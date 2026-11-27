@@ -88,41 +88,89 @@ fn test_visible_phase1(item: ChunkCullItem, offset_rel: vec3<f32>, t_scale: f32)
     return true;
 }
 
+var<workgroup> wg_bucket: atomic<u32>;
+var<workgroup> wg_uniform: atomic<u32>;
+var<workgroup> wg_band_counts: array<atomic<u32>, 4>;
+var<workgroup> wg_band_bases: array<u32, 4>;
+
 @compute @workgroup_size(64, 1, 1)
-fn cull_phase1_count(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn cull_phase1_count(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
     let idx = gid.x;
-    if (idx >= u.item_count) {
-        return;
-    }
-    let item = items[idx];
-    let t = chunk_transforms[item.chunk_index];
-    if ((t.flags & 1u) == 0u) {
-        vis_state[idx] = 0u;
-        return;
-    }
-    let offset_rel = sub_q32_32(t.whole, t.frac, u.cam_whole, u.cam_frac);
-    let trusted = (item.flags & FLAG_TRUSTED) != 0u;
-    if (trusted && !test_visible_phase1(item, offset_rel, t.scale)) {
-        vis_state[idx] = 0u;
-        return;
+    var is_active = false;
+    var my_bucket: u32 = 0xffffffffu;
+    var my_band: u32 = 0u;
+    if (idx < u.item_count) {
+        let item = items[idx];
+        let t = chunk_transforms[item.chunk_index];
+        if ((t.flags & 1u) == 0u) {
+            vis_state[idx] = 0u;
+        } else {
+            let offset_rel = sub_q32_32(t.whole, t.frac, u.cam_whole, u.cam_frac);
+            let trusted = (item.flags & FLAG_TRUSTED) != 0u;
+            if (trusted && !test_visible_phase1(item, offset_rel, t.scale)) {
+                vis_state[idx] = 0u;
+            } else {
+                let prev_vis = (vis_state[idx] & VIS_PREV) != 0u;
+                let translucent = (item.flags & FLAG_TRANSLUCENT) != 0u;
+                let has_faces = (item.flags & FLAG_HAS_FACES) != 0u;
+                if (prev_vis && !translucent && has_faces) {
+                    var band: u32 = 0u;
+                    if (trusted) {
+                        let center_rel = (item.local_min + item.local_max) * 0.5 + offset_rel;
+                        let depth_z = dot(center_rel, u.cam_forward.xyz);
+                        band = select(0u, 1u, depth_z >= u.depth_cuts.x)
+                            + select(0u, 1u, depth_z >= u.depth_cuts.y)
+                            + select(0u, 1u, depth_z >= u.depth_cuts.z);
+                    }
+                    is_active = true;
+                    my_bucket = item.face_bucket;
+                    my_band = band;
+                    vis_state[idx] = VIS_PREV | VIS_DRAWN_P1 | VIS_PASSED_FS | (band << 8u);
+                } else {
+                    vis_state[idx] = VIS_PASSED_FS;
+                }
+            }
+        }
     }
 
-    let prev_vis = (vis_state[idx] & VIS_PREV) != 0u;
-    let translucent = (item.flags & FLAG_TRANSLUCENT) != 0u;
-    let has_faces = (item.flags & FLAG_HAS_FACES) != 0u;
-    if (prev_vis && !translucent && has_faces) {
-        var band: u32 = 0u;
-        if (trusted) {
-            let center_rel = (item.local_min + item.local_max) * 0.5 + offset_rel;
-            let depth_z = dot(center_rel, u.cam_forward.xyz);
-            band = select(0u, 1u, depth_z >= u.depth_cuts.x)
-                + select(0u, 1u, depth_z >= u.depth_cuts.y)
-                + select(0u, 1u, depth_z >= u.depth_cuts.z);
+    if (lid.x == 0u) {
+        atomicStore(&wg_bucket, 0xffffffffu);
+        atomicStore(&wg_uniform, 1u);
+    }
+    if (lid.x < 4u) {
+        atomicStore(&wg_band_counts[lid.x], 0u);
+    }
+    workgroupBarrier();
+
+    if (is_active) {
+        atomicMin(&wg_bucket, my_bucket);
+    }
+    workgroupBarrier();
+
+    let shared_bucket = atomicLoad(&wg_bucket);
+    if (is_active && my_bucket != shared_bucket) {
+        atomicStore(&wg_uniform, 0u);
+    }
+    workgroupBarrier();
+
+    let is_uniform = atomicLoad(&wg_uniform) != 0u && shared_bucket != 0xffffffffu;
+    if (is_uniform && is_active) {
+        atomicAdd(&wg_band_counts[my_band], 1u);
+    }
+    workgroupBarrier();
+
+    if (is_uniform) {
+        if (lid.x < 4u) {
+            let c = atomicLoad(&wg_band_counts[lid.x]);
+            if (c > 0u) {
+                atomicAdd(&bucket_counts[u.bucket_count + shared_bucket * 4u + lid.x], c);
+            }
         }
-        atomicAdd(&bucket_counts[u.bucket_count + item.face_bucket * 4u + band], 1u);
-        vis_state[idx] = VIS_PREV | VIS_DRAWN_P1 | VIS_PASSED_FS | (band << 8u);
-    } else {
-        vis_state[idx] = VIS_PASSED_FS;
+    } else if (is_active) {
+        atomicAdd(&bucket_counts[u.bucket_count + my_bucket * 4u + my_band], 1u);
     }
 }
 
@@ -145,33 +193,87 @@ fn cull_phase1_prefix(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 @compute @workgroup_size(64, 1, 1)
-fn cull_phase1_scatter(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn cull_phase1_scatter(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
     let idx = gid.x;
-    if (idx >= u.item_count) {
-        return;
-    }
-    let state = vis_state[idx];
-    if ((state & VIS_DRAWN_P1) == 0u) {
-        return;
-    }
-    let band = (state >> 8u) & 3u;
-    let item = items[idx];
-    let slot = atomicAdd(&bucket_counts[u.bucket_count + item.face_bucket * 4u + band], 1u);
-    let dst = item.face_indirect_base + slot;
-    if ((item.flags & FLAG_FACE_REPEATED) != 0u) {
-        repeated_instances[dst] = item.chunk_index;
-        if (slot == 0u) {
-            let total = atomicLoad(&bucket_counts[item.face_bucket]);
-            if ((item.flags & FLAG_FACE_INDEXED) != 0u) {
-                indexed_args[item.face_first] = DrawIndexedArgs(item.face_count, total, 0u, 0, 0u);
-            } else {
-                non_indexed_args[item.face_first] = DrawArgs(item.face_count, total, 0u, 0u);
-            }
+    var is_active = false;
+    var my_bucket: u32 = 0xffffffffu;
+    var my_band: u32 = 0u;
+    var item: ChunkCullItem;
+    if (idx < u.item_count) {
+        let state = vis_state[idx];
+        if ((state & VIS_DRAWN_P1) != 0u) {
+            is_active = true;
+            my_band = (state >> 8u) & 3u;
+            item = items[idx];
+            my_bucket = item.face_bucket;
         }
-    } else if ((item.flags & FLAG_FACE_INDEXED) != 0u) {
-        indexed_args[dst] = DrawIndexedArgs(item.face_count, 1u, item.face_first, 0, 0u);
-    } else {
-        non_indexed_args[dst] = DrawArgs(item.face_count, 1u, item.face_first, 0u);
+    }
+
+    if (lid.x == 0u) {
+        atomicStore(&wg_bucket, 0xffffffffu);
+        atomicStore(&wg_uniform, 1u);
+    }
+    if (lid.x < 4u) {
+        atomicStore(&wg_band_counts[lid.x], 0u);
+    }
+    workgroupBarrier();
+
+    if (is_active) {
+        atomicMin(&wg_bucket, my_bucket);
+    }
+    workgroupBarrier();
+
+    let shared_bucket = atomicLoad(&wg_bucket);
+    if (is_active && my_bucket != shared_bucket) {
+        atomicStore(&wg_uniform, 0u);
+    }
+    workgroupBarrier();
+
+    let is_uniform = atomicLoad(&wg_uniform) != 0u && shared_bucket != 0xffffffffu;
+    var local_slot: u32 = 0u;
+    if (is_uniform && is_active) {
+        local_slot = atomicAdd(&wg_band_counts[my_band], 1u);
+    }
+    workgroupBarrier();
+
+    if (is_uniform && lid.x < 4u) {
+        let c = atomicLoad(&wg_band_counts[lid.x]);
+        if (c > 0u) {
+            wg_band_bases[lid.x] =
+                atomicAdd(&bucket_counts[u.bucket_count + shared_bucket * 4u + lid.x], c);
+        } else {
+            wg_band_bases[lid.x] = 0u;
+        }
+    }
+    workgroupBarrier();
+
+    if (is_active) {
+        var slot: u32 = 0u;
+        if (is_uniform) {
+            slot = wg_band_bases[my_band] + local_slot;
+        } else {
+            slot = atomicAdd(&bucket_counts[u.bucket_count + item.face_bucket * 4u + my_band], 1u);
+        }
+        let dst = item.face_indirect_base + slot;
+        if ((item.flags & FLAG_FACE_REPEATED) != 0u) {
+            repeated_instances[dst] = item.chunk_index;
+            if (slot == 0u) {
+                let total = atomicLoad(&bucket_counts[item.face_bucket]);
+                if ((item.flags & FLAG_FACE_INDEXED) != 0u) {
+                    indexed_args[item.face_first] = DrawIndexedArgs(item.face_count, total, 0u, 0, 0u);
+                } else {
+                    non_indexed_args[item.face_first] = DrawArgs(item.face_count, total, 0u, 0u);
+                }
+            }
+        } else if ((item.flags & FLAG_FACE_INDEXED) != 0u) {
+            indexed_args[dst] =
+                DrawIndexedArgs(item.face_count, 1u, item.face_first, item.face_base_vertex, 0u);
+        } else {
+            non_indexed_args[dst] = DrawArgs(item.face_count, 1u, item.face_first, 0u);
+        }
     }
 }
 
@@ -266,34 +368,45 @@ fn cull_phase2(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let u1 = clamp(max_x * 0.5 + 0.5, 0.0, 1.0);
                 let v0 = clamp(0.5 - max_y * 0.5, 0.0, 1.0);
                 let v1 = clamp(0.5 - min_y * 0.5, 0.0, 1.0);
-                let px0 = u32(max(floor(u0 * f32(aw)) - 1.0, 0.0));
-                let py0 = u32(max(floor(v0 * f32(ah)) - 1.0, 0.0));
-                let px1 = min(u32(ceil(u1 * f32(aw))) + 1u, aw - 1u);
-                let py1 = min(u32(ceil(v1 * f32(ah))) + 1u, ah - 1u);
+                let px0 = u32(max(floor(u0 * f32(aw) - 0.05), 0.0));
+                let py0 = u32(max(floor(v0 * f32(ah) - 0.05), 0.0));
+                let px1 = min(u32(floor(u1 * f32(aw) + 0.05)), aw - 1u);
+                let py1 = min(u32(floor(v1 * f32(ah) + 0.05)), ah - 1u);
 
-                // Quarter-resolution Hi-Z pyramid (mip 0 covers 4x4 screen pixels, shift +2).
+                // Full-resolution 1x1 Hi-Z pyramid with up to 4x4 fine texel footprint and
+                // early-out as soon as any texel proves visibility.
                 let max_mip = max(textureNumLevels(hiz_tex), 1u) - 1u;
-                let hx0 = px0 >> 2u;
-                let hy0 = py0 >> 2u;
-                let hx1 = px1 >> 2u;
-                let hy1 = py1 >> 2u;
+                let hx0 = px0;
+                let hy0 = py0;
+                let hx1 = px1;
+                let hy1 = py1;
                 let span = max(hx1 - hx0, hy1 - hy0);
-                var mip: u32 = min(select(0u, 31u - countLeadingZeros(span), span > 1u), max_mip);
-                if (mip < max_mip && (((hx1 >> mip) - (hx0 >> mip)) > 1u || ((hy1 >> mip) - (hy0 >> mip)) > 1u)) {
+                var mip: u32 = min(select(0u, 30u - countLeadingZeros(span), span > 3u), max_mip);
+                if (mip < max_mip && (((hx1 >> mip) - (hx0 >> mip)) > 3u || ((hy1 >> mip) - (hy0 >> mip)) > 3u)) {
                     mip = mip + 1u;
                 }
                 let tx0 = i32(hx0 >> mip);
                 let tx1 = i32(hx1 >> mip);
                 let ty0 = i32(hy0 >> mip);
                 let ty1 = i32(hy1 >> mip);
-                let d00 = textureLoad(hiz_tex, vec2<i32>(tx0, ty0), i32(mip)).r;
-                let d10 = textureLoad(hiz_tex, vec2<i32>(tx1, ty0), i32(mip)).r;
-                let d01 = textureLoad(hiz_tex, vec2<i32>(tx0, ty1), i32(mip)).r;
-                let d11 = textureLoad(hiz_tex, vec2<i32>(tx1, ty1), i32(mip)).r;
-                let hiz_min = min(min(d00, d10), min(d01, d11));
 
                 let face_z = max(max_face_z, 0.0) * 1.0002 + 1e-6;
                 let edge_z = max(max_edge_z, 0.0) * 1.0002 + 1e-6;
+                let stop_z = select(face_z, min(face_z, edge_z), has_edges);
+                var hiz_min = 1.0;
+                for (var ty: i32 = ty0; ty <= ty1; ty = ty + 1) {
+                    for (var tx: i32 = tx0; tx <= tx1; tx = tx + 1) {
+                        let d = textureLoad(hiz_tex, vec2<i32>(tx, ty), i32(mip)).r;
+                        hiz_min = min(hiz_min, d);
+                        if (hiz_min <= stop_z) {
+                            break;
+                        }
+                    }
+                    if (hiz_min <= stop_z) {
+                        break;
+                    }
+                }
+
                 face_vis = face_z >= hiz_min;
                 edge_vis = edge_z >= hiz_min;
             }
@@ -318,6 +431,7 @@ fn cull_phase2(@builtin(global_invocation_id) gid: vec3<u32>) {
                 item.face_indirect_base,
                 item.face_first,
                 item.face_count,
+                item.face_base_vertex,
                 (item.flags & FLAG_FACE_INDEXED) != 0u,
             );
         }
@@ -338,6 +452,7 @@ fn cull_phase2(@builtin(global_invocation_id) gid: vec3<u32>) {
                 item.edge_indirect_base,
                 item.edge_first,
                 item.edge_count,
+                0,
                 (item.flags & FLAG_EDGE_INDEXED) != 0u,
             );
         }
@@ -533,7 +648,7 @@ struct ChunkCullItem {
     cone_axis: [f32; 3],
     cone_cutoff: f32,
     cone_radius_cos: f32,
-    _pad0: u32,
+    face_base_vertex: i32,
     _pad1: u32,
     _pad2: u32,
 }
@@ -548,6 +663,7 @@ pub(crate) enum BucketKind {
 pub(crate) struct GpuCullBucket {
     pub(crate) page: Arc<GeometryPage>,
     pub(crate) kind: BucketKind,
+    pub(crate) closed_solid: bool,
     pub(crate) indexed: bool,
     pub(crate) flat: bool,
     pub(crate) repeated_elements: u32,
@@ -754,7 +870,7 @@ impl GpuCullScene {
         chunks: impl Iterator<Item = CullChunkInput<'a>>,
     ) -> Option<Self> {
         let mut buckets: Vec<GpuCullBucket> = Vec::new();
-        let mut bucket_map: HashMap<(usize, BucketKind), u32> = HashMap::new();
+        let mut bucket_map: HashMap<(usize, BucketKind, bool), u32> = HashMap::new();
         let mut items: Vec<ChunkCullItem> = Vec::new();
         let mut extra_chunks: Vec<usize> = Vec::new();
         let mut packed_chunk_count = 0usize;
@@ -763,13 +879,15 @@ impl GpuCullScene {
 
         let mut get_or_add_bucket = |page: &Arc<GeometryPage>,
                                      kind: BucketKind,
+                                     closed_solid: bool,
                                      repeated_elements: u32,
+                                     draw_count: u32,
                                      world_bounds: Bounds3|
          -> u32 {
-            let key = (Arc::as_ptr(page) as usize, kind);
+            let key = (Arc::as_ptr(page) as usize, kind, closed_solid);
             if let Some(&id) = bucket_map.get(&key) {
                 if let Some(bucket) = buckets.get_mut(id as usize) {
-                    bucket.max_draws = bucket.max_draws.saturating_add(1);
+                    bucket.max_draws = bucket.max_draws.saturating_add(draw_count);
                     if !world_bounds.is_empty() {
                         bucket.world_bounds.include(world_bounds.min);
                         bucket.world_bounds.include(world_bounds.max);
@@ -781,12 +899,13 @@ impl GpuCullScene {
             buckets.push(GpuCullBucket {
                 page: Arc::clone(page),
                 kind,
+                closed_solid,
                 indexed: page.indices().is_some(),
                 flat: page.kind() == PageKind::IndexedFlat,
                 repeated_elements,
                 indirect_base: 0,
                 instance_base: 0,
-                max_draws: 1,
+                max_draws: draw_count,
                 world_bounds,
             });
             bucket_map.insert(key, id);
@@ -812,10 +931,13 @@ impl GpuCullScene {
 
             if let Some(vbuf) = input.vertex_buf {
                 match vbuf {
-                    VertexRange::Packed { page, elements, .. }
-                        if page.repeated_elements() == 0
-                            || (page.repeated_chunk_ids().is_some()
-                                && input.face_ranges.is_none()) =>
+                    VertexRange::Packed {
+                        page,
+                        elements,
+                        base_vertex,
+                        ..
+                    } if page.repeated_elements() == 0
+                        || (page.repeated_chunk_ids().is_some() && input.face_ranges.is_none()) =>
                     {
                         let rep_elems = if page.repeated_elements() != 0
                             && page.repeated_chunk_ids().is_some()
@@ -829,6 +951,9 @@ impl GpuCullScene {
                         } else {
                             BucketKind::OpaqueFace
                         };
+                        let bucket_closed = kind == BucketKind::OpaqueFace
+                            && input.closed_solid
+                            && !input.translucent;
                         let indexed_flag = if page.indices().is_some() {
                             FLAG_FACE_INDEXED
                         } else {
@@ -844,49 +969,57 @@ impl GpuCullScene {
                         } else {
                             0
                         };
-                        let closed_flag = if input.closed_solid && !input.translucent {
-                            FLAG_CLOSED_SOLID
-                        } else {
-                            0
-                        };
+                        let closed_flag = if bucket_closed { FLAG_CLOSED_SOLID } else { 0 };
                         has_packed_item = true;
                         if let Some(ranges) = input.face_ranges {
-                            for cluster in ranges.iter_clusters() {
-                                let sub_range = cluster.range();
-                                let sub_bounds = cluster.bounds;
-                                let start = elements.start.saturating_add(sub_range.start);
-                                let count = sub_range.end.saturating_sub(sub_range.start);
-                                if count == 0 {
-                                    continue;
+                            let non_empty_clusters = ranges
+                                .iter_clusters()
+                                .filter(|c| {
+                                    let r = c.range();
+                                    r.end > r.start
+                                })
+                                .count()
+                                as u32;
+                            if non_empty_clusters > 0 {
+                                // Resolve the shared page bucket once per chunk instead of per cluster.
+                                let bucket = get_or_add_bucket(
+                                    page,
+                                    kind,
+                                    bucket_closed,
+                                    0,
+                                    non_empty_clusters,
+                                    chunk_world_bounds,
+                                );
+                                items.reserve(non_empty_clusters as usize);
+                                for cluster in ranges.iter_clusters() {
+                                    let sub_range = cluster.range();
+                                    let sub_bounds = cluster.bounds;
+                                    let start = elements.start.saturating_add(sub_range.start);
+                                    let count = sub_range.end.saturating_sub(sub_range.start);
+                                    if count == 0 {
+                                        continue;
+                                    }
+                                    let trusted = input.trusted && !sub_bounds.is_empty();
+                                    let flags = FLAG_HAS_FACES
+                                        | indexed_flag
+                                        | trans_flag
+                                        | closed_flag
+                                        | if trusted { FLAG_TRUSTED } else { 0 };
+                                    items.push(ChunkCullItem {
+                                        local_min: sub_bounds.min.to_f32(),
+                                        chunk_index: input.chunk_index as u32,
+                                        local_max: sub_bounds.max.to_f32(),
+                                        flags,
+                                        face_bucket: bucket,
+                                        face_first: start,
+                                        face_count: count,
+                                        cone_axis: cluster.cone_axis,
+                                        cone_cutoff: cluster.cone_cutoff,
+                                        cone_radius_cos: cluster.cone_radius_cos,
+                                        face_base_vertex: *base_vertex,
+                                        ..ChunkCullItem::default()
+                                    });
                                 }
-                                let sub_world = if input.trusted && !sub_bounds.is_empty() {
-                                    Bounds3::from_corners(
-                                        input.origin + sub_bounds.min,
-                                        input.origin + sub_bounds.max,
-                                    )
-                                } else {
-                                    Bounds3::EMPTY
-                                };
-                                let bucket = get_or_add_bucket(page, kind, 0, sub_world);
-                                let trusted = input.trusted && !sub_bounds.is_empty();
-                                let flags = FLAG_HAS_FACES
-                                    | indexed_flag
-                                    | trans_flag
-                                    | closed_flag
-                                    | if trusted { FLAG_TRUSTED } else { 0 };
-                                items.push(ChunkCullItem {
-                                    local_min: sub_bounds.min.to_f32(),
-                                    chunk_index: input.chunk_index as u32,
-                                    local_max: sub_bounds.max.to_f32(),
-                                    flags,
-                                    face_bucket: bucket,
-                                    face_first: start,
-                                    face_count: count,
-                                    cone_axis: cluster.cone_axis,
-                                    cone_cutoff: cluster.cone_cutoff,
-                                    cone_radius_cos: cluster.cone_radius_cos,
-                                    ..ChunkCullItem::default()
-                                });
                             }
                         } else {
                             let count = if rep_elems != 0 {
@@ -895,13 +1028,20 @@ impl GpuCullScene {
                                 elements.end.saturating_sub(elements.start)
                             };
                             if count > 0 {
-                                let bucket =
-                                    get_or_add_bucket(page, kind, rep_elems, chunk_world_bounds);
+                                let bucket = get_or_add_bucket(
+                                    page,
+                                    kind,
+                                    bucket_closed,
+                                    rep_elems,
+                                    1,
+                                    chunk_world_bounds,
+                                );
                                 let trusted = input.trusted && !input.local_bounds.is_empty();
                                 let flags = FLAG_HAS_FACES
                                     | indexed_flag
                                     | trans_flag
                                     | rep_flag
+                                    | closed_flag
                                     | if trusted { FLAG_TRUSTED } else { 0 };
                                 single_face_item = Some(items.len());
                                 items.push(ChunkCullItem {
@@ -913,6 +1053,7 @@ impl GpuCullScene {
                                     face_first: elements.start,
                                     face_count: count,
                                     cone_cutoff: CONE_DISABLED_CUTOFF,
+                                    face_base_vertex: *base_vertex,
                                     ..ChunkCullItem::default()
                                 });
                             }
@@ -947,7 +1088,9 @@ impl GpuCullScene {
                             let bucket = get_or_add_bucket(
                                 page,
                                 BucketKind::Edge,
+                                false,
                                 rep_elems,
+                                1,
                                 chunk_world_bounds,
                             );
                             let edge_idx_flag = if page.indices().is_some() {
@@ -1102,7 +1245,8 @@ impl GpuCullScene {
         pipelines: &PaintPipelines<'_>,
     ) {
         let mut group_bound = false;
-        let mut active_pipeline: Option<(bool, bool)> = None;
+        let mut active_pipeline: Option<(bool, bool, bool)> = None;
+        let mut bound_page: Option<(*const GeometryPage, bool)> = None;
 
         for &bucket_idx in &view.opaque_order {
             let Some(bucket) = self.buckets.get(bucket_idx) else {
@@ -1120,6 +1264,7 @@ impl GpuCullScene {
                 bucket,
                 &mut group_bound,
                 &mut active_pipeline,
+                &mut bound_page,
             );
         }
     }
@@ -1161,7 +1306,8 @@ impl GpuCullScene {
         target_kind: BucketKind,
     ) {
         let mut group_bound = false;
-        let mut active_pipeline: Option<(bool, bool)> = None;
+        let mut active_pipeline: Option<(bool, bool, bool)> = None;
+        let mut bound_page: Option<(*const GeometryPage, bool)> = None;
 
         for (bucket_idx, bucket) in self.buckets.iter().enumerate() {
             if bucket.kind != target_kind || bucket.max_draws == 0 {
@@ -1176,6 +1322,7 @@ impl GpuCullScene {
                 bucket,
                 &mut group_bound,
                 &mut active_pipeline,
+                &mut bound_page,
             );
         }
     }
@@ -1189,40 +1336,53 @@ impl GpuCullScene {
         bucket_idx: usize,
         bucket: &GpuCullBucket,
         group_bound: &mut bool,
-        active_pipeline: &mut Option<(bool, bool)>,
+        active_pipeline: &mut Option<(bool, bool, bool)>,
+        bound_page: &mut Option<(*const GeometryPage, bool)>,
     ) {
         let is_repeated = bucket.repeated_elements != 0;
+        let cull_set = bucket.closed_solid.then_some(pipelines.cull).flatten();
+        let use_cull = cull_set.is_some();
+        let (smooth, flat, rep_smooth, rep_flat) = match cull_set {
+            Some(c) => (c.smooth, c.flat, c.repeated_smooth, c.repeated_flat),
+            None => (
+                pipelines.smooth,
+                pipelines.flat,
+                pipelines.repeated_smooth,
+                pipelines.repeated_flat,
+            ),
+        };
         let use_flat = bucket.flat
             && if is_repeated {
-                pipelines.repeated_flat.is_some()
+                rep_flat.is_some()
             } else {
-                pipelines.flat.is_some()
+                flat.is_some()
             };
         let pipeline = if is_repeated {
             let Some(pl) = (if use_flat {
-                pipelines.repeated_flat.or(pipelines.repeated_smooth)
+                rep_flat.or(rep_smooth)
             } else {
-                pipelines.repeated_smooth
+                rep_smooth
             }) else {
                 return;
             };
             pl
         } else if use_flat {
-            pipelines.flat.unwrap_or(pipelines.smooth)
+            flat.unwrap_or(smooth)
         } else {
-            pipelines.smooth
+            smooth
         };
         if !*group_bound {
             pass.set_bind_group(1, storage_bg, &[]);
             *group_bound = true;
         }
-        let key = (use_flat, is_repeated);
+        let key = (use_flat, is_repeated, use_cull);
         if *active_pipeline != Some(key) {
             pass.set_pipeline(pipeline);
             *active_pipeline = Some(key);
         }
-        let slot_binding = bucket.page.bind_vertices(pass);
+        let page_key = (Arc::as_ptr(&bucket.page), is_repeated);
         if is_repeated {
+            let slot_binding = bucket.page.bind_vertices(pass);
             let byte_start = u64::from(bucket.instance_base).saturating_mul(4);
             let byte_end =
                 u64::from(bucket.instance_base.saturating_add(bucket.max_draws)).saturating_mul(4);
@@ -1240,11 +1400,18 @@ impl GpuCullScene {
                     u64::from(bucket.indirect_base).saturating_mul(DRAW_NON_INDEXED_STRIDE);
                 pass.draw_indirect(&view.non_indexed_args_buf, indirect_offset);
             }
+            *bound_page = None;
         } else {
-            pass.set_vertex_buffer(slot_binding, bucket.page.slots().slice(..));
+            if *bound_page != Some(page_key) {
+                let slot_binding = bucket.page.bind_vertices(pass);
+                pass.set_vertex_buffer(slot_binding, bucket.page.slots().slice(..));
+                if let Some(indices) = bucket.page.indices() {
+                    pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint16);
+                }
+                *bound_page = Some(page_key);
+            }
             let count_offset = (bucket_idx as u64).saturating_mul(4);
-            if let Some(indices) = bucket.page.indices() {
-                pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint16);
+            if bucket.page.indices().is_some() {
                 let indirect_offset =
                     u64::from(bucket.indirect_base).saturating_mul(DRAW_INDEXED_STRIDE);
                 pass.multi_draw_indexed_indirect_count(

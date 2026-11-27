@@ -64,7 +64,7 @@ struct ChunkCullItem {
     cone_axis: vec3<f32>,
     cone_cutoff: f32,
     cone_radius_cos: f32,
-    _pad0: u32,
+    face_base_vertex: i32,
     _pad1: u32,
     _pad2: u32,
 };
@@ -137,11 +137,18 @@ fn sub_q32_32(
     return select(mag, -mag, neg);
 }
 
-fn emit_draw(bucket: u32, indirect_base: u32, first: u32, count: u32, indexed: bool) {
+fn emit_draw(
+    bucket: u32,
+    indirect_base: u32,
+    first: u32,
+    count: u32,
+    base_vertex: i32,
+    indexed: bool,
+) {
     let slot = atomicAdd(&bucket_counts[bucket], 1u);
     let dst = indirect_base + slot;
     if (indexed) {
-        indexed_args[dst] = DrawIndexedArgs(count, 1u, first, 0, 0u);
+        indexed_args[dst] = DrawIndexedArgs(count, 1u, first, base_vertex, 0u);
     } else {
         non_indexed_args[dst] = DrawArgs(count, 1u, first, 0u);
     }

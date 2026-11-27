@@ -667,3 +667,291 @@ fn multisampled_outline_preserves_edge_coverage_at_large_screen_coordinates() {
         );
     }
 }
+
+#[test]
+fn instanced_gpu_cull_and_hiz_match_direct_reference_pixels_and_pick() {
+    let Some((device, queue)) = create_headless_device() else {
+        return;
+    };
+
+    let make_host = || {
+        ViewportHost::new(
+            &device,
+            ViewportConfig {
+                color_format: wgpu::TextureFormat::Rgba8Unorm,
+                msaa_samples: 1,
+                clear_color: [0.06, 0.08, 0.11, 1.0],
+                mode: ViewportMode::Continuous,
+                initial_px: [256, 256],
+                upload_budget: iletki_core::UploadBudget::UNLIMITED,
+                ..ViewportConfig::default()
+            },
+        )
+        .unwrap()
+    };
+
+    let mut proto = Mesh3D::at_origin(Vec3::ZERO);
+    proto.push_box(
+        Vec3::new(-0.35, -0.35, -0.35),
+        Vec3::new(0.35, 0.35, 0.35),
+        [255, 255, 255, 255],
+        PickId::NONE,
+        false,
+    );
+
+    // 10,000 instances (well above the 4096 GPU compute cull threshold) with distinct non-overlapping
+    // grid positions, occluder walls in front, and out-of-frustum boxes behind the camera.
+    let mut instances = Vec::with_capacity(10_000);
+    for i in 0..10_000u32 {
+        let gx = (i % 50) as f32 - 25.0;
+        let gy = ((i / 50) % 40) as f32 - 8.0;
+        let gz = (i / 2000) as f32 * 2.2 - 4.0;
+        let sx = 0.75 + ((i % 5) as f32) * 0.12;
+        let sy = 0.75 + (((i / 5) % 4) as f32) * 0.12;
+        let sz = 0.75 + (((i / 20) % 3) as f32) * 0.25;
+        let r = 60u8.wrapping_add((i.wrapping_mul(37) % 180) as u8);
+        let g = 70u8.wrapping_add((i.wrapping_mul(73) % 170) as u8);
+        let b = 80u8.wrapping_add((i.wrapping_mul(113) % 160) as u8);
+        instances.push(Instance3D::new(
+            [gx * 1.4, gy * 1.4, gz],
+            [sx, sy, sz],
+            [r, g, b, 255],
+            PickId::new(9, i + 1, 0),
+        ));
+    }
+
+    // Reference: split the exact same 10,000 instances across 3 layers of < 4096 each (direct path).
+    let mut ref_a = InstancedMesh3DLayer::new(9, Vec3::ZERO, proto.clone());
+    ref_a.set_instances(instances[0..3334].to_vec());
+    let mut ref_b = InstancedMesh3DLayer::new(9, Vec3::ZERO, proto.clone());
+    ref_b.set_instances(instances[3334..6667].to_vec());
+    let mut ref_c = InstancedMesh3DLayer::new(9, Vec3::ZERO, proto.clone());
+    ref_c.set_instances(instances[6667..10_000].to_vec());
+
+    // Tested: both default single-pass tile-culled front-to-back AND opt-in 2-phase Hi-Z.
+    for use_hiz in [false, true] {
+        let mut culled = InstancedMesh3DLayer::new(9, Vec3::ZERO, proto.clone());
+        culled.set_occlusion_culling(use_hiz);
+        culled.set_instances(instances.clone());
+
+        let mut host_ref = make_host();
+        let mut host_cull = make_host();
+
+        let clip =
+            Plane::from_normal_point(Vec3::new(0.2, 1.0, 0.1), Vec3::new(0.0, 4.0, 0.0)).unwrap();
+        let cameras = [
+            Camera::perspective_3d(
+                Vec3::new(0.0, -14.0, 3.0),
+                Vec3::new(0.0, 6.0, 0.0),
+                Vec3::Z,
+                55.0_f64.to_radians(),
+                0.1,
+            ),
+            Camera::perspective_3d(
+                Vec3::new(9.0, -12.0, 5.5),
+                Vec3::new(0.0, 6.0, 0.0),
+                Vec3::Z,
+                55.0_f64.to_radians(),
+                0.1,
+            ),
+            {
+                let mut cam = Camera::perspective_3d(
+                    Vec3::new(-8.0, -10.0, 4.0),
+                    Vec3::new(0.0, 6.0, 0.0),
+                    Vec3::Z,
+                    55.0_f64.to_radians(),
+                    0.1,
+                );
+                cam.set_clip_planes(&[clip]);
+                cam
+            },
+        ];
+
+        for (frame_idx, cam) in cameras.iter().enumerate() {
+            *host_ref.camera_mut() = cam.clone();
+            *host_cull.camera_mut() = cam.clone();
+
+            let mut enc_r =
+                device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            {
+                let mut layers: [&mut dyn ViewportLayer<()>; 3] =
+                    [&mut ref_a, &mut ref_b, &mut ref_c];
+                host_ref.render_to_texture(&device, &queue, &mut enc_r, &(), &mut layers);
+            }
+            queue.submit([enc_r.finish()]);
+            let img_ref = host_ref.readback_rgba_blocking(&device, &queue).unwrap();
+
+            let mut enc_c =
+                device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            {
+                let mut layers: [&mut dyn ViewportLayer<()>; 1] = [&mut culled];
+                host_cull.render_to_texture(&device, &queue, &mut enc_c, &(), &mut layers);
+            }
+            queue.submit([enc_c.finish()]);
+            let img_cull = host_cull.readback_rgba_blocking(&device, &queue).unwrap();
+
+            let diffs: Vec<_> = img_ref
+                .pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(img_cull.pixels.as_chunks::<4>().0.iter())
+                .enumerate()
+                .filter(|(_, (a, b))| a != b)
+                .collect();
+            assert_eq!(
+                diffs.len(),
+                0,
+                "use_hiz={use_hiz} frame {frame_idx}: GPU-culled instanced render differed from direct reference on {} pixels, first={:?}",
+                diffs.len(),
+                diffs
+                    .iter()
+                    .take(5)
+                    .map(|(i, (a, b))| (i % 256, i / 256, a, b))
+                    .collect::<Vec<_>>()
+            );
+
+            // Picking digest parity across multiple screen rectangles.
+            for rect in [[64, 64, 32, 32], [112, 112, 32, 32], [160, 128, 32, 32]] {
+                let hits_ref = {
+                    let mut layers: [&mut dyn ViewportLayer<()>; 3] =
+                        [&mut ref_a, &mut ref_b, &mut ref_c];
+                    host_ref
+                        .pick_rect_blocking(&device, &queue, &(), &mut layers, rect)
+                        .unwrap()
+                };
+                let hits_cull = {
+                    let mut layers: [&mut dyn ViewportLayer<()>; 1] = [&mut culled];
+                    host_cull
+                        .pick_rect_blocking(&device, &queue, &(), &mut layers, rect)
+                        .unwrap()
+                };
+                let ids_ref: Vec<PickId> = hits_ref.iter().map(|h| h.id).collect();
+                let ids_cull: Vec<PickId> = hits_cull.iter().map(|h| h.id).collect();
+                assert_eq!(
+                    ids_ref, ids_cull,
+                    "use_hiz={use_hiz} frame {frame_idx} rect {rect:?}: pick ID digest mismatch"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn instanced_mirrored_closed_solid_parity_with_and_without_clip_planes() {
+    let Some((device, queue)) = create_headless_device() else {
+        return;
+    };
+
+    let mut proto = Mesh3D::at_origin(Vec3::ZERO);
+    proto.push_box(
+        Vec3::new(-0.5, -0.5, -0.5),
+        Vec3::new(0.5, 0.5, 0.5),
+        [255, 255, 255, 255],
+        PickId::NONE,
+        false,
+    );
+
+    // Test both small (direct path, 6 instances) and large (GPU-culled path, 4200 instances)
+    // batches containing negative-scale mirrored boxes mixed with positive-scale boxes.
+    for total in [6usize, 4200usize] {
+        let mut instances = Vec::with_capacity(total);
+        // 6 visible foreground boxes: positive, -X, -Y, -Z, -X-Y (det>0), -X-Y-Z (det<0).
+        let scales = [
+            [1.1, 1.0, 1.2],
+            [-1.1, 1.0, 1.2],
+            [1.0, -1.2, 1.0],
+            [1.0, 1.0, -1.1],
+            [-1.0, -1.1, 1.0],
+            [-1.2, -1.0, -1.1],
+        ];
+        for (i, &scale) in scales.iter().enumerate() {
+            let x = (i as f32 - 2.5) * 2.2;
+            instances.push(Instance3D::new(
+                [x, 0.0, 0.0],
+                scale,
+                [60 + (i as u8) * 30, 180 - (i as u8) * 20, 220, 255],
+                PickId::new(9, i as u32 + 1, 0),
+            ));
+        }
+        // Extra off-screen / far instances (mixed positive & negative scales) to cross 4096
+        // threshold without sub-pixel silhouette z-fighting on the far horizon.
+        for i in 6..total {
+            let gx = ((i % 64) as f32 - 32.0) * 3.0;
+            let gy = ((i / 64) as f32) * 3.0 + 18.0;
+            let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
+            instances.push(Instance3D::new(
+                [gx, gy, -22.0],
+                [0.6 * sign, 0.6, 0.6],
+                [120, 140, 170, 255],
+                PickId::new(9, i as u32 + 1, 0),
+            ));
+        }
+
+        let clip = Plane::from_normal_point(Vec3::Y, Vec3::new(0.0, 0.0, 0.0)).unwrap();
+        for with_clip in [false, true] {
+            let mut cam = Camera::perspective_3d(
+                Vec3::new(0.0, -11.0, 3.0),
+                Vec3::ZERO,
+                Vec3::Z,
+                50.0_f64.to_radians(),
+                0.05,
+            );
+            if with_clip {
+                cam.set_clip_planes(&[clip]);
+            }
+
+            let render = |closed_solid: bool| {
+                let mut host = ViewportHost::new(
+                    &device,
+                    ViewportConfig {
+                        color_format: wgpu::TextureFormat::Rgba8Unorm,
+                        msaa_samples: 1,
+                        clear_color: [0.04, 0.05, 0.07, 1.0],
+                        mode: ViewportMode::Continuous,
+                        initial_px: [256, 128],
+                        upload_budget: iletki_core::UploadBudget::UNLIMITED,
+                        ..ViewportConfig::default()
+                    },
+                )
+                .unwrap();
+                *host.camera_mut() = cam.clone();
+                let mut layer = InstancedMesh3DLayer::new(9, Vec3::ZERO, proto.clone());
+                layer.set_closed_solid(closed_solid);
+                assert_eq!(layer.closed_solid(), closed_solid);
+                layer.set_instances(instances.clone());
+                for _ in 0..2 {
+                    let mut enc =
+                        device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+                    let mut layers: [&mut dyn ViewportLayer<()>; 1] = [&mut layer];
+                    host.render_to_texture(&device, &queue, &mut enc, &(), &mut layers);
+                    queue.submit([enc.finish()]);
+                }
+                host.readback_rgba_blocking(&device, &queue).unwrap()
+            };
+
+            let img_off = render(false);
+            let img_on = render(true);
+            let diffs: Vec<_> = img_off
+                .pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(img_on.pixels.as_chunks::<4>().0.iter())
+                .enumerate()
+                .filter(|(_, (a, b))| a != b)
+                .collect();
+            assert_eq!(
+                diffs.len(),
+                0,
+                "total={total} with_clip={with_clip}: closed_solid=true differed from closed_solid=false on {} pixels, first={:?}",
+                diffs.len(),
+                diffs
+                    .iter()
+                    .take(5)
+                    .map(|(i, (a, b))| (i % 256, i / 256, a, b))
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+}

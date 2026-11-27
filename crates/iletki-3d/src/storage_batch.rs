@@ -524,10 +524,10 @@ struct IndirectMaskState {
     rep_offsets: Vec<u32>,
     rep_buf: Option<wgpu::Buffer>,
     rep_capacity: usize,
-    // Reusable scratch for zero-per-chunk-Arc::clone unordered mask builds.
+    // Reusable scratch for zero-per-chunk-Arc::clone unordered mask builds: (page_idx, base_vertex, start, end).
     page_table: Vec<Arc<GeometryPage>>,
     page_index: HashMap<usize, u32>,
-    raw_ranges: Vec<(u32, u32, u32)>,
+    raw_ranges: Vec<(u32, i32, u32, u32)>,
 }
 
 impl IndirectMaskState {
@@ -561,6 +561,7 @@ enum StorageDraw {
     Packed {
         geometry: Arc<GeometryPage>,
         elements: Range<u32>,
+        base_vertex: i32,
         /// `None` for regular vertex-stream draw; `Some(range)` for repeated instanced draw.
         instances: Option<Range<u32>>,
     },
@@ -618,18 +619,26 @@ impl StorageDraws {
 
     /// Stages a clipped element gap after an active raster draw.
     fn stage_section_gap(&mut self, geometry: &VertexRange) {
-        let VertexRange::Packed { page, elements, .. } = geometry else {
+        let VertexRange::Packed {
+            page,
+            elements,
+            base_vertex,
+            ..
+        } = geometry
+        else {
             return;
         };
         let Some(StorageDraw::Packed {
             geometry: previous_page,
             elements: previous,
+            base_vertex: prev_base_vertex,
             instances: None,
         }) = self.commands.last()
         else {
             return;
         };
-        if self.section_gap_end.unwrap_or(previous.end) == elements.start
+        if *prev_base_vertex == *base_vertex
+            && self.section_gap_end.unwrap_or(previous.end) == elements.start
             && elements.end.saturating_sub(previous.end) <= MAX_SECTION_GAP_ELEMENTS
             && Arc::ptr_eq(previous_page, page)
         {
@@ -663,6 +672,7 @@ impl StorageDraws {
         let VertexRange::Packed {
             page,
             elements,
+            base_vertex,
             slot,
         } = geometry
         else {
@@ -686,6 +696,7 @@ impl StorageDraws {
             self.commands.push(StorageDraw::Packed {
                 geometry: page.clone(),
                 elements: 0..repeated_elems,
+                base_vertex: 0,
                 instances: Some(inst..inst.saturating_add(1)),
             });
             return;
@@ -694,9 +705,11 @@ impl StorageDraws {
         if let Some(StorageDraw::Packed {
             geometry: prev_page,
             elements: range,
+            base_vertex: prev_base_vertex,
             instances: None,
         }) = self.commands.last_mut()
             && Arc::ptr_eq(prev_page, page)
+            && *prev_base_vertex == *base_vertex
             && gap_end.unwrap_or(range.end) == elements.start
         {
             #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
@@ -711,6 +724,7 @@ impl StorageDraws {
         self.commands.push(StorageDraw::Packed {
             geometry: page.clone(),
             elements: elements.clone(),
+            base_vertex: *base_vertex,
             instances: None,
         });
     }
@@ -730,7 +744,12 @@ impl StorageDraws {
 
         for (slot_index, geometry) in items {
             match geometry {
-                VertexRange::Packed { page, elements, .. } => {
+                VertexRange::Packed {
+                    page,
+                    elements,
+                    base_vertex,
+                    ..
+                } => {
                     let is_repeated =
                         page.repeated_elements() != 0 && page.repeated_chunk_ids().is_some();
                     if !is_repeated && elements.end <= elements.start {
@@ -758,9 +777,12 @@ impl StorageDraws {
                             self.indirect.rep_entries.push((page_idx, slot_u32));
                         }
                     } else {
-                        self.indirect
-                            .raw_ranges
-                            .push((page_idx, elements.start, elements.end));
+                        self.indirect.raw_ranges.push((
+                            page_idx,
+                            *base_vertex,
+                            elements.start,
+                            elements.end,
+                        ));
                     }
                 }
                 VertexRange::Direct(_) | VertexRange::DirectIndexed { .. } => {
@@ -782,22 +804,25 @@ impl StorageDraws {
             return;
         }
 
-        // Sort flat 12-byte Copy triples (page_idx, start, end) and coalesce adjacent ranges.
+        // Sort flat 16-byte Copy tuples (page_idx, base_vertex, start, end) and coalesce adjacent ranges.
         self.indirect.raw_ranges.sort_unstable();
         let mut write = 0usize;
         for read in 0..self.indirect.raw_ranges.len() {
-            let Some(&(page_idx, start, end)) = self.indirect.raw_ranges.get(read) else {
+            let Some(&(page_idx, base_vertex, start, end)) = self.indirect.raw_ranges.get(read)
+            else {
                 continue;
             };
             if write > 0
-                && let Some((prev_page, _, prev_end)) = self.indirect.raw_ranges.get_mut(write - 1)
+                && let Some((prev_page, prev_bv, _, prev_end)) =
+                    self.indirect.raw_ranges.get_mut(write - 1)
                 && *prev_page == page_idx
+                && *prev_bv == base_vertex
                 && start <= *prev_end
             {
                 *prev_end = (*prev_end).max(end);
             } else {
                 if let Some(dst) = self.indirect.raw_ranges.get_mut(write) {
-                    *dst = (page_idx, start, end);
+                    *dst = (page_idx, base_vertex, start, end);
                 }
                 write += 1;
             }
@@ -812,11 +837,12 @@ impl StorageDraws {
             for &slot in &self.indirect.direct {
                 self.commands.push(StorageDraw::Direct(slot));
             }
-            for &(page_idx, start, end) in &self.indirect.raw_ranges {
+            for &(page_idx, base_vertex, start, end) in &self.indirect.raw_ranges {
                 if let Some(page) = self.indirect.page_table.get(page_idx as usize) {
                     self.commands.push(StorageDraw::Packed {
                         geometry: page.clone(),
                         elements: start..end,
+                        base_vertex,
                         instances: None,
                     });
                 }
@@ -829,7 +855,7 @@ impl StorageDraws {
         }
 
         let mut active_page: Option<(u32, usize)> = None;
-        for &(page_idx, start, end) in &self.indirect.raw_ranges {
+        for &(page_idx, base_vertex, start, end) in &self.indirect.raw_ranges {
             let count = end.saturating_sub(start);
             if count == 0 {
                 continue;
@@ -847,7 +873,7 @@ impl StorageDraws {
                     index_count: count,
                     instance_count: 1,
                     first_index: start,
-                    base_vertex: 0,
+                    base_vertex,
                     first_instance: 0,
                 });
                 idx
@@ -1062,6 +1088,7 @@ impl StorageDraws {
             let StorageDraw::Packed {
                 geometry,
                 elements,
+                base_vertex,
                 instances,
             } = command
             else {
@@ -1105,7 +1132,7 @@ impl StorageDraws {
             }
             let inst_range = instances.clone().unwrap_or(0..1);
             if geometry.indices().is_some() {
-                enc.draw_indexed(elements.clone(), 0, inst_range);
+                enc.draw_indexed(elements.clone(), *base_vertex, inst_range);
             } else {
                 enc.draw(elements.clone(), inst_range);
             }
@@ -1140,6 +1167,7 @@ impl StorageDraws {
             repeated_smooth: repeated_pipeline,
             repeated_flat: None,
             repeated_slots: None,
+            cull: None,
         };
         self.paint_inner(pass, storage_bg, &pipelines, true, false, direct);
     }
@@ -1252,6 +1280,7 @@ impl StorageDraws {
                 StorageDraw::Packed {
                     geometry,
                     elements,
+                    base_vertex,
                     instances,
                 } => {
                     if !group_bound {
@@ -1304,7 +1333,7 @@ impl StorageDraws {
                     }
                     let inst_range = instances.clone().unwrap_or(0..1);
                     if geometry.indices().is_some() {
-                        pass.draw_indexed(elements.clone(), 0, inst_range);
+                        pass.draw_indexed(elements.clone(), *base_vertex, inst_range);
                     } else {
                         pass.draw(elements.clone(), inst_range);
                     }

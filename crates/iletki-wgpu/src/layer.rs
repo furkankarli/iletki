@@ -503,6 +503,15 @@ pub trait ViewportLayer<W = ()>: wgpu::WasmNotSendSync {
     ) {
     }
 
+    /// Records optional GPU compute work (such as frustum/clip culling for large instanced layers)
+    /// inside the picking command encoder immediately before the [`DrawPhase::Picking`] render pass.
+    fn encode_pick_prepare(
+        &mut self,
+        _encoder: &mut wgpu::CommandEncoder,
+        _ctx: &GpuCullCtx<'_, W>,
+    ) {
+    }
+
     /// Returns whether this layer requires a stencil aspect (`Depth32FloatStencil8`) on the scene
     /// depth attachment for `viewport_id` (for example, GPU stencil section caps).
     ///

@@ -1557,7 +1557,6 @@ impl ViewportHost {
             for layer in layers.iter() {
                 if layer.uses_gpu_culling(self.id) && layer.phases().contains(DrawPhase::Opaque) {
                     layer.paint_phase2(DrawPhase::Opaque, &mut pass, paint_ctx);
-                    stats.layer_draws = stats.layer_draws.saturating_add(1);
                 }
             }
             if !plan.separate_transparent_pass() {
@@ -2302,6 +2301,22 @@ impl ViewportHost {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("iletki pick encoder"),
         });
+        {
+            let cull_ctx = GpuCullCtx {
+                viewport_id: self.id,
+                device,
+                queue,
+                camera: &self.camera,
+                world,
+                active_px: size.active_px,
+                logical_size: logical,
+            };
+            for layer in layers.iter_mut() {
+                if layer.phases().contains(DrawPhase::Picking) {
+                    layer.encode_pick_prepare(&mut encoder, &cull_ctx);
+                }
+            }
+        }
         {
             let _profile = crate::trace::scope("pick.draw_encode");
             let paint_ctx = PaintCtx {

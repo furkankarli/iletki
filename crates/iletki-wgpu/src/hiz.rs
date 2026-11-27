@@ -1,9 +1,9 @@
 //! Conservative Reversed-Z min-depth Hi-Z pyramid for two-phase GPU occlusion culling.
 //!
-//! Uses quarter-resolution power-of-two mip 0 dimensions (`ceil(w/4) x ceil(h/4)`, padded with
-//! `1.0` neutral identity for `min()` in Reversed-Z `[0.0, 1.0]`). Pass 0 uses a coalesced
-//! `16x16` workgroup (one screen pixel per thread, unrolled 4x MSAA loads) reducing three pyramid
-//! levels (`4x4`, `2x2`, `1x1`) in LDS in one pass.
+//! Uses full-resolution power-of-two mip 0 dimensions (`next_power_of_two(w) x next_power_of_two(h)`,
+//! padded with `1.0` neutral identity for `min()` in Reversed-Z `[0.0, 1.0]`). Pass 0 uses a
+//! coalesced `16x16` workgroup (one screen pixel per thread, unrolled 4x MSAA loads) reducing four
+//! pyramid levels (`16x16` -> `8x8` -> `4x4` -> `2x2`) in LDS in one pass.
 
 use bytemuck::{Pod, Zeroable};
 use std::num::NonZeroU64;
@@ -12,76 +12,80 @@ use wgpu::util::DeviceExt;
 
 static NEXT_HIZ_GENERATION: AtomicU64 = AtomicU64::new(1);
 
-// Shared 16x16 -> 8x8 -> 4x4 (dst0) -> 2x2 (dst1) -> 1x1 (dst2) LDS reduction for Pass 0.
-const REDUCE_16X16_QUARTER: &str = r#"
+// Shared 16x16 (dst0, 1x1 full-res) -> 8x8 (dst1, 2x2) -> 4x4 (dst2, 4x4) -> 2x2 (dst3, 8x8)
+// LDS reduction for Pass 0.
+const REDUCE_16X16_FULL: &str = r#"
 var<workgroup> tile16: array<f32, 256>;
 
 fn reduce_depth_16x16(lid: vec2<u32>, wgid: vec2<u32>, pixel_d: f32) {
-    tile16[lid.y * 16u + lid.x] = pixel_d;
-    workgroupBarrier();
-
-    if (lid.x < 8u && lid.y < 8u) {
-        let sx = lid.x * 2u;
-        let sy = lid.y * 2u;
-        tile8[lid.y * 8u + lid.x] = min(
-            min(tile16[sy * 16u + sx], tile16[sy * 16u + sx + 1u]),
-            min(tile16[(sy + 1u) * 16u + sx], tile16[(sy + 1u) * 16u + sx + 1u]),
-        );
+    let out0 = wgid * 16u + lid;
+    let dst0 = params.src_and_dst0.zw;
+    let in0 = out0.x < dst0.x && out0.y < dst0.y;
+    if (in0) {
+        textureStore(dst0_tex, vec2<i32>(out0), vec4<f32>(pixel_d, 0.0, 0.0, 0.0));
     }
+    tile16[lid.y * 16u + lid.x] = select(1.0, pixel_d, in0);
     workgroupBarrier();
 
     let write_count = params.dst3_and_meta.z;
-    if (lid.x < 4u && lid.y < 4u) {
-        let sx = lid.x * 2u;
-        let sy = lid.y * 2u;
-        let v0 = min(
-            min(tile8[sy * 8u + sx], tile8[sy * 8u + sx + 1u]),
-            min(tile8[(sy + 1u) * 8u + sx], tile8[(sy + 1u) * 8u + sx + 1u]),
-        );
-        let out0 = wgid * 4u + lid;
-        let dst0 = params.src_and_dst0.zw;
-        let in0 = out0.x < dst0.x && out0.y < dst0.y;
-        if (in0) {
-            textureStore(dst0_tex, vec2<i32>(out0), vec4<f32>(v0, 0.0, 0.0, 0.0));
-        }
-        tile4[lid.y * 4u + lid.x] = select(1.0, v0, in0);
-    }
-    workgroupBarrier();
-
-    if (lid.x < 2u && lid.y < 2u) {
+    if (lid.x < 8u && lid.y < 8u) {
         let sx = lid.x * 2u;
         let sy = lid.y * 2u;
         let v1 = min(
-            min(tile4[sy * 4u + sx], tile4[sy * 4u + sx + 1u]),
-            min(tile4[(sy + 1u) * 4u + sx], tile4[(sy + 1u) * 4u + sx + 1u]),
+            min(tile16[sy * 16u + sx], tile16[sy * 16u + sx + 1u]),
+            min(tile16[(sy + 1u) * 16u + sx], tile16[(sy + 1u) * 16u + sx + 1u]),
         );
-        let out1 = wgid * 2u + lid;
+        let out1 = wgid * 8u + lid;
         let dst1 = params.dst1_and_dst2.xy;
         let in1 = out1.x < dst1.x && out1.y < dst1.y;
         if (write_count >= 2u && in1) {
             textureStore(dst1_tex, vec2<i32>(out1), vec4<f32>(v1, 0.0, 0.0, 0.0));
         }
-        tile2[lid.y * 2u + lid.x] = select(1.0, v1, in1);
+        tile8[lid.y * 8u + lid.x] = select(1.0, v1, in1);
     }
     workgroupBarrier();
 
-    if (lid.x == 0u && lid.y == 0u && write_count >= 3u) {
-        let v2 = min(min(tile2[0], tile2[1]), min(tile2[2], tile2[3]));
+    if (lid.x < 4u && lid.y < 4u) {
+        let sx = lid.x * 2u;
+        let sy = lid.y * 2u;
+        let v2 = min(
+            min(tile8[sy * 8u + sx], tile8[sy * 8u + sx + 1u]),
+            min(tile8[(sy + 1u) * 8u + sx], tile8[(sy + 1u) * 8u + sx + 1u]),
+        );
+        let out2 = wgid * 4u + lid;
         let dst2 = params.dst1_and_dst2.zw;
-        if (wgid.x < dst2.x && wgid.y < dst2.y) {
-            textureStore(dst2_tex, vec2<i32>(wgid), vec4<f32>(v2, 0.0, 0.0, 0.0));
+        let in2 = out2.x < dst2.x && out2.y < dst2.y;
+        if (write_count >= 3u && in2) {
+            textureStore(dst2_tex, vec2<i32>(out2), vec4<f32>(v2, 0.0, 0.0, 0.0));
+        }
+        tile4[lid.y * 4u + lid.x] = select(1.0, v2, in2);
+    }
+    workgroupBarrier();
+
+    if (lid.x < 2u && lid.y < 2u && write_count >= 4u) {
+        let sx = lid.x * 2u;
+        let sy = lid.y * 2u;
+        let v3 = min(
+            min(tile4[sy * 4u + sx], tile4[sy * 4u + sx + 1u]),
+            min(tile4[(sy + 1u) * 4u + sx], tile4[(sy + 1u) * 4u + sx + 1u]),
+        );
+        let out3 = wgid * 2u + lid;
+        let dst3 = params.dst3_and_meta.xy;
+        if (out3.x < dst3.x && out3.y < dst3.y) {
+            textureStore(dst3_tex, vec2<i32>(out3), vec4<f32>(v3, 0.0, 0.0, 0.0));
         }
     }
 }
 "#;
 
-const EARLY_OUT_QUARTER: &str = r#"
+const EARLY_OUT_FULL: &str = r#"
     let src = params.src_and_dst0.xy;
     if (wgid.x * 16u >= src.x || wgid.y * 16u >= src.y) {
-        if (lid.x == 0u && lid.y == 0u && params.dst3_and_meta.z >= 3u) {
-            let dst2 = params.dst1_and_dst2.zw;
-            if (wgid.x < dst2.x && wgid.y < dst2.y) {
-                textureStore(dst2_tex, vec2<i32>(wgid.xy), vec4<f32>(1.0, 0.0, 0.0, 0.0));
+        if (lid.x < 2u && lid.y < 2u && params.dst3_and_meta.z >= 4u) {
+            let out3 = wgid.xy * 2u + lid.xy;
+            let dst3 = params.dst3_and_meta.xy;
+            if (out3.x < dst3.x && out3.y < dst3.y) {
+                textureStore(dst3_tex, vec2<i32>(out3), vec4<f32>(1.0, 0.0, 0.0, 0.0));
             }
         }
         return;
@@ -256,8 +260,8 @@ impl HiZPyramid {
         let max_dim = device.limits().max_texture_dimension_2d.max(1);
         let aw = active_px[0].max(1).min(max_dim);
         let ah = active_px[1].max(1).min(max_dim);
-        let w0 = aw.div_ceil(4).max(1).next_power_of_two().min(max_dim);
-        let h0 = ah.div_ceil(4).max(1).next_power_of_two().min(max_dim);
+        let w0 = aw.next_power_of_two().min(max_dim);
+        let h0 = ah.next_power_of_two().min(max_dim);
         let mip_count = w0.max(h0).trailing_zeros().saturating_add(1);
 
         let texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -343,7 +347,7 @@ impl HiZPyramid {
         let mut base_mip = 0u32;
         while base_mip < mip_count {
             let is_depth = base_mip == 0;
-            let step_mips = if is_depth { 3 } else { 4 };
+            let step_mips = 4u32;
             let write_count = (mip_count - base_mip).min(step_mips);
             let src_size = if is_depth {
                 [aw, ah]
@@ -427,7 +431,7 @@ impl HiZPyramid {
                     },
                 ],
             });
-            let tile_per_wg = if is_depth { 4 } else { 8 };
+            let tile_per_wg = if is_depth { 16u32 } else { 8u32 };
             passes.push(HizDispatch {
                 is_depth,
                 bind_group,
@@ -504,7 +508,7 @@ fn build_depth_suffix(msaa_samples: u32) -> String {
         _ => DEPTH_MS_BODY,
     };
     format!(
-        "{tex_decl}\n{REDUCE_16X16_QUARTER}\n@compute @workgroup_size(16, 16, 1)\nfn hiz_main(\n    @builtin(global_invocation_id) gid: vec3<u32>,\n    @builtin(local_invocation_id) lid: vec3<u32>,\n    @builtin(workgroup_id) wgid: vec3<u32>,\n) {{\n{EARLY_OUT_QUARTER}\n{body}\n}}"
+        "{tex_decl}\n{REDUCE_16X16_FULL}\n@compute @workgroup_size(16, 16, 1)\nfn hiz_main(\n    @builtin(global_invocation_id) gid: vec3<u32>,\n    @builtin(local_invocation_id) lid: vec3<u32>,\n    @builtin(workgroup_id) wgid: vec3<u32>,\n) {{\n{EARLY_OUT_FULL}\n{body}\n}}"
     )
 }
 

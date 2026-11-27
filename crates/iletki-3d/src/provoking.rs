@@ -253,8 +253,17 @@ type AttrKey = ([u32; 3], [u8; 4], [u32; 2]);
 type ExactKey = (PosKey, [u32; 3], [u8; 4], [u32; 2]);
 
 #[inline]
+fn f32_canonical_bits(x: f32) -> u32 {
+    if x == 0.0 { 0 } else { x.to_bits() }
+}
+
+#[inline]
 fn vec3_bits(v: [f32; 3]) -> [u32; 3] {
-    [v[0].to_bits(), v[1].to_bits(), v[2].to_bits()]
+    [
+        f32_canonical_bits(v[0]),
+        f32_canonical_bits(v[1]),
+        f32_canonical_bits(v[2]),
+    ]
 }
 
 #[inline]
@@ -491,6 +500,115 @@ pub(crate) fn build_provoking_indexed(
     let has_picks = picks.is_some();
     scratch.indices.reserve(vertices.len());
     let (v_tris, _) = vertices.as_chunks::<3>();
+
+    // For small flat prototypes (e.g. boxes, bolts, beams), pre-match each flat face group
+    // (same AttrKey across all its triangles) to a unique shared corner via bipartite augmenting
+    // paths so a 12-triangle box packs into the exact 8-vertex minimum instead of 10 vertices.
+    if use_linear && v_tris.len() <= 64 {
+        struct FlatGroup {
+            attr: AttrKey,
+            normal: [f32; 3],
+            color: [u8; 4],
+            pick_id: [u32; 2],
+            shared_corners: Vec<usize>,
+        }
+        let mut unique_attrs: Vec<FlatGroup> = Vec::new();
+        for (tri_idx, [v0, v1, v2]) in v_tris.iter().enumerate() {
+            let pick_id = picks
+                .and_then(|p| p.get(tri_idx * 3).copied())
+                .unwrap_or([0, 0]);
+            let attr: AttrKey = (vec3_bits(v0.normal), v0.color, pick_id);
+            let mut s = [0usize; 3];
+            for (dst, pos) in s.iter_mut().zip([v0.position, v1.position, v2.position]) {
+                let pk = vec3_bits(pos);
+                *dst = match scratch.slots_vec.iter().position(|slot| slot.pk == pk) {
+                    Some(si) => si,
+                    None => {
+                        let vid = scratch.vertices.len() as u32;
+                        scratch
+                            .vertices
+                            .push(Vertex3D::new(pos, [0.0, 0.0, 1.0], [0, 0, 0, 255]));
+                        if has_picks {
+                            scratch.picks.push([0, 0]);
+                        }
+                        let si = scratch.slots_vec.len();
+                        scratch.slots_vec.push(PosSlot {
+                            pk,
+                            base_vid: vid,
+                            assigned: None,
+                            extra_head: NONE_EXTRA,
+                        });
+                        si
+                    }
+                };
+            }
+            if let Some(entry) = unique_attrs.iter_mut().find(|e| e.attr == attr) {
+                entry
+                    .shared_corners
+                    .retain(|c| *c == s[0] || *c == s[1] || *c == s[2]);
+            } else {
+                unique_attrs.push(FlatGroup {
+                    attr,
+                    normal: v0.normal,
+                    color: v0.color,
+                    pick_id,
+                    shared_corners: vec![s[0], s[1], s[2]],
+                });
+            }
+        }
+        let num_slots = scratch.slots_vec.len();
+        let mut slot_owner: Vec<Option<usize>> = vec![None; num_slots];
+        fn try_kuhn(
+            a_idx: usize,
+            groups: &[FlatGroup],
+            visited: &mut [bool],
+            slot_owner: &mut [Option<usize>],
+        ) -> bool {
+            let Some(group) = groups.get(a_idx) else {
+                return false;
+            };
+            for &si in &group.shared_corners {
+                let Some(vis) = visited.get_mut(si) else {
+                    continue;
+                };
+                if *vis {
+                    continue;
+                }
+                *vis = true;
+                let owner = slot_owner.get(si).copied().flatten();
+                if owner.is_none()
+                    || owner.is_some_and(|prev| try_kuhn(prev, groups, visited, slot_owner))
+                {
+                    if let Some(dst) = slot_owner.get_mut(si) {
+                        *dst = Some(a_idx);
+                    }
+                    return true;
+                }
+            }
+            false
+        }
+        let mut visited = vec![false; num_slots];
+        for a_idx in 0..unique_attrs.len() {
+            visited.fill(false);
+            let _ = try_kuhn(a_idx, &unique_attrs, &mut visited, &mut slot_owner);
+        }
+        for (si, owner) in slot_owner.into_iter().enumerate() {
+            if let Some(a_idx) = owner
+                && let Some(group) = unique_attrs.get(a_idx)
+                && let Some(slot) = scratch.slots_vec.get_mut(si)
+            {
+                let vid = slot.base_vid;
+                if let Some(vert) = scratch.vertices.get_mut(vid as usize) {
+                    vert.normal = group.normal;
+                    vert.color = group.color;
+                }
+                if has_picks && let Some(pid) = scratch.picks.get_mut(vid as usize) {
+                    *pid = group.pick_id;
+                }
+                slot.assigned = Some(group.attr);
+            }
+        }
+    }
 
     for (tri_idx, [v0, v1, v2]) in v_tris.iter().enumerate() {
         let pick_id = picks
