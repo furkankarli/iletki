@@ -25,7 +25,7 @@ points = ["wgpu", "dep:iletki-points"]
 pbr = ["wgpu", "dep:iletki-pbr"]
 io = ["dep:iletki-io"]
 full = ["wgpu", "cad2d", "cad3d", "kit", "points", "pbr", "io"]
-threaded = ["iletki-core/threaded", "iletki-3d?/threaded"]
+threaded = ["iletki-core/threaded", "iletki-3d?/threaded", "iletki-points?/threaded"]
 profiling = ["wgpu", "iletki-wgpu/profiling", "iletki-3d?/profiling", "iletki-kit?/profiling"]
 
 [[example]]

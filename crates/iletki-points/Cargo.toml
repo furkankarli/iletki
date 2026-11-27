@@ -10,10 +10,14 @@ repository.workspace = true
 readme = "README.md"
 documentation = "https://docs.rs/iletki-points"
 
+[features]
+# Builds large point-cloud octrees on scoped worker threads (native only, no new dependencies).
+threaded = []
+
 [dependencies]
 iletki-core.workspace = true
 iletki-wgpu.workspace = true
-bytemuck.workspace = true
+bytemuck = { workspace = true, features = ["extern_crate_alloc"] }
 
 [lints]
 workspace = true
