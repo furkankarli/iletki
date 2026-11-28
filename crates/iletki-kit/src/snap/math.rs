@@ -8,7 +8,7 @@
 
 use iletki_core::{
     Bounds3, Camera, Mat4, OccluderHint, PickFrustum, PickHit, PickId, Plane, Projection, Ray,
-    RayCone, RayHit, SceneBvh, Vec2, Vec3, Vec4,
+    RayCone, RayHit, RigidTransform3, SceneBvh, Vec2, Vec3, Vec4,
 };
 use std::collections::HashSet;
 use std::hash::{BuildHasher, Hasher};
@@ -568,6 +568,20 @@ impl ScreenProjector {
             return None;
         }
         self.project_rel(world - self.cam_pos)
+    }
+
+    /// Projector for BLAS-local vertices of an instance placed by `place`. Folds the rotation into
+    /// the projection rows, so it is identical to [`Self::for_instance`] without rotation.
+    #[inline]
+    fn for_instance_placed(&self, place: &RigidTransform3, screen_pos: Vec2) -> InstProjector {
+        let mut out = self.for_instance(place.translation, screen_pos);
+        if place.has_rotation() {
+            out.r0 = place.inverse_transform_vector(out.r0);
+            out.r1 = place.inverse_transform_vector(out.r1);
+            out.r2 = place.inverse_transform_vector(out.r2);
+            out.r3 = place.inverse_transform_vector(out.r3);
+        }
+        out
     }
 
     #[inline]
@@ -1182,7 +1196,7 @@ fn cmp_compact_ep(a: &CompactEp, b: &CompactEp) -> std::cmp::Ordering {
 fn compact_to_snap(ep: CompactEp, bvh: &SceneBvh) -> Option<SnapResult> {
     let inst = bvh.instance(ep.inst_id as usize)?;
     let local_v = inst.blas().vertex(ep.vi)?;
-    let pos = inst.origin + local_v;
+    let pos = inst.to_world(local_v);
     if !pos.is_finite() {
         return None;
     }
@@ -1326,15 +1340,16 @@ fn sweep_frustum_segments_or_endpoint(
                 let mut scan_ring_inst =
                     |inst: &iletki_core::SceneInstance, f_cur: &mut PickFrustum| {
                         let origin = inst.origin;
+                        let place = inst.transform();
                         let inst_id = inst.instance_id;
                         let blas = inst.blas();
                         let max_sq = cur_max_sq;
                         let f_ro: &PickFrustum = f_cur;
 
                         if !has_clips {
-                            let iproj = proj.for_instance(origin, screen_pos);
+                            let iproj = proj.for_instance_placed(&place, screen_pos);
                             let base_ray_t = (origin - ray.origin).dot(ray.direction);
-                            let rdir = ray.direction;
+                            let rdir = place.inverse_transform_vector(ray.direction);
                             let vcount = blas.vertex_count();
                             let use_bits = vcount <= MAX_STACK_VERT_BITS;
                             if use_bits {
@@ -1364,9 +1379,9 @@ fn sweep_frustum_segments_or_endpoint(
                             };
                             inst_compact.clear();
                             if blas.edge_count() > 0 {
-                                blas.visit_edges_indexed_in_frustum_while(
+                                blas.visit_edges_indexed_in_frustum_while_transformed(
                                     f_ro,
-                                    origin,
+                                    &place,
                                     |[v0, v1], a, b, pick_id| {
                                         if !accepts_pick(pick_id) {
                                             return true;
@@ -1382,7 +1397,9 @@ fn sweep_frustum_segments_or_endpoint(
                                                 if ray_t.is_finite()
                                                     && ray_t >= 0.0
                                                     && sealed.is_none_or(|s| {
-                                                        !s.is_point_behind(origin + local_v)
+                                                        !s.is_point_behind(
+                                                            place.transform_point(local_v),
+                                                        )
                                                     })
                                                 {
                                                     inst_compact.push(CompactEp {
@@ -1399,9 +1416,9 @@ fn sweep_frustum_segments_or_endpoint(
                                     },
                                 );
                             } else {
-                                blas.visit_triangles_indexed_in_frustum_while(
+                                blas.visit_triangles_indexed_in_frustum_while_transformed(
                                     f_ro,
-                                    origin,
+                                    &place,
                                     |[v0, v1, v2], a, b, c, pick_id| {
                                         if !accepts_pick(pick_id) {
                                             return true;
@@ -1417,7 +1434,9 @@ fn sweep_frustum_segments_or_endpoint(
                                                 if ray_t.is_finite()
                                                     && ray_t >= 0.0
                                                     && sealed.is_none_or(|s| {
-                                                        !s.is_point_behind(origin + local_v)
+                                                        !s.is_point_behind(
+                                                            place.transform_point(local_v),
+                                                        )
                                                     })
                                                 {
                                                     inst_compact.push(CompactEp {
@@ -1462,7 +1481,7 @@ fn sweep_frustum_segments_or_endpoint(
                                         eager_left -= 1;
                                         checked += 1;
                                         if let Some(local_v) = blas.vertex(cand.vi) {
-                                            let wv = origin + local_v;
+                                            let wv = place.transform_point(local_v);
                                             if is_point_visible_built(
                                                 bvh_ref,
                                                 ray.origin,
@@ -1515,15 +1534,15 @@ fn sweep_frustum_segments_or_endpoint(
                         // Clipped path (`!clip_planes.is_empty()`): exact plane cuts.
                         inst_clipped_eps.clear();
                         if blas.edge_count() > 0 {
-                            blas.visit_edges_indexed_in_frustum_while(
+                            blas.visit_edges_indexed_in_frustum_while_transformed(
                                 f_ro,
-                                origin,
+                                &place,
                                 |_, a, b, pick_id| {
                                     if !accepts_pick(pick_id) {
                                         return true;
                                     }
-                                    let wa = origin + a;
-                                    let wb = origin + b;
+                                    let wa = place.transform_point(a);
+                                    let wb = place.transform_point(b);
                                     if let Some(s) = sealed
                                         && s.is_point_behind(wa)
                                         && s.is_point_behind(wb)
@@ -1558,16 +1577,16 @@ fn sweep_frustum_segments_or_endpoint(
                                 },
                             );
                         } else {
-                            blas.visit_triangles_indexed_in_frustum_while(
+                            blas.visit_triangles_indexed_in_frustum_while_transformed(
                                 f_ro,
-                                origin,
+                                &place,
                                 |_, a, b, c, pick_id| {
                                     if !accepts_pick(pick_id) {
                                         return true;
                                     }
-                                    let a = origin + a;
-                                    let b = origin + b;
-                                    let c = origin + c;
+                                    let a = place.transform_point(a);
+                                    let b = place.transform_point(b);
+                                    let c = place.transform_point(c);
                                     if let Some(s) = sealed
                                         && s.is_point_behind(a)
                                         && s.is_point_behind(b)
@@ -1719,7 +1738,7 @@ fn sweep_frustum_segments_or_endpoint(
                                     && is_point_visible_built(
                                         bvh_ref,
                                         ray.origin,
-                                        inst.origin + local_v,
+                                        inst.to_world(local_v),
                                         clip_planes,
                                         visible_only,
                                         occluder_hint,
@@ -1802,6 +1821,7 @@ fn sweep_frustum_segments_or_endpoint(
             return true;
         }
         let origin = inst.origin;
+        let place = inst.transform();
         let inst_rel = origin - proj.cam_pos;
         let inst_id = inst.instance_id;
         let blas = inst.blas();
@@ -1836,12 +1856,12 @@ fn sweep_frustum_segments_or_endpoint(
         };
         if blas.edge_count() > 0 {
             if !has_clips && !collect_segments {
-                let iproj = proj.for_instance(origin, screen_pos);
+                let iproj = proj.for_instance_placed(&place, screen_pos);
                 let base_ray_t = (origin - ray.origin).dot(ray.direction);
-                let rdir = ray.direction;
-                blas.visit_edges_indexed_in_frustum_while(
+                let rdir = place.inverse_transform_vector(ray.direction);
+                blas.visit_edges_indexed_in_frustum_while_transformed(
                     f_cur,
-                    origin,
+                    &place,
                     |[v0, v1], a, b, pick_id| {
                         if !accepts_pick(pick_id) {
                             return true;
@@ -1856,7 +1876,9 @@ fn sweep_frustum_segments_or_endpoint(
                                 let ray_t = base_ray_t + local_v.dot(rdir);
                                 if ray_t.is_finite()
                                     && ray_t >= 0.0
-                                    && sealed.is_none_or(|s| !s.is_point_behind(origin + local_v))
+                                    && sealed.is_none_or(|s| {
+                                        !s.is_point_behind(place.transform_point(local_v))
+                                    })
                                 {
                                     deferred_compact.push(CompactEp {
                                         d2,
@@ -1873,10 +1895,10 @@ fn sweep_frustum_segments_or_endpoint(
                 );
             } else if !has_clips {
                 let base_ray_t = (origin - ray.origin).dot(ray.direction);
-                let rdir = ray.direction;
-                blas.visit_edges_indexed_in_frustum_while(
+                let rdir = place.inverse_transform_vector(ray.direction);
+                blas.visit_edges_indexed_in_frustum_while_transformed(
                     f_cur,
-                    origin,
+                    &place,
                     |[v0, v1], a, b, pick_id| {
                         if out.len() >= MAX_CONE_EDGES {
                             return false;
@@ -1884,16 +1906,16 @@ fn sweep_frustum_segments_or_endpoint(
                         if !accepts_pick(pick_id) {
                             return true;
                         }
-                        let wa = origin + a;
-                        let wb = origin + b;
+                        let wa = place.transform_point(a);
+                        let wb = place.transform_point(b);
                         if let Some(s) = sealed
                             && s.is_point_behind(wa)
                             && s.is_point_behind(wb)
                         {
                             return true;
                         }
-                        let pa = proj.project_rel(inst_rel + a);
-                        let pb = proj.project_rel(inst_rel + b);
+                        let pa = proj.project_rel(inst_rel + place.transform_vector(a));
+                        let pb = proj.project_rel(inst_rel + place.transform_vector(b));
                         if let (Some(sa), Some(sb)) = (pa, pb) {
                             let min_x = sa.x.min(sb.x);
                             let max_x = sa.x.max(sb.x);
@@ -1948,72 +1970,77 @@ fn sweep_frustum_segments_or_endpoint(
                     },
                 );
             } else {
-                blas.visit_edges_indexed_in_frustum_while(f_cur, origin, |_, a, b, pick_id| {
-                    if collect_segments && out.len() >= MAX_CONE_EDGES {
-                        return false;
-                    }
-                    if !accepts_pick(pick_id) {
-                        return true;
-                    }
-                    let wa = origin + a;
-                    let wb = origin + b;
-                    if let Some(s) = sealed
-                        && s.is_point_behind(wa)
-                        && s.is_point_behind(wb)
-                    {
-                        return true;
-                    }
-                    if let Some(mut seg) =
-                        clip_segment_planes(wa, wb, pick_id, inst_id, clip_planes)
-                    {
-                        let pa = proj.project(seg.a);
-                        let pb = proj.project(seg.b);
-                        if resolve_endpoints {
-                            push_ep(
-                                seg.a,
-                                pa,
-                                seg.pick_id,
-                                inst_id,
-                                min_ep_sq,
-                                max_ep_sq,
-                                &mut deferred_clipped_eps,
-                                &mut seen_endpoints,
-                            );
-                            push_ep(
-                                seg.b,
-                                pb,
-                                seg.pick_id,
-                                inst_id,
-                                min_ep_sq,
-                                max_ep_sq,
-                                &mut deferred_clipped_eps,
-                                &mut seen_endpoints,
-                            );
+                blas.visit_edges_indexed_in_frustum_while_transformed(
+                    f_cur,
+                    &place,
+                    |_, a, b, pick_id| {
+                        if collect_segments && out.len() >= MAX_CONE_EDGES {
+                            return false;
                         }
-                        if collect_segments {
-                            let (sdist, min_t) =
-                                segment_screen_metrics(proj, ray, screen_pos, seg.a, seg.b, pa, pb);
-                            if sdist <= fallback_screen_limit {
-                                seg.screen_dist_px = sdist;
-                                seg.min_ray_t = min_t;
-                                out.push(seg);
+                        if !accepts_pick(pick_id) {
+                            return true;
+                        }
+                        let wa = place.transform_point(a);
+                        let wb = place.transform_point(b);
+                        if let Some(s) = sealed
+                            && s.is_point_behind(wa)
+                            && s.is_point_behind(wb)
+                        {
+                            return true;
+                        }
+                        if let Some(mut seg) =
+                            clip_segment_planes(wa, wb, pick_id, inst_id, clip_planes)
+                        {
+                            let pa = proj.project(seg.a);
+                            let pb = proj.project(seg.b);
+                            if resolve_endpoints {
+                                push_ep(
+                                    seg.a,
+                                    pa,
+                                    seg.pick_id,
+                                    inst_id,
+                                    min_ep_sq,
+                                    max_ep_sq,
+                                    &mut deferred_clipped_eps,
+                                    &mut seen_endpoints,
+                                );
+                                push_ep(
+                                    seg.b,
+                                    pb,
+                                    seg.pick_id,
+                                    inst_id,
+                                    min_ep_sq,
+                                    max_ep_sq,
+                                    &mut deferred_clipped_eps,
+                                    &mut seen_endpoints,
+                                );
+                            }
+                            if collect_segments {
+                                let (sdist, min_t) = segment_screen_metrics(
+                                    proj, ray, screen_pos, seg.a, seg.b, pa, pb,
+                                );
+                                if sdist <= fallback_screen_limit {
+                                    seg.screen_dist_px = sdist;
+                                    seg.min_ray_t = min_t;
+                                    out.push(seg);
+                                }
                             }
                         }
-                    }
-                    !collect_segments || out.len() < MAX_CONE_EDGES
-                });
+                        !collect_segments || out.len() < MAX_CONE_EDGES
+                    },
+                );
             }
         } else {
             if !seen_tri_edges.is_empty() {
                 seen_tri_edges.clear();
             }
             if !has_clips && !collect_segments {
-                let iproj = proj.for_instance(origin, screen_pos);
+                let iproj = proj.for_instance_placed(&place, screen_pos);
                 let base_ray_t = (origin - ray.origin).dot(ray.direction);
-                let rdir = ray.direction;
-                blas.visit_triangles_indexed_in_frustum_while(
+                let rdir = place.inverse_transform_vector(ray.direction);
+                blas.visit_triangles_indexed_in_frustum_while_transformed(
                     f_cur,
-                    origin,
+                    &place,
                     |[v0, v1, v2], a, b, c, pick_id| {
                         if !accepts_pick(pick_id) {
                             return true;
@@ -2028,7 +2055,9 @@ fn sweep_frustum_segments_or_endpoint(
                                 let ray_t = base_ray_t + local_v.dot(rdir);
                                 if ray_t.is_finite()
                                     && ray_t >= 0.0
-                                    && sealed.is_none_or(|s| !s.is_point_behind(origin + local_v))
+                                    && sealed.is_none_or(|s| {
+                                        !s.is_point_behind(place.transform_point(local_v))
+                                    })
                                 {
                                     deferred_compact.push(CompactEp {
                                         d2,
@@ -2045,10 +2074,10 @@ fn sweep_frustum_segments_or_endpoint(
                 );
             } else {
                 let base_ray_t = (origin - ray.origin).dot(ray.direction);
-                let rdir = ray.direction;
-                blas.visit_triangles_indexed_in_frustum_while(
+                let rdir = place.inverse_transform_vector(ray.direction);
+                blas.visit_triangles_indexed_in_frustum_while_transformed(
                     f_cur,
-                    origin,
+                    &place,
                     |[v0, v1, v2], ta, tb, tc, pick_id| {
                         if collect_segments && out.len() >= MAX_CONE_EDGES {
                             return false;
@@ -2056,9 +2085,9 @@ fn sweep_frustum_segments_or_endpoint(
                         if !accepts_pick(pick_id) {
                             return true;
                         }
-                        let pa = proj.project_rel(inst_rel + ta);
-                        let pb = proj.project_rel(inst_rel + tb);
-                        let pc = proj.project_rel(inst_rel + tc);
+                        let pa = proj.project_rel(inst_rel + place.transform_vector(ta));
+                        let pb = proj.project_rel(inst_rel + place.transform_vector(tb));
+                        let pc = proj.project_rel(inst_rel + place.transform_vector(tc));
                         if let (Some(sa), Some(sb), Some(sc)) = (pa, pb, pc) {
                             let min_x = sa.x.min(sb.x).min(sc.x);
                             let max_x = sa.x.max(sb.x).max(sc.x);
@@ -2072,9 +2101,9 @@ fn sweep_frustum_segments_or_endpoint(
                                 return true;
                             }
                         }
-                        let a = origin + ta;
-                        let b = origin + tb;
-                        let c = origin + tc;
+                        let a = place.transform_point(ta);
+                        let b = place.transform_point(tb);
+                        let c = place.transform_point(tc);
                         if let Some(s) = sealed
                             && s.is_point_behind(a)
                             && s.is_point_behind(b)
@@ -2218,7 +2247,7 @@ fn sweep_frustum_segments_or_endpoint(
                     && is_point_visible_built(
                         bvh_ref,
                         ray.origin,
-                        inst.origin + local_v,
+                        inst.to_world(local_v),
                         clip_planes,
                         visible_only,
                         occluder_hint,
@@ -2583,9 +2612,10 @@ pub fn snap_scene(
             tier.push(c);
         }
         if let Some(hit) = center_hit
-            && let Some(centroid) = bvh
-                .instance(hit.instance_id as usize)
-                .and_then(|inst| inst.blas().face_centroid(hit.pick_id, inst.origin))
+            && let Some(centroid) = bvh.instance(hit.instance_id as usize).and_then(|inst| {
+                inst.blas()
+                    .face_centroid_transformed(hit.pick_id, &inst.transform())
+            })
             && let Some(c) = make_snap_candidate(
                 &proj,
                 ray,
@@ -3193,6 +3223,71 @@ mod tests {
         let mut scene = SceneBvh::new();
         scene.set_instance(0, origin, true, Arc::new(TriangleBvh::build(tris, edges)));
         scene
+    }
+
+    #[test]
+    fn snapping_resolves_rotated_instances_like_world_geometry() {
+        let origin = Vec3::new(661_858.0, 4_491_159.0, 100.0);
+        let place = RigidTransform3::new(
+            iletki_core::Quat::from_axis_angle(Vec3::new(0.2, -0.4, 1.0), 0.8),
+            origin,
+        );
+        let mut bvh = make_box_scene(Vec3::ZERO);
+        bvh.set_transform(0, place);
+        let vp = Vec2::new(800.0, 600.0);
+        let cam = Camera::perspective_3d(
+            origin + Vec3::new(0.5, -6.0, 6.5),
+            origin + Vec3::new(0.0, 0.0, 1.0),
+            Vec3::Z,
+            45.0_f64.to_radians(),
+            0.05,
+        );
+        let snap_near = |bvh: &mut SceneBvh, cam: &Camera, target: Vec3, offset: Vec2| {
+            let px = cam.world_to_screen_3d(target, vp).unwrap();
+            snap_scene(bvh, cam, px + offset, vp, SnapConfig::default())
+        };
+        // Visible top corners, top edge midpoints and the top face center.
+        let corners = [
+            Vec3::new(1.0, -1.0, 2.0),
+            Vec3::new(-1.0, -1.0, 2.0),
+            Vec3::new(1.0, 1.0, 2.0),
+        ];
+        let mut checked = 0;
+        for local in corners {
+            let world = place.transform_point(local);
+            if let Some(res) = snap_near(&mut bvh, &cam, world, Vec2::new(2.0, -1.5))
+                && res.kind == SnapKind::Endpoint
+            {
+                assert!(
+                    res.position.approx_eq(world, 1e-7),
+                    "{:?} vs {world:?}",
+                    res.position
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked >= 2, "rotated corners must snap ({checked})");
+        let mid = place.transform_point(Vec3::new(0.0, -1.0, 2.0));
+        let res = snap_near(&mut bvh, &cam, mid, Vec2::new(1.0, 1.0)).expect("midpoint snap");
+        assert_eq!(res.kind, SnapKind::Midpoint);
+        assert!(res.position.approx_eq(mid, 1e-7));
+        let center = place.transform_point(Vec3::new(0.0, 0.0, 2.0));
+        let res = snap_near(&mut bvh, &cam, center, Vec2::ZERO).expect("center snap");
+        assert_eq!(res.kind, SnapKind::Center);
+        assert!(res.position.approx_eq(center, 1e-7));
+
+        // The clipped path cuts rotated edges at the world-space plane.
+        let mut cut_cam = cam.clone();
+        let plane_point = place.transform_point(Vec3::new(0.25, 0.0, 0.0));
+        let clip = Plane::from_normal_point(-place.transform_vector(Vec3::X), plane_point).unwrap();
+        cut_cam.set_clip_planes(&[clip]);
+        let cut = place.transform_point(Vec3::new(0.25, -1.0, 2.0));
+        let res = snap_near(&mut bvh, &cut_cam, cut, Vec2::ZERO).expect("cut snap");
+        assert!(
+            res.position.approx_eq(cut, 1e-6),
+            "{:?} vs {cut:?}",
+            res.position
+        );
     }
 
     #[test]

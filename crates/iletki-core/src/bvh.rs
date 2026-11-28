@@ -18,7 +18,7 @@
 //!   failure. Compiles cleanly as a no-op on `wasm32-unknown-unknown`.
 
 use crate::camera::{Camera, Projection};
-use crate::math::{Bounds3, Mat4, Plane, Ray, Vec2, Vec3, Vec4};
+use crate::math::{Bounds3, Mat4, Plane, Quat, Ray, RigidTransform3, Vec2, Vec3, Vec4};
 use crate::mode::PickId;
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
@@ -380,6 +380,21 @@ impl RayCone {
         self.base_radius + t.max(0.0) * self.tan_half_angle
     }
 
+    /// Moves this cone into the local frame of a BLAS placed by `transform` (radii and `t` are
+    /// unchanged because the transform is rigid).
+    #[must_use]
+    pub fn transformed_to_local(&self, transform: &RigidTransform3) -> Self {
+        Self {
+            ray: Ray {
+                origin: transform.inverse_transform_point(self.ray.origin),
+                direction: transform.inverse_transform_vector(self.ray.direction),
+            },
+            base_radius: self.base_radius,
+            tan_half_angle: self.tan_half_angle,
+            max_t: self.max_t,
+        }
+    }
+
     /// Conservative intersection test between this ray cone and `bounds`.
     ///
     /// Computes the closest point along `[0, max_t]` to the box center and inflates the box by
@@ -623,6 +638,46 @@ impl PickFrustum {
             ray: self.ray,
             origin_ref: Vec3::ZERO,
             ray_orig_rel: self.ray.origin - blas_origin,
+            min_t: self.min_t,
+            max_t: self.max_t,
+            planes,
+            plane_count: self.plane_count,
+            generation: self.generation,
+        }
+    }
+
+    /// Moves this frustum into the local frame of a BLAS placed by `transform`.
+    ///
+    /// Equals [`Self::shifted_to_local`] (bit-exact) when `transform` has no rotation. With a
+    /// rotation, the plane normals and the center ray are rotated into the local frame, so local
+    /// depth values `t` match world depth values.
+    #[must_use]
+    pub fn transformed_to_local(&self, transform: &RigidTransform3) -> Self {
+        if !transform.has_rotation() {
+            return self.shifted_to_local(transform.translation);
+        }
+        let delta = transform.translation - self.origin_ref;
+        let mut planes = self.planes;
+        if let Some(active) = planes.get_mut(..self.plane_count) {
+            for p in active {
+                let [px, py, pz, pd] = *p;
+                let n = transform.inverse_transform_vector(Vec3::new(px, py, pz));
+                *p = [
+                    n.x,
+                    n.y,
+                    n.z,
+                    pd + px * delta.x + py * delta.y + pz * delta.z,
+                ];
+            }
+        }
+        let local_origin = transform.inverse_transform_point(self.ray.origin);
+        Self {
+            ray: Ray {
+                origin: local_origin,
+                direction: transform.inverse_transform_vector(self.ray.direction),
+            },
+            origin_ref: Vec3::ZERO,
+            ray_orig_rel: local_origin,
             min_t: self.min_t,
             max_t: self.max_t,
             planes,
@@ -2720,11 +2775,42 @@ impl TriangleBvh {
         clip_planes: &[Plane],
         max_t: f64,
     ) -> Option<[Vec3; 3]> {
-        if self.nodes.is_empty() || !origin.is_finite() || max_t.is_nan() || max_t < 0.0 {
+        self.raycast_any_tri_placed(
+            world_ray,
+            &RigidTransform3 {
+                rotation: Quat::IDENTITY,
+                translation: origin,
+            },
+            clip_planes,
+            max_t,
+        )
+    }
+
+    /// Same as [`Self::raycast_any_tri`], with the BLAS placed by a rigid `transform` instead of
+    /// a translation.
+    #[must_use]
+    pub fn raycast_any_tri_transformed(
+        &self,
+        world_ray: Ray,
+        transform: &RigidTransform3,
+        clip_planes: &[Plane],
+        max_t: f64,
+    ) -> Option<[Vec3; 3]> {
+        self.raycast_any_tri_placed(world_ray, transform, clip_planes, max_t)
+    }
+
+    fn raycast_any_tri_placed(
+        &self,
+        world_ray: Ray,
+        place: &RigidTransform3,
+        clip_planes: &[Plane],
+        max_t: f64,
+    ) -> Option<[Vec3; 3]> {
+        if self.nodes.is_empty() || !place.is_finite() || max_t.is_nan() || max_t < 0.0 {
             return None;
         }
-        let local_orig = world_ray.origin - origin;
-        let dir = world_ray.direction;
+        let local_orig = place.inverse_transform_point(world_ray.origin);
+        let dir = place.inverse_transform_vector(world_ray.direction);
         let inv_dir = ray_inv_dir(dir);
         let local_ray = Ray {
             origin: local_orig,
@@ -2753,7 +2839,11 @@ impl TriangleBvh {
                         && (clip_planes.is_empty()
                             || point_passes_clip_planes(world_ray.at(t), clip_planes))
                     {
-                        return Some([origin + a, origin + b, origin + c]);
+                        return Some([
+                            place.transform_point(a),
+                            place.transform_point(b),
+                            place.transform_point(c),
+                        ]);
                     }
                 }
             } else {
@@ -2820,6 +2910,19 @@ impl TriangleBvh {
             .is_some()
     }
 
+    /// Same as [`Self::raycast_any`], with the BLAS placed by a rigid `transform`.
+    #[must_use]
+    pub fn raycast_any_transformed(
+        &self,
+        world_ray: Ray,
+        transform: &RigidTransform3,
+        clip_planes: &[Plane],
+        max_t: f64,
+    ) -> bool {
+        self.raycast_any_tri_transformed(world_ray, transform, clip_planes, max_t)
+            .is_some()
+    }
+
     /// Intersects `world_ray` against this BVH anchored at world `origin`, returning the closest
     /// unclipped triangle hit within `[0.0, max_t]` (`f64::INFINITY` accepted).
     #[must_use]
@@ -2831,11 +2934,45 @@ impl TriangleBvh {
         clip_planes: &[Plane],
         max_t: f64,
     ) -> Option<RayHit> {
-        if self.nodes.is_empty() || !origin.is_finite() || max_t.is_nan() || max_t < 0.0 {
+        self.raycast_placed(
+            world_ray,
+            &RigidTransform3 {
+                rotation: Quat::IDENTITY,
+                translation: origin,
+            },
+            instance_id,
+            clip_planes,
+            max_t,
+        )
+    }
+
+    /// Same as [`Self::raycast`], with the BLAS placed by a rigid `transform` instead of
+    /// a translation.
+    #[must_use]
+    pub fn raycast_transformed(
+        &self,
+        world_ray: Ray,
+        transform: &RigidTransform3,
+        instance_id: u32,
+        clip_planes: &[Plane],
+        max_t: f64,
+    ) -> Option<RayHit> {
+        self.raycast_placed(world_ray, transform, instance_id, clip_planes, max_t)
+    }
+
+    fn raycast_placed(
+        &self,
+        world_ray: Ray,
+        place: &RigidTransform3,
+        instance_id: u32,
+        clip_planes: &[Plane],
+        max_t: f64,
+    ) -> Option<RayHit> {
+        if self.nodes.is_empty() || !place.is_finite() || max_t.is_nan() || max_t < 0.0 {
             return None;
         }
-        let local_orig = world_ray.origin - origin;
-        let dir = world_ray.direction;
+        let local_orig = place.inverse_transform_point(world_ray.origin);
+        let dir = place.inverse_transform_vector(world_ray.direction);
         let inv_dir = ray_inv_dir(dir);
         let local_ray = Ray {
             origin: local_orig,
@@ -2890,13 +3027,17 @@ impl TriangleBvh {
                         best = Some(RayHit {
                             t,
                             point: world_pt,
-                            normal: n,
+                            normal: place.transform_vector(n),
                             front_facing: front,
                             barycentric: [w, u, v],
                             pick_id: self.tri_picks.get(slot),
                             instance_id,
                             triangle_index: self.tri_orig.get(slot),
-                            vertices: [origin + a, origin + b, origin + c],
+                            vertices: [
+                                place.transform_point(a),
+                                place.transform_point(b),
+                                place.transform_point(c),
+                            ],
                         });
                     }
                 }
@@ -2961,11 +3102,47 @@ impl TriangleBvh {
         max_t: f64,
         out: &mut Vec<RayHit>,
     ) {
-        if self.nodes.is_empty() || !origin.is_finite() || max_t.is_nan() || max_t < 0.0 {
+        self.raycast_all_into_placed(
+            world_ray,
+            &RigidTransform3 {
+                rotation: Quat::IDENTITY,
+                translation: origin,
+            },
+            instance_id,
+            clip_planes,
+            max_t,
+            out,
+        )
+    }
+
+    /// Same as [`Self::raycast_all_into`], with the BLAS placed by a rigid `transform` instead of
+    /// a translation.
+    pub fn raycast_all_into_transformed(
+        &self,
+        world_ray: Ray,
+        transform: &RigidTransform3,
+        instance_id: u32,
+        clip_planes: &[Plane],
+        max_t: f64,
+        out: &mut Vec<RayHit>,
+    ) {
+        self.raycast_all_into_placed(world_ray, transform, instance_id, clip_planes, max_t, out)
+    }
+
+    fn raycast_all_into_placed(
+        &self,
+        world_ray: Ray,
+        place: &RigidTransform3,
+        instance_id: u32,
+        clip_planes: &[Plane],
+        max_t: f64,
+        out: &mut Vec<RayHit>,
+    ) {
+        if self.nodes.is_empty() || !place.is_finite() || max_t.is_nan() || max_t < 0.0 {
             return;
         }
-        let local_orig = world_ray.origin - origin;
-        let dir = world_ray.direction;
+        let local_orig = place.inverse_transform_point(world_ray.origin);
+        let dir = place.inverse_transform_vector(world_ray.direction);
         let inv_dir = ray_inv_dir(dir);
         let local_ray = Ray {
             origin: local_orig,
@@ -3023,13 +3200,17 @@ impl TriangleBvh {
                         out.push(RayHit {
                             t,
                             point: world_pt,
-                            normal: n,
+                            normal: place.transform_vector(n),
                             front_facing: front,
                             barycentric: [w, u, v],
                             pick_id: self.tri_picks.get(slot),
                             instance_id,
                             triangle_index: self.tri_orig.get(slot),
-                            vertices: [origin + a, origin + b, origin + c],
+                            vertices: [
+                                place.transform_point(a),
+                                place.transform_point(b),
+                                place.transform_point(c),
+                            ],
                         });
                     }
                 }
@@ -3050,26 +3231,45 @@ impl TriangleBvh {
 
     /// Visits triangles whose bounding box intersects `world_cone` (shifted to local space) in
     /// front-to-back child order, stopping immediately when `visitor` returns `false`.
-    pub fn visit_triangles_in_cone_while<F>(
+    pub fn visit_triangles_in_cone_while<F>(&self, world_cone: RayCone, origin: Vec3, visitor: F)
+    where
+        F: FnMut(&BvhTriangle) -> bool,
+    {
+        self.visit_triangles_in_cone_while_placed(
+            world_cone,
+            &RigidTransform3 {
+                rotation: Quat::IDENTITY,
+                translation: origin,
+            },
+            visitor,
+        )
+    }
+
+    /// Same as [`Self::visit_triangles_in_cone_while`], with the BLAS placed by a rigid `transform` instead of
+    /// a translation.
+    pub fn visit_triangles_in_cone_while_transformed<F>(
         &self,
         world_cone: RayCone,
-        origin: Vec3,
+        transform: &RigidTransform3,
+        visitor: F,
+    ) where
+        F: FnMut(&BvhTriangle) -> bool,
+    {
+        self.visit_triangles_in_cone_while_placed(world_cone, transform, visitor)
+    }
+
+    fn visit_triangles_in_cone_while_placed<F>(
+        &self,
+        world_cone: RayCone,
+        place: &RigidTransform3,
         mut visitor: F,
     ) where
         F: FnMut(&BvhTriangle) -> bool,
     {
-        if self.nodes.is_empty() || !origin.is_finite() {
+        if self.nodes.is_empty() || !place.is_finite() {
             return;
         }
-        let local_cone = RayCone {
-            ray: Ray {
-                origin: world_cone.ray.origin - origin,
-                direction: world_cone.ray.direction,
-            },
-            base_radius: world_cone.base_radius,
-            tan_half_angle: world_cone.tan_half_angle,
-            max_t: world_cone.max_t,
-        };
+        let local_cone = world_cone.transformed_to_local(place);
         let Some(root_bounds) = self.nodes.first_bounds() else {
             return;
         };
@@ -3153,24 +3353,62 @@ impl TriangleBvh {
         });
     }
 
+    /// Same as [`Self::visit_triangles_in_cone`], with the BLAS placed by a rigid `transform`.
+    pub fn visit_triangles_in_cone_transformed<F>(
+        &self,
+        world_cone: RayCone,
+        transform: &RigidTransform3,
+        mut visitor: F,
+    ) where
+        F: FnMut(&BvhTriangle),
+    {
+        self.visit_triangles_in_cone_while_transformed(world_cone, transform, |tri| {
+            visitor(tri);
+            true
+        });
+    }
+
     /// Visits CAD edges whose bounding box intersects `world_cone` (shifted to local space) in
     /// front-to-back child order, stopping immediately when `visitor` returns `false`.
-    pub fn visit_edges_in_cone_while<F>(&self, world_cone: RayCone, origin: Vec3, mut visitor: F)
+    pub fn visit_edges_in_cone_while<F>(&self, world_cone: RayCone, origin: Vec3, visitor: F)
     where
         F: FnMut(&BvhEdge) -> bool,
     {
-        if self.edge_nodes.is_empty() || !origin.is_finite() {
+        self.visit_edges_in_cone_while_placed(
+            world_cone,
+            &RigidTransform3 {
+                rotation: Quat::IDENTITY,
+                translation: origin,
+            },
+            visitor,
+        )
+    }
+
+    /// Same as [`Self::visit_edges_in_cone_while`], with the BLAS placed by a rigid `transform` instead of
+    /// a translation.
+    pub fn visit_edges_in_cone_while_transformed<F>(
+        &self,
+        world_cone: RayCone,
+        transform: &RigidTransform3,
+        visitor: F,
+    ) where
+        F: FnMut(&BvhEdge) -> bool,
+    {
+        self.visit_edges_in_cone_while_placed(world_cone, transform, visitor)
+    }
+
+    fn visit_edges_in_cone_while_placed<F>(
+        &self,
+        world_cone: RayCone,
+        place: &RigidTransform3,
+        mut visitor: F,
+    ) where
+        F: FnMut(&BvhEdge) -> bool,
+    {
+        if self.edge_nodes.is_empty() || !place.is_finite() {
             return;
         }
-        let local_cone = RayCone {
-            ray: Ray {
-                origin: world_cone.ray.origin - origin,
-                direction: world_cone.ray.direction,
-            },
-            base_radius: world_cone.base_radius,
-            tan_half_angle: world_cone.tan_half_angle,
-            max_t: world_cone.max_t,
-        };
+        let local_cone = world_cone.transformed_to_local(place);
         let Some(root_bounds) = self.edge_nodes.first_bounds() else {
             return;
         };
@@ -3250,14 +3488,45 @@ impl TriangleBvh {
         &self,
         world_frustum: &PickFrustum,
         origin: Vec3,
+        visitor: F,
+    ) where
+        F: FnMut([u32; 3], Vec3, Vec3, Vec3, PickId) -> bool,
+    {
+        self.visit_triangles_indexed_in_frustum_while_placed(
+            world_frustum,
+            &RigidTransform3 {
+                rotation: Quat::IDENTITY,
+                translation: origin,
+            },
+            visitor,
+        )
+    }
+
+    /// Same as [`Self::visit_triangles_indexed_in_frustum_while`], with the BLAS placed by a rigid `transform` instead of
+    /// a translation.
+    pub fn visit_triangles_indexed_in_frustum_while_transformed<F>(
+        &self,
+        world_frustum: &PickFrustum,
+        transform: &RigidTransform3,
+        visitor: F,
+    ) where
+        F: FnMut([u32; 3], Vec3, Vec3, Vec3, PickId) -> bool,
+    {
+        self.visit_triangles_indexed_in_frustum_while_placed(world_frustum, transform, visitor)
+    }
+
+    fn visit_triangles_indexed_in_frustum_while_placed<F>(
+        &self,
+        world_frustum: &PickFrustum,
+        place: &RigidTransform3,
         mut visitor: F,
     ) where
         F: FnMut([u32; 3], Vec3, Vec3, Vec3, PickId) -> bool,
     {
-        if self.nodes.is_empty() || !origin.is_finite() {
+        if self.nodes.is_empty() || !place.is_finite() {
             return;
         }
-        let local_frustum = world_frustum.shifted_to_local(origin);
+        let local_frustum = world_frustum.transformed_to_local(place);
         let Some(root_bounds) = self.nodes.first_bounds() else {
             return;
         };
@@ -3349,14 +3618,45 @@ impl TriangleBvh {
         &self,
         world_frustum: &PickFrustum,
         origin: Vec3,
+        visitor: F,
+    ) where
+        F: FnMut([u32; 2], Vec3, Vec3, PickId) -> bool,
+    {
+        self.visit_edges_indexed_in_frustum_while_placed(
+            world_frustum,
+            &RigidTransform3 {
+                rotation: Quat::IDENTITY,
+                translation: origin,
+            },
+            visitor,
+        )
+    }
+
+    /// Same as [`Self::visit_edges_indexed_in_frustum_while`], with the BLAS placed by a rigid `transform` instead of
+    /// a translation.
+    pub fn visit_edges_indexed_in_frustum_while_transformed<F>(
+        &self,
+        world_frustum: &PickFrustum,
+        transform: &RigidTransform3,
+        visitor: F,
+    ) where
+        F: FnMut([u32; 2], Vec3, Vec3, PickId) -> bool,
+    {
+        self.visit_edges_indexed_in_frustum_while_placed(world_frustum, transform, visitor)
+    }
+
+    fn visit_edges_indexed_in_frustum_while_placed<F>(
+        &self,
+        world_frustum: &PickFrustum,
+        place: &RigidTransform3,
         mut visitor: F,
     ) where
         F: FnMut([u32; 2], Vec3, Vec3, PickId) -> bool,
     {
-        if self.edge_nodes.is_empty() || !origin.is_finite() {
+        if self.edge_nodes.is_empty() || !place.is_finite() {
             return;
         }
-        let local_frustum = world_frustum.shifted_to_local(origin);
+        let local_frustum = world_frustum.transformed_to_local(place);
         // Fast specialized path for the overwhelmingly common compact `F32` nodes + `F32`
         // positions + `U16` edge indices layout (eliminates 4 enum dispatches per edge/node).
         if let (BvhNodes::F32(nodes), BvhPositions::F32(positions), BvhEdgeIndices::U16(edges)) =
@@ -3566,14 +3866,45 @@ impl TriangleBvh {
         &self,
         world_frustum: &mut PickFrustum,
         origin: Vec3,
+        visitor: F,
+    ) where
+        F: FnMut(&BvhTriangle, &mut PickFrustum) -> bool,
+    {
+        self.visit_triangles_in_frustum_dynamic_placed(
+            world_frustum,
+            &RigidTransform3 {
+                rotation: Quat::IDENTITY,
+                translation: origin,
+            },
+            visitor,
+        )
+    }
+
+    /// Same as [`Self::visit_triangles_in_frustum_dynamic`], with the BLAS placed by a rigid `transform` instead of
+    /// a translation.
+    pub fn visit_triangles_in_frustum_dynamic_transformed<F>(
+        &self,
+        world_frustum: &mut PickFrustum,
+        transform: &RigidTransform3,
+        visitor: F,
+    ) where
+        F: FnMut(&BvhTriangle, &mut PickFrustum) -> bool,
+    {
+        self.visit_triangles_in_frustum_dynamic_placed(world_frustum, transform, visitor)
+    }
+
+    fn visit_triangles_in_frustum_dynamic_placed<F>(
+        &self,
+        world_frustum: &mut PickFrustum,
+        place: &RigidTransform3,
         mut visitor: F,
     ) where
         F: FnMut(&BvhTriangle, &mut PickFrustum) -> bool,
     {
-        if self.nodes.is_empty() || !origin.is_finite() {
+        if self.nodes.is_empty() || !place.is_finite() {
             return;
         }
-        let mut local_frustum = world_frustum.shifted_to_local(origin);
+        let mut local_frustum = world_frustum.transformed_to_local(place);
         let mut local_gen = world_frustum.generation();
         let Some(root_bounds) = self.nodes.first_bounds() else {
             return;
@@ -3608,7 +3939,7 @@ impl TriangleBvh {
                     };
                     let keep = visitor(&tri, world_frustum);
                     if world_frustum.generation() != local_gen {
-                        local_frustum = world_frustum.shifted_to_local(origin);
+                        local_frustum = world_frustum.transformed_to_local(place);
                         local_gen = world_frustum.generation();
                     }
                     if !keep {
@@ -3685,6 +4016,22 @@ impl TriangleBvh {
         self.visit_triangles_in_frustum_dynamic(&mut f, origin, |tri, _| visitor(tri));
     }
 
+    /// Same as [`Self::visit_triangles_in_frustum_while`], with the BLAS placed by a rigid
+    /// `transform`.
+    pub fn visit_triangles_in_frustum_while_transformed<F>(
+        &self,
+        world_frustum: &PickFrustum,
+        transform: &RigidTransform3,
+        mut visitor: F,
+    ) where
+        F: FnMut(&BvhTriangle) -> bool,
+    {
+        let mut f = *world_frustum;
+        self.visit_triangles_in_frustum_dynamic_transformed(&mut f, transform, |tri, _| {
+            visitor(tri)
+        });
+    }
+
     /// Visits CAD edges whose bounding box intersects `world_frustum` in front-to-back child
     /// order, allowing `visitor` to tighten `world_frustum` dynamically during traversal and
     /// stopping immediately when `visitor` returns `false`.
@@ -3692,14 +4039,45 @@ impl TriangleBvh {
         &self,
         world_frustum: &mut PickFrustum,
         origin: Vec3,
+        visitor: F,
+    ) where
+        F: FnMut(&BvhEdge, &mut PickFrustum) -> bool,
+    {
+        self.visit_edges_in_frustum_dynamic_placed(
+            world_frustum,
+            &RigidTransform3 {
+                rotation: Quat::IDENTITY,
+                translation: origin,
+            },
+            visitor,
+        )
+    }
+
+    /// Same as [`Self::visit_edges_in_frustum_dynamic`], with the BLAS placed by a rigid `transform` instead of
+    /// a translation.
+    pub fn visit_edges_in_frustum_dynamic_transformed<F>(
+        &self,
+        world_frustum: &mut PickFrustum,
+        transform: &RigidTransform3,
+        visitor: F,
+    ) where
+        F: FnMut(&BvhEdge, &mut PickFrustum) -> bool,
+    {
+        self.visit_edges_in_frustum_dynamic_placed(world_frustum, transform, visitor)
+    }
+
+    fn visit_edges_in_frustum_dynamic_placed<F>(
+        &self,
+        world_frustum: &mut PickFrustum,
+        place: &RigidTransform3,
         mut visitor: F,
     ) where
         F: FnMut(&BvhEdge, &mut PickFrustum) -> bool,
     {
-        if self.edge_nodes.is_empty() || !origin.is_finite() {
+        if self.edge_nodes.is_empty() || !place.is_finite() {
             return;
         }
-        let mut local_frustum = world_frustum.shifted_to_local(origin);
+        let mut local_frustum = world_frustum.transformed_to_local(place);
         let mut local_gen = world_frustum.generation();
         let Some(root_bounds) = self.edge_nodes.first_bounds() else {
             return;
@@ -3734,7 +4112,7 @@ impl TriangleBvh {
                     };
                     let keep = visitor(&edge, world_frustum);
                     if world_frustum.generation() != local_gen {
-                        local_frustum = world_frustum.shifted_to_local(origin);
+                        local_frustum = world_frustum.transformed_to_local(place);
                         local_gen = world_frustum.generation();
                     }
                     if !keep {
@@ -3811,6 +4189,20 @@ impl TriangleBvh {
         self.visit_edges_in_frustum_dynamic(&mut f, origin, |edge, _| visitor(edge));
     }
 
+    /// Same as [`Self::visit_edges_in_frustum_while`], with the BLAS placed by a rigid
+    /// `transform`.
+    pub fn visit_edges_in_frustum_while_transformed<F>(
+        &self,
+        world_frustum: &PickFrustum,
+        transform: &RigidTransform3,
+        mut visitor: F,
+    ) where
+        F: FnMut(&BvhEdge) -> bool,
+    {
+        let mut f = *world_frustum;
+        self.visit_edges_in_frustum_dynamic_transformed(&mut f, transform, |edge, _| visitor(edge));
+    }
+
     /// Visits every CAD edge whose bounding box intersects `world_cone` (shifted to local space) in
     /// front-to-back child order.
     pub fn visit_edges_in_cone<F>(&self, world_cone: RayCone, origin: Vec3, mut visitor: F)
@@ -3823,15 +4215,51 @@ impl TriangleBvh {
         });
     }
 
+    /// Same as [`Self::visit_edges_in_cone`], with the BLAS placed by a rigid `transform`.
+    pub fn visit_edges_in_cone_transformed<F>(
+        &self,
+        world_cone: RayCone,
+        transform: &RigidTransform3,
+        mut visitor: F,
+    ) where
+        F: FnMut(&BvhEdge),
+    {
+        self.visit_edges_in_cone_while_transformed(world_cone, transform, |edge| {
+            visitor(edge);
+            true
+        });
+    }
+
     /// Computes the area-weighted world-space centroid of all triangles sharing `pick_id` (used
     /// for CAD planar face-center snapping).
     #[must_use]
     pub fn face_centroid(&self, pick_id: PickId, origin: Vec3) -> Option<Vec3> {
-        if !origin.is_finite() || pick_id.is_none() {
+        self.face_centroid_placed(
+            pick_id,
+            &RigidTransform3 {
+                rotation: Quat::IDENTITY,
+                translation: origin,
+            },
+        )
+    }
+
+    /// Same as [`Self::face_centroid`], with the BLAS placed by a rigid `transform` instead of
+    /// a translation.
+    #[must_use]
+    pub fn face_centroid_transformed(
+        &self,
+        pick_id: PickId,
+        transform: &RigidTransform3,
+    ) -> Option<Vec3> {
+        self.face_centroid_placed(pick_id, transform)
+    }
+
+    fn face_centroid_placed(&self, pick_id: PickId, place: &RigidTransform3) -> Option<Vec3> {
+        if !place.is_finite() || pick_id.is_none() {
             return None;
         }
         if let Some((uniform_pid, local_centroid)) = self.single_pick_centroid {
-            return (uniform_pid == pick_id).then_some(origin + local_centroid);
+            return (uniform_pid == pick_id).then_some(place.transform_point(local_centroid));
         }
         let mut weighted = Vec3::ZERO;
         let mut area_sum = 0.0_f64;
@@ -3847,7 +4275,7 @@ impl TriangleBvh {
             }
         }
         if area_sum > 1e-18 {
-            Some(origin + weighted / area_sum)
+            Some(place.transform_point(weighted / area_sum))
         } else {
             None
         }
@@ -3957,6 +4385,9 @@ pub struct SceneInstance {
     pub origin: Vec3,
     /// Whether this instance participates in raycast and snap queries.
     pub visible: bool,
+    /// Rotation applied to BLAS local coordinates before [`Self::origin`] is added
+    /// ([`Quat::IDENTITY`] unless set with [`SceneBvh::set_transform`]).
+    pub rotation: Quat,
     blas: BlasSource,
 }
 
@@ -3966,6 +4397,7 @@ impl std::fmt::Debug for SceneInstance {
             .field("instance_id", &self.instance_id)
             .field("origin", &self.origin)
             .field("visible", &self.visible)
+            .field("rotation", &self.rotation)
             .field("blas_built", &self.blas.is_built())
             .field("local_bounds", &self.blas.local_bounds())
             .finish()
@@ -3986,12 +4418,29 @@ impl SceneInstance {
         let local = self.blas.local_bounds();
         if local.is_empty() || !self.origin.is_finite() {
             Bounds3::EMPTY
+        } else if self.rotation != Quat::IDENTITY {
+            self.transform().transform_bounds(local)
         } else {
             Bounds3 {
                 min: self.origin + local.min,
                 max: self.origin + local.max,
             }
         }
+    }
+
+    /// Rigid placement of this instance (`rotation`, then translation by `origin`).
+    #[must_use]
+    pub fn transform(&self) -> RigidTransform3 {
+        RigidTransform3 {
+            rotation: self.rotation,
+            translation: self.origin,
+        }
+    }
+
+    /// Maps a BLAS-local point (for example [`TriangleBvh::vertex`]) to world space.
+    #[must_use]
+    pub fn to_world(&self, local: Vec3) -> Vec3 {
+        self.transform().transform_point(local)
     }
 
     /// Returns whether this instance's bottom-level [`TriangleBvh`] has already been built.
@@ -4155,6 +4604,7 @@ impl SceneBvh {
                     Vec3::ZERO
                 },
                 visible,
+                rotation: Quat::IDENTITY,
                 blas: BlasSource::Built(blas),
             });
         }
@@ -4189,6 +4639,7 @@ impl SceneBvh {
                     Vec3::ZERO
                 },
                 visible,
+                rotation: Quat::IDENTITY,
                 blas: BlasSource::Lazy {
                     local_bounds,
                     inner: Arc::new(LazyBlasInner {
@@ -4220,6 +4671,22 @@ impl SceneBvh {
             && inst.origin != origin
         {
             inst.origin = origin;
+            self.tlas_dirty = true;
+        }
+    }
+
+    /// Updates the rigid placement of `slot` (rotation and `f64` origin) without rebuilding its
+    /// triangle BLAS. Non-finite transforms are ignored.
+    pub fn set_transform(&mut self, slot: usize, transform: RigidTransform3) {
+        if !transform.is_finite() {
+            return;
+        }
+        let transform = RigidTransform3::new(transform.rotation, transform.translation);
+        if let Some(Some(inst)) = self.instances.get_mut(slot)
+            && (inst.origin != transform.translation || inst.rotation != transform.rotation)
+        {
+            inst.origin = transform.translation;
+            inst.rotation = transform.rotation;
             self.tlas_dirty = true;
         }
     }
@@ -4457,9 +4924,9 @@ impl SceneBvh {
                 .world_bounds()
                 .intersect_ray_precomputed(orig, dir, inv_dir, max_t)
                 .is_some()
-            && let Some(tri) = inst
-                .blas()
-                .raycast_any_tri(ray, inst.origin, clip_planes, max_t)
+            && let Some(tri) =
+                inst.blas()
+                    .raycast_any_tri_transformed(ray, &inst.transform(), clip_planes, max_t)
         {
             hint.push_triangle(tri);
             return true;
@@ -4505,10 +4972,12 @@ impl SceneBvh {
                         if !inst.visible {
                             continue;
                         }
-                        if let Some(tri) =
-                            inst.blas()
-                                .raycast_any_tri(ray, inst.origin, clip_planes, max_t)
-                        {
+                        if let Some(tri) = inst.blas().raycast_any_tri_transformed(
+                            ray,
+                            &inst.transform(),
+                            clip_planes,
+                            max_t,
+                        ) {
                             hint.slot = Some(slot_usize);
                             hint.push_triangle(tri);
                             return true;
@@ -4636,9 +5105,9 @@ impl SceneBvh {
                         if !inst.visible {
                             continue;
                         }
-                        if let Some(hit) = inst.blas().raycast(
+                        if let Some(hit) = inst.blas().raycast_transformed(
                             ray,
-                            inst.origin,
+                            &inst.transform(),
                             inst.instance_id,
                             clip_planes,
                             best_t,
@@ -4743,9 +5212,9 @@ impl SceneBvh {
                         if !inst.visible {
                             continue;
                         }
-                        inst.blas().raycast_all_into(
+                        inst.blas().raycast_all_into_transformed(
                             ray,
-                            inst.origin,
+                            &inst.transform(),
                             inst.instance_id,
                             clip_planes,
                             max_t,
@@ -5585,5 +6054,227 @@ mod tests {
                 "50k-tri BLAS analytical raycast must stay < 10 us (got {dense_mean_us:.2} us)"
             );
         }
+    }
+
+    fn wedge_triangles(rotate: Option<&RigidTransform3>) -> Vec<BvhTriangle> {
+        let map = |p: Vec3| rotate.map_or(p, |t| t.rotation.rotate(p));
+        let mut tris = Vec::new();
+        let mut index = 0u32;
+        for i in 0..12 {
+            for j in 0..12 {
+                let x0 = f64::from(i) * 0.25 - 1.5;
+                let y0 = f64::from(j) * 0.2 - 1.2;
+                let z = |x: f64, y: f64| 0.3 * x * x - 0.2 * y + 0.05 * x * y;
+                let a = Vec3::new(x0, y0, z(x0, y0));
+                let b = Vec3::new(x0 + 0.25, y0, z(x0 + 0.25, y0));
+                let c = Vec3::new(x0 + 0.25, y0 + 0.2, z(x0 + 0.25, y0 + 0.2));
+                let d = Vec3::new(x0, y0 + 0.2, z(x0, y0 + 0.2));
+                let pid = PickId::new(3, 7, (i % 4) as u16);
+                tris.push(BvhTriangle::new(map(a), map(b), map(c), pid, index).unwrap());
+                tris.push(BvhTriangle::new(map(a), map(c), map(d), pid, index + 1).unwrap());
+                index += 2;
+            }
+        }
+        tris
+    }
+
+    #[test]
+    fn rotated_instance_matches_baked_blas_for_rays_cones_frustums_and_centroids() {
+        let translation = Vec3::new(661_858.125, 4_491_159.875, 120.25);
+        let transform = RigidTransform3::new(
+            Quat::from_axis_angle(Vec3::new(1.0, 2.0, 3.0), 0.7),
+            translation,
+        );
+        assert!(transform.has_rotation());
+        let local = Arc::new(TriangleBvh::build(wedge_triangles(None), Vec::new()));
+        let baked = Arc::new(TriangleBvh::build(
+            wedge_triangles(Some(&transform)),
+            Vec::new(),
+        ));
+        let mut rotated_scene = SceneBvh::new();
+        rotated_scene.set_instance(0, Vec3::ZERO, true, Arc::clone(&local));
+        rotated_scene.set_transform(0, transform);
+        let mut baked_scene = SceneBvh::new();
+        baked_scene.set_instance(0, translation, true, Arc::clone(&baked));
+
+        // World bounds stay conservative.
+        let wb = rotated_scene.instance(0).unwrap().world_bounds();
+        for tri in wedge_triangles(Some(&transform)) {
+            for p in [tri.a, tri.b, tri.c] {
+                let w = translation + p;
+                assert!(w.x >= wb.min.x && w.y >= wb.min.y && w.z >= wb.min.z);
+                assert!(w.x <= wb.max.x && w.y <= wb.max.y && w.z <= wb.max.z);
+            }
+        }
+
+        let close = |a: Vec3, b: Vec3| a.approx_eq(b, 1e-7);
+        let clip =
+            [Plane::from_normal_point(Vec3::X, translation + Vec3::new(-0.9, 0.0, 0.0)).unwrap()];
+        let mut checked = 0;
+        for k in 0..64 {
+            let fx = f64::from(k % 8) * 0.31 - 1.1;
+            let fy = f64::from(k / 8) * 0.27 - 1.0;
+            let eye = translation + Vec3::new(fx, fy, 6.0);
+            let dir = Vec3::new(0.05 * fx, -0.04 * fy, -1.0);
+            let ray = Ray::new(eye, dir).unwrap();
+            for planes in [&[][..], &clip[..]] {
+                let a = rotated_scene.raycast(ray, planes, f64::INFINITY);
+                let b = baked_scene.raycast(ray, planes, f64::INFINITY);
+                assert_eq!(a.is_some(), b.is_some(), "ray {k}");
+                if let (Some(a), Some(b)) = (a, b) {
+                    checked += 1;
+                    assert!((a.t - b.t).abs() < 1e-7);
+                    assert!(close(a.point, b.point));
+                    assert!(close(a.normal, b.normal));
+                    assert_eq!(a.pick_id, b.pick_id);
+                    assert_eq!(a.triangle_index, b.triangle_index);
+                    assert_eq!(a.front_facing, b.front_facing);
+                    for (va, vb) in a.vertices.iter().zip(b.vertices.iter()) {
+                        assert!(close(*va, *vb));
+                    }
+                }
+                let mut all_a = rotated_scene.raycast_all(ray, planes, f64::INFINITY);
+                let mut all_b = baked_scene.raycast_all(ray, planes, f64::INFINITY);
+                all_a.sort_by_key(|h| h.triangle_index);
+                all_b.sort_by_key(|h| h.triangle_index);
+                assert_eq!(
+                    all_a.iter().map(|h| h.triangle_index).collect::<Vec<_>>(),
+                    all_b.iter().map(|h| h.triangle_index).collect::<Vec<_>>()
+                );
+                assert_eq!(
+                    rotated_scene.raycast_any_hinted(
+                        ray,
+                        planes,
+                        f64::INFINITY,
+                        &mut OccluderHint::default()
+                    ),
+                    baked_scene.raycast_any_hinted(
+                        ray,
+                        planes,
+                        f64::INFINITY,
+                        &mut OccluderHint::default()
+                    )
+                );
+            }
+        }
+        assert!(checked > 40, "expected most rays to hit, got {checked}");
+
+        // Cone and frustum queries visit every triangle the baked BLAS proves inside.
+        let world_tri = |t: &BvhTriangle, place: &RigidTransform3| {
+            [
+                place.transform_point(t.a),
+                place.transform_point(t.b),
+                place.transform_point(t.c),
+            ]
+        };
+        let camera = Camera::perspective_3d(
+            translation + Vec3::new(0.3, -4.0, 3.0),
+            translation,
+            Vec3::Z,
+            0.8,
+            0.05,
+        );
+        let size = Vec2::new(640.0, 480.0);
+        let frustum =
+            PickFrustum::from_camera_box(&camera, Vec2::new(330.0, 250.0), size, 40.0).unwrap();
+        let cone = RayCone {
+            ray: camera.screen_ray(Vec2::new(300.0, 260.0), size).unwrap(),
+            base_radius: 0.0,
+            tan_half_angle: 0.05,
+            max_t: 100.0,
+        };
+        let inside_frustum = |p: [Vec3; 3]| {
+            p.iter().all(|&q| {
+                frustum
+                    .intersects_bounds(Bounds3::from_corners(q, q))
+                    .is_some()
+            })
+        };
+        let inside_cone = |p: [Vec3; 3]| {
+            p.iter().all(|&q| {
+                cone.intersects_bounds(Bounds3::from_corners(q, q))
+                    .is_some()
+            })
+        };
+        let baked_place = RigidTransform3::from_translation(translation);
+        for (label, use_cone) in [("frustum", false), ("cone", true)] {
+            let mut rotated_seen = std::collections::BTreeSet::new();
+            let mut baked_inside = std::collections::BTreeSet::new();
+            let mut visit_rot = |t: &BvhTriangle| {
+                let w = world_tri(t, &transform);
+                if if use_cone {
+                    inside_cone(w)
+                } else {
+                    inside_frustum(w)
+                } {
+                    rotated_seen.insert(t.tri_index);
+                }
+                true
+            };
+            let mut visit_baked = |t: &BvhTriangle| {
+                let w = world_tri(t, &baked_place);
+                if if use_cone {
+                    inside_cone(w)
+                } else {
+                    inside_frustum(w)
+                } {
+                    baked_inside.insert(t.tri_index);
+                }
+                true
+            };
+            if use_cone {
+                local.visit_triangles_in_cone_while_transformed(cone, &transform, &mut visit_rot);
+                baked.visit_triangles_in_cone_while(cone, translation, &mut visit_baked);
+            } else {
+                local.visit_triangles_in_frustum_while_transformed(
+                    &frustum,
+                    &transform,
+                    &mut visit_rot,
+                );
+                baked.visit_triangles_in_frustum_while(&frustum, translation, &mut visit_baked);
+            }
+            assert!(
+                !baked_inside.is_empty(),
+                "{label}: query must cover triangles"
+            );
+            assert_eq!(rotated_seen, baked_inside, "{label}: visited sets differ");
+        }
+
+        for sub in 0..4u16 {
+            let pid = PickId::new(3, 7, sub);
+            let a = local.face_centroid_transformed(pid, &transform).unwrap();
+            let b = baked.face_centroid(pid, translation).unwrap();
+            assert!(close(a, b));
+        }
+    }
+
+    #[test]
+    fn identity_transform_queries_are_bit_exact_with_translation() {
+        let origin = Vec3::new(661_858.125, 4_491_159.875, 120.25);
+        let blas = TriangleBvh::build(wedge_triangles(None), Vec::new());
+        let place = RigidTransform3::from_translation(origin);
+        for k in 0..16 {
+            let eye = origin + Vec3::new(f64::from(k) * 0.1 - 0.8, 0.13, 5.0);
+            let ray = Ray::new(eye, Vec3::new(0.01, 0.02, -1.0)).unwrap();
+            assert_eq!(
+                blas.raycast(ray, origin, 9, &[], f64::INFINITY),
+                blas.raycast_transformed(ray, &place, 9, &[], f64::INFINITY)
+            );
+        }
+        let mut scene = SceneBvh::new();
+        scene.set_instance(0, origin, true, Arc::new(blas.clone()));
+        let before = scene.instance(0).unwrap().world_bounds();
+        scene.set_transform(0, place);
+        assert_eq!(scene.instance(0).unwrap().world_bounds(), before);
+        assert_eq!(scene.instance(0).unwrap().rotation, Quat::IDENTITY);
+        // Non-finite transforms are ignored.
+        scene.set_transform(
+            0,
+            RigidTransform3 {
+                rotation: Quat::IDENTITY,
+                translation: Vec3::new(f64::NAN, 0.0, 0.0),
+            },
+        );
+        assert_eq!(scene.instance(0).unwrap().origin, origin);
     }
 }

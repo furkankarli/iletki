@@ -629,6 +629,240 @@ impl Quat {
     }
 }
 
+/// Proper rigid transform in `f64`: a rotation followed by a translation.
+///
+/// Maps a local point `p` to `translation + rotation.rotate(p)`. It has no scale and no mirror,
+/// so lengths, angles, winding and ray parameters `t` are preserved. Constructors keep the
+/// rotation normalized and in canonical form (`w >= 0`), so the identity rotation always compares
+/// equal to [`Quat::IDENTITY`] and every identity-rotation operation is bit-exact with plain
+/// translation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RigidTransform3 {
+    /// Unit rotation quaternion applied first.
+    pub rotation: Quat,
+    /// `f64` world translation applied after the rotation.
+    pub translation: Vec3,
+}
+
+impl Default for RigidTransform3 {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
+impl From<Vec3> for RigidTransform3 {
+    fn from(translation: Vec3) -> Self {
+        Self::from_translation(translation)
+    }
+}
+
+impl RigidTransform3 {
+    /// Identity transform.
+    pub const IDENTITY: Self = Self {
+        rotation: Quat::IDENTITY,
+        translation: Vec3::ZERO,
+    };
+
+    /// Creates a transform from `rotation` and `translation`.
+    ///
+    /// The rotation is normalized and canonicalized (`w >= 0`); a degenerate or non-finite
+    /// rotation becomes [`Quat::IDENTITY`]. A non-finite translation becomes [`Vec3::ZERO`].
+    #[must_use]
+    pub fn new(rotation: Quat, translation: Vec3) -> Self {
+        Self {
+            rotation: canonical_rotation(rotation),
+            translation: if translation.is_finite() {
+                translation
+            } else {
+                Vec3::ZERO
+            },
+        }
+    }
+
+    /// Creates a pure translation.
+    #[must_use]
+    pub fn from_translation(translation: Vec3) -> Self {
+        Self::new(Quat::IDENTITY, translation)
+    }
+
+    /// Creates a transform from the images of the local X, Y and Z axes (the columns of a 3×3
+    /// rotation matrix) and a translation.
+    ///
+    /// Returns `None` unless the axes are finite, unit length and mutually orthogonal within
+    /// `1e-6`, and form a right-handed basis (no mirror), or if `translation` is not finite.
+    #[must_use]
+    pub fn from_axes(x_axis: Vec3, y_axis: Vec3, z_axis: Vec3, translation: Vec3) -> Option<Self> {
+        const TOL: f64 = 1e-6;
+        if !x_axis.is_finite()
+            || !y_axis.is_finite()
+            || !z_axis.is_finite()
+            || !translation.is_finite()
+        {
+            return None;
+        }
+        let unit = |v: Vec3| (v.length_squared() - 1.0).abs() <= TOL;
+        if !unit(x_axis)
+            || !unit(y_axis)
+            || !unit(z_axis)
+            || x_axis.dot(y_axis).abs() > TOL
+            || y_axis.dot(z_axis).abs() > TOL
+            || z_axis.dot(x_axis).abs() > TOL
+            || x_axis.cross(y_axis).dot(z_axis) <= 0.0
+        {
+            return None;
+        }
+        Some(Self::new(
+            Quat::from_basis(x_axis, y_axis, z_axis),
+            translation,
+        ))
+    }
+
+    /// Returns `true` if the rotation and translation are finite.
+    #[must_use]
+    pub fn is_finite(&self) -> bool {
+        let q = self.rotation;
+        q.x.is_finite()
+            && q.y.is_finite()
+            && q.z.is_finite()
+            && q.w.is_finite()
+            && self.translation.is_finite()
+    }
+
+    /// Returns `true` if the rotation is not exactly [`Quat::IDENTITY`].
+    #[must_use]
+    pub fn has_rotation(&self) -> bool {
+        self.rotation != Quat::IDENTITY
+    }
+
+    /// Maps local point `p` to world space.
+    #[must_use]
+    pub fn transform_point(&self, p: Vec3) -> Vec3 {
+        if self.has_rotation() {
+            self.translation + self.rotation.rotate(p)
+        } else {
+            self.translation + p
+        }
+    }
+
+    /// Rotates local direction `v` into world space.
+    #[must_use]
+    pub fn transform_vector(&self, v: Vec3) -> Vec3 {
+        if self.has_rotation() {
+            self.rotation.rotate(v)
+        } else {
+            v
+        }
+    }
+
+    /// Maps world point `p` to local space (`f64` subtraction first, then the inverse rotation).
+    #[must_use]
+    pub fn inverse_transform_point(&self, p: Vec3) -> Vec3 {
+        let rel = p - self.translation;
+        if self.has_rotation() {
+            self.rotation.conjugate().rotate(rel)
+        } else {
+            rel
+        }
+    }
+
+    /// Rotates world direction `v` into local space.
+    #[must_use]
+    pub fn inverse_transform_vector(&self, v: Vec3) -> Vec3 {
+        if self.has_rotation() {
+            self.rotation.conjugate().rotate(v)
+        } else {
+            v
+        }
+    }
+
+    /// Returns the rotation as a row-major 3×3 matrix.
+    #[must_use]
+    pub fn rotation_matrix(&self) -> [[f64; 3]; 3] {
+        let ex = self.rotation.rotate(Vec3::X);
+        let ey = self.rotation.rotate(Vec3::Y);
+        let ez = self.rotation.rotate(Vec3::Z);
+        [[ex.x, ey.x, ez.x], [ex.y, ey.y, ez.y], [ex.z, ey.z, ez.z]]
+    }
+
+    /// Axis-aligned box, relative to [`Self::translation`], that contains `local` after rotation.
+    ///
+    /// Equals `local` exactly when there is no rotation. Empty input stays empty.
+    #[must_use]
+    pub fn rotate_bounds(&self, local: Bounds3) -> Bounds3 {
+        if local.is_empty() || !self.has_rotation() {
+            return local;
+        }
+        let m = self.rotation_matrix();
+        let center = (local.min + local.max) * 0.5;
+        let half = (local.max - local.min) * 0.5;
+        let c = self.rotation.rotate(center);
+        let row_extent = |row: [f64; 3]| {
+            let [a, b, d] = row;
+            a.abs() * half.x + b.abs() * half.y + d.abs() * half.z
+        };
+        let [r0, r1, r2] = m;
+        let e = Vec3::new(row_extent(r0), row_extent(r1), row_extent(r2));
+        // Pad by a relative epsilon so the rotated box stays conservative after rounding.
+        let pad = Vec3::splat((e.length() + c.length()) * 1e-12);
+        Bounds3::from_corners(c - e - pad, c + e + pad)
+    }
+
+    /// World-space axis-aligned box containing `local` after this transform.
+    #[must_use]
+    pub fn transform_bounds(&self, local: Bounds3) -> Bounds3 {
+        let rotated = self.rotate_bounds(local);
+        if rotated.is_empty() || !self.translation.is_finite() {
+            return Bounds3::EMPTY;
+        }
+        Bounds3 {
+            min: self.translation + rotated.min,
+            max: self.translation + rotated.max,
+        }
+    }
+
+    /// Composes `self` after `inner`: `self.transform_point(inner.transform_point(p))`.
+    #[must_use]
+    pub fn mul_transform(&self, inner: &Self) -> Self {
+        Self::new(
+            self.rotation.mul_quat(inner.rotation),
+            self.transform_point(inner.translation),
+        )
+    }
+
+    /// Inverse transform.
+    #[must_use]
+    pub fn inverse(&self) -> Self {
+        let inv_rot = self.rotation.conjugate();
+        Self::new(inv_rot, -inv_rot.rotate(self.translation))
+    }
+}
+
+fn canonical_rotation(q: Quat) -> Quat {
+    if !(q.x.is_finite() && q.y.is_finite() && q.z.is_finite() && q.w.is_finite()) {
+        return Quat::IDENTITY;
+    }
+    if q == Quat::IDENTITY {
+        return q;
+    }
+    let n = q.normalized();
+    let n = if n.w < 0.0 {
+        Quat {
+            x: -n.x,
+            y: -n.y,
+            z: -n.z,
+            w: -n.w,
+        }
+    } else {
+        n
+    };
+    // Snap rotations that round to the identity, so `has_rotation` stays exact and cheap.
+    if n.x == 0.0 && n.y == 0.0 && n.z == 0.0 {
+        Quat::IDENTITY
+    } else {
+        n
+    }
+}
+
 /// Column-major 4×4 matrix in `f64`, compatible with WGSL column-major layout.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Mat4 {
@@ -1465,5 +1699,84 @@ mod tests {
         assert!(frustum.intersects_bounds_world(in_front, cam));
         assert!(!frustum.intersects_bounds_world(behind, cam));
         assert!(!frustum.intersects_bounds_world(far_right, cam));
+    }
+
+    #[test]
+    fn rigid_transform_identity_is_bit_exact_and_sanitizes_input() {
+        let t = Vec3::new(661_858.125, 4_491_159.875, 120.25);
+        let p = Vec3::new(0.1, -0.2, 0.3);
+        let place = RigidTransform3::from_translation(t);
+        assert!(!place.has_rotation());
+        assert_eq!(place.transform_point(p), t + p);
+        assert_eq!(place.inverse_transform_point(t + p), (t + p) - t);
+        // `-identity` is the identity rotation too.
+        let neg = RigidTransform3::new(
+            Quat {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+                w: -1.0,
+            },
+            t,
+        );
+        assert!(!neg.has_rotation());
+        let bad = RigidTransform3::new(
+            Quat {
+                x: f64::NAN,
+                y: 0.0,
+                z: 0.0,
+                w: 1.0,
+            },
+            Vec3::new(f64::INFINITY, 0.0, 0.0),
+        );
+        assert_eq!(bad, RigidTransform3::IDENTITY);
+        let b = Bounds3::from_corners(Vec3::new(-1.0, -2.0, -3.0), Vec3::new(1.0, 2.0, 3.0));
+        assert_eq!(place.rotate_bounds(b), b);
+    }
+
+    #[test]
+    fn rigid_transform_rotation_round_trips_and_bounds_are_conservative() {
+        let t = RigidTransform3::new(
+            Quat::from_axis_angle(Vec3::new(0.3, -1.0, 0.5), 1.1),
+            Vec3::new(5_000_000.0, -3.5, 12.0),
+        );
+        let local = Bounds3::from_corners(Vec3::new(-1.0, -0.5, 0.0), Vec3::new(2.0, 0.5, 4.0));
+        let world = t.transform_bounds(local);
+        for i in 0..8u32 {
+            let corner = Vec3::new(
+                if i & 1 == 0 { local.min.x } else { local.max.x },
+                if i & 2 == 0 { local.min.y } else { local.max.y },
+                if i & 4 == 0 { local.min.z } else { local.max.z },
+            );
+            let w = t.transform_point(corner);
+            assert!(w.x >= world.min.x && w.y >= world.min.y && w.z >= world.min.z);
+            assert!(w.x <= world.max.x && w.y <= world.max.y && w.z <= world.max.z);
+            assert!(t.inverse_transform_point(w).approx_eq(corner, 1e-9));
+            assert!(t.inverse().transform_point(w).approx_eq(corner, 1e-8));
+        }
+        let m = t.rotation_matrix();
+        let ex = t.transform_vector(Vec3::X);
+        assert!((m[0][0] - ex.x).abs() < 1e-15 && (m[2][0] - ex.z).abs() < 1e-15);
+        let rebuilt = RigidTransform3::from_axes(
+            t.transform_vector(Vec3::X),
+            t.transform_vector(Vec3::Y),
+            t.transform_vector(Vec3::Z),
+            t.translation,
+        )
+        .unwrap();
+        assert!(
+            rebuilt
+                .transform_point(Vec3::splat(1.0))
+                .approx_eq(t.transform_point(Vec3::splat(1.0)), 1e-8)
+        );
+        // Mirrors and scales are rejected.
+        assert!(RigidTransform3::from_axes(-Vec3::X, Vec3::Y, Vec3::Z, Vec3::ZERO).is_none());
+        assert!(RigidTransform3::from_axes(Vec3::X * 2.0, Vec3::Y, Vec3::Z, Vec3::ZERO).is_none());
+        let composed = t.mul_transform(&t.inverse());
+        assert!(
+            composed
+                .transform_point(Vec3::new(1.0, 2.0, 3.0))
+                .approx_eq(Vec3::new(1.0, 2.0, 3.0), 1e-8)
+        );
     }
 }

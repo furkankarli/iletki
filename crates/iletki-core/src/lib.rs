@@ -39,7 +39,8 @@ pub use input::{
     CursorKind, KeyCode, Modifiers, PointerButton, ScrollUnit, ViewportCommand, ViewportInput,
 };
 pub use math::{
-    Bounds2, Bounds3, Frustum, Mat4, Plane, Quat, Ray, Vec2, Vec3, Vec4, split, split2,
+    Bounds2, Bounds3, Frustum, Mat4, Plane, Quat, Ray, RigidTransform3, Vec2, Vec3, Vec4, split,
+    split2,
 };
 pub use mode::{
     DirtyFlags, DrawPhase, DrawPhaseMask, OutlineConfig, PickHit, PickId, UploadBudget, ViewportId,
