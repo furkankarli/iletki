@@ -378,7 +378,7 @@ fn upload_budget_is_shared_by_multiple_layers() {
 }
 
 #[test]
-fn m7_3_curves_dashes_caps_joins_analytic_aa_and_holed_hatches_at_utm() {
+fn curves_dashes_caps_joins_analytic_aa_and_holed_hatches_at_utm() {
     let Some((device, queue)) = create_headless_device() else {
         return;
     };

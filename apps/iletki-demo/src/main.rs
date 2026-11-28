@@ -28,7 +28,7 @@
 //! - `X` : Cycle Hierarchical Selection Filter (`All` / `Vertex` / `Edge` / `Face` / `Part` / `Assembly`)
 //! - `H` : Toggle Through-Selection Policy (`VisibleOnly` vs `Through` — repeated clicks cycle rear hits)
 //! - `U` : Toggle 3D Orientation ViewCube (hover & click any of 26 faces/edges/corners)
-//! - `L` : Toggle Linear Distance Dimension tool (snaps to M7.1 `f64` anchors with live rubber-band preview)
+//! - `L` : Toggle Linear Distance Dimension tool (snaps to `f64` anchors with live rubber-band preview)
 //! - `P` : Toggle Angular Dimension tool (3-point angle arc with live `°` preview)
 //! - `B` : Drop an `f64` Spot Coordinate callout (`X / Y / Z`) at the hovered snap point
 //! - `Backspace` / `Delete` : Clear placed dimensions & annotations
@@ -3549,7 +3549,7 @@ fn build_cad_2d(origin: Vec2, linear: bool) -> Mesh2D {
             mesh.push_line(p0, p1, style_grid);
         }
     }
-    // M7.3 CAD Vector Showcase right at the initial camera center (origin + (250, 250)):
+    // CAD vector showcase right at the initial camera center (origin + (250, 250)):
     // holed polygons with ANSI31 / ANSI37 / Brick / Dots parametric hatches, Bézier splines,
     // circular & elliptical arcs, dashed centerlines, and Miter/Bevel/Round joins at UTM 661 km!
     let c = origin + Vec2::new(250.0, 250.0);

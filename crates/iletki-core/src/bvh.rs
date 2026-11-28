@@ -5128,7 +5128,8 @@ mod tests {
         Arc::new(TriangleBvh::build(tris, edges))
     }
 
-    /// Reference 5-pass SAH builder (verbatim pre-Opt-4 logic) for bit-exact node equivalence tests.
+    /// Reference 5-pass SAH builder (the previous single-threaded logic, verbatim) for bit-exact node
+    /// equivalence tests.
     fn reference_build_node_64(
         prims: &mut [BuildPrim],
         start: usize,

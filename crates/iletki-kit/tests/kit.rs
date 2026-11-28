@@ -1,6 +1,6 @@
 //! End-to-end GPU integration tests for `iletki-kit` plugins (`ViewCubePlugin`, `CadSnapPlugin`,
-//! `AnnotationPlugin`), `Viewport::builder` composition, M7.1 CAD snapping/selection, and M7.2
-//! ViewCube + SDF 2D/3D annotations at UTM coordinates.
+//! `AnnotationPlugin`), `Viewport::builder` composition, CAD snapping and selection, and the
+//! ViewCube and SDF 2D/3D annotations at UTM coordinates.
 
 #![cfg(all(
     not(target_arch = "wasm32"),

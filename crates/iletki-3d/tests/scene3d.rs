@@ -1273,7 +1273,7 @@ fn gpu_culling_and_hiz_match_cpu_reference_across_views_sections_and_edits() {
         );
     }
 
-    // Compose Milestone 3 MRT selection preview with Milestone 4 two-phase GPU culling!
+    // Compose the MRT selection preview with two-phase GPU culling.
     *gpu_front.camera_mut() = cam_reveal;
     gpu_front.set_color_frame_selection_rect(Some([40, 40, 160, 120]));
     let mut enc = gpu_device.create_command_encoder(&Default::default());
@@ -3800,7 +3800,7 @@ fn opt_in_cpu_bvh_and_spatial_query_match_gpu_picks_at_utm_coordinates() {
 }
 
 #[test]
-fn m8_1_clustered_gpu_culling_and_normal_cones_match_reference_and_respect_clip_planes() {
+fn clustered_gpu_culling_and_normal_cones_match_reference_and_respect_clip_planes() {
     let instance =
         wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
     let Ok(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
@@ -4039,7 +4039,7 @@ fn m8_1_clustered_gpu_culling_and_normal_cones_match_reference_and_respect_clip_
 }
 
 #[test]
-fn m8_1_render_bundle_cache_matches_across_orbit_grid_and_invalidations() {
+fn render_bundle_cache_matches_across_orbit_grid_and_invalidations() {
     let Some((device, queue)) = create_headless_device() else {
         return;
     };
