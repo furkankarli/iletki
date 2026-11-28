@@ -97,6 +97,7 @@ impl OitPipelines {
         packed_layout: Option<&wgpu::BindGroupLayout>,
         storage_layout: Option<&wgpu::BindGroupLayout>,
         storage_material_layout: Option<&wgpu::BindGroupLayout>,
+        globals_layout: &wgpu::BindGroupLayout,
         dynamic_uniforms: bool,
         has_flat_support: bool,
         use_either_flat: bool,
@@ -241,7 +242,7 @@ impl OitPipelines {
 
         let raw_base = format!(
             "{CAMERA_WGSL}\n{}\n{}\n{}",
-            include_str!("shaders/mesh3d.wgsl"),
+            crate::globals::MESH3D_WITH_GLOBALS,
             include_str!("shaders/material3d.wgsl"),
             include_str!("shaders/oit_accum.wgsl")
         );
@@ -306,6 +307,7 @@ impl OitPipelines {
                     Some(ctx.camera_bind_group_layout),
                     Some(object_layout),
                     Some(&direct_meta_layout),
+                    Some(globals_layout),
                 ],
                 immediate_size: 0,
             });
@@ -356,6 +358,7 @@ impl OitPipelines {
                                 Some(ctx.camera_bind_group_layout),
                                 Some(layout),
                                 Some(&direct_meta_layout),
+                                Some(globals_layout),
                             ],
                             immediate_size: 0,
                         });
@@ -425,6 +428,7 @@ impl OitPipelines {
                         Some(ctx.camera_bind_group_layout),
                         Some(layout),
                         Some(&global_layout),
+                        Some(globals_layout),
                     ],
                     immediate_size: 0,
                 });
@@ -971,7 +975,7 @@ struct OitStorageOut {
 fn vs_oit_storage(v: VertIn, @location(3) slot: u32) -> OitStorageOut {
     let t = chunk_transforms[slot];
     let offset_rel = sub_q32_32(t.whole, t.frac, view_origin.cam_whole, view_origin.cam_frac);
-    let base = mesh_vertex_with_object(v, ObjectUniforms(offset_rel, t.scale));
+    let base = mesh_vertex_with_object(v, storage_object_uniforms(t, offset_rel));
     var clip = base.clip_pos;
     if ((t.flags & 1u) == 0u) {
         clip = vec4<f32>(2.0, 2.0, 2.0, 1.0);
@@ -1008,7 +1012,7 @@ mod tests {
     fn storage_oit_flat_wgsl_marks_oit_storage_out_flat_without_touching_vert_in() {
         let src = format!(
             "{}\n{}",
-            include_str!("shaders/mesh3d.wgsl"),
+            crate::globals::MESH3D_WITH_GLOBALS,
             storage_oit_suffix_wgsl("let mat = oit_default_material();\n")
         );
         for use_either in [false, true] {

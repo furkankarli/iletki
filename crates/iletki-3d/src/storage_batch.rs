@@ -44,20 +44,37 @@ pub(crate) fn pack_chunk_opacity(opacity: f32) -> u32 {
     step.saturating_add(1)
 }
 
-/// Per-chunk persistent GPU transform entry (`@group(1) @binding(2)`).
+/// Per-chunk rotation and colour-source state stored next to the Q32.32 origin.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(crate) struct ChunkGpuExtra {
+    /// `f32` unit quaternion, `Some` only for rotated chunks.
+    pub(crate) rotation: Option<[f32; 4]>,
+    /// Vertex colour bytes are palette indices.
+    pub(crate) palette: bool,
+}
+
+/// [`ChunkTransformGpu::object_flags`] bits, equal to the `ObjectUniforms::flags` bits.
+pub(crate) const CHUNK_OBJECT_ROTATED: u32 = 1 << 0;
+pub(crate) const CHUNK_OBJECT_PALETTE: u32 = 1 << 1;
+
+/// Per-chunk persistent GPU transform entry (`@group(1) @binding(2)`, 48 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable, Default)]
 pub(crate) struct ChunkTransformGpu {
     pub(crate) whole: [i32; 3],
-    pub(crate) scale: f32,
+    /// `ObjectUniforms::flags` bits: rotated, palette colours (chunks are never scaled).
+    pub(crate) object_flags: u32,
     pub(crate) frac: [u32; 3],
     /// Bit 0 = visible (`1` = drawn, `0` = clipped by vertex shader); bit 1 = pickable;
     /// bit 2 = ghost; bits 3..=7 = 5-bit quantized opacity (`0` = 1.0, `1..=31` = `(k-1)/30`);
     /// bits 8..=31 = 24-bit [`MaterialId`] index.
     pub(crate) flags: u32,
+    /// Unit quaternion `(x, y, z, w)`, read only when [`CHUNK_OBJECT_ROTATED`] is set.
+    pub(crate) rotation: [f32; 4],
 }
 
 impl ChunkTransformGpu {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         origin_rel: Vec3,
         visible: bool,
@@ -65,6 +82,7 @@ impl ChunkTransformGpu {
         ghost: bool,
         opacity: f32,
         material_id: MaterialId,
+        extra: ChunkGpuExtra,
     ) -> Self {
         let (wx, fx) = to_q32_32(origin_rel.x);
         let (wy, fy) = to_q32_32(origin_rel.y);
@@ -72,11 +90,21 @@ impl ChunkTransformGpu {
         let ghost_bit = if ghost { CHUNK_FLAG_GHOST } else { 0 };
         let op_bits = (pack_chunk_opacity(opacity) & 31) << 3;
         let mat_bits = (material_id.index().min(MAX_MATERIAL_ID)) << 8;
+        let object_flags = (if extra.rotation.is_some() {
+            CHUNK_OBJECT_ROTATED
+        } else {
+            0
+        }) | (if extra.palette {
+            CHUNK_OBJECT_PALETTE
+        } else {
+            0
+        });
         Self {
             whole: [wx, wy, wz],
-            scale: 1.0,
+            object_flags,
             frac: [fx, fy, fz],
             flags: u32::from(visible) | (u32::from(pickable) << 1) | ghost_bit | op_bits | mat_bits,
+            rotation: extra.rotation.unwrap_or([0.0, 0.0, 0.0, 1.0]),
         }
     }
 }
@@ -169,6 +197,7 @@ pub(crate) struct ChunkTransformTable {
     anchor: Option<Vec3>,
     out_of_range: bool,
     cpu: Vec<ChunkTransformGpu>,
+    extras: Vec<ChunkGpuExtra>,
     dirty: Vec<usize>,
     dirty_flags: Vec<bool>,
     buffer: Option<wgpu::Buffer>,
@@ -205,12 +234,37 @@ impl ChunkTransformTable {
         }
         self.set_raw(
             index,
-            ChunkTransformGpu::new(rel, visible, pickable, ghost, opacity, material_id),
+            ChunkTransformGpu::new(
+                rel,
+                visible,
+                pickable,
+                ghost,
+                opacity,
+                material_id,
+                self.extras.get(index).copied().unwrap_or_default(),
+            ),
         );
     }
 
     pub(crate) fn clear_chunk(&mut self, index: usize) {
+        if let Some(extra) = self.extras.get_mut(index) {
+            *extra = ChunkGpuExtra::default();
+        }
         self.set_raw(index, ChunkTransformGpu::default());
+    }
+
+    /// Records the rotation and colour source used by the next [`Self::mark_chunk`] of `index`.
+    pub(crate) fn set_extra(&mut self, index: usize, extra: ChunkGpuExtra) {
+        if index >= self.extras.len() {
+            if extra == ChunkGpuExtra::default() {
+                return;
+            }
+            self.extras
+                .resize(index.saturating_add(1), ChunkGpuExtra::default());
+        }
+        if let Some(slot) = self.extras.get_mut(index) {
+            *slot = extra;
+        }
     }
 
     fn set_raw(&mut self, index: usize, transform: ChunkTransformGpu) {

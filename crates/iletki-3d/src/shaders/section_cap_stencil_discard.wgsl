@@ -12,7 +12,7 @@ struct CapStencilOut {
 };
 
 fn cap_stencil_vertex(position: vec3<f32>, placement: ObjectUniforms) -> CapStencilOut {
-    let pos_rel = position * placement.scale + placement.offset_rel;
+    let pos_rel = object_position(placement, position);
     let dist = dot(cap_plane.plane.xyz, pos_rel) + cap_plane.plane.w + ILETKI_CLIP_TOLERANCE;
     return CapStencilOut(iletki_project_3d(pos_rel), dist);
 }

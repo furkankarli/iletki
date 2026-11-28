@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+- Add per-chunk rigid transforms: `Scene3DLayer::set_transform` and `transform` take an
+  `iletki_core::RigidTransform3` (rotation, then `f64` translation). The GPU rotates positions
+  and normals in the vertex stage, so moving or rotating a chunk uploads no vertices. Culling
+  (frustum, section, cluster normal cones, GPU culling and Hi-Z), section caps, outlines, GPU
+  picking, the CPU BVH and `iletki-kit` snapping all use the rotated placement.
+  `SceneBvh::set_transform` and `TriangleBvh::*_transformed` queries are the core equivalents.
+- Add optional palette-indexed vertex colours: `Scene3DLayer::insert_palette_indexed` reads
+  each vertex colour as a palette index (`palette_index_color`). `set_palette` and
+  `set_palette_color` recolour chunks by updating the palette texture only. Translucent
+  palette entries route chunks to the translucent path, as vertex alpha does.
+- Add configurable lighting: `Scene3DLayer::set_lighting` takes a `SceneLighting` (key, fill,
+  sky, ground, headlight and specular terms). The default renders bit for bit as before.
+- Existing APIs and default rendering are unchanged.
+
 ## 0.1.1
 
 - Apply 4× MSAA to live 3D section boundaries on supported adapters. Use

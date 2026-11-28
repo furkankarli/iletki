@@ -8,10 +8,16 @@ struct ViewCameraOrigin {
 
 struct ChunkTransformGpu {
     whole: vec3<i32>,
-    scale: f32,
+    object_flags: u32,
     frac: vec3<u32>,
     flags: u32,
+    rotation: vec4<f32>,
 };
+
+// Storage chunks are never scaled; `object_flags` carries the `ObjectUniforms::flags` bits.
+fn storage_object_uniforms(t: ChunkTransformGpu, offset_rel: vec3<f32>) -> ObjectUniforms {
+    return ObjectUniforms(offset_rel, 1.0, t.rotation, t.object_flags, 0u, 0u, 0u);
+}
 
 struct StorageTransform {
     placement: ObjectUniforms,
@@ -29,7 +35,7 @@ fn load_storage_transform(slot: u32) -> StorageTransform {
     let t = chunk_transforms[slot];
     let offset_rel = sub_q32_32(t.whole, t.frac, view_origin.cam_whole, view_origin.cam_frac);
     return StorageTransform(
-        ObjectUniforms(offset_rel, t.scale),
+        storage_object_uniforms(t, offset_rel),
         (t.flags & 1u) != 0u,
         (t.flags & 2u) != 0u,
     );

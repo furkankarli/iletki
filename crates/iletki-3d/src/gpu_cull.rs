@@ -39,9 +39,10 @@ const CULL_FLAG_BACKFACE: u32 = 1 << 0;
 const CULL_FLAG_PERSPECTIVE: u32 = 1 << 1;
 
 const PHASE1_SUFFIX: &str = r#"
-fn test_visible_phase1(item: ChunkCullItem, offset_rel: vec3<f32>, t_scale: f32) -> bool {
-    let bmin = item.local_min + offset_rel;
-    let bmax = item.local_max + offset_rel;
+fn test_visible_phase1(item: ChunkCullItem, t: ChunkTransformGpu, offset_rel: vec3<f32>) -> bool {
+    let bounds = item_bounds_rel(item, t, offset_rel);
+    let bmin = bounds[0];
+    let bmax = bounds[1];
     if (!cull_test_aabb_planes(
         bmin,
         bmax,
@@ -59,10 +60,10 @@ fn test_visible_phase1(item: ChunkCullItem, offset_rel: vec3<f32>, t_scale: f32)
         && cull_test_normal_cone_backfacing(
             bmin,
             bmax,
-            item.cone_axis,
+            item_cone_axis(item, t),
             item.cone_cutoff,
             item.cone_radius_cos,
-            abs(t_scale),
+            1.0,
             u.cam_forward.xyz,
             (u.cull_flags & CULL_FLAG_PERSPECTIVE) != 0u,
         ))
@@ -94,7 +95,7 @@ fn cull_phase1_count(
         } else {
             let offset_rel = sub_q32_32(t.whole, t.frac, u.cam_whole, u.cam_frac);
             let trusted = (item.flags & FLAG_TRUSTED) != 0u;
-            if (trusted && !test_visible_phase1(item, offset_rel, t.scale)) {
+            if (trusted && !test_visible_phase1(item, t, offset_rel)) {
                 vis_state[idx] = 0u;
             } else {
                 let prev_vis = (vis_state[idx] & CULL_VIS_PREV) != 0u;
@@ -103,7 +104,7 @@ fn cull_phase1_count(
                 if (prev_vis && !translucent && has_faces) {
                     var band: u32 = 0u;
                     if (trusted) {
-                        let center_rel = (item.local_min + item.local_max) * 0.5 + offset_rel;
+                        let center_rel = item_center_rel(item, t, offset_rel);
                         let depth_z = dot(center_rel, u.cam_forward.xyz);
                         band = select(0u, 1u, depth_z >= u.depth_cuts.x)
                             + select(0u, 1u, depth_z >= u.depth_cuts.y)
@@ -307,8 +308,9 @@ fn cull_phase2(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (trusted) {
         let t = chunk_transforms[item.chunk_index];
         let offset_rel = sub_q32_32(t.whole, t.frac, u.cam_whole, u.cam_frac);
-        let bmin = item.local_min + offset_rel;
-        let bmax = item.local_max + offset_rel;
+        let bounds = item_bounds_rel(item, t, offset_rel);
+        let bmin = bounds[0];
+        let bmax = bounds[1];
         let hiz_res = cull_test_hiz_aabb_dual(
             hiz_tex,
             u.view_proj,

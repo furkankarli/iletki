@@ -7,10 +7,12 @@ use crate::cluster;
 use crate::face_batch::{
     self, GeometryPage, PageBuilder, PageKind, PaintPipelines, VertexBuffers, VertexRange,
 };
+use crate::globals::{SceneGlobalsGpu, ScenePalette};
 use crate::gpu_cull::{
     self, CullChunkInput, CullViewUniforms, GpuCullPipelines, GpuCullScene, GpuCullView,
 };
 use crate::gtao::{self, GtaoConfig, GtaoPipelines, GtaoUniform, ViewGtaoState, ViewGtaoTargets};
+use crate::lighting::SceneLighting;
 use crate::material::{Material3D, MaterialId, MaterialTable};
 use crate::objects::{
     FaceRanges, OpaqueBundleKey, PickVolume, PreparedObject, SectionGroup, SectionRelation,
@@ -27,15 +29,17 @@ use crate::section_cap::{
     plane_crosses_bounds,
 };
 use crate::shading::ScenePipelines;
-use crate::storage_batch::{self, ChunkTransformTable, StorageDraws, StorageViewBinding};
+use crate::storage_batch::{
+    self, ChunkGpuExtra, ChunkTransformTable, StorageDraws, StorageViewBinding,
+};
 use crate::style::{
     DiagnosticView, StylePipelines, StyleUniform, TechEdgeUniform, ViewStyleUniform, VisualStyle,
 };
-use crate::vertex::Mesh3D;
+use crate::vertex::{Mesh3D, Vertex3D};
 use bytemuck::{Pod, Zeroable};
 use iletki_core::{
-    Bounds3, Camera, DrawPhase, DrawPhaseMask, Plane, Projection, Ray, RayHit, SceneBvh,
-    SpatialQuery, TriangleBvh, Vec2, Vec3, ViewportId,
+    Bounds3, Camera, DrawPhase, DrawPhaseMask, Plane, Projection, Quat, Ray, RayHit,
+    RigidTransform3, SceneBvh, SpatialQuery, TriangleBvh, Vec2, Vec3, ViewportId,
 };
 use iletki_wgpu::wgpu;
 use iletki_wgpu::wgpu::util::DeviceExt;
@@ -62,6 +66,28 @@ const LARGE_SELECTION_ENVELOPE_THRESHOLD: usize = 128;
 pub(crate) struct ObjectUniforms {
     pub(crate) offset_rel: [f32; 3],
     pub(crate) scale: f32,
+    /// Unit quaternion `(x, y, z, w)`; used only when [`OBJECT_FLAG_ROTATED`] is set.
+    pub(crate) rotation: [f32; 4],
+    pub(crate) flags: u32,
+    pub(crate) _pad: [u32; 3],
+}
+
+/// [`ObjectUniforms::flags`] bit: rotate local positions and normals by `rotation`.
+pub(crate) const OBJECT_FLAG_ROTATED: u32 = 1 << 0;
+/// [`ObjectUniforms::flags`] bit: vertex colour bytes are palette indices.
+pub(crate) const OBJECT_FLAG_PALETTE: u32 = 1 << 1;
+
+impl ObjectUniforms {
+    /// Unrotated placement with `offset_rel` and uniform `scale`.
+    pub(crate) const fn translated(offset_rel: [f32; 3], scale: f32) -> Self {
+        Self {
+            offset_rel,
+            scale,
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            flags: 0,
+            _pad: [0; 3],
+        }
+    }
 }
 
 /// Identifier of a 3D mesh chunk stored inside [`Scene3DLayer`].
@@ -206,6 +232,15 @@ fn pack_select_bounds(origin: Vec3, local_bounds: Bounds3, anchor: Vec3) -> Opti
     ])
 }
 
+/// Palette indices encoded in face vertex colours.
+fn mesh_palette_indices(vertices: &[Vertex3D]) -> impl Iterator<Item = u32> + '_ {
+    vertices.iter().map(|v| u32::from_le_bytes(v.color))
+}
+
+/// Upper bound of [`Scene3DLayer::set_palette`] entries kept on the CPU; the GPU keeps as many as
+/// its texture limits allow (`max_texture_dimension_2d * 1024` entries).
+const MAX_PALETTE_LEN: usize = 1 << 24;
+
 fn mesh_lazy_local_bounds(mesh: &Mesh3D) -> Bounds3 {
     if !mesh.local_bounds.is_empty()
         && mesh.local_bounds.min.is_finite()
@@ -240,7 +275,18 @@ fn mesh_lazy_local_bounds(mesh: &Mesh3D) -> Bounds3 {
 struct ChunkEntry {
     generation: u64,
     origin: Vec3,
+    /// Mesh-local bounds (unrotated), as authored in [`Mesh3D::local_bounds`].
     local_bounds: Bounds3,
+    /// Origin-relative world-axis box containing `local_bounds` after `rotation`; equal to
+    /// `local_bounds` without rotation. Every culling, section and selection test uses it.
+    placed_bounds: Bounds3,
+    rotation: Quat,
+    /// `f32` quaternion for the GPU, `Some` only when `rotation` is not the identity.
+    gpu_rotation: Option<[f32; 4]>,
+    /// Vertex colour bytes are palette indices (set by [`Scene3DLayer::insert_palette_indexed`]).
+    palette_colors: bool,
+    /// Sorted unique palette indices used by face vertices (filled at upload).
+    palette_used: Box<[u32]>,
     visible: bool,
     pending_mesh: Option<Arc<Mesh3D>>,
     vertex_buf: Option<VertexRange>,
@@ -258,6 +304,82 @@ struct ChunkEntry {
     ghost: bool,
     opacity: f32,
     material_id: MaterialId,
+}
+
+impl ChunkEntry {
+    fn object_flags(&self) -> u32 {
+        (if self.gpu_rotation.is_some() {
+            OBJECT_FLAG_ROTATED
+        } else {
+            0
+        }) | (if self.palette_colors {
+            OBJECT_FLAG_PALETTE
+        } else {
+            0
+        })
+    }
+
+    /// Direct/packed per-draw uniforms for this chunk at camera-relative `offset_rel`.
+    fn object_uniforms(&self, offset_rel: [f32; 3]) -> ObjectUniforms {
+        ObjectUniforms {
+            offset_rel,
+            scale: 1.0,
+            rotation: self.gpu_rotation.unwrap_or([0.0, 0.0, 0.0, 1.0]),
+            flags: self.object_flags(),
+            _pad: [0; 3],
+        }
+    }
+
+    fn gpu_extra(&self) -> ChunkGpuExtra {
+        ChunkGpuExtra {
+            rotation: self.gpu_rotation,
+            palette: self.palette_colors,
+        }
+    }
+
+    fn transform(&self) -> RigidTransform3 {
+        RigidTransform3 {
+            rotation: self.rotation,
+            translation: self.origin,
+        }
+    }
+
+    /// Origin-relative world-axis box of a chunk-local box (identity without rotation).
+    fn place_local_bounds(&self, local: Bounds3) -> Bounds3 {
+        if self.gpu_rotation.is_some() {
+            self.transform().rotate_bounds(local)
+        } else {
+            local
+        }
+    }
+
+    /// Expresses camera-relative `offset_rel` and `cam_forward` in the chunk's local frame for
+    /// local-space cluster normal-cone tests.
+    fn local_cone_frame(
+        &self,
+        offset_rel: [f32; 3],
+        cam_forward: [f32; 3],
+    ) -> ([f32; 3], [f32; 3]) {
+        if self.gpu_rotation.is_none() {
+            return (offset_rel, cam_forward);
+        }
+        let to_local = |v: [f32; 3]| {
+            self.rotation
+                .conjugate()
+                .rotate(Vec3::new(f64::from(v[0]), f64::from(v[1]), f64::from(v[2])))
+                .to_f32()
+        };
+        (to_local(offset_rel), to_local(cam_forward))
+    }
+}
+
+fn gpu_quat(rotation: Quat) -> Option<[f32; 4]> {
+    (rotation != Quat::IDENTITY).then_some([
+        rotation.x as f32,
+        rotation.y as f32,
+        rotation.z as f32,
+        rotation.w as f32,
+    ])
 }
 
 struct SceneEnvelope {
@@ -335,6 +457,9 @@ pub struct Scene3DLayer {
     dedup_scratch: DedupScratch,
     cpu_bvh_enabled: bool,
     cpu_bvh: Option<SceneBvh>,
+    lighting: SceneLighting,
+    palette: ScenePalette,
+    globals: Option<SceneGlobalsGpu>,
     #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
     profile_batch_uniforms: bool,
     #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
@@ -440,6 +565,9 @@ impl Scene3DLayer {
             dedup_scratch: DedupScratch::default(),
             cpu_bvh_enabled: false,
             cpu_bvh: None,
+            lighting: SceneLighting::DEFAULT,
+            palette: ScenePalette::default(),
+            globals: None,
             #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
             profile_batch_uniforms: true,
             #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
@@ -566,6 +694,24 @@ impl Scene3DLayer {
 
     /// Inserts a 3D mesh chunk anchored at `mesh.origin` and returns its [`Chunk3DId`].
     pub fn insert(&mut self, mesh: Mesh3D) -> Chunk3DId {
+        self.insert_with_colors(mesh, false)
+    }
+
+    /// Inserts a mesh whose vertex colours are palette indices instead of RGBA bytes.
+    ///
+    /// Each face and edge vertex's `color` bytes hold a little-endian `u32` index into this
+    /// layer's palette (see [`crate::vertex::palette_index_color`] and [`Self::set_palette`]).
+    /// Recolouring is then a palette update: no vertex is converted or uploaded again. Indices
+    /// at or past [`Self::palette_len`] draw opaque mid grey. Palette alpha below `255` makes a
+    /// chunk translucent exactly as vertex alpha does, so it is routed to the translucent path.
+    ///
+    /// Picking, BVH queries, culling and sections do not depend on colours and behave as for
+    /// [`Self::insert`].
+    pub fn insert_palette_indexed(&mut self, mesh: Mesh3D) -> Chunk3DId {
+        self.insert_with_colors(mesh, true)
+    }
+
+    fn insert_with_colors(&mut self, mesh: Mesh3D, palette_colors: bool) -> Chunk3DId {
         self.revision.mark_static();
         self.geometry_revision = self.geometry_revision.wrapping_add(1);
         self.scene_envelope = None;
@@ -582,10 +728,24 @@ impl Scene3DLayer {
         } else {
             None
         };
+        let palette_used: Box<[u32]> = if palette_colors {
+            let mut used: Vec<u32> = mesh_palette_indices(&pending_mesh.vertices).collect();
+            used.sort_unstable();
+            used.dedup();
+            used.into_boxed_slice()
+        } else {
+            Box::default()
+        };
+        let has_translucent_palette = palette_colors && self.palette.any_translucent(&palette_used);
         let entry = ChunkEntry {
             generation,
             origin,
             local_bounds,
+            placed_bounds: local_bounds,
+            rotation: Quat::IDENTITY,
+            gpu_rotation: None,
+            palette_colors,
+            palette_used,
             visible: true,
             pending_mesh: Some(pending_mesh),
             vertex_buf: None,
@@ -598,7 +758,7 @@ impl Scene3DLayer {
             pick_bounds_trusted: false,
             section_bounds_trusted: false,
             small_packed: false,
-            has_translucent: false,
+            has_translucent: has_translucent_palette,
             closed_solid,
             ghost: false,
             opacity: 1.0,
@@ -622,6 +782,13 @@ impl Scene3DLayer {
         if !closed_solid {
             self.open_solid_chunks = self.open_solid_chunks.saturating_add(1);
         }
+        self.transform_table.set_extra(
+            index,
+            ChunkGpuExtra {
+                rotation: None,
+                palette: palette_colors,
+            },
+        );
         self.transform_table.mark_chunk(
             index,
             origin,
@@ -675,21 +842,70 @@ impl Scene3DLayer {
     }
 
     /// Updates a chunk's world origin (for moving 3D objects without re-uploading vertices).
+    ///
+    /// Keeps the chunk's rotation (see [`Self::set_transform`]).
     pub fn set_origin(&mut self, id: Chunk3DId, origin: Vec3) {
         if origin.is_finite()
             && let Some(entry) = self.chunk_mut(id)
         {
+            let rotation = entry.rotation;
+            self.place_chunk(id, origin, rotation);
+        }
+    }
+
+    /// Sets a chunk's rigid placement: its mesh-local vertices are rotated by
+    /// `transform.rotation`, then translated to the `f64` world position `transform.translation`
+    /// (which replaces [`Mesh3D::origin`]).
+    ///
+    /// No vertex is converted or uploaded: the GPU applies the rotation to positions and normals
+    /// in the vertex stage, and translation stays camera-relative in `f64`. Frustum, section,
+    /// cluster and GPU culling, section caps, outline bounds, GPU picking and the CPU BVH
+    /// (raycasts and [`iletki_core::SpatialQuery`] snapping and selection) all use the new
+    /// placement. Rotations are proper (no scale or mirror); non-finite transforms are ignored.
+    pub fn set_transform(&mut self, id: Chunk3DId, transform: RigidTransform3) {
+        if !transform.is_finite() || self.chunk_mut(id).is_none() {
+            return;
+        }
+        let t = RigidTransform3::new(transform.rotation, transform.translation);
+        self.place_chunk(id, t.translation, t.rotation);
+    }
+
+    /// Returns the rigid placement of a live chunk (identity rotation unless set with
+    /// [`Self::set_transform`]).
+    #[must_use]
+    pub fn transform(&self, id: Chunk3DId) -> Option<RigidTransform3> {
+        self.chunks
+            .get(id.index)?
+            .as_ref()
+            .filter(|entry| entry.generation == id.generation)
+            .map(ChunkEntry::transform)
+    }
+
+    fn place_chunk(&mut self, id: Chunk3DId, origin: Vec3, rotation: Quat) {
+        if let Some(entry) = self.chunk_mut(id) {
+            let rotation_changed = entry.rotation != rotation;
+            if rotation_changed {
+                entry.rotation = rotation;
+                entry.gpu_rotation = gpu_quat(rotation);
+                entry.placed_bounds = entry.place_local_bounds(entry.local_bounds);
+            }
+            let extra = entry.gpu_extra();
+            let transform = RigidTransform3 {
+                rotation,
+                translation: origin,
+            };
             let visible = entry.visible;
             let has_picks = entry.has_picks;
             let ghost = entry.ghost;
             let opacity = entry.opacity;
             let material_id = entry.material_id;
-            let local_bounds = entry.local_bounds;
+            let local_bounds = entry.placed_bounds;
             let trusted = entry.section_bounds_trusted;
             entry.origin = origin;
             if self.selected_slots.contains(id.index) {
                 self.selected_bounds_revision = self.selected_bounds_revision.wrapping_add(1);
             }
+            self.transform_table.set_extra(id.index, extra);
             self.transform_table.mark_chunk(
                 id.index,
                 origin,
@@ -725,10 +941,82 @@ impl Scene3DLayer {
                 }
             }
             if let Some(bvh) = self.cpu_bvh.as_mut() {
-                bvh.set_origin(id.index, origin);
+                bvh.set_transform(id.index, transform);
             }
             self.revision.mark_static();
         }
+    }
+
+    /// Replaces this layer's lighting. [`SceneLighting::default`] restores the fixed default
+    /// lighting bit for bit. Invalid fields fall back to their defaults
+    /// ([`SceneLighting::sanitized`]). Only a small uniform is uploaded.
+    pub fn set_lighting(&mut self, lighting: SceneLighting) {
+        let lighting = lighting.sanitized();
+        if self.lighting != lighting {
+            self.lighting = lighting;
+            self.revision.mark_static();
+        }
+    }
+
+    /// Returns this layer's lighting.
+    #[must_use]
+    pub fn lighting(&self) -> SceneLighting {
+        self.lighting
+    }
+
+    /// Replaces the palette used by chunks inserted with [`Self::insert_palette_indexed`].
+    ///
+    /// Colours are RGBA bytes with the same meaning as [`crate::Vertex3D::color`]. Only the
+    /// palette texture is uploaded; chunks whose used entries change between opaque and
+    /// translucent are re-routed without touching their vertices. At most `2^24` entries are
+    /// kept, and the GPU holds as many as its texture limits allow.
+    pub fn set_palette(&mut self, colors: &[[u8; 4]]) {
+        self.palette.set_all(colors, MAX_PALETTE_LEN);
+        self.refresh_palette_translucency(None);
+    }
+
+    /// Sets one existing palette entry. Returns `false` if `index` is out of range.
+    pub fn set_palette_color(&mut self, index: u32, color: [u8; 4]) -> bool {
+        let before = self.palette.revision();
+        if !self.palette.set_one(index, color) {
+            return false;
+        }
+        if self.palette.revision() != before {
+            self.refresh_palette_translucency(Some(index));
+        }
+        true
+    }
+
+    /// Number of palette entries.
+    #[must_use]
+    pub fn palette_len(&self) -> usize {
+        self.palette.len()
+    }
+
+    /// Returns palette entry `index`, if present.
+    #[must_use]
+    pub fn palette_color(&self, index: u32) -> Option<[u8; 4]> {
+        self.palette.get(index)
+    }
+
+    fn refresh_palette_translucency(&mut self, changed: Option<u32>) {
+        let mut rerouted = false;
+        for chunk in self.chunks.iter_mut().flatten() {
+            if !chunk.palette_colors
+                || changed.is_some_and(|i| chunk.palette_used.binary_search(&i).is_err())
+            {
+                continue;
+            }
+            let translucent = self.palette.any_translucent(&chunk.palette_used);
+            if translucent != chunk.has_translucent {
+                chunk.has_translucent = translucent;
+                rerouted = true;
+            }
+        }
+        if rerouted {
+            self.geometry_revision = self.geometry_revision.wrapping_add(1);
+        }
+        self.revision.mark_static();
     }
 
     /// Toggles visibility of a chunk.
@@ -1002,6 +1290,9 @@ impl Scene3DLayer {
                 bvh.set_lazy_instance(slot, entry.origin, entry.visible, bounds, move || {
                     triangle_bvh_from_mesh3d(&mesh_arc)
                 });
+                if entry.gpu_rotation.is_some() {
+                    bvh.set_transform(slot, entry.transform());
+                }
             }
         }
         self.cpu_bvh = Some(bvh);
@@ -1033,9 +1324,9 @@ impl Scene3DLayer {
     pub fn world_bounds(&self) -> Bounds3 {
         let mut bounds = Bounds3::EMPTY;
         for entry in self.chunks.iter().flatten() {
-            if entry.visible && entry.origin.is_finite() && !entry.local_bounds.is_empty() {
-                bounds.include(entry.origin + entry.local_bounds.min);
-                bounds.include(entry.origin + entry.local_bounds.max);
+            if entry.visible && entry.origin.is_finite() && !entry.placed_bounds.is_empty() {
+                bounds.include(entry.origin + entry.placed_bounds.min);
+                bounds.include(entry.origin + entry.placed_bounds.max);
             }
         }
         bounds
@@ -1047,19 +1338,21 @@ impl Scene3DLayer {
     /// a single immutable `Arc<TriangleBvh>` across many chunk placements. Returns `false` if `id`
     /// is stale or removed.
     pub fn set_chunk_bvh(&mut self, id: Chunk3DId, blas: Arc<TriangleBvh>) -> bool {
-        let Some((origin, visible)) = self
+        let Some((transform, visible)) = self
             .chunks
             .get(id.index)
             .and_then(Option::as_ref)
             .filter(|entry| entry.generation == id.generation)
-            .map(|entry| (entry.origin, entry.visible))
+            .map(|entry| (entry.transform(), entry.visible))
         else {
             return false;
         };
         self.cpu_bvh_enabled = true;
-        self.cpu_bvh
-            .get_or_insert_with(SceneBvh::new)
-            .set_instance(id.index, origin, visible, blas);
+        let bvh = self.cpu_bvh.get_or_insert_with(SceneBvh::new);
+        bvh.set_instance(id.index, transform.translation, visible, blas);
+        if transform.has_rotation() {
+            bvh.set_transform(id.index, transform);
+        }
         true
     }
 
@@ -1592,7 +1885,10 @@ impl Scene3DLayer {
         self.style_pipelines = None;
         self.oit_pipelines = None;
         self.pipelines_generation = self.pipelines_generation.wrapping_add(1);
-        self.pipelines = Some(ScenePipelines::build(ctx, want_storage));
+        let globals = self
+            .globals
+            .get_or_insert_with(|| SceneGlobalsGpu::new(ctx.device));
+        self.pipelines = Some(ScenePipelines::build(ctx, want_storage, &globals.layout));
     }
 
     fn cap_scene_bounds(&mut self) -> (Option<Bounds3>, bool) {
@@ -1610,11 +1906,11 @@ impl Scene3DLayer {
                 continue;
             }
             if chunk.section_bounds_trusted
-                && !chunk.local_bounds.is_empty()
+                && !chunk.placed_bounds.is_empty()
                 && chunk.origin.is_finite()
             {
-                let wmin = chunk.origin + chunk.local_bounds.min;
-                let wmax = chunk.origin + chunk.local_bounds.max;
+                let wmin = chunk.origin + chunk.placed_bounds.min;
+                let wmax = chunk.origin + chunk.placed_bounds.max;
                 if wmin.is_finite() && wmax.is_finite() {
                     bounds.include(wmin);
                     bounds.include(wmax);
@@ -1722,7 +2018,7 @@ impl Scene3DLayer {
                 let mut bounds = SectionGroup::default();
                 for chunk in chunks.iter().flatten() {
                     if chunk.section_bounds_trusted {
-                        bounds.include(chunk.origin, chunk.local_bounds);
+                        bounds.include(chunk.origin, chunk.placed_bounds);
                     } else if chunk.vertex_count != 0 || chunk.edge_count != 0 {
                         bounds.mark_untrusted();
                     }
@@ -1772,10 +2068,10 @@ impl Scene3DLayer {
                         {
                             continue;
                         }
-                        if chunk.section_bounds_trusted && !chunk.local_bounds.is_empty() {
+                        if chunk.section_bounds_trusted && !chunk.placed_bounds.is_empty() {
                             let world = Bounds3::from_corners(
-                                chunk.origin + chunk.local_bounds.min,
-                                chunk.origin + chunk.local_bounds.max,
+                                chunk.origin + chunk.placed_bounds.min,
+                                chunk.origin + chunk.placed_bounds.max,
                             );
                             if !world.is_empty()
                                 && (!plane_crosses_bounds(*plane, world)
@@ -1791,10 +2087,7 @@ impl Scene3DLayer {
                         if geometry.is_direct() {
                             view_caps.push_direct(
                                 chunk_idx,
-                                ObjectUniforms {
-                                    offset_rel: (chunk.origin - cam_pos).to_f32(),
-                                    scale: 1.0,
-                                },
+                                chunk.object_uniforms((chunk.origin - cam_pos).to_f32()),
                             );
                         } else {
                             storage_entries.push((chunk_idx, geometry));
@@ -1825,10 +2118,10 @@ impl Scene3DLayer {
                         {
                             continue;
                         }
-                        if chunk.section_bounds_trusted && !chunk.local_bounds.is_empty() {
+                        if chunk.section_bounds_trusted && !chunk.placed_bounds.is_empty() {
                             let world = Bounds3::from_corners(
-                                chunk.origin + chunk.local_bounds.min,
-                                chunk.origin + chunk.local_bounds.max,
+                                chunk.origin + chunk.placed_bounds.min,
+                                chunk.origin + chunk.placed_bounds.max,
                             );
                             if !world.is_empty()
                                 && (!plane_crosses_bounds(*plane, world)
@@ -1841,10 +2134,7 @@ impl Scene3DLayer {
                             continue;
                         };
                         let chunk_idx = base + local_idx;
-                        let uniforms = ObjectUniforms {
-                            offset_rel: (chunk.origin - cam_pos).to_f32(),
-                            scale: 1.0,
-                        };
+                        let uniforms = chunk.object_uniforms((chunk.origin - cam_pos).to_f32());
                         if packed_layout.is_some() && !geometry.is_direct() {
                             if let Some(dst) = view_caps.plane_fallback_packed.get_mut(slot) {
                                 dst.push(geometry, uniforms, chunk_idx);
@@ -1979,6 +2269,7 @@ impl Scene3DLayer {
                 p.packed.as_ref().map(|pk| &pk.layout),
                 p.storage.as_ref().map(|st| &st.layout),
                 storage_mat_layout,
+                &p.globals_layout,
                 p.dynamic_uniforms,
                 p.flat_support.is_some(),
                 use_either,
@@ -2066,10 +2357,7 @@ impl Scene3DLayer {
                 {
                     view_oit.push_direct(
                         chunk_idx,
-                        ObjectUniforms {
-                            offset_rel: (chunk.origin - cam_pos).to_f32(),
-                            scale: 1.0,
-                        },
+                        chunk.object_uniforms((chunk.origin - cam_pos).to_f32()),
                         make_direct_meta(chunk),
                     );
                 }
@@ -2102,10 +2390,10 @@ impl Scene3DLayer {
                 if !is_xray && !Self::chunk_is_translucent(chunk, &self.materials) {
                     continue;
                 }
-                if chunk.section_bounds_trusted && !chunk.local_bounds.is_empty() {
+                if chunk.section_bounds_trusted && !chunk.placed_bounds.is_empty() {
                     let world = Bounds3::from_corners(
-                        chunk.origin + chunk.local_bounds.min,
-                        chunk.origin + chunk.local_bounds.max,
+                        chunk.origin + chunk.placed_bounds.min,
+                        chunk.origin + chunk.placed_bounds.max,
                     );
                     if !world.is_empty() && !frustum.intersects_bounds_world(world, cam_pos) {
                         continue;
@@ -2114,10 +2402,7 @@ impl Scene3DLayer {
                 let Some(geometry) = chunk.vertex_buf.as_ref() else {
                     continue;
                 };
-                let uniforms = ObjectUniforms {
-                    offset_rel: (chunk.origin - cam_pos).to_f32(),
-                    scale: 1.0,
-                };
+                let uniforms = chunk.object_uniforms((chunk.origin - cam_pos).to_f32());
                 let needs_per_chunk_meta = chunk.material_id != MaterialId::DEFAULT
                     || chunk.ghost
                     || chunk.opacity < 0.999;
@@ -2217,6 +2502,7 @@ impl Scene3DLayer {
         oit_active: bool,
         is_xray: bool,
         uses_style_pipelines: bool,
+        globals_bg: Option<&wgpu::BindGroup>,
     ) {
         let can_bundle = view.retained_full_scene
             && !view.gpu_cull_active
@@ -2340,6 +2626,9 @@ impl Scene3DLayer {
                     multiview: None,
                 });
         enc.set_bind_group(0, ctx.camera_bind_group, &[]);
+        if let Some(globals_bg) = globals_bg {
+            enc.set_bind_group(3, globals_bg, &[]);
+        }
         if view.storage_faces.has_packed() {
             let face_pipelines = match cull_faces {
                 Some(c) => PaintPipelines {
@@ -2445,11 +2734,11 @@ impl Scene3DLayer {
                             env_rel_max[2] = env_rel_max[2].max(meta.bounds_rel[5]);
                             used_rel_env = true;
                         } else if let Some(Some(chunk)) = self.chunks.get(slot) {
-                            if chunk.local_bounds.is_empty() || !chunk.origin.is_finite() {
+                            if chunk.placed_bounds.is_empty() || !chunk.origin.is_finite() {
                                 env_valid = false;
                             } else {
-                                env_bounds.include(chunk.origin + chunk.local_bounds.min);
-                                env_bounds.include(chunk.origin + chunk.local_bounds.max);
+                                env_bounds.include(chunk.origin + chunk.placed_bounds.min);
+                                env_bounds.include(chunk.origin + chunk.placed_bounds.max);
                                 used_world_env = true;
                             }
                         }
@@ -2476,11 +2765,11 @@ impl Scene3DLayer {
                         return None;
                     }
                     if need_env && env_valid {
-                        if chunk.local_bounds.is_empty() || !chunk.origin.is_finite() {
+                        if chunk.placed_bounds.is_empty() || !chunk.origin.is_finite() {
                             env_valid = false;
                         } else {
-                            env_bounds.include(chunk.origin + chunk.local_bounds.min);
-                            env_bounds.include(chunk.origin + chunk.local_bounds.max);
+                            env_bounds.include(chunk.origin + chunk.placed_bounds.min);
+                            env_bounds.include(chunk.origin + chunk.placed_bounds.max);
                             used_world_env = true;
                         }
                     }
@@ -2514,12 +2803,12 @@ impl Scene3DLayer {
                     env_rel_max[2] = env_rel_max[2].max(meta.bounds_rel[5]);
                     used_rel_env = true;
                 } else if let Some(Some(chunk)) = self.chunks.get(slot) {
-                    if chunk.local_bounds.is_empty() || !chunk.origin.is_finite() {
+                    if chunk.placed_bounds.is_empty() || !chunk.origin.is_finite() {
                         env_valid = false;
                         break;
                     }
-                    env_bounds.include(chunk.origin + chunk.local_bounds.min);
-                    env_bounds.include(chunk.origin + chunk.local_bounds.max);
+                    env_bounds.include(chunk.origin + chunk.placed_bounds.min);
+                    env_bounds.include(chunk.origin + chunk.placed_bounds.max);
                     used_world_env = true;
                 }
             }
@@ -3227,6 +3516,9 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
             pass.set_viewport(0.0, 0.0, aw as f32, ah as f32, 0.0, 1.0);
             pass.set_scissor_rect(0, 0, aw, ah);
             pass.set_bind_group(0, ctx.camera_bind_group, &[]);
+            if let Some(globals) = self.globals.as_ref() {
+                pass.set_bind_group(3, globals.bind_group(), &[]);
+            }
 
             if !view_oit.direct_chunks.is_empty() {
                 let mut active_flat: Option<bool> = None;
@@ -3325,6 +3617,13 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
     fn prepare(&mut self, ctx: &mut PrepareCtx<'_, W>) -> bool {
         self.prune_closed_viewports();
         self.ensure_pipelines(ctx);
+        if let Some(globals) = self.globals.as_mut()
+            && globals.sync(ctx.device, ctx.queue, &self.lighting, &mut self.palette)
+        {
+            for view in &mut self.views {
+                view.opaque_bundle = None;
+            }
+        }
         let section = SectionAa::for_viewport(ctx).filter(|_| !ctx.camera.clip_planes().is_empty());
         self.use_antialiased_section = section.is_some();
         let Some(p) = &self.pipelines else {
@@ -3405,6 +3704,8 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                 mesh: Arc<Mesh3D>,
                 pack: bool,
                 pack_edges: bool,
+                /// `Some(translucent)` for palette-indexed chunks (alpha comes from the palette).
+                palette_translucent: Option<bool>,
             }
             struct PreprocessedJob {
                 chunk_index: usize,
@@ -3471,6 +3772,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                         mesh,
                         pack,
                         pack_edges,
+                        palette_translucent: chunk.palette_colors.then_some(chunk.has_translucent),
                     });
                 }
             }
@@ -3485,7 +3787,9 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                  -> PreprocessedJob {
                     let face_bounds = bounds_cover_vertices(job.local_bounds, &job.mesh.vertices);
                     let edge_bounds = bounds_cover_vertices(job.local_bounds, &job.mesh.edges);
-                    let has_translucent = job.mesh.vertices.iter().any(|v| v.color[3] < 255);
+                    let has_translucent = job
+                        .palette_translucent
+                        .unwrap_or_else(|| job.mesh.vertices.iter().any(|v| v.color[3] < 255));
                     #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
                     let prep_start = std::time::Instant::now();
                     let clusters = if !has_translucent
@@ -3869,7 +4173,9 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                     && (pack_edges || mesh.edges.is_empty())
                     && mesh.vertices.len().saturating_add(mesh.edges.len())
                         <= MAX_DEFERRED_SECTION_VERTICES;
-                chunk.has_translucent = mesh.vertices.iter().any(|v| v.color[3] < 255);
+                if !chunk.palette_colors {
+                    chunk.has_translucent = mesh.vertices.iter().any(|v| v.color[3] < 255);
+                }
                 if mesh.vertices.is_empty() {
                     chunk.vertex_buf = None;
                     chunk.vertex_count = 0;
@@ -4307,7 +4613,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                             let chunk = self.chunks.get(index)?.as_ref()?;
                             (chunk.visible && chunk.vertex_count != 0).then_some((
                                 index,
-                                chunk.local_bounds,
+                                chunk.placed_bounds,
                                 chunk.origin,
                             ))
                         }),
@@ -4418,8 +4724,8 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                             }
                             if chunk.section_bounds_trusted {
                                 let bounds = Bounds3::from_corners(
-                                    chunk.origin + chunk.local_bounds.min,
-                                    chunk.origin + chunk.local_bounds.max,
+                                    chunk.origin + chunk.placed_bounds.min,
+                                    chunk.origin + chunk.placed_bounds.max,
                                 );
                                 if !bounds.is_empty()
                                     && !frustum.intersects_bounds_world(bounds, cam_pos)
@@ -4431,7 +4737,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                             if chunk.section_bounds_trusted
                                 && section_volume
                                     .as_ref()
-                                    .is_some_and(|v| v.excludes(chunk.local_bounds, offset_rel))
+                                    .is_some_and(|v| v.excludes(chunk.placed_bounds, offset_rel))
                             {
                                 continue;
                             }
@@ -4452,10 +4758,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                                 || edge_extra.is_some_and(VertexRange::is_direct);
                             let draw_index = if needs_direct {
                                 let idx = view.draws.len();
-                                let uniforms = ObjectUniforms {
-                                    offset_rel,
-                                    scale: 1.0,
-                                };
+                                let uniforms = chunk.object_uniforms(offset_rel);
                                 view.draws.push(PreparedObject {
                                     chunk: chunk_index,
                                     section_culled: false,
@@ -4544,7 +4847,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                             continue;
                         }
                         if chunk.section_bounds_trusted {
-                            bounds.include(chunk.origin, chunk.local_bounds);
+                            bounds.include(chunk.origin, chunk.placed_bounds);
                         } else {
                             bounds.mark_untrusted();
                             all_trusted = false;
@@ -4588,7 +4891,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                             let mut bounds = SectionGroup::default();
                             for chunk in chunks.iter().flatten() {
                                 if chunk.section_bounds_trusted {
-                                    bounds.include(chunk.origin, chunk.local_bounds);
+                                    bounds.include(chunk.origin, chunk.placed_bounds);
                                 } else if chunk.vertex_count != 0 || chunk.edge_count != 0 {
                                     bounds.mark_untrusted();
                                 }
@@ -4659,10 +4962,8 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                                     continue;
                                 }
                                 let draw_index = view.draws.len();
-                                let uniforms = ObjectUniforms {
-                                    offset_rel: (chunk.origin - cam_pos).to_f32(),
-                                    scale: 1.0,
-                                };
+                                let uniforms =
+                                    chunk.object_uniforms((chunk.origin - cam_pos).to_f32());
                                 view.draws.push(PreparedObject {
                                     chunk: chunk_index,
                                     section_culled: false,
@@ -4734,6 +5035,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                         oit_active,
                         is_xray,
                         uses_style,
+                        self.globals.as_ref().map(SceneGlobalsGpu::bind_group),
                     );
                     #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
                     drop(visibility);
@@ -4834,8 +5136,8 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                                 frustum_tests += 1;
                             }
                             let bounds = Bounds3::from_corners(
-                                chunk.origin + chunk.local_bounds.min,
-                                chunk.origin + chunk.local_bounds.max,
+                                chunk.origin + chunk.placed_bounds.min,
+                                chunk.origin + chunk.placed_bounds.max,
                             );
                             if !bounds.is_empty()
                                 && !frustum.intersects_bounds_world(bounds, cam_pos)
@@ -4867,7 +5169,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                                         if profiling {
                                             section_tests += 1;
                                         }
-                                        volume.excludes(chunk.local_bounds, offset_rel())
+                                        volume.excludes(chunk.placed_bounds, offset_rel())
                                     })
                                 }
                             };
@@ -4894,10 +5196,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                             || (edge_direct && !section_culled)
                         {
                             let idx = view.draws.len();
-                            let uniforms = ObjectUniforms {
-                                offset_rel: offset_rel(),
-                                scale: 1.0,
-                            };
+                            let uniforms = chunk.object_uniforms(offset_rel());
                             view.draws.push(PreparedObject {
                                 chunk: chunk_slot,
                                 section_culled,
@@ -4932,18 +5231,20 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                                         ctx.camera.projection,
                                         Projection::Perspective3D { .. }
                                     );
+                                    let (cone_offset, cone_fwd) =
+                                        chunk.local_cone_frame(offset, cam_fwd);
                                     let _omitted = ranges.visit_visible(
                                         |cluster| {
                                             if cull_backfaces
                                                 && cluster.is_backfacing(
-                                                    offset,
-                                                    cam_fwd,
+                                                    cone_offset,
+                                                    cone_fwd,
                                                     is_perspective,
                                                 )
                                             {
                                                 return false;
                                             }
-                                            let bounds = cluster.bounds;
+                                            let bounds = chunk.place_local_bounds(cluster.bounds);
                                             volume.map_or_else(
                                                 || {
                                                     section_ref
@@ -5089,7 +5390,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                         let mut bounds = SectionGroup::default();
                         for chunk in chunks.iter().flatten() {
                             if chunk.section_bounds_trusted {
-                                bounds.include(chunk.origin, chunk.local_bounds);
+                                bounds.include(chunk.origin, chunk.placed_bounds);
                             } else if chunk.vertex_count != 0 || chunk.edge_count != 0 {
                                 bounds.mark_untrusted();
                             }
@@ -5131,7 +5432,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                         && ((relation == SectionRelation::Outside && chunk.section_bounds_trusted)
                             || (chunk.pick_bounds_trusted
                                 && !volume.intersects(
-                                    chunk.local_bounds,
+                                    chunk.placed_bounds,
                                     offset_rel,
                                     pick_section,
                                 )))
@@ -5153,7 +5454,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                             if pick_volume.is_some() || section_ref.is_some() {
                                 let _omitted = ranges.visit_visible(
                                     |cluster| {
-                                        let bounds = cluster.bounds;
+                                        let bounds = chunk.place_local_bounds(cluster.bounds);
                                         pick_volume.as_ref().map_or_else(
                                             || {
                                                 section_ref
@@ -5182,10 +5483,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                         }
                     } else {
                         let draw_index = view.draws.len();
-                        let uniforms = ObjectUniforms {
-                            offset_rel,
-                            scale: 1.0,
-                        };
+                        let uniforms = chunk.object_uniforms(offset_rel);
                         view.draws.push(PreparedObject {
                             chunk: group_index * SECTION_GROUP_SIZE + slot,
                             section_culled: false,
@@ -5252,7 +5550,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                     let mut bounds = SectionGroup::default();
                     for chunk in chunks.iter().flatten() {
                         if chunk.section_bounds_trusted {
-                            bounds.include(chunk.origin, chunk.local_bounds);
+                            bounds.include(chunk.origin, chunk.placed_bounds);
                         } else if chunk.vertex_count != 0 || chunk.edge_count != 0 {
                             bounds.mark_untrusted();
                         }
@@ -5311,7 +5609,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                     if !chunk.has_picks
                         || (relation == SectionRelation::Outside && chunk.section_bounds_trusted)
                         || (chunk.pick_bounds_trusted
-                            && !volume.intersects(chunk.local_bounds, offset_rel, pick_section))
+                            && !volume.intersects(chunk.placed_bounds, offset_rel, pick_section))
                     {
                         continue;
                     }
@@ -5321,8 +5619,8 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                         frustum_tests += 1;
                     }
                     let bounds = Bounds3::from_corners(
-                        chunk.origin + chunk.local_bounds.min,
-                        chunk.origin + chunk.local_bounds.max,
+                        chunk.origin + chunk.placed_bounds.min,
+                        chunk.origin + chunk.placed_bounds.max,
                     );
                     if !bounds.is_empty() && !frustum.intersects_bounds_world(bounds, cam_pos) {
                         continue;
@@ -5346,7 +5644,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                                 if profiling {
                                     section_tests += 1;
                                 }
-                                volume.excludes(chunk.local_bounds, offset_rel)
+                                volume.excludes(chunk.placed_bounds, offset_rel)
                             })
                         }
                     };
@@ -5366,10 +5664,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                     section_culled,
                     bridge_section_gap: bridge_group,
                     direct_slot: None,
-                    uniforms: ObjectUniforms {
-                        offset_rel,
-                        scale: 1.0,
-                    },
+                    uniforms: chunk.object_uniforms(offset_rel),
                 });
             }
         }
@@ -5446,18 +5741,20 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                                     ctx.camera.projection,
                                     Projection::Perspective3D { .. }
                                 );
+                                let (cone_offset, cone_fwd) =
+                                    chunk.local_cone_frame(offset, cam_fwd);
                                 let _omitted = ranges.visit_visible(
                                     |cluster| {
                                         if cull_backfaces
                                             && cluster.is_backfacing(
-                                                offset,
-                                                cam_fwd,
+                                                cone_offset,
+                                                cone_fwd,
                                                 is_perspective,
                                             )
                                         {
                                             return false;
                                         }
-                                        let bounds = cluster.bounds;
+                                        let bounds = chunk.place_local_bounds(cluster.bounds);
                                         volume.map_or_else(
                                             || section.is_none_or(|s| !s.excludes(bounds, offset)),
                                             |volume| volume.intersects(bounds, offset, section),
@@ -5599,6 +5896,9 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
         let Some(p) = &self.pipelines else {
             return;
         };
+        if let Some(globals) = self.globals.as_ref() {
+            pass.set_bind_group(3, globals.bind_group(), &[]);
+        }
         let mask = p
             .section
             .as_ref()
@@ -5719,6 +6019,9 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
         let Some(p) = &self.pipelines else {
             return;
         };
+        if let Some(globals) = self.globals.as_ref() {
+            pass.set_bind_group(3, globals.bind_group(), &[]);
+        }
         let Some(gpu_scene) = &self.gpu_cull_scene else {
             return;
         };
@@ -5885,6 +6188,9 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
         let Some(p) = &self.pipelines else {
             return;
         };
+        if let Some(globals) = self.globals.as_ref() {
+            pass.set_bind_group(3, globals.bind_group(), &[]);
+        }
         let Some(view) = self.views.iter().find(|view| {
             view.id == ctx.viewport_id && view.picking == (phase == DrawPhase::Picking)
         }) else {

@@ -6,7 +6,43 @@ struct ObjectUniforms {
     // (chunk_origin - camera_pos) computed in f64 on CPU, plus uniform scale for gizmos.
     offset_rel: vec3<f32>,
     scale: f32,
+    // Unit quaternion (x, y, z, w), applied to local positions and normals when bit 0 is set.
+    rotation: vec4<f32>,
+    // Bit 0: rotated. Bit 1: vertex colour bytes are little-endian palette indices.
+    flags: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 };
+
+const OBJECT_ROTATED: u32 = 1u;
+const OBJECT_PALETTE: u32 = 2u;
+
+fn object_rotate(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
+    let t = 2.0 * cross(q.xyz, v);
+    return v + q.w * t + cross(q.xyz, t);
+}
+
+fn object_position(placement: ObjectUniforms, p: vec3<f32>) -> vec3<f32> {
+    if ((placement.flags & OBJECT_ROTATED) != 0u) {
+        return object_rotate(placement.rotation, p * placement.scale) + placement.offset_rel;
+    }
+    return p * placement.scale + placement.offset_rel;
+}
+
+fn object_normal(placement: ObjectUniforms, n: vec3<f32>) -> vec3<f32> {
+    if ((placement.flags & OBJECT_ROTATED) != 0u) {
+        return object_rotate(placement.rotation, n);
+    }
+    return n;
+}
+
+fn object_color(placement: ObjectUniforms, c: vec4<f32>) -> vec4<f32> {
+    if ((placement.flags & OBJECT_PALETTE) != 0u) {
+        return iletki_palette_color(c);
+    }
+    return c;
+}
 
 @group(1) @binding(0)
 var<uniform> object: ObjectUniforms;
@@ -40,12 +76,12 @@ struct PickOut {
 };
 
 fn mesh_vertex_with_object(v: VertIn, placement: ObjectUniforms) -> ColorOut {
-    let pos_rel = v.position * placement.scale + placement.offset_rel;
+    let pos_rel = object_position(placement, v.position);
     var out: ColorOut;
     out.clip_pos = iletki_project_3d(pos_rel);
     out.pos_rel = pos_rel;
-    out.normal = v.normal;
-    out.color = v.color;
+    out.normal = object_normal(placement, v.normal);
+    out.color = object_color(placement, v.color);
     return out;
 }
 
@@ -80,7 +116,7 @@ fn vs_edge(v: VertIn) -> ColorOut {
 }
 
 fn mask_vertex_pos(position: vec3<f32>, placement: ObjectUniforms) -> MaskOut {
-    let pos_rel = position * placement.scale + placement.offset_rel;
+    let pos_rel = object_position(placement, position);
     var out: MaskOut;
     out.clip_pos = iletki_project_3d(pos_rel);
     out.pos_rel = pos_rel;
@@ -97,7 +133,7 @@ fn vs_mask(v: VertIn) -> MaskOut {
 }
 
 fn pick_vertex(position: vec3<f32>, placement: ObjectUniforms, id: vec2<u32>) -> PickOut {
-    let pos_rel = position * placement.scale + placement.offset_rel;
+    let pos_rel = object_position(placement, position);
     var out: PickOut;
     out.clip_pos = iletki_project_3d(pos_rel);
     out.pos_rel = pos_rel;
@@ -111,6 +147,9 @@ fn vs_mesh_pick(@location(0) position: vec3<f32>, p: PickIn) -> PickOut {
 }
 
 fn shade_mesh(pos_rel: vec3<f32>, normal: vec3<f32>, color: vec4<f32>, is_front: bool) -> vec4<f32> {
+    if (iletki_lighting_is_custom()) {
+        return shade_mesh_custom(pos_rel, normal, color, is_front);
+    }
     let n_raw = normalize(normal);
     // Flip normals on interior back-faces revealed by section clip planes and shade slightly
     // darker so cutaway cavities read cleanly like professional CAD/BIM viewports.
@@ -130,6 +169,31 @@ fn shade_mesh(pos_rel: vec3<f32>, normal: vec3<f32>, color: vec4<f32>, is_front:
     let shade = min(hemi + key + fill + head, 1.05) * back_tint;
     let base_rgb = iletki_color_to_target(color.rgb);
     let lit = base_rgb * shade + vec3<f32>(spec * back_tint);
+    return vec4<f32>(lit, color.a);
+}
+
+// Host-configured lighting (`Scene3DLayer::set_lighting`). Reduces to `shade_mesh` above with
+// the default `SceneLighting`, which never takes this path.
+fn shade_mesh_custom(
+    pos_rel: vec3<f32>,
+    normal: vec3<f32>,
+    color: vec4<f32>,
+    is_front: bool,
+) -> vec4<f32> {
+    let l = iletki_lighting();
+    let n_raw = normalize(normal);
+    let n = select(-n_raw, n_raw, is_front);
+    let view_dir = normalize(-pos_rel);
+    let ambient = mix(l.ground.rgb, l.sky.rgb, dot(n, l.up.xyz) * 0.5 + 0.5);
+    let key = max(dot(n, l.key.xyz), 0.0) * l.key_color.rgb * l.key_color.w;
+    let fill = max(dot(n, l.fill.xyz), 0.0) * l.fill_color.rgb * l.fill_color.w;
+    let head = max(dot(n, view_dir), 0.0) * l.key.w;
+    let half_v = normalize(l.key.xyz + view_dir);
+    let spec = pow(max(dot(n, half_v), 0.0), l.fill.w) * l.sky.w;
+    let back_tint = select(l.up.w, 1.0, is_front);
+    let shade = min(ambient + key + fill + vec3<f32>(head), vec3<f32>(l.ground.w)) * back_tint;
+    let base_rgb = iletki_color_to_target(color.rgb);
+    let lit = base_rgb * shade + l.key_color.rgb * (spec * back_tint);
     return vec4<f32>(lit, color.a);
 }
 

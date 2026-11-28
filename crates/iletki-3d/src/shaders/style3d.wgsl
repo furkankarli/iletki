@@ -22,8 +22,8 @@ struct StyleOut {
 };
 
 fn style_vertex(position: vec3<f32>, normal: vec3<f32>, placement: ObjectUniforms, chunk_id: u32) -> StyleOut {
-    let pos_rel = position * placement.scale + placement.offset_rel;
-    return StyleOut(iletki_project_3d(pos_rel), pos_rel, normal, chunk_id);
+    let pos_rel = object_position(placement, position);
+    return StyleOut(iletki_project_3d(pos_rel), pos_rel, object_normal(placement, normal), chunk_id);
 }
 
 fn style_edge_vertex(position: vec3<f32>, normal: vec3<f32>, placement: ObjectUniforms, chunk_id: u32) -> StyleOut {

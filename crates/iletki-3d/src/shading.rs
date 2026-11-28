@@ -209,6 +209,8 @@ pub(crate) struct ScenePipelines {
     pub(crate) vertex_layout: VertexLayout,
     pub(crate) flat_support: Option<FlatSupport>,
     pub(crate) object_layout: wgpu::BindGroupLayout,
+    /// `@group(3)` scene globals layout shared by every colour pipeline.
+    pub(crate) globals_layout: wgpu::BindGroupLayout,
     pub(crate) pipeline_layout: wgpu::PipelineLayout,
     pub(crate) dynamic_uniforms: bool,
     pub(crate) lit: wgpu::RenderPipeline,
@@ -1379,13 +1381,17 @@ impl ScenePipelines {
             && self.storage.is_some() == want_storage
     }
 
-    pub(crate) fn build<W>(ctx: &PrepareCtx<'_, W>, want_storage: bool) -> Self {
+    pub(crate) fn build<W>(
+        ctx: &PrepareCtx<'_, W>,
+        want_storage: bool,
+        globals_layout: &wgpu::BindGroupLayout,
+    ) -> Self {
         let section_aa = SectionAa::for_viewport(ctx);
         let flat_support = provoking::detect_flat_support(ctx.device, ctx.queue);
         let use_either = flat_support.is_some_and(|s| s.use_either)
             || ctx.device.adapter_info().backend == wgpu::Backend::Gl;
         let wgsl = provoking::adapt_flat_sampling(
-            &format!("{CAMERA_WGSL}\n{}", include_str!("shaders/mesh3d.wgsl")),
+            &format!("{CAMERA_WGSL}\n{}", crate::globals::MESH3D_WITH_GLOBALS),
             use_either,
         );
         let shader = ctx
@@ -1431,7 +1437,12 @@ impl ScenePipelines {
             .device
             .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("iletki-3d mesh pipeline layout"),
-                bind_group_layouts: &[Some(ctx.camera_bind_group_layout), Some(&object_layout)],
+                bind_group_layouts: &[
+                    Some(ctx.camera_bind_group_layout),
+                    Some(&object_layout),
+                    None,
+                    Some(globals_layout),
+                ],
                 immediate_size: 0,
             });
         let vertex_layout = VertexLayout::for_device(ctx.device);
@@ -1554,7 +1565,12 @@ impl ScenePipelines {
                         } else {
                             "iletki-3d packed geometry layout"
                         }),
-                        bind_group_layouts: &[Some(ctx.camera_bind_group_layout), Some(&layout)],
+                        bind_group_layouts: &[
+                            Some(ctx.camera_bind_group_layout),
+                            Some(&layout),
+                            None,
+                            Some(globals_layout),
+                        ],
                         immediate_size: 0,
                     });
             let storage_wgsl = if is_storage {
@@ -1965,6 +1981,7 @@ impl ScenePipelines {
             vertex_layout,
             flat_support,
             object_layout,
+            globals_layout: globals_layout.clone(),
             pipeline_layout,
             dynamic_uniforms,
             lit,
@@ -2001,7 +2018,7 @@ impl ScenePipelines {
         let base_wgsl = provoking::adapt_flat_sampling(
             &format!(
                 "{CAMERA_WGSL}\n{}\n{}",
-                include_str!("shaders/mesh3d.wgsl"),
+                crate::globals::MESH3D_WITH_GLOBALS,
                 include_str!("shaders/mesh3d_select.wgsl")
             ),
             use_either,
@@ -2380,13 +2397,14 @@ impl ScenePipelines {
                             Some(ctx.camera_bind_group_layout),
                             Some(&self.object_layout),
                             Some(&direct_material_layout),
+                            Some(&self.globals_layout),
                         ],
                         immediate_size: 0,
                     });
             let direct_wgsl = provoking::adapt_flat_sampling(
                 &format!(
                     "{CAMERA_WGSL}\n{}\n{}\n{}",
-                    include_str!("shaders/mesh3d.wgsl"),
+                    crate::globals::MESH3D_WITH_GLOBALS,
                     include_str!("shaders/material3d.wgsl"),
                     include_str!("shaders/mesh3d_material_direct.wgsl")
                 ),
@@ -2540,13 +2558,15 @@ impl ScenePipelines {
                             bind_group_layouts: &[
                                 Some(ctx.camera_bind_group_layout),
                                 Some(&layout),
+                                None,
+                                Some(&self.globals_layout),
                             ],
                             immediate_size: 0,
                         });
                 let storage_wgsl = provoking::adapt_flat_sampling(
                     &format!(
                         "{CAMERA_WGSL}\n{}\n{}\n{}\n{}",
-                        include_str!("shaders/mesh3d.wgsl"),
+                        crate::globals::MESH3D_WITH_GLOBALS,
                         include_str!("shaders/material3d.wgsl"),
                         crate::storage_batch::storage_wgsl(),
                         include_str!("shaders/mesh3d_material_storage.wgsl")
@@ -2712,7 +2732,7 @@ impl ScenePipelines {
             let direct_sel_wgsl = provoking::adapt_flat_sampling(
                 &format!(
                     "{CAMERA_WGSL}\n{}\n{}\n{}\n{}\n{}",
-                    include_str!("shaders/mesh3d.wgsl"),
+                    crate::globals::MESH3D_WITH_GLOBALS,
                     include_str!("shaders/material3d.wgsl"),
                     include_str!("shaders/mesh3d_select.wgsl"),
                     include_str!("shaders/mesh3d_material_direct.wgsl"),
@@ -2867,7 +2887,7 @@ impl ScenePipelines {
             let storage_sel_wgsl = provoking::adapt_flat_sampling(
                 &format!(
                     "{CAMERA_WGSL}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
-                    include_str!("shaders/mesh3d.wgsl"),
+                    crate::globals::MESH3D_WITH_GLOBALS,
                     include_str!("shaders/material3d.wgsl"),
                     include_str!("shaders/mesh3d_select.wgsl"),
                     crate::storage_batch::storage_wgsl(),

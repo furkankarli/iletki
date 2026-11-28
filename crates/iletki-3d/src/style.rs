@@ -650,7 +650,7 @@ impl StylePipelines {
             .contains(wgpu::Features::POLYGON_MODE_LINE);
         let raw_base = format!(
             "{CAMERA_WGSL}\n{}\n{}",
-            include_str!("shaders/mesh3d.wgsl"),
+            crate::globals::MESH3D_WITH_STUB,
             include_str!("shaders/style3d.wgsl")
         );
         let base_wgsl = provoking::adapt_flat_sampling(&raw_base, use_either_flat);
@@ -1152,7 +1152,7 @@ mod tests {
     fn flat_style_wgsl_only_modifies_style_out_and_not_vert_in() {
         let base = format!(
             "{}\n{}",
-            include_str!("shaders/mesh3d.wgsl"),
+            crate::globals::MESH3D_WITH_STUB,
             include_str!("shaders/style3d.wgsl")
         );
         let variants = [

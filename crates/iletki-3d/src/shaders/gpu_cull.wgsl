@@ -36,9 +36,10 @@ struct CullViewUniforms {
 
 struct ChunkTransformGpu {
     whole: vec3<i32>,
-    scale: f32,
+    object_flags: u32,
     frac: vec3<u32>,
     flags: u32,
+    rotation: vec4<f32>,
 };
 
 struct ChunkCullItem {
@@ -61,6 +62,44 @@ struct ChunkCullItem {
     _pad1: u32,
     _pad2: u32,
 };
+
+// Camera-relative world-axis box of `item` (rotated by the chunk's quaternion when set).
+fn item_bounds_rel(item: ChunkCullItem, t: ChunkTransformGpu, offset_rel: vec3<f32>) -> array<vec3<f32>, 2> {
+    if ((t.object_flags & 1u) == 0u) {
+        return array<vec3<f32>, 2>(item.local_min + offset_rel, item.local_max + offset_rel);
+    }
+    let q = t.rotation;
+    let c = (item.local_min + item.local_max) * 0.5;
+    let h = (item.local_max - item.local_min) * 0.5;
+    let rc = cull_rotate(q, c);
+    let ex = abs(cull_rotate(q, vec3<f32>(1.0, 0.0, 0.0)));
+    let ey = abs(cull_rotate(q, vec3<f32>(0.0, 1.0, 0.0)));
+    let ez = abs(cull_rotate(q, vec3<f32>(0.0, 0.0, 1.0)));
+    // f32 rotation: pad by a relative epsilon so the box stays conservative.
+    let e = ex * h.x + ey * h.y + ez * h.z;
+    let pad = vec3<f32>((length(e) + length(rc)) * 1e-5 + 1e-6);
+    return array<vec3<f32>, 2>(rc - e - pad + offset_rel, rc + e + pad + offset_rel);
+}
+
+fn cull_rotate(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
+    let t = 2.0 * cross(q.xyz, v);
+    return v + q.w * t + cross(q.xyz, t);
+}
+
+fn item_center_rel(item: ChunkCullItem, t: ChunkTransformGpu, offset_rel: vec3<f32>) -> vec3<f32> {
+    let c = (item.local_min + item.local_max) * 0.5;
+    if ((t.object_flags & 1u) == 0u) {
+        return c + offset_rel;
+    }
+    return cull_rotate(t.rotation, c) + offset_rel;
+}
+
+fn item_cone_axis(item: ChunkCullItem, t: ChunkTransformGpu) -> vec3<f32> {
+    if ((t.object_flags & 1u) == 0u) {
+        return item.cone_axis;
+    }
+    return cull_rotate(t.rotation, item.cone_axis);
+}
 
 @group(0) @binding(0)
 var<uniform> u: CullViewUniforms;

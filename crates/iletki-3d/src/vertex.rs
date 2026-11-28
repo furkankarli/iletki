@@ -27,6 +27,13 @@ impl Vertex3D {
     }
 }
 
+/// Encodes palette `index` as vertex colour bytes for meshes inserted with
+/// [`crate::Scene3DLayer::insert_palette_indexed`] (little-endian `u32`).
+#[must_use]
+pub const fn palette_index_color(index: u32) -> [u8; 4] {
+    index.to_le_bytes()
+}
+
 /// CPU-side 3D triangle mesh anchored at an `f64` world origin for jitter-free large worlds.
 #[derive(Debug, Clone, Default)]
 pub struct Mesh3D {

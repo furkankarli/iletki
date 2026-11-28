@@ -924,12 +924,8 @@ impl PackedDraws {
                 .is_some_and(|prev| Arc::ptr_eq(prev, page))
         {
             if self.used_pages == self.pages.len() {
-                self.pages.push(
-                    [ObjectUniforms {
-                        offset_rel: [0.0; 3],
-                        scale: 1.0,
-                    }; OBJECTS],
-                );
+                self.pages
+                    .push([ObjectUniforms::translated([0.0; 3], 1.0); OBJECTS]);
             }
             self.used_pages += 1;
             self.last_page = Some(page.clone());
