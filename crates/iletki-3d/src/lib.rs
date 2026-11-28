@@ -47,7 +47,7 @@ pub use gtao::GtaoConfig;
 pub use instanced::{Instance3D, InstancedMesh3DLayer};
 pub use lighting::SceneLighting;
 pub use material::{Material3D, MaterialFlags, MaterialId};
-pub use scene::{Chunk3DId, Scene3DLayer};
+pub use scene::{Chunk3DId, ChunkOptions, Scene3DLayer};
 pub use section_cap::{SectionCapConfig, SectionCapPattern};
 pub use style::{DiagnosticView, VisualStyle};
 pub use vertex::{Mesh3D, Vertex3D, palette_index_color};

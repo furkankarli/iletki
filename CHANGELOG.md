@@ -15,6 +15,10 @@
 - Add configurable lighting: `Scene3DLayer::set_lighting` takes a `SceneLighting` (key, fill,
   sky, ground, headlight and specular terms). `display_space` shades stored sRGB values
   instead of linear light, as some CAD viewers do. The default renders bit for bit as before.
+- Add per-chunk section exemption: `Scene3DLayer::insert_with_options` takes `ChunkOptions`,
+  and `ChunkOptions::clipped(false)` keeps a chunk whole on every section path: drawing, styles,
+  outlines, transparency, culling, caps, GPU picking, CPU BVH queries and `iletki-kit` snapping.
+  `SceneBvh::set_clipped` is the core equivalent.
 - Existing APIs and default rendering are unchanged.
 
 ## 0.1.1

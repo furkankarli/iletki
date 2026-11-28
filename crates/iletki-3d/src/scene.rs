@@ -90,6 +90,54 @@ impl ObjectUniforms {
     }
 }
 
+/// Per-chunk options given at insertion ([`Scene3DLayer::insert_with_options`]).
+///
+/// They are fixed for the chunk's lifetime: remove and insert the mesh again to change them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ChunkOptions {
+    /// Vertex colour bytes are palette indices ([`Scene3DLayer::insert_palette_indexed`]).
+    pub palette_indexed: bool,
+    /// Section clip planes cut the chunk (`true`, the default).
+    ///
+    /// `false` exempts it from every section path: drawing, culling, caps, GPU picking and CPU BVH
+    /// queries. Use it for reference geometry that a section must never cut, such as gizmos,
+    /// datum planes and a section's own handle. Such chunks are drawn directly, outside packed
+    /// pages and GPU-culled storage, so keep them few and small.
+    pub clipped: bool,
+}
+
+impl Default for ChunkOptions {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ChunkOptions {
+    /// The options of [`Scene3DLayer::insert`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            palette_indexed: false,
+            clipped: true,
+        }
+    }
+
+    /// Sets [`Self::palette_indexed`].
+    #[must_use]
+    pub const fn palette_indexed(mut self, palette_indexed: bool) -> Self {
+        self.palette_indexed = palette_indexed;
+        self
+    }
+
+    /// Sets [`Self::clipped`].
+    #[must_use]
+    pub const fn clipped(mut self, clipped: bool) -> Self {
+        self.clipped = clipped;
+        self
+    }
+}
+
 /// Identifier of a 3D mesh chunk stored inside [`Scene3DLayer`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Chunk3DId {
@@ -287,6 +335,9 @@ struct ChunkEntry {
     palette_colors: bool,
     /// Sorted unique palette indices used by face vertices (filled at upload).
     palette_used: Box<[u32]>,
+    /// Section clip planes do not apply ([`ChunkOptions::clipped`]). Such chunks are drawn
+    /// directly (never packed), never section-culled and never capped.
+    clip_exempt: bool,
     visible: bool,
     pending_mesh: Option<Arc<Mesh3D>>,
     vertex_buf: Option<VertexRange>,
@@ -419,6 +470,8 @@ pub struct Scene3DLayer {
     edgeless_scan_cache: (u64, bool),
     section_caps: SectionCapConfig,
     section_cap_pipelines: Option<SectionCapPipelines>,
+    /// Direct style pipelines without clip tests, for chunks sections never cut.
+    style_pipelines_unclipped: Option<StylePipelines>,
     gtao: GtaoConfig,
     gtao_pipelines: Option<GtaoPipelines>,
     cap_bounds_cache: (Option<LayerRevision>, Option<Bounds3>, bool),
@@ -445,6 +498,8 @@ pub struct Scene3DLayer {
     visible_pick_chunks: usize,
     visible_face_chunks: usize,
     open_solid_chunks: usize,
+    /// Live chunks inserted with [`ChunkOptions::clipped`] `false`.
+    clip_exempt_chunks: usize,
     has_repeated_pages: bool,
     section_groups: Vec<Option<SectionGroup>>,
     section_relations: Vec<(SectionRelation, bool, bool)>,
@@ -529,6 +584,7 @@ impl Scene3DLayer {
             edgeless_scan_cache: (0, true),
             section_caps: SectionCapConfig::default(),
             section_cap_pipelines: None,
+            style_pipelines_unclipped: None,
             gtao: GtaoConfig::default(),
             gtao_pipelines: None,
             cap_bounds_cache: (None, None, false),
@@ -553,6 +609,7 @@ impl Scene3DLayer {
             visible_pick_chunks: 0,
             visible_face_chunks: 0,
             open_solid_chunks: 0,
+            clip_exempt_chunks: 0,
             has_repeated_pages: false,
             section_groups: Vec::new(),
             section_relations: Vec::new(),
@@ -694,7 +751,7 @@ impl Scene3DLayer {
 
     /// Inserts a 3D mesh chunk anchored at `mesh.origin` and returns its [`Chunk3DId`].
     pub fn insert(&mut self, mesh: Mesh3D) -> Chunk3DId {
-        self.insert_with_colors(mesh, false)
+        self.insert_with_options(mesh, ChunkOptions::new())
     }
 
     /// Inserts a mesh whose vertex colours are palette indices instead of RGBA bytes.
@@ -708,10 +765,16 @@ impl Scene3DLayer {
     /// Picking, BVH queries, culling and sections do not depend on colours and behave as for
     /// [`Self::insert`].
     pub fn insert_palette_indexed(&mut self, mesh: Mesh3D) -> Chunk3DId {
-        self.insert_with_colors(mesh, true)
+        self.insert_with_options(mesh, ChunkOptions::new().palette_indexed(true))
     }
 
-    fn insert_with_colors(&mut self, mesh: Mesh3D, palette_colors: bool) -> Chunk3DId {
+    /// Inserts a mesh with per-chunk [`ChunkOptions`] fixed for the chunk's lifetime.
+    ///
+    /// [`Self::insert`] and [`Self::insert_palette_indexed`] are this call with the default
+    /// options and with [`ChunkOptions::palette_indexed`].
+    pub fn insert_with_options(&mut self, mesh: Mesh3D, options: ChunkOptions) -> Chunk3DId {
+        let palette_colors = options.palette_indexed;
+        let clip_exempt = !options.clipped;
         self.revision.mark_static();
         self.geometry_revision = self.geometry_revision.wrapping_add(1);
         self.scene_envelope = None;
@@ -746,6 +809,7 @@ impl Scene3DLayer {
             gpu_rotation: None,
             palette_colors,
             palette_used,
+            clip_exempt,
             visible: true,
             pending_mesh: Some(pending_mesh),
             vertex_buf: None,
@@ -781,6 +845,9 @@ impl Scene3DLayer {
         }
         if !closed_solid {
             self.open_solid_chunks = self.open_solid_chunks.saturating_add(1);
+        }
+        if clip_exempt {
+            self.clip_exempt_chunks = self.clip_exempt_chunks.saturating_add(1);
         }
         self.transform_table.set_extra(
             index,
@@ -819,11 +886,13 @@ impl Scene3DLayer {
             };
         }
         if let Some((bounds, mesh_arc)) = lazy_bvh_mesh {
-            self.cpu_bvh
-                .get_or_insert_with(SceneBvh::new)
-                .set_lazy_instance(index, origin, true, bounds, move || {
-                    triangle_bvh_from_mesh3d(&mesh_arc)
-                });
+            let bvh = self.cpu_bvh.get_or_insert_with(SceneBvh::new);
+            bvh.set_lazy_instance(index, origin, true, bounds, move || {
+                triangle_bvh_from_mesh3d(&mesh_arc)
+            });
+            if clip_exempt {
+                bvh.set_clipped(index, false);
+            }
         }
         Chunk3DId { index, generation }
     }
@@ -1158,6 +1227,9 @@ impl Scene3DLayer {
                 if !removed.closed_solid {
                     self.open_solid_chunks = self.open_solid_chunks.saturating_sub(1);
                 }
+                if removed.clip_exempt {
+                    self.clip_exempt_chunks = self.clip_exempt_chunks.saturating_sub(1);
+                }
             }
             if let Some(gen_slot) = self.chunk_generations.get_mut(id.index) {
                 *gen_slot = 0;
@@ -1297,6 +1369,9 @@ impl Scene3DLayer {
                 if entry.gpu_rotation.is_some() {
                     bvh.set_transform(slot, entry.transform());
                 }
+                if entry.clip_exempt {
+                    bvh.set_clipped(slot, false);
+                }
             }
         }
         self.cpu_bvh = Some(bvh);
@@ -1342,12 +1417,12 @@ impl Scene3DLayer {
     /// a single immutable `Arc<TriangleBvh>` across many chunk placements. Returns `false` if `id`
     /// is stale or removed.
     pub fn set_chunk_bvh(&mut self, id: Chunk3DId, blas: Arc<TriangleBvh>) -> bool {
-        let Some((transform, visible)) = self
+        let Some((transform, visible, clip_exempt)) = self
             .chunks
             .get(id.index)
             .and_then(Option::as_ref)
             .filter(|entry| entry.generation == id.generation)
-            .map(|entry| (entry.transform(), entry.visible))
+            .map(|entry| (entry.transform(), entry.visible, entry.clip_exempt))
         else {
             return false;
         };
@@ -1356,6 +1431,9 @@ impl Scene3DLayer {
         bvh.set_instance(id.index, transform.translation, visible, blas);
         if transform.has_rotation() {
             bvh.set_transform(id.index, transform);
+        }
+        if clip_exempt {
+            bvh.set_clipped(id.index, false);
         }
         true
     }
@@ -1503,6 +1581,17 @@ impl Scene3DLayer {
             }
             self.revision.mark_static();
         }
+    }
+
+    /// Returns whether section clip planes cut chunk `id` ([`ChunkOptions::clipped`]), if `id` is
+    /// live.
+    #[must_use]
+    pub fn chunk_clipped(&self, id: Chunk3DId) -> Option<bool> {
+        self.chunks
+            .get(id.index)?
+            .as_ref()
+            .filter(|entry| entry.generation == id.generation)
+            .map(|entry| !entry.clip_exempt)
     }
 
     /// Returns the [`MaterialId`] assigned to chunk `id`, if `id` is live.
@@ -2072,8 +2161,10 @@ impl Scene3DLayer {
                     let base = group_idx * SECTION_GROUP_SIZE;
                     for (local_idx, entry) in group_chunks.iter().enumerate() {
                         let Some(chunk) = entry else { continue };
+                        // Unclipped chunks are not cut, so they have no cap.
                         if !chunk.visible
                             || chunk.vertex_count == 0
+                            || chunk.clip_exempt
                             || Self::chunk_is_translucent(chunk, materials)
                         {
                             continue;
@@ -2122,8 +2213,10 @@ impl Scene3DLayer {
                     let base = group_idx * SECTION_GROUP_SIZE;
                     for (local_idx, entry) in group_chunks.iter().enumerate() {
                         let Some(chunk) = entry else { continue };
+                        // Unclipped chunks are not cut, so they have no cap.
                         if !chunk.visible
                             || chunk.vertex_count == 0
+                            || chunk.clip_exempt
                             || Self::chunk_is_translucent(chunk, materials)
                         {
                             continue;
@@ -2191,12 +2284,33 @@ impl Scene3DLayer {
                 p.storage.as_ref().map(|st| &st.layout),
                 p.flat_support.is_some(),
                 use_either,
+                true,
             ));
+            self.style_pipelines_unclipped = None;
             for v in &mut self.views {
                 v.style_uniform = None;
             }
         }
         let has_clip_planes = !ctx.camera.clip_planes().is_empty();
+        // Chunks sections never cut draw with an unclipped copy of the direct style pipelines,
+        // compiled only while such chunks are drawn with clip planes active.
+        if has_clip_planes
+            && self.clip_exempt_chunks > 0
+            && self.style_pipelines_unclipped.is_none()
+        {
+            let use_either = p.flat_support.is_some_and(|s| s.use_either)
+                || ctx.device.adapter_info().backend == wgpu::Backend::Gl;
+            self.style_pipelines_unclipped = Some(StylePipelines::build(
+                ctx,
+                p.vertex_layout,
+                &p.object_layout,
+                None,
+                None,
+                p.flat_support.is_some(),
+                use_either,
+                false,
+            ));
+        }
         let creases = self.visual_style == VisualStyle::Technical && self.has_edgeless_faces();
         let Some(sp) = self.style_pipelines.as_ref() else {
             return;
@@ -2356,7 +2470,12 @@ impl Scene3DLayer {
                 chunk_opacity: chunk.opacity,
                 chunk_flags: u32::from(chunk.ghost),
                 xray_opacity: self.xray_opacity,
-                global_flags,
+                // Bit 1 applies the section planes: unclipped chunks leave it clear.
+                global_flags: if chunk.clip_exempt {
+                    global_flags & !2
+                } else {
+                    global_flags
+                },
             }
         };
 
@@ -2901,9 +3020,11 @@ impl Scene3DLayer {
         true
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn paint_outline_mask<W>(
         &self,
         pipeline: &wgpu::RenderPipeline,
+        unclipped: Option<&wgpu::RenderPipeline>,
         packed: Option<&wgpu::RenderPipeline>,
         storage: Option<&wgpu::RenderPipeline>,
         repeated_storage: Option<&wgpu::RenderPipeline>,
@@ -2928,6 +3049,14 @@ impl Scene3DLayer {
                 && let Some(vertices) = &chunk.vertex_buf
                 && view.bind(pass, index, p.dynamic_uniforms)
             {
+                // Chunks sections never cut keep their whole outline.
+                if let Some(unclipped) = unclipped {
+                    pass.set_pipeline(if chunk.clip_exempt {
+                        unclipped
+                    } else {
+                        pipeline
+                    });
+                }
                 vertices.draw_direct(pass, chunk.vertex_count);
             }
         };
@@ -3021,6 +3150,12 @@ impl Scene3DLayer {
                     Some((&set.opaque, set.opaque_flat.as_ref()))
                 }
             }
+            // Chunks sections never cut use the unclipped direct set, compiled while clip planes
+            // are active and such chunks exist.
+            let unclipped_faces = self
+                .style_pipelines_unclipped
+                .as_ref()
+                .and_then(|u| pick_style_face(&u.direct, is_overdraw, is_wireframe));
             if let Some((direct_smooth, direct_flat)) =
                 pick_style_face(direct_set, is_overdraw, is_wireframe)
             {
@@ -3050,10 +3185,17 @@ impl Scene3DLayer {
                             pass.set_bind_group(2, face_bg, &[]);
                             bound_direct_style = true;
                         }
-                        let pl = if buffer.is_flat() {
-                            direct_flat.unwrap_or(direct_smooth)
+                        let (smooth, flat) = if chunk.clip_exempt
+                            && let Some(unclipped) = unclipped_faces
+                        {
+                            unclipped
                         } else {
-                            direct_smooth
+                            (direct_smooth, direct_flat)
+                        };
+                        let pl = if buffer.is_flat() {
+                            flat.unwrap_or(smooth)
+                        } else {
+                            smooth
                         };
                         pass.set_pipeline(pl);
                         let slot = u32::try_from(object.chunk).unwrap_or(0);
@@ -3104,6 +3246,7 @@ impl Scene3DLayer {
                 !use_storage_edges && packed_set.is_some() && view.edges.has_packed();
 
             let mut bound_direct_edge = false;
+            let mut edge_pipeline_unclipped: Option<bool> = None;
             for index in 0..view.draws.len() {
                 if let Some(object) = view.draws.get(index)
                     && !object.section_culled
@@ -3115,8 +3258,15 @@ impl Scene3DLayer {
                 {
                     if !bound_direct_edge {
                         pass.set_bind_group(2, edge_bg, &[]);
-                        pass.set_pipeline(&direct_set.edge);
                         bound_direct_edge = true;
+                    }
+                    let unclipped = chunk.clip_exempt && self.style_pipelines_unclipped.is_some();
+                    if edge_pipeline_unclipped != Some(unclipped) {
+                        pass.set_pipeline(match (unclipped, &self.style_pipelines_unclipped) {
+                            (true, Some(u)) => &u.direct.edge,
+                            _ => &direct_set.edge,
+                        });
+                        edge_pipeline_unclipped = Some(unclipped);
                     }
                     let slot = u32::try_from(object.chunk).unwrap_or(0);
                     buffer.draw_direct_instance(pass, chunk.edge_count, slot);
@@ -3628,6 +3778,12 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
     fn prepare(&mut self, ctx: &mut PrepareCtx<'_, W>) -> bool {
         self.prune_closed_viewports();
         self.ensure_pipelines(ctx);
+        if self.clip_exempt_chunks > 0
+            && !ctx.camera.clip_planes().is_empty()
+            && let Some(p) = self.pipelines.as_mut()
+        {
+            p.ensure_unclipped_mask(ctx);
+        }
         if let Some(globals) = self.globals.as_mut()
             && globals.sync(ctx.device, ctx.queue, &self.lighting, &mut self.palette)
         {
@@ -3743,8 +3899,10 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                 let Some(mesh) = &chunk.pending_mesh else {
                     continue;
                 };
-                let pack = pack_geometry && PageBuilder::can_pack(&mesh.vertices, 3);
-                let pack_edges = pack_geometry && PageBuilder::can_pack(&mesh.edges, 2);
+                let pack =
+                    pack_geometry && !chunk.clip_exempt && PageBuilder::can_pack(&mesh.vertices, 3);
+                let pack_edges =
+                    pack_geometry && !chunk.clip_exempt && PageBuilder::can_pack(&mesh.edges, 2);
                 let picks_slice = (mesh.pick_ids.len() == mesh.vertices.len())
                     .then_some(mesh.pick_ids.as_slice());
                 let likely_indexed = use_indexed
@@ -3932,7 +4090,9 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                     let pack = done.pack;
                     let pack_edges = done.pack_edges;
                     chunk.pick_bounds_trusted = done.face_bounds;
-                    chunk.section_bounds_trusted = done.face_bounds && done.edge_bounds;
+                    // Unclipped chunks are never culled or capped by a section.
+                    chunk.section_bounds_trusted =
+                        done.face_bounds && done.edge_bounds && !chunk.clip_exempt;
                     chunk.small_packed = (pack || mesh.vertices.is_empty())
                         && (pack_edges || mesh.edges.is_empty())
                         && mesh.vertices.len().saturating_add(mesh.edges.len())
@@ -3988,7 +4148,10 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                             let idx_indices = done.dedup_indices.as_slice();
                             let idx_picks = (!done.dedup_picks.is_empty())
                                 .then_some(done.dedup_picks.as_slice());
-                            if pack_geometry && idx_verts.len() <= face_batch::MAX_VERTICES {
+                            if pack_geometry
+                                && !chunk.clip_exempt
+                                && idx_verts.len() <= face_batch::MAX_VERTICES
+                            {
                                 chunk.face_ranges = clusters
                                     .map(|c| {
                                         Box::new(FaceRanges::from_clusters(c, chunk.vertex_count))
@@ -4129,8 +4292,10 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
             let Some(mesh) = &chunk.pending_mesh else {
                 continue;
             };
-            let pack = pack_geometry && PageBuilder::can_pack(&mesh.vertices, 3);
-            let pack_edges = pack_geometry && PageBuilder::can_pack(&mesh.edges, 2);
+            let pack =
+                pack_geometry && !chunk.clip_exempt && PageBuilder::can_pack(&mesh.vertices, 3);
+            let pack_edges =
+                pack_geometry && !chunk.clip_exempt && PageBuilder::can_pack(&mesh.edges, 2);
             {
                 let picks_slice = (mesh.pick_ids.len() == mesh.vertices.len())
                     .then_some(mesh.pick_ids.as_slice());
@@ -4178,8 +4343,10 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                 }
                 let face_bounds = bounds_cover_vertices(chunk.local_bounds, &mesh.vertices);
                 chunk.pick_bounds_trusted = face_bounds;
-                chunk.section_bounds_trusted =
-                    face_bounds && bounds_cover_vertices(chunk.local_bounds, &mesh.edges);
+                // Unclipped chunks are never culled or capped by a section.
+                chunk.section_bounds_trusted = face_bounds
+                    && bounds_cover_vertices(chunk.local_bounds, &mesh.edges)
+                    && !chunk.clip_exempt;
                 chunk.small_packed = (pack || mesh.vertices.is_empty())
                     && (pack_edges || mesh.edges.is_empty())
                     && mesh.vertices.len().saturating_add(mesh.edges.len())
@@ -4269,7 +4436,10 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                         let idx_indices = self.dedup_scratch.indices.as_slice();
                         let idx_picks = (!self.dedup_scratch.picks.is_empty())
                             .then_some(self.dedup_scratch.picks.as_slice());
-                        if pack_geometry && idx_verts.len() <= face_batch::MAX_VERTICES {
+                        if pack_geometry
+                            && !chunk.clip_exempt
+                            && idx_verts.len() <= face_batch::MAX_VERTICES
+                        {
                             chunk.face_ranges = clusters
                                 .map(|c| Box::new(FaceRanges::from_clusters(c, chunk.vertex_count)))
                                 .or_else(|| FaceRanges::new(&mesh.vertices).map(Box::new));
@@ -5445,7 +5615,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                                 && !volume.intersects(
                                     chunk.placed_bounds,
                                     offset_rel,
-                                    pick_section,
+                                    pick_section.filter(|_| !chunk.clip_exempt),
                                 )))
                     {
                         continue;
@@ -5620,7 +5790,11 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                     if !chunk.has_picks
                         || (relation == SectionRelation::Outside && chunk.section_bounds_trusted)
                         || (chunk.pick_bounds_trusted
-                            && !volume.intersects(chunk.placed_bounds, offset_rel, pick_section))
+                            && !volume.intersects(
+                                chunk.placed_bounds,
+                                offset_rel,
+                                pick_section.filter(|_| !chunk.clip_exempt),
+                            ))
                     {
                         continue;
                     }
@@ -5938,7 +6112,19 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                     .filter(|_| self.use_antialiased_section)
                     .or(rep.multisampled_mask.as_ref())
             });
-            self.paint_outline_mask(mask, packed, storage, repeated_storage, pass, ctx);
+            let unclipped = p
+                .unclipped_mask
+                .as_ref()
+                .and_then(|(_, multisampled)| multisampled.as_ref());
+            self.paint_outline_mask(
+                mask,
+                unclipped,
+                packed,
+                storage,
+                repeated_storage,
+                pass,
+                ctx,
+            );
         }
     }
 
@@ -6161,6 +6347,12 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                         .map_or(&p.edge, |s| &s.edge),
                 )
             };
+            // Unclipped chunks ([`ChunkOptions::clipped`]) keep the unclipped edge pipeline.
+            let edge_unclipped = if use_select {
+                p.select.as_ref().map(|sel| &sel.edge_unclipped)
+            } else {
+                Some(&p.edge_unclipped)
+            };
             let draw_direct_edge = |pass: &mut wgpu::RenderPass<'_>, index: usize| {
                 let Some(direct_pl) = edge_direct else {
                     return;
@@ -6172,7 +6364,12 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                     && buffer.is_direct()
                     && view.bind(pass, index, p.dynamic_uniforms)
                 {
-                    pass.set_pipeline(direct_pl);
+                    let pl = if has_clip_planes && chunk.clip_exempt {
+                        edge_unclipped.unwrap_or(direct_pl)
+                    } else {
+                        direct_pl
+                    };
+                    pass.set_pipeline(pl);
                     buffer.draw_direct(pass, chunk.edge_count);
                 }
             };
@@ -6265,6 +6462,25 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                 )
         };
 
+        // Unclipped chunks ([`ChunkOptions::clipped`]) keep the unclipped direct pipelines while
+        // clip planes are active.
+        let (lit_unclipped, lit_flat_unclipped, edge_unclipped) = if use_select {
+            let Some(sel) = &p.select else {
+                return;
+            };
+            (
+                &sel.lit_unclipped,
+                sel.lit_flat_unclipped.as_ref(),
+                &sel.edge_unclipped,
+            )
+        } else {
+            (
+                &p.lit_unclipped,
+                p.lit_flat_unclipped.as_ref(),
+                &p.edge_unclipped,
+            )
+        };
+
         match phase {
             DrawPhase::Opaque => {
                 if self.uses_style_pipelines() {
@@ -6287,8 +6503,11 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                             &mats.direct
                         };
                         Some((
-                            set.select(has_clip_planes, aa, false),
-                            set.select(has_clip_planes, aa, bf_cull),
+                            (
+                                set.select(has_clip_planes, aa, false),
+                                set.select(has_clip_planes, aa, bf_cull),
+                            ),
+                            (set.select(false, aa, false), set.select(false, aa, bf_cull)),
                         ))
                     })
                     .flatten();
@@ -6383,14 +6602,19 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                             {
                                 let chunk_cull =
                                     bf_cull && chunk.closed_solid && !chunk.has_translucent;
+                                let exempt = has_clip_planes && chunk.clip_exempt;
                                 let custom_mat = chunk.material_id != MaterialId::DEFAULT;
                                 let (smooth_pl, flat_pl) = if custom_mat
-                                    && let Some((m_nocull, m_cull)) = direct_mat
+                                    && let Some((clipped_mat, unclipped_mat)) = direct_mat
                                     && self.materials.bind_direct(pass, chunk.material_id)
                                 {
+                                    let (m_nocull, m_cull) =
+                                        if exempt { unclipped_mat } else { clipped_mat };
                                     if chunk_cull { m_cull } else { m_nocull }
                                 } else if chunk_cull && let Some(lc) = lit_cull {
                                     (lc, lit_flat_cull)
+                                } else if exempt {
+                                    (lit_unclipped, lit_flat_unclipped)
                                 } else {
                                     (lit, lit_flat)
                                 };
@@ -6531,7 +6755,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                     let draw_direct =
                         |pass: &mut wgpu::RenderPass<'_>,
                          index: usize,
-                         active_direct: &mut Option<(bool, bool, bool)>| {
+                         active_direct: &mut Option<(bool, bool, bool, bool)>| {
                             let Some(object) = view.draws.get(index) else {
                                 return;
                             };
@@ -6566,23 +6790,33 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                                     && chunk.material_id != MaterialId::DEFAULT
                                     && direct_mat.is_some()
                                     && self.materials.bind_direct(pass, chunk.material_id);
-                                let (base_pl, flat_pl) =
-                                    if use_mat && let Some((m_nocull, m_cull)) = direct_mat {
-                                        if chunk_cull { m_cull } else { m_nocull }
-                                    } else if chunk_cull && let Some(lc) = lit_cull {
-                                        (lc, lit_flat_cull)
+                                let exempt = has_clip_planes && chunk.clip_exempt;
+                                let (base_pl, flat_pl) = if use_mat
+                                    && let Some((clipped_mat, unclipped_mat)) = direct_mat
+                                {
+                                    let (m_nocull, m_cull) =
+                                        if exempt { unclipped_mat } else { clipped_mat };
+                                    if chunk_cull { m_cull } else { m_nocull }
+                                } else if chunk_cull && let Some(lc) = lit_cull {
+                                    (lc, lit_flat_cull)
+                                } else if exempt {
+                                    if edges {
+                                        (edge_unclipped, None)
                                     } else {
-                                        (direct_pipeline, direct_flat)
-                                    };
+                                        (lit_unclipped, lit_flat_unclipped)
+                                    }
+                                } else {
+                                    (direct_pipeline, direct_flat)
+                                };
                                 let use_flat = !edges && buffer.is_flat() && flat_pl.is_some();
-                                if *active_direct != Some((use_flat, use_mat, chunk_cull)) {
+                                if *active_direct != Some((use_flat, use_mat, chunk_cull, exempt)) {
                                     let pl = if use_flat {
                                         flat_pl.unwrap_or(base_pl)
                                     } else {
                                         base_pl
                                     };
                                     pass.set_pipeline(pl);
-                                    *active_direct = Some((use_flat, use_mat, chunk_cull));
+                                    *active_direct = Some((use_flat, use_mat, chunk_cull, exempt));
                                 }
                                 if use_select && !edges {
                                     let slot_id = if chunk.has_picks {
@@ -6676,6 +6910,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
             DrawPhase::OutlineMask => {
                 self.paint_outline_mask(
                     &p.mask,
+                    p.unclipped_mask.as_ref().map(|(single, _)| single),
                     p.packed.as_ref().map(|packed| &packed.mask),
                     p.storage.as_ref().map(|storage| &storage.mask),
                     p.storage
@@ -6699,6 +6934,13 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                         && let Some(vertices) = &chunk.vertex_buf
                         && view.bind(pass, index, p.dynamic_uniforms)
                     {
+                        if has_clip_planes {
+                            pass.set_pipeline(if chunk.clip_exempt {
+                                &p.pick_unclipped
+                            } else {
+                                direct_pick
+                            });
+                        }
                         vertices.draw_direct_pick(
                             pass,
                             chunk.pick_buf.as_deref(),

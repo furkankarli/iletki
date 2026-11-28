@@ -1549,9 +1549,13 @@ fn sweep_frustum_segments_or_endpoint(
                                     {
                                         return true;
                                     }
-                                    if let Some(seg) =
-                                        clip_segment_planes(wa, wb, pick_id, inst_id, clip_planes)
-                                    {
+                                    if let Some(seg) = clip_segment_planes(
+                                        wa,
+                                        wb,
+                                        pick_id,
+                                        inst_id,
+                                        inst.clip_planes(clip_planes),
+                                    ) {
                                         push_ep(
                                             seg.a,
                                             None,
@@ -1600,7 +1604,7 @@ fn sweep_frustum_segments_or_endpoint(
                                             p1,
                                             pick_id,
                                             inst_id,
-                                            clip_planes,
+                                            inst.clip_planes(clip_planes),
                                         ) {
                                             push_ep(
                                                 seg.a,
@@ -1988,9 +1992,13 @@ fn sweep_frustum_segments_or_endpoint(
                         {
                             return true;
                         }
-                        if let Some(mut seg) =
-                            clip_segment_planes(wa, wb, pick_id, inst_id, clip_planes)
-                        {
+                        if let Some(mut seg) = clip_segment_planes(
+                            wa,
+                            wb,
+                            pick_id,
+                            inst_id,
+                            inst.clip_planes(clip_planes),
+                        ) {
                             let pa = proj.project(seg.a);
                             let pb = proj.project(seg.b);
                             if resolve_endpoints {
@@ -2177,9 +2185,13 @@ fn sweep_frustum_segments_or_endpoint(
                                 if !seen_tri_edges.insert(edge_idx_key(i0, i1)) {
                                     continue;
                                 }
-                                if let Some(mut seg) =
-                                    clip_segment_planes(p0, p1, pick_id, inst_id, clip_planes)
-                                {
+                                if let Some(mut seg) = clip_segment_planes(
+                                    p0,
+                                    p1,
+                                    pick_id,
+                                    inst_id,
+                                    inst.clip_planes(clip_planes),
+                                ) {
                                     let qa = proj.project(seg.a);
                                     let qb = proj.project(seg.b);
                                     if resolve_endpoints {
@@ -3288,6 +3300,47 @@ mod tests {
             "{:?} vs {cut:?}",
             res.position
         );
+    }
+
+    #[test]
+    fn unclipped_instances_snap_and_select_behind_a_section_plane() {
+        let origin = Vec3::new(661_858.0, 4_491_159.0, 100.0);
+        let mut bvh = make_box_scene(origin);
+        let vp = Vec2::new(800.0, 600.0);
+        let mut cam = Camera::perspective_3d(
+            origin + Vec3::new(0.5, -6.0, 6.5),
+            origin + Vec3::new(0.0, 0.0, 1.0),
+            Vec3::Z,
+            45.0_f64.to_radians(),
+            0.05,
+        );
+        // The plane removes the whole box (it keeps x < -2).
+        let clip = Plane::from_normal_point(
+            Vec3::new(-1.0, 0.0, 0.0),
+            origin + Vec3::new(-2.0, 0.0, 0.0),
+        )
+        .unwrap();
+        cam.set_clip_planes(&[clip]);
+        let corner = origin + Vec3::new(1.0, -1.0, 2.0);
+        let at = cam.world_to_screen_3d(corner, vp).unwrap() + Vec2::new(2.0, -1.5);
+        let filter = SelectionFilter {
+            mask: SelectionMask::ALL,
+            policy: SelectionPolicy::VisibleOnly,
+            tolerance_px: 6.0,
+            layer_filter: None,
+        };
+        assert!(
+            snap_scene(&mut bvh, &cam, at, vp, SnapConfig::default()).is_none(),
+            "a clipped instance behind the plane does not snap"
+        );
+        assert!(select_scene(&mut bvh, &cam, at, vp, filter).is_empty());
+
+        bvh.set_clipped(0, false);
+        let res = snap_scene(&mut bvh, &cam, at, vp, SnapConfig::default())
+            .expect("an unclipped instance snaps through the plane");
+        assert_eq!(res.kind, SnapKind::Endpoint);
+        assert!(res.position.approx_eq(corner, 1e-7), "{:?}", res.position);
+        assert!(!select_scene(&mut bvh, &cam, at, vp, filter).is_empty());
     }
 
     #[test]

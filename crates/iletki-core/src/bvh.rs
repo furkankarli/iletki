@@ -4388,6 +4388,10 @@ pub struct SceneInstance {
     /// Rotation applied to BLAS local coordinates before [`Self::origin`] is added
     /// ([`Quat::IDENTITY`] unless set with [`SceneBvh::set_transform`]).
     pub rotation: Quat,
+    /// Whether query clip planes apply to this instance (`true` unless set with
+    /// [`SceneBvh::set_clipped`]). Unclipped instances (gizmos, datums, a section's own handle)
+    /// are hit on both sides of every plane.
+    pub clipped: bool,
     blas: BlasSource,
 }
 
@@ -4398,6 +4402,7 @@ impl std::fmt::Debug for SceneInstance {
             .field("origin", &self.origin)
             .field("visible", &self.visible)
             .field("rotation", &self.rotation)
+            .field("clipped", &self.clipped)
             .field("blas_built", &self.blas.is_built())
             .field("local_bounds", &self.blas.local_bounds())
             .finish()
@@ -4405,6 +4410,13 @@ impl std::fmt::Debug for SceneInstance {
 }
 
 impl SceneInstance {
+    /// The clip planes that apply to this instance: `planes`, or none when it is unclipped.
+    #[inline]
+    #[must_use]
+    pub fn clip_planes<'a>(&self, planes: &'a [Plane]) -> &'a [Plane] {
+        if self.clipped { planes } else { &[] }
+    }
+
     /// Local-space bounding box of this instance (never triggers lazy BLAS construction).
     #[must_use]
     pub fn local_bounds(&self) -> Bounds3 {
@@ -4607,6 +4619,7 @@ impl SceneBvh {
                 },
                 visible,
                 rotation: Quat::IDENTITY,
+                clipped: true,
                 blas: BlasSource::Built(blas),
             });
         }
@@ -4642,6 +4655,7 @@ impl SceneBvh {
                 },
                 visible,
                 rotation: Quat::IDENTITY,
+                clipped: true,
                 blas: BlasSource::Lazy {
                     local_bounds,
                     inner: Arc::new(LazyBlasInner {
@@ -4690,6 +4704,13 @@ impl SceneBvh {
             inst.origin = transform.translation;
             inst.rotation = transform.rotation;
             self.tlas_dirty = true;
+        }
+    }
+
+    /// Sets whether query clip planes apply to `slot` (see [`SceneInstance::clipped`]).
+    pub fn set_clipped(&mut self, slot: usize, clipped: bool) {
+        if let Some(Some(inst)) = self.instances.get_mut(slot) {
+            inst.clipped = clipped;
         }
     }
 
@@ -4926,11 +4947,17 @@ impl SceneBvh {
                 .world_bounds()
                 .intersect_ray_precomputed(orig, dir, inv_dir, max_t)
                 .is_some()
-            && let Some(tri) =
-                inst.blas()
-                    .raycast_any_tri_transformed(ray, &inst.transform(), clip_planes, max_t)
+            && let Some(tri) = inst.blas().raycast_any_tri_transformed(
+                ray,
+                &inst.transform(),
+                inst.clip_planes(clip_planes),
+                max_t,
+            )
         {
-            hint.push_triangle(tri);
+            // Unclipped occluders are not cached: cached triangles are tested against the planes.
+            if inst.clipped {
+                hint.push_triangle(tri);
+            }
             return true;
         }
         let Some(root) = self.tlas_nodes.first() else {
@@ -4977,11 +5004,15 @@ impl SceneBvh {
                         if let Some(tri) = inst.blas().raycast_any_tri_transformed(
                             ray,
                             &inst.transform(),
-                            clip_planes,
+                            inst.clip_planes(clip_planes),
                             max_t,
                         ) {
                             hint.slot = Some(slot_usize);
-                            hint.push_triangle(tri);
+                            // Cached triangles are tested against the planes: unclipped ones are
+                            // found again by traversal instead.
+                            if inst.clipped {
+                                hint.push_triangle(tri);
+                            }
                             return true;
                         }
                     }
@@ -5111,7 +5142,7 @@ impl SceneBvh {
                             ray,
                             &inst.transform(),
                             inst.instance_id,
-                            clip_planes,
+                            inst.clip_planes(clip_planes),
                             best_t,
                         ) {
                             best_t = hit.t;
@@ -5218,7 +5249,7 @@ impl SceneBvh {
                             ray,
                             &inst.transform(),
                             inst.instance_id,
-                            clip_planes,
+                            inst.clip_planes(clip_planes),
                             max_t,
                             &mut hits,
                         );

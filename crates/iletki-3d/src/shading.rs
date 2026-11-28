@@ -214,6 +214,9 @@ pub(crate) struct ScenePipelines {
     /// Colour shaders read the lighting uniform (`false` compiles the fixed default lighting).
     pub(crate) custom_lighting: bool,
     pub(crate) pipeline_layout: wgpu::PipelineLayout,
+    /// Outline mask pipelines without clip tests (1×, 4×) for chunks sections never cut, built
+    /// by [`Self::ensure_unclipped_mask`] only while such chunks exist with clip planes active.
+    pub(crate) unclipped_mask: Option<(wgpu::RenderPipeline, Option<wgpu::RenderPipeline>)>,
     pub(crate) dynamic_uniforms: bool,
     pub(crate) lit: wgpu::RenderPipeline,
     pub(crate) lit_unclipped: wgpu::RenderPipeline,
@@ -1992,6 +1995,7 @@ impl ScenePipelines {
             globals_layout: globals_layout.clone(),
             custom_lighting,
             pipeline_layout,
+            unclipped_mask: None,
             dynamic_uniforms,
             lit,
             lit_unclipped,
@@ -2011,6 +2015,45 @@ impl ScenePipelines {
             pick,
             pick_unclipped,
         }
+    }
+
+    /// Builds [`Self::unclipped_mask`] once.
+    pub(crate) fn ensure_unclipped_mask<W>(&mut self, ctx: &PrepareCtx<'_, W>) {
+        if self.unclipped_mask.is_some() {
+            return;
+        }
+        let wgsl = crate::section::unclipped_wgsl(&format!(
+            "{CAMERA_WGSL}\n{}",
+            crate::globals::mesh3d_with_globals(self.custom_lighting)
+        ));
+        let shader = ctx
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("iletki-3d unclipped mask shader"),
+                source: wgpu::ShaderSource::Wgsl(wgsl.as_str().into()),
+            });
+        let face_layout = self.vertex_layout.buffers();
+        let single = mask_pipeline(
+            ctx.device,
+            &shader,
+            "vs_mask",
+            "fs_mask",
+            1,
+            &self.pipeline_layout,
+            &face_layout,
+        );
+        let multisampled = (self.msaa == 4).then(|| {
+            mask_pipeline(
+                ctx.device,
+                &shader,
+                "vs_mask",
+                "fs_mask",
+                4,
+                &self.pipeline_layout,
+                &face_layout,
+            )
+        });
+        self.unclipped_mask = Some((single, multisampled));
     }
 
     pub(crate) fn ensure_select<W>(&mut self, ctx: &PrepareCtx<'_, W>) {

@@ -619,6 +619,7 @@ impl StylePipelines {
             && (self.has_section || SectionAa::for_viewport(ctx).is_none())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn build<W>(
         ctx: &PrepareCtx<'_, W>,
         vertex_layout: VertexLayout,
@@ -627,6 +628,7 @@ impl StylePipelines {
         storage_layout: Option<&wgpu::BindGroupLayout>,
         has_flat_support: bool,
         use_either_flat: bool,
+        clipped: bool,
     ) -> Self {
         let style_layout = ctx
             .device
@@ -653,11 +655,17 @@ impl StylePipelines {
             crate::globals::MESH3D_WITH_STUB,
             include_str!("shaders/style3d.wgsl")
         );
+        // The variant for chunks sections never cut reads no clip planes and has no section AA.
+        let raw_base = if clipped {
+            raw_base
+        } else {
+            crate::section::unclipped_wgsl(&raw_base)
+        };
         let base_wgsl = provoking::adapt_flat_sampling(&raw_base, use_either_flat);
         let flat_base_wgsl =
             has_flat_support.then(|| make_flat_style_wgsl(&raw_base, use_either_flat));
         // Antialiased section variants, used only while clip planes are active.
-        let section_aa = SectionAa::for_viewport(ctx);
+        let section_aa = SectionAa::for_viewport(ctx).filter(|_| clipped);
         let raw_section_base = section_aa.map(|aa| {
             aa.shader_source(
                 &raw_base,
