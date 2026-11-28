@@ -23,6 +23,9 @@
   `Scene3DLayer::set_draw_order`. `DrawOrder::Under` layers draw first without writing depth, so
   other layers always cover them; `DrawOrder::Over` layers draw after the scene and its
   post-processing, over every other layer, in the same host and depth buffer.
+- Add chunk-coloured section caps: `Scene3DLayer::set_section_cap_colors` with
+  `SectionCapColors::FromChunk { weight }` mixes the cut chunk's face colour (vertex or palette)
+  into each cap pixel, so sections are coloured by part. Palette recolouring updates the caps.
 - Existing APIs and default rendering are unchanged.
 
 ## 0.1.1

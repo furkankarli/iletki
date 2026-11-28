@@ -25,8 +25,8 @@ use crate::outline_bounds::OutlineUpdate;
 use crate::provoking::{self, DedupScratch};
 use crate::section::SectionAa;
 use crate::section_cap::{
-    SectionCapConfig, SectionCapPipelines, ViewSectionCaps, compute_visible_cap_planes,
-    plane_crosses_bounds,
+    SectionCapColors, SectionCapConfig, SectionCapPipelines, ViewSectionCaps,
+    compute_visible_cap_planes, plane_crosses_bounds,
 };
 use crate::shading::ScenePipelines;
 use crate::storage_batch::{
@@ -470,6 +470,8 @@ pub struct Scene3DLayer {
     edgeless_scan_cache: (u64, bool),
     section_caps: SectionCapConfig,
     section_cap_pipelines: Option<SectionCapPipelines>,
+    /// Where cap fill colours come from ([`Self::set_section_cap_colors`]).
+    section_cap_colors: SectionCapColors,
     /// Direct style pipelines without clip tests, for chunks sections never cut.
     style_pipelines_unclipped: Option<StylePipelines>,
     gtao: GtaoConfig,
@@ -586,6 +588,7 @@ impl Scene3DLayer {
             edgeless_scan_cache: (0, true),
             section_caps: SectionCapConfig::default(),
             section_cap_pipelines: None,
+            section_cap_colors: SectionCapColors::Uniform,
             style_pipelines_unclipped: None,
             gtao: GtaoConfig::default(),
             gtao_pipelines: None,
@@ -1975,6 +1978,24 @@ impl Scene3DLayer {
         self.revision.mark_static();
     }
 
+    /// Sets where section cap fill colours come from ([`SectionCapColors`]).
+    ///
+    /// [`SectionCapColors::FromChunk`] colours each cap by the cut chunk's faces, as CAD tools
+    /// colour sections by part; it applies while [`SectionCapConfig::enabled`] is set.
+    pub fn set_section_cap_colors(&mut self, colors: SectionCapColors) {
+        let colors = colors.sanitized();
+        if self.section_cap_colors != colors {
+            self.section_cap_colors = colors;
+            self.revision.mark_static();
+        }
+    }
+
+    /// Returns the [`SectionCapColors`] of this scene.
+    #[must_use]
+    pub fn section_cap_colors(&self) -> SectionCapColors {
+        self.section_cap_colors
+    }
+
     /// Returns the active [`SectionCapConfig`] for this scene.
     #[must_use]
     pub fn section_caps(&self) -> SectionCapConfig {
@@ -2086,7 +2107,7 @@ impl Scene3DLayer {
         }
 
         let (bounds, untrusted) = self.cap_scene_bounds();
-        let visible_planes = compute_visible_cap_planes(
+        let mut visible_planes = compute_visible_cap_planes(
             ctx.camera,
             bounds,
             untrusted,
@@ -2128,6 +2149,27 @@ impl Scene3DLayer {
                 v.section_caps = None;
             }
         }
+        if let SectionCapColors::FromChunk { .. } = self.section_cap_colors
+            && let Some(cap_pl) = self.section_cap_pipelines.as_mut()
+            && cap_pl.colors.is_none()
+            && let Some(globals) = self.globals.as_ref()
+        {
+            let use_either = p.flat_support.is_some_and(|s| s.use_either)
+                || ctx.device.adapter_info().backend == wgpu::Backend::Gl;
+            cap_pl.colors = crate::section_cap_colors::CapColorPipelines::build(
+                ctx,
+                &crate::section_cap_colors::CapColorLayouts {
+                    vertex_layout: p.vertex_layout,
+                    object_layout: &p.object_layout,
+                    packed_layout: p.packed.as_ref().map(|pk| &pk.layout),
+                    storage_layout: p.storage.as_ref().map(|st| &st.layout),
+                    plane_layout: &cap_pl.plane_layout,
+                    quad_layout: &cap_pl.quad_layout,
+                    globals_layout: &globals.layout,
+                    use_either_flat: use_either,
+                },
+            );
+        }
         let Some(cap_pl) = self.section_cap_pipelines.as_ref() else {
             return;
         };
@@ -2166,6 +2208,14 @@ impl Scene3DLayer {
             .section_caps
             .get_or_insert_with(|| ViewSectionCaps::new(ctx.device, cap_pl, dynamic_uniforms));
         view_caps.use_storage = use_storage;
+        // The chunk-coloured fill reads its face-colour weight from the quad's spare lane.
+        let face_weight = match self.section_cap_colors {
+            SectionCapColors::FromChunk { weight } if cap_pl.colors.is_some() => weight,
+            _ => 0.0,
+        };
+        for (_, _, quad) in &mut visible_planes {
+            quad.hatch_phase[2] = face_weight;
+        }
         view_caps.upload_planes(ctx.queue, &visible_planes);
         view_caps.clear_draws();
 
@@ -3481,6 +3531,25 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
             return;
         }
 
+        // Colour-pass targets for chunk-coloured caps, sized to this frame.
+        if matches!(self.section_cap_colors, SectionCapColors::FromChunk { .. })
+            && let Some(colors) = self
+                .section_cap_pipelines
+                .as_ref()
+                .and_then(|cap_pl| cap_pl.colors.as_ref())
+            && let Some(view_caps) = self
+                .views
+                .get_mut(view_idx)
+                .and_then(|view| view.section_caps.as_mut())
+        {
+            let _ = crate::section_cap_colors::CapColorTargets::ensure(
+                &mut view_caps.color_targets,
+                ctx.device,
+                &colors.texture_layout,
+                ctx.allocated_px,
+            );
+        }
+
         // 1. GPU Stencil Section Caps (writes opaque cap color + depth before WBOIT depth testing).
         if self.section_caps.enabled
             && !self.caps_suppressed()
@@ -3579,6 +3648,91 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                     }
                 }
 
+                // Chunk-coloured caps: the nearest back face past the plane, per pixel.
+                let face_colors = cap_pl
+                    .colors
+                    .as_ref()
+                    .zip(view_caps.color_targets.as_ref())
+                    .filter(|_| {
+                        matches!(self.section_cap_colors, SectionCapColors::FromChunk { .. })
+                    });
+                if let Some((colors, targets)) = face_colors
+                    && let Some(globals) = self.globals.as_ref()
+                {
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("iletki-3d section cap face colour"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &targets.color_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                            view: &targets.depth_view,
+                            depth_ops: Some(wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(0.0),
+                                store: wgpu::StoreOp::Discard,
+                            }),
+                            stencil_ops: None,
+                        }),
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    pass.set_viewport(0.0, 0.0, aw as f32, ah as f32, 0.0, 1.0);
+                    pass.set_scissor_rect(0, 0, aw, ah);
+                    pass.set_bind_group(0, ctx.camera_bind_group, &[]);
+                    pass.set_bind_group(2, plane_bg, &[]);
+                    pass.set_bind_group(3, globals.bind_group(), &[]);
+
+                    let direct_range = view_caps.plane_direct_range(slot);
+                    if !direct_range.is_empty() {
+                        pass.set_pipeline(&colors.direct);
+                        for direct_idx in direct_range {
+                            if let Some(&chunk_idx) = view_caps.direct_chunks.get(direct_idx)
+                                && let Some(Some(chunk)) = self.chunks.get(chunk_idx)
+                                && chunk.visible
+                                && let Some(geometry) = chunk.vertex_buf.as_ref()
+                                && view_caps.bind_direct(&mut pass, direct_idx, p.dynamic_uniforms)
+                            {
+                                geometry.draw_direct(&mut pass, chunk.vertex_count);
+                            }
+                        }
+                    }
+                    if view_caps.use_storage {
+                        if let Some(plane_draws) = view_caps.plane_storage.get(slot)
+                            && plane_draws.has_packed()
+                            && let (Some(storage_pl), Some(st_bg)) = (&colors.storage, storage_bg)
+                        {
+                            let pipes = PaintPipelines {
+                                smooth: storage_pl,
+                                flat: None,
+                                repeated_smooth: colors.storage_repeated.as_ref(),
+                                repeated_flat: None,
+                                repeated_slots: None,
+                                cull: None,
+                            };
+                            plane_draws.paint(&mut pass, st_bg, &pipes, false, |_, _| {});
+                        }
+                    } else if let Some(plane_packed) = view_caps.plane_fallback_packed.get(slot)
+                        && plane_packed.has_packed()
+                        && let Some(packed_pl) = &colors.packed
+                    {
+                        let pipes = PaintPipelines {
+                            smooth: packed_pl,
+                            flat: None,
+                            repeated_smooth: None,
+                            repeated_flat: None,
+                            repeated_slots: None,
+                            cull: None,
+                        };
+                        plane_packed.paint(&mut pass, &pipes, false, |_, _| {});
+                    }
+                }
+
                 // Pass B: Plane-aligned cap quad filling nonzero stencil pixels and writing cap depth.
                 {
                     #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
@@ -3616,7 +3770,12 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                     pass.set_viewport(0.0, 0.0, aw as f32, ah as f32, 0.0, 1.0);
                     pass.set_scissor_rect(0, 0, aw, ah);
                     pass.set_stencil_reference(0);
-                    pass.set_pipeline(&cap_pl.cap_quad);
+                    if let Some((colors, targets)) = face_colors {
+                        pass.set_pipeline(&colors.fill);
+                        pass.set_bind_group(2, &targets.bind_group, &[]);
+                    } else {
+                        pass.set_pipeline(&cap_pl.cap_quad);
+                    }
                     pass.set_bind_group(0, ctx.camera_bind_group, &[]);
                     pass.set_bind_group(1, quad_bg, &[]);
                     pass.draw(0..6, 0..1);

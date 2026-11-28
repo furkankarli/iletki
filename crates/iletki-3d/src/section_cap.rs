@@ -57,6 +57,37 @@ impl SectionCapPattern {
     }
 }
 
+/// Where section cap fill colours come from ([`crate::Scene3DLayer::set_section_cap_colors`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[non_exhaustive]
+pub enum SectionCapColors {
+    /// Every cap uses [`SectionCapConfig::color`] (the default).
+    #[default]
+    Uniform,
+    /// Each cap pixel mixes in the colour of the cut chunk's face behind it (vertex or palette
+    /// colour): `weight` `0.0` keeps [`SectionCapConfig::color`], `1.0` uses the face colour.
+    /// Costs one colour pass over the chunks each plane crosses, and one single-sample colour and
+    /// depth target per viewport while sections are capped.
+    FromChunk {
+        /// Mix weight toward the face colour, `0.0..=1.0`.
+        weight: f32,
+    },
+}
+
+impl SectionCapColors {
+    /// Returns a copy with an invalid weight replaced (`NaN` keeps one colour, others clamp).
+    #[must_use]
+    pub fn sanitized(self) -> Self {
+        match self {
+            Self::FromChunk { weight } if weight.is_nan() => Self::Uniform,
+            Self::FromChunk { weight } => Self::FromChunk {
+                weight: weight.clamp(0.0, 1.0),
+            },
+            other => other,
+        }
+    }
+}
+
 /// Configuration for GPU stencil section caps on [`crate::Scene3DLayer`].
 ///
 /// Disabled by default (`enabled: false`) so scenes without section caps pay zero VRAM and zero
@@ -396,6 +427,8 @@ pub(crate) struct SectionCapPipelines {
     pub(crate) storage_stencil: Option<wgpu::RenderPipeline>,
     pub(crate) storage_repeated_stencil: Option<wgpu::RenderPipeline>,
     pub(crate) cap_quad: wgpu::RenderPipeline,
+    /// Colour pass and chunk-coloured fill ([`SectionCapColors::FromChunk`]), built on first use.
+    pub(crate) colors: Option<crate::section_cap_colors::CapColorPipelines>,
 }
 
 impl SectionCapPipelines {
@@ -682,62 +715,12 @@ impl SectionCapPipelines {
                     bind_group_layouts: &[Some(ctx.camera_bind_group_layout), Some(&quad_layout)],
                     immediate_size: 0,
                 });
-        let cap_quad = ctx
-            .device
-            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("iletki-3d section cap quad"),
-                layout: Some(&quad_pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &quad_shader,
-                    entry_point: Some("vs_cap_quad"),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    buffers: &[],
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &quad_shader,
-                    entry_point: Some("fs_cap_quad"),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: ctx.color_format,
-                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    front_face: wgpu::FrontFace::Ccw,
-                    cull_mode: None,
-                    ..wgpu::PrimitiveState::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: ctx.depth_format,
-                    depth_write_enabled: Some(true),
-                    depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
-                    stencil: wgpu::StencilState {
-                        front: wgpu::StencilFaceState {
-                            compare: wgpu::CompareFunction::NotEqual,
-                            fail_op: wgpu::StencilOperation::Keep,
-                            depth_fail_op: wgpu::StencilOperation::Keep,
-                            pass_op: wgpu::StencilOperation::Keep,
-                        },
-                        back: wgpu::StencilFaceState {
-                            compare: wgpu::CompareFunction::NotEqual,
-                            fail_op: wgpu::StencilOperation::Keep,
-                            depth_fail_op: wgpu::StencilOperation::Keep,
-                            pass_op: wgpu::StencilOperation::Keep,
-                        },
-                        read_mask: 0xFF,
-                        write_mask: 0x00,
-                    },
-                    bias: wgpu::DepthBiasState::default(),
-                }),
-                multisample: wgpu::MultisampleState {
-                    count: ctx.msaa_samples,
-                    ..wgpu::MultisampleState::default()
-                },
-                multiview_mask: None,
-                cache: None,
-            });
+        let cap_quad = cap_quad_pipeline(
+            ctx,
+            "iletki-3d section cap quad",
+            &quad_shader,
+            &quad_pipeline_layout,
+        );
 
         Self {
             color_format: ctx.color_format,
@@ -752,8 +735,73 @@ impl SectionCapPipelines {
             storage_stencil,
             storage_repeated_stencil,
             cap_quad,
+            colors: None,
         }
     }
+}
+
+/// The cap fill pipeline: a plane-aligned quad over nonzero stencil pixels writing cap depth.
+pub(crate) fn cap_quad_pipeline<W>(
+    ctx: &PrepareCtx<'_, W>,
+    label: &str,
+    shader: &wgpu::ShaderModule,
+    layout: &wgpu::PipelineLayout,
+) -> wgpu::RenderPipeline {
+    ctx.device
+        .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(layout),
+            vertex: wgpu::VertexState {
+                module: shader,
+                entry_point: Some("vs_cap_quad"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: shader,
+                entry_point: Some("fs_cap_quad"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: ctx.color_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                ..wgpu::PrimitiveState::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: ctx.depth_format,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                stencil: wgpu::StencilState {
+                    front: wgpu::StencilFaceState {
+                        compare: wgpu::CompareFunction::NotEqual,
+                        fail_op: wgpu::StencilOperation::Keep,
+                        depth_fail_op: wgpu::StencilOperation::Keep,
+                        pass_op: wgpu::StencilOperation::Keep,
+                    },
+                    back: wgpu::StencilFaceState {
+                        compare: wgpu::CompareFunction::NotEqual,
+                        fail_op: wgpu::StencilOperation::Keep,
+                        depth_fail_op: wgpu::StencilOperation::Keep,
+                        pass_op: wgpu::StencilOperation::Keep,
+                    },
+                    read_mask: 0xFF,
+                    write_mask: 0x00,
+                },
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState {
+                count: ctx.msaa_samples,
+                ..wgpu::MultisampleState::default()
+            },
+            multiview_mask: None,
+            cache: None,
+        })
 }
 
 struct DirectCapUniformPage {
@@ -768,6 +816,8 @@ struct DirectCapUniformPage {
 /// [`crate::Scene3DLayer`] in a single `CommandEncoder` never clobber each other's cap planes.
 pub(crate) struct ViewSectionCaps {
     plane_bufs: [wgpu::Buffer; MAX_CLIP_PLANES],
+    /// Colour-pass targets ([`SectionCapColors::FromChunk`]), allocated on first use.
+    pub(crate) color_targets: Option<crate::section_cap_colors::CapColorTargets>,
     plane_bgs: [wgpu::BindGroup; MAX_CLIP_PLANES],
     quad_bufs: [wgpu::Buffer; MAX_CLIP_PLANES],
     quad_bgs: [wgpu::BindGroup; MAX_CLIP_PLANES],
@@ -854,6 +904,7 @@ impl ViewSectionCaps {
             direct_slots_per_page,
             plane_storage: std::array::from_fn(|_| StorageDraws::default()),
             plane_fallback_packed: std::array::from_fn(|_| PackedDraws::default()),
+            color_targets: None,
         }
     }
 
