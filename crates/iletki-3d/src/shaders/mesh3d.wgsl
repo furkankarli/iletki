@@ -192,6 +192,11 @@ fn shade_mesh_custom(
     let spec = pow(max(dot(n, half_v), 0.0), l.fill.w) * l.sky.w;
     let back_tint = select(l.up.w, 1.0, is_front);
     let shade = min(ambient + key + fill + vec3<f32>(head), vec3<f32>(l.ground.w)) * back_tint;
+    if (l.params.w != 0u) {
+        // Display-space shading: light the stored sRGB values, then convert for the target.
+        let shown = min(color.rgb * shade + l.key_color.rgb * (spec * back_tint), vec3<f32>(1.0));
+        return vec4<f32>(iletki_color_to_target(shown), color.a);
+    }
     let base_rgb = iletki_color_to_target(color.rgb);
     let lit = base_rgb * shade + l.key_color.rgb * (spec * back_tint);
     return vec4<f32>(lit, color.a);

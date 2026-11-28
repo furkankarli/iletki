@@ -55,6 +55,11 @@ pub struct SceneLighting {
     pub max_diffuse: f32,
     /// Shade factor of back faces revealed by section planes (`0.0..=1.0`).
     pub backface_tint: f32,
+    /// Scales colours as stored (sRGB-encoded) instead of in linear light, then clamps to 1.
+    ///
+    /// This matches CAD viewers that light display values directly. It only differs from the
+    /// default on sRGB colour targets, where linear-light shading darkens less.
+    pub display_space: bool,
 }
 
 impl Default for SceneLighting {
@@ -82,6 +87,7 @@ impl SceneLighting {
         specular_power: 32.0,
         max_diffuse: 1.05,
         backface_tint: 0.72,
+        display_space: false,
     };
 
     /// Returns a copy with every invalid field replaced by its default value.
@@ -139,6 +145,7 @@ impl SceneLighting {
             } else {
                 d.backface_tint
             },
+            display_space: self.display_space,
         }
     }
 }
@@ -195,7 +202,12 @@ impl LightingGpu {
             sky: [sr, sg, sb, l.specular_intensity],
             ground: [gr, gg, gb, l.max_diffuse],
             up: [ux, uy, uz, l.backface_tint],
-            params: [u32::from(custom), palette_len, palette_width.max(1), 0],
+            params: [
+                u32::from(custom),
+                palette_len,
+                palette_width.max(1),
+                u32::from(l.display_space),
+            ],
         }
     }
 }

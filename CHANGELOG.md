@@ -13,7 +13,8 @@
   `set_palette_color` recolour chunks by updating the palette texture only. Translucent
   palette entries route chunks to the translucent path, as vertex alpha does.
 - Add configurable lighting: `Scene3DLayer::set_lighting` takes a `SceneLighting` (key, fill,
-  sky, ground, headlight and specular terms). The default renders bit for bit as before.
+  sky, ground, headlight and specular terms). `display_space` shades stored sRGB values
+  instead of linear light, as some CAD viewers do. The default renders bit for bit as before.
 - Existing APIs and default rendering are unchanged.
 
 ## 0.1.1

@@ -1032,3 +1032,91 @@ fn lighting_defaults_are_bit_exact_and_custom_lighting_is_reversible() {
     let sanitized = render(&device, &queue, &mut hs, &mut scene);
     assert_identical("sanitized lighting", &reference, &sanitized);
 }
+
+#[test]
+fn display_space_lighting_scales_stored_colours_on_srgb_targets() {
+    let Some(adapter) = adapter() else {
+        return;
+    };
+    let Some((device, queue)) = device_with(&adapter, wgpu::Features::empty()) else {
+        return;
+    };
+    let color = [200u8, 120, 40, 255];
+    let mut mesh = Mesh3D::at_origin(ORIGIN);
+    mesh.push_box(
+        Vec3::new(-5.0, -5.0, -1.0),
+        Vec3::new(5.0, 5.0, 0.0),
+        color,
+        PickId::new(1, 1, 0),
+        true,
+    );
+    mesh.set_closed_solid(true);
+    let mut scene = Scene3DLayer::new(1);
+    scene.insert(mesh);
+    // Ambient only: every top-face pixel is the colour times 0.5.
+    let mut l = SceneLighting::default();
+    l.key_intensity = 0.0;
+    l.fill_intensity = 0.0;
+    l.headlight_intensity = 0.0;
+    l.specular_intensity = 0.0;
+    l.sky_intensity = 0.5;
+    l.ground_intensity = 0.5;
+    l.max_diffuse = 8.0;
+    let mut h = host(&device, &adapter, 64, 1);
+    *h.camera_mut() = Camera::ortho_3d(
+        ORIGIN + Vec3::new(0.0, 0.0, 10.0),
+        ORIGIN,
+        Vec3::Y,
+        4.0,
+        0.1,
+        50.0,
+    );
+    let centre = |img: &RgbaImage| {
+        let i = ((img.height / 2 * img.width + img.width / 2) * 4) as usize;
+        [img.pixels[i], img.pixels[i + 1], img.pixels[i + 2]]
+    };
+    scene.set_lighting(l);
+    let linear = centre(&render(&device, &queue, &mut h, &mut scene));
+    l.display_space = true;
+    scene.set_lighting(l);
+    let display = centre(&render(&device, &queue, &mut h, &mut scene));
+
+    let srgb = ViewportConfig::default().color_format.is_srgb();
+    let decode = |c: f64| {
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let encode = |c: f64| {
+        if c <= 0.003_130_8 {
+            c * 12.92
+        } else {
+            1.055 * c.powf(1.0 / 2.4) - 0.055
+        }
+    };
+    for k in 0..3 {
+        let stored = f64::from(color[k]) / 255.0;
+        let want_display = stored * 0.5 * 255.0;
+        let want_linear = if srgb {
+            encode(decode(stored) * 0.5) * 255.0
+        } else {
+            want_display
+        };
+        assert!(
+            (f64::from(display[k]) - want_display).abs() <= 1.5,
+            "display-space channel {k}: {display:?}, want {want_display:.1}"
+        );
+        assert!(
+            (f64::from(linear[k]) - want_linear).abs() <= 1.5,
+            "linear channel {k}: {linear:?}, want {want_linear:.1}"
+        );
+    }
+    if srgb {
+        assert_ne!(
+            display, linear,
+            "display-space shading must differ on sRGB targets"
+        );
+    }
+}

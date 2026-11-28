@@ -22,7 +22,15 @@ fn shade_mesh_material(
         return vec4<f32>(base_rgb + mat.emissive_roughness.rgb, alpha);
     }
     if (iletki_lighting_is_custom()) {
-        return shade_mesh_material_custom(pos_rel, normal, is_front, mat, base_rgb, alpha);
+        return shade_mesh_material_custom(
+            pos_rel,
+            normal,
+            is_front,
+            mat,
+            base_rgb,
+            color.rgb * mat.base_color_factor.rgb,
+            alpha,
+        );
     }
     let n_raw = normalize(normal);
     let n = select(-n_raw, n_raw, is_front);
@@ -55,10 +63,14 @@ fn shade_mesh_material_custom(
     normal: vec3<f32>,
     is_front: bool,
     mat: MaterialGpu,
-    base_rgb: vec3<f32>,
+    target_rgb: vec3<f32>,
+    stored_rgb: vec3<f32>,
     alpha: f32,
 ) -> vec4<f32> {
     let l = iletki_lighting();
+    // Display-space shading lights the stored sRGB values and converts the result.
+    let display = l.params.w != 0u;
+    let base_rgb = select(target_rgb, stored_rgb, display);
     let n_raw = normalize(normal);
     let n = select(-n_raw, n_raw, is_front);
     let view_dir = normalize(-pos_rel);
@@ -81,5 +93,8 @@ fn shade_mesh_material_custom(
         * back_tint * diffuse_scale;
     let lit = base_rgb * shade + spec_color * (spec_term * spec_strength * back_tint)
         + mat.emissive_roughness.rgb;
+    if (display) {
+        return vec4<f32>(iletki_color_to_target(min(lit, vec3<f32>(1.0))), alpha);
+    }
     return vec4<f32>(lit, alpha);
 }

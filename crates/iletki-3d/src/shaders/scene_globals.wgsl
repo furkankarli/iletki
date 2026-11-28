@@ -17,6 +17,7 @@ struct SceneLighting {
     // xyz: unit hemisphere up axis. w: back-face tint.
     up: vec4<f32>,
     // x: 1 = custom lighting. y: palette length. z: palette texture width.
+    // w: 1 = display-space shading (light scales stored sRGB values).
     params: vec4<u32>,
 };
 
