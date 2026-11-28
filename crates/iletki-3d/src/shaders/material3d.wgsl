@@ -69,11 +69,11 @@ fn shade_mesh_material_custom(
 ) -> vec4<f32> {
     let l = iletki_lighting();
     // Display-space shading lights the stored sRGB values and converts the result.
-    let display = l.params.w != 0u;
+    let display = (l.params.w & 1u) != 0u;
     let base_rgb = select(target_rgb, stored_rgb, display);
     let n_raw = normalize(normal);
     let n = select(-n_raw, n_raw, is_front);
-    let view_dir = normalize(-pos_rel);
+    let view_dir = iletki_light_view_dir(pos_rel, (l.params.w & 2u) != 0u);
     let ambient = mix(l.ground.rgb, l.sky.rgb, dot(n, l.up.xyz) * 0.5 + 0.5);
     let key = max(dot(n, l.key.xyz), 0.0) * l.key_color.rgb * l.key_color.w;
     let fill = max(dot(n, l.fill.xyz), 0.0) * l.fill_color.rgb * l.fill_color.w;

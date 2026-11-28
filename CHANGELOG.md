@@ -14,7 +14,8 @@
   palette entries route chunks to the translucent path, as vertex alpha does.
 - Add configurable lighting: `Scene3DLayer::set_lighting` takes a `SceneLighting` (key, fill,
   sky, ground, headlight and specular terms). `display_space` shades stored sRGB values
-  instead of linear light, as some CAD viewers do. The default renders bit for bit as before.
+  instead of linear light, and `headlight_from_view_axis` lights the headlight and highlight
+  from one direction per view, as some CAD viewers do. The default renders bit for bit as before.
 - Add per-chunk section exemption: `Scene3DLayer::insert_with_options` takes `ChunkOptions`,
   and `ChunkOptions::clipped(false)` keeps a chunk whole on every section path: drawing, styles,
   outlines, transparency, culling, caps, GPU picking, CPU BVH queries and `iletki-kit` snapping.

@@ -1120,3 +1120,78 @@ fn display_space_lighting_scales_stored_colours_on_srgb_targets() {
         );
     }
 }
+
+#[test]
+fn view_axis_headlight_is_one_direction_per_view() {
+    let Some(adapter) = adapter() else {
+        return;
+    };
+    let Some((device, queue)) = device_with(&adapter, wgpu::Features::empty()) else {
+        return;
+    };
+    // A wide plate facing up, seen from above: in perspective each fragment's direction to the
+    // eye differs across it, the view axis does not.
+    let mut mesh = Mesh3D::at_origin(ORIGIN);
+    mesh.push_box(
+        Vec3::new(-6.0, -6.0, -1.0),
+        Vec3::new(6.0, 6.0, 0.0),
+        [180, 180, 180, 255],
+        PickId::new(1, 1, 0),
+        true,
+    );
+    mesh.set_closed_solid(true);
+    let mut scene = Scene3DLayer::new(1);
+    scene.insert(mesh);
+    let mut l = SceneLighting::default();
+    l.key_intensity = 0.0;
+    l.fill_intensity = 0.0;
+    l.sky_intensity = 0.0;
+    l.ground_intensity = 0.0;
+    l.specular_intensity = 0.0;
+    l.headlight_intensity = 0.9;
+    l.max_diffuse = 8.0;
+    let mut h = host(&device, &adapter, 64, 1);
+    let spread = |img: &RgbaImage| {
+        let px = |x: u32, y: u32| img.pixels[((y * img.width + x) * 4) as usize];
+        let samples = [px(32, 32), px(8, 32), px(56, 32), px(32, 8), px(32, 56)];
+        samples.iter().max().unwrap() - samples.iter().min().unwrap()
+    };
+    *h.camera_mut() = Camera::perspective_3d(
+        ORIGIN + Vec3::new(0.0, 0.0, 6.0),
+        ORIGIN,
+        Vec3::Y,
+        70.0_f64.to_radians(),
+        0.05,
+    );
+    scene.set_lighting(l);
+    let per_fragment = render(&device, &queue, &mut h, &mut scene);
+    l.headlight_from_view_axis = true;
+    scene.set_lighting(l);
+    let per_view = render(&device, &queue, &mut h, &mut scene);
+    assert!(
+        spread(&per_fragment) >= 8,
+        "per-fragment headlight varies across the plate"
+    );
+    assert!(
+        spread(&per_view) <= 1,
+        "view-axis headlight is uniform: {}",
+        spread(&per_view)
+    );
+
+    // Orthographic: the view axis is uniform there too (the per-fragment form aims at the eye
+    // point, which is at a finite distance).
+    *h.camera_mut() = Camera::ortho_3d(
+        ORIGIN + Vec3::new(0.0, 0.0, 6.0),
+        ORIGIN,
+        Vec3::Y,
+        8.0,
+        0.1,
+        50.0,
+    );
+    let ortho = render(&device, &queue, &mut h, &mut scene);
+    assert!(
+        spread(&ortho) <= 1,
+        "orthographic view-axis headlight: {}",
+        spread(&ortho)
+    );
+}

@@ -174,6 +174,17 @@ fn shade_mesh(pos_rel: vec3<f32>, normal: vec3<f32>, color: vec4<f32>, is_front:
 
 // Host-configured lighting (`Scene3DLayer::set_lighting`). Reduces to `shade_mesh` above with
 // the default `SceneLighting`, which never takes this path.
+// Direction toward the eye for custom lighting: per fragment, or one per view along the camera
+// axis (`SceneLighting::headlight_from_view_axis`), derived from the camera's inverse projection.
+fn iletki_light_view_dir(pos_rel: vec3<f32>, view_axis: bool) -> vec3<f32> {
+    if (!view_axis) {
+        return normalize(-pos_rel);
+    }
+    let near = iletki_camera.inv_view_proj_rel * vec4<f32>(0.0, 0.0, 1.0, 1.0);
+    let far = iletki_camera.inv_view_proj_rel * vec4<f32>(0.0, 0.0, 0.5, 1.0);
+    return normalize(near.xyz / near.w - far.xyz / far.w);
+}
+
 fn shade_mesh_custom(
     pos_rel: vec3<f32>,
     normal: vec3<f32>,
@@ -183,7 +194,7 @@ fn shade_mesh_custom(
     let l = iletki_lighting();
     let n_raw = normalize(normal);
     let n = select(-n_raw, n_raw, is_front);
-    let view_dir = normalize(-pos_rel);
+    let view_dir = iletki_light_view_dir(pos_rel, (l.params.w & 2u) != 0u);
     let ambient = mix(l.ground.rgb, l.sky.rgb, dot(n, l.up.xyz) * 0.5 + 0.5);
     let key = max(dot(n, l.key.xyz), 0.0) * l.key_color.rgb * l.key_color.w;
     let fill = max(dot(n, l.fill.xyz), 0.0) * l.fill_color.rgb * l.fill_color.w;
@@ -192,7 +203,7 @@ fn shade_mesh_custom(
     let spec = pow(max(dot(n, half_v), 0.0), l.fill.w) * l.sky.w;
     let back_tint = select(l.up.w, 1.0, is_front);
     let shade = min(ambient + key + fill + vec3<f32>(head), vec3<f32>(l.ground.w)) * back_tint;
-    if (l.params.w != 0u) {
+    if ((l.params.w & 1u) != 0u) {
         // Display-space shading: light the stored sRGB values, then convert for the target.
         let shown = min(color.rgb * shade + l.key_color.rgb * (spec * back_tint), vec3<f32>(1.0));
         return vec4<f32>(iletki_color_to_target(shown), color.a);

@@ -60,6 +60,11 @@ pub struct SceneLighting {
     /// This matches CAD viewers that light display values directly. It only differs from the
     /// default on sRGB colour targets, where linear-light shading darkens less.
     pub display_space: bool,
+    /// Lights the headlight and specular highlight from the view axis (one direction per view)
+    /// instead of each fragment's direction to the camera position, as viewers that light from
+    /// the camera's direction do. The per-fragment form varies across the view in perspective,
+    /// and in orthographic views by the camera's distance.
+    pub headlight_from_view_axis: bool,
 }
 
 impl Default for SceneLighting {
@@ -88,6 +93,7 @@ impl SceneLighting {
         max_diffuse: 1.05,
         backface_tint: 0.72,
         display_space: false,
+        headlight_from_view_axis: false,
     };
 
     /// Returns a copy with every invalid field replaced by its default value.
@@ -146,6 +152,7 @@ impl SceneLighting {
                 d.backface_tint
             },
             display_space: self.display_space,
+            headlight_from_view_axis: self.headlight_from_view_axis,
         }
     }
 }
@@ -206,7 +213,7 @@ impl LightingGpu {
                 u32::from(custom),
                 palette_len,
                 palette_width.max(1),
-                u32::from(l.display_space),
+                u32::from(l.display_space) | (u32::from(l.headlight_from_view_axis) << 1),
             ],
         }
     }
