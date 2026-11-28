@@ -41,8 +41,8 @@ pub use iletki_3d as cad3d;
 pub use iletki_3d::{
     Chunk3DId, DiagnosticView, GizmoAxis, Grid3DConfig, GridPlane, GtaoConfig, InfiniteGrid3DLayer,
     Instance3D, InstancedMesh3DLayer, Material3D, MaterialFlags, MaterialId, Mesh3D, Scene3DLayer,
-    SceneRayHit, SectionCapConfig, SectionCapPattern, TransformGizmoLayer, Vertex3D, VisualStyle,
-    triangle_bvh_from_mesh3d,
+    SceneLighting, SceneRayHit, SectionCapConfig, SectionCapPattern, TransformGizmoLayer, Vertex3D,
+    VisualStyle, palette_index_color, triangle_bvh_from_mesh3d,
 };
 
 #[cfg(any(

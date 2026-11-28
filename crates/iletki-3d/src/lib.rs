@@ -2,9 +2,13 @@
 //! gizmos, and GPU instancing for `iletki`.
 //!
 //! - [`vertex`]: compact 28-byte [`Vertex3D`] and `f64`-anchored [`Mesh3D`] builders.
-//! - [`scene`]: [`Scene3DLayer`] with per-chunk `f64` camera-relative transforms, 3D frustum
-//!   culling, 6 section clip planes, 64-bit sub-object GPU picking, opt-in `f64` CPU-BVH, and
-//!   [`iletki_core::SpatialQuery`] support.
+//! - [`scene`]: [`Scene3DLayer`] with per-chunk `f64` camera-relative rigid transforms
+//!   ([`Scene3DLayer::set_transform`]), 3D frustum culling, 6 section clip planes, 64-bit
+//!   sub-object GPU picking, opt-in `f64` CPU-BVH, and [`iletki_core::SpatialQuery`] support.
+//!   Optional palette-indexed vertex colours ([`Scene3DLayer::insert_palette_indexed`]) recolour
+//!   chunks without touching vertices.
+//! - [`lighting`]: [`SceneLighting`], the configurable key, fill, hemisphere, headlight and
+//!   specular terms of the default shading ([`Scene3DLayer::set_lighting`]).
 //! - [`bvh`]: opt-in `f64` BVH builders and [`SceneRayHit`].
 //! - [`grid`]: [`InfiniteGrid3DLayer`] analytic anti-aliased 3D ground grid (XY Z-up or XZ Y-up)
 //!   with exact Reversed-Z depth output.
