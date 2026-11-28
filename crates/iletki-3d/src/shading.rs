@@ -211,6 +211,8 @@ pub(crate) struct ScenePipelines {
     pub(crate) object_layout: wgpu::BindGroupLayout,
     /// `@group(3)` scene globals layout shared by every colour pipeline.
     pub(crate) globals_layout: wgpu::BindGroupLayout,
+    /// Colour shaders read the lighting uniform (`false` compiles the fixed default lighting).
+    pub(crate) custom_lighting: bool,
     pub(crate) pipeline_layout: wgpu::PipelineLayout,
     pub(crate) dynamic_uniforms: bool,
     pub(crate) lit: wgpu::RenderPipeline,
@@ -1373,8 +1375,10 @@ impl ScenePipelines {
         ctx: &PrepareCtx<'_, W>,
         section_aa: Option<SectionAa>,
         want_storage: bool,
+        custom_lighting: bool,
     ) -> bool {
-        self.format == ctx.color_format
+        self.custom_lighting == custom_lighting
+            && self.format == ctx.color_format
             && self.depth_format == ctx.depth_format
             && self.msaa == ctx.msaa_samples
             && (section_aa.is_none() || self.section.is_some())
@@ -1385,13 +1389,17 @@ impl ScenePipelines {
         ctx: &PrepareCtx<'_, W>,
         want_storage: bool,
         globals_layout: &wgpu::BindGroupLayout,
+        custom_lighting: bool,
     ) -> Self {
         let section_aa = SectionAa::for_viewport(ctx);
         let flat_support = provoking::detect_flat_support(ctx.device, ctx.queue);
         let use_either = flat_support.is_some_and(|s| s.use_either)
             || ctx.device.adapter_info().backend == wgpu::Backend::Gl;
         let wgsl = provoking::adapt_flat_sampling(
-            &format!("{CAMERA_WGSL}\n{}", crate::globals::MESH3D_WITH_GLOBALS),
+            &format!(
+                "{CAMERA_WGSL}\n{}",
+                crate::globals::mesh3d_with_globals(custom_lighting)
+            ),
             use_either,
         );
         let shader = ctx
@@ -1982,6 +1990,7 @@ impl ScenePipelines {
             flat_support,
             object_layout,
             globals_layout: globals_layout.clone(),
+            custom_lighting,
             pipeline_layout,
             dynamic_uniforms,
             lit,
@@ -2018,7 +2027,7 @@ impl ScenePipelines {
         let base_wgsl = provoking::adapt_flat_sampling(
             &format!(
                 "{CAMERA_WGSL}\n{}\n{}",
-                crate::globals::MESH3D_WITH_GLOBALS,
+                crate::globals::mesh3d_with_globals(self.custom_lighting),
                 include_str!("shaders/mesh3d_select.wgsl")
             ),
             use_either,
@@ -2404,7 +2413,7 @@ impl ScenePipelines {
             let direct_wgsl = provoking::adapt_flat_sampling(
                 &format!(
                     "{CAMERA_WGSL}\n{}\n{}\n{}",
-                    crate::globals::MESH3D_WITH_GLOBALS,
+                    crate::globals::mesh3d_with_globals(self.custom_lighting),
                     include_str!("shaders/material3d.wgsl"),
                     include_str!("shaders/mesh3d_material_direct.wgsl")
                 ),
@@ -2566,7 +2575,7 @@ impl ScenePipelines {
                 let storage_wgsl = provoking::adapt_flat_sampling(
                     &format!(
                         "{CAMERA_WGSL}\n{}\n{}\n{}\n{}",
-                        crate::globals::MESH3D_WITH_GLOBALS,
+                        crate::globals::mesh3d_with_globals(self.custom_lighting),
                         include_str!("shaders/material3d.wgsl"),
                         crate::storage_batch::storage_wgsl(),
                         include_str!("shaders/mesh3d_material_storage.wgsl")
@@ -2732,7 +2741,7 @@ impl ScenePipelines {
             let direct_sel_wgsl = provoking::adapt_flat_sampling(
                 &format!(
                     "{CAMERA_WGSL}\n{}\n{}\n{}\n{}\n{}",
-                    crate::globals::MESH3D_WITH_GLOBALS,
+                    crate::globals::mesh3d_with_globals(self.custom_lighting),
                     include_str!("shaders/material3d.wgsl"),
                     include_str!("shaders/mesh3d_select.wgsl"),
                     include_str!("shaders/mesh3d_material_direct.wgsl"),
@@ -2887,7 +2896,7 @@ impl ScenePipelines {
             let storage_sel_wgsl = provoking::adapt_flat_sampling(
                 &format!(
                     "{CAMERA_WGSL}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
-                    crate::globals::MESH3D_WITH_GLOBALS,
+                    crate::globals::mesh3d_with_globals(self.custom_lighting),
                     include_str!("shaders/material3d.wgsl"),
                     include_str!("shaders/mesh3d_select.wgsl"),
                     crate::storage_batch::storage_wgsl(),

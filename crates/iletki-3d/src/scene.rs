@@ -949,7 +949,11 @@ impl Scene3DLayer {
 
     /// Replaces this layer's lighting. [`SceneLighting::default`] restores the fixed default
     /// lighting bit for bit. Invalid fields fall back to their defaults
-    /// ([`SceneLighting::sanitized`]). Only a small uniform is uploaded.
+    /// ([`SceneLighting::sanitized`]).
+    ///
+    /// Changing between two custom lightings uploads only a small uniform. Changing between
+    /// the default and a custom lighting recompiles this layer's colour pipelines once, because
+    /// the default lighting is compiled as fixed shader code.
     pub fn set_lighting(&mut self, lighting: SceneLighting) {
         let lighting = lighting.sanitized();
         if self.lighting != lighting {
@@ -1873,10 +1877,11 @@ impl Scene3DLayer {
         let want_storage = storage_batch::supports(ctx.device);
         #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
         let want_storage = want_storage && self.profile_storage_transforms;
+        let custom_lighting = self.lighting != SceneLighting::DEFAULT;
         if self
             .pipelines
             .as_ref()
-            .is_some_and(|p| p.matches(ctx, section_aa, want_storage))
+            .is_some_and(|p| p.matches(ctx, section_aa, want_storage, custom_lighting))
         {
             return;
         }
@@ -1888,7 +1893,12 @@ impl Scene3DLayer {
         let globals = self
             .globals
             .get_or_insert_with(|| SceneGlobalsGpu::new(ctx.device));
-        self.pipelines = Some(ScenePipelines::build(ctx, want_storage, &globals.layout));
+        self.pipelines = Some(ScenePipelines::build(
+            ctx,
+            want_storage,
+            &globals.layout,
+            custom_lighting,
+        ));
     }
 
     fn cap_scene_bounds(&mut self) -> (Option<Bounds3>, bool) {
@@ -2270,6 +2280,7 @@ impl Scene3DLayer {
                 p.storage.as_ref().map(|st| &st.layout),
                 storage_mat_layout,
                 &p.globals_layout,
+                p.custom_lighting,
                 p.dynamic_uniforms,
                 p.flat_support.is_some(),
                 use_either,

@@ -4,7 +4,8 @@
 //! fill light, a sky/ground hemisphere, a headlight and a key-light specular highlight. A host
 //! can change any of these to match its own look with [`crate::Scene3DLayer::set_lighting`].
 //! The default renders exactly as before: the shaders keep the original fixed code path until a
-//! non-default value is set.
+//! non-default value is set. Leaving or returning to the default recompiles the layer's colour
+//! pipelines once; changes between custom lightings only update a uniform.
 
 /// Lighting parameters for the default shaded style, materials and order-independent
 /// transparency of a [`crate::Scene3DLayer`].

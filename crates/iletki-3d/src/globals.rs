@@ -11,12 +11,28 @@ use std::ops::Range;
 /// Palette texture row width; rows grow in powers of two.
 const PALETTE_ROW: u32 = 1024;
 
-/// `mesh3d.wgsl` with the bound scene globals (colour pipelines that bind `@group(3)`).
+/// `mesh3d.wgsl` with the bound scene globals and uniform-driven lighting.
 pub(crate) const MESH3D_WITH_GLOBALS: &str = concat!(
     include_str!("shaders/scene_globals.wgsl"),
     "\n",
     include_str!("shaders/mesh3d.wgsl")
 );
+/// `mesh3d.wgsl` with the bound scene globals (colour pipelines that bind `@group(3)`).
+///
+/// With `custom_lighting == false` the lighting test is the literal `false`, so drivers compile
+/// exactly the original fixed shading code. A uniform branch alone changes RADV's floating-point
+/// code generation, so the default must not read the lighting uniform at all.
+pub(crate) fn mesh3d_with_globals(custom_lighting: bool) -> String {
+    if custom_lighting {
+        MESH3D_WITH_GLOBALS.to_owned()
+    } else {
+        MESH3D_WITH_GLOBALS.replace(
+            "    return scene_lighting.params.x != 0u;",
+            "    return false;",
+        )
+    }
+}
+
 /// `mesh3d.wgsl` with fixed lighting and no palette (pipelines without `@group(3)`).
 pub(crate) const MESH3D_WITH_STUB: &str = concat!(
     include_str!("shaders/scene_globals_stub.wgsl"),
@@ -272,6 +288,14 @@ impl SceneGlobalsGpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_lighting_shader_never_reads_the_lighting_uniform() {
+        let fixed = mesh3d_with_globals(false);
+        assert!(MESH3D_WITH_GLOBALS.contains("    return scene_lighting.params.x != 0u;"));
+        assert!(!fixed.contains("scene_lighting.params.x != 0u"));
+        assert!(mesh3d_with_globals(true).contains("scene_lighting.params.x != 0u"));
+    }
 
     #[test]
     fn palette_tracks_dirty_ranges_and_translucency() {

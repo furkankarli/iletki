@@ -98,6 +98,7 @@ impl OitPipelines {
         storage_layout: Option<&wgpu::BindGroupLayout>,
         storage_material_layout: Option<&wgpu::BindGroupLayout>,
         globals_layout: &wgpu::BindGroupLayout,
+        custom_lighting: bool,
         dynamic_uniforms: bool,
         has_flat_support: bool,
         use_either_flat: bool,
@@ -242,7 +243,7 @@ impl OitPipelines {
 
         let raw_base = format!(
             "{CAMERA_WGSL}\n{}\n{}\n{}",
-            crate::globals::MESH3D_WITH_GLOBALS,
+            crate::globals::mesh3d_with_globals(custom_lighting),
             include_str!("shaders/material3d.wgsl"),
             include_str!("shaders/oit_accum.wgsl")
         );
