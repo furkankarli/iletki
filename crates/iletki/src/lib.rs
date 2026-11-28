@@ -16,12 +16,12 @@ pub use iletki_core::*;
 pub use iletki_wgpu as gpu;
 #[cfg(feature = "wgpu")]
 pub use iletki_wgpu::{
-    CAMERA_WGSL, CameraUniformsGpu, DEPTH_FORMAT, DEPTH_STENCIL_FORMAT, FrameOutput, FrameStats,
-    GpuCullCtx, LayerPlugin, LayerRevision, OUTLINE_MASK_FORMAT, PICK_ID_FORMAT, PaintCtx,
-    PassHookCtx, PassHookMask, PassHookStage, PassTargetDesc, PendingPick, PendingSlotPreview,
-    PrepareCtx, RgbaImage, SELECTION_ID_FORMAT, SelectionPreviewSnapshot, SelectionPreviewStats,
-    SpatialLayerPlugin, UploadTracker, Viewport, ViewportBuilder, ViewportConfig, ViewportError,
-    ViewportHost, ViewportLayer, ViewportLifetime, ViewportPlugin,
+    CAMERA_WGSL, CameraUniformsGpu, DEPTH_FORMAT, DEPTH_STENCIL_FORMAT, DrawOrder, FrameOutput,
+    FrameStats, GpuCullCtx, LayerPlugin, LayerRevision, OUTLINE_MASK_FORMAT, PICK_ID_FORMAT,
+    PaintCtx, PassHookCtx, PassHookMask, PassHookStage, PassTargetDesc, PendingPick,
+    PendingSlotPreview, PrepareCtx, RgbaImage, SELECTION_ID_FORMAT, SelectionPreviewSnapshot,
+    SelectionPreviewStats, SpatialLayerPlugin, UploadTracker, Viewport, ViewportBuilder,
+    ViewportConfig, ViewportError, ViewportHost, ViewportLayer, ViewportLifetime, ViewportPlugin,
 };
 
 #[cfg(feature = "cad2d")]

@@ -19,6 +19,10 @@
   and `ChunkOptions::clipped(false)` keeps a chunk whole on every section path: drawing, styles,
   outlines, transparency, culling, caps, GPU picking, CPU BVH queries and `iletki-kit` snapping.
   `SceneBvh::set_clipped` is the core equivalent.
+- Add layer draw order: `ViewportLayer::draw_order` (default `DrawOrder::Normal`) and
+  `Scene3DLayer::set_draw_order`. `DrawOrder::Under` layers draw first without writing depth, so
+  other layers always cover them; `DrawOrder::Over` layers draw after the scene and its
+  post-processing, over every other layer, in the same host and depth buffer.
 - Existing APIs and default rendering are unchanged.
 
 ## 0.1.1

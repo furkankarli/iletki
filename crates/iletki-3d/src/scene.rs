@@ -44,8 +44,8 @@ use iletki_core::{
 use iletki_wgpu::wgpu;
 use iletki_wgpu::wgpu::util::DeviceExt;
 use iletki_wgpu::{
-    GpuCullCtx, LayerRevision, PaintCtx, PassHookCtx, PassHookMask, PassHookStage, PrepareCtx,
-    SELECTION_ID_FORMAT, ViewportLayer,
+    DrawOrder, GpuCullCtx, LayerRevision, PaintCtx, PassHookCtx, PassHookMask, PassHookStage,
+    PrepareCtx, SELECTION_ID_FORMAT, ViewportLayer,
 };
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
@@ -500,6 +500,8 @@ pub struct Scene3DLayer {
     open_solid_chunks: usize,
     /// Live chunks inserted with [`ChunkOptions::clipped`] `false`.
     clip_exempt_chunks: usize,
+    /// Where the layer draws relative to other layers ([`Self::set_draw_order`]).
+    draw_order: DrawOrder,
     has_repeated_pages: bool,
     section_groups: Vec<Option<SectionGroup>>,
     section_relations: Vec<(SectionRelation, bool, bool)>,
@@ -610,6 +612,7 @@ impl Scene3DLayer {
             visible_face_chunks: 0,
             open_solid_chunks: 0,
             clip_exempt_chunks: 0,
+            draw_order: DrawOrder::Normal,
             has_repeated_pages: false,
             section_groups: Vec::new(),
             section_relations: Vec::new(),
@@ -1594,6 +1597,29 @@ impl Scene3DLayer {
             .map(|entry| !entry.clip_exempt)
     }
 
+    /// Sets where this layer draws relative to other layers' depth ([`DrawOrder`]).
+    ///
+    /// - [`DrawOrder::Under`]: drawn first without writing depth, so other layers always cover
+    ///   it (a ground grid). Its own geometry draws in insertion order, not by depth.
+    /// - [`DrawOrder::Over`]: drawn after the scene and its post-processing (ambient occlusion,
+    ///   outlines), over every other layer and depth-tested only against itself. Translucent
+    ///   chunks blend directly instead of through order-independent transparency, and section
+    ///   caps and ambient occlusion do not apply to it.
+    ///
+    /// Changing the order rebuilds this layer's pipelines once; geometry is not uploaded again.
+    pub fn set_draw_order(&mut self, order: DrawOrder) {
+        if self.draw_order != order {
+            self.draw_order = order;
+            self.revision.mark_static();
+        }
+    }
+
+    /// Returns the layer's [`DrawOrder`].
+    #[must_use]
+    pub fn draw_order(&self) -> DrawOrder {
+        self.draw_order
+    }
+
     /// Returns the [`MaterialId`] assigned to chunk `id`, if `id` is live.
     #[must_use]
     pub fn chunk_material(&self, id: Chunk3DId) -> Option<MaterialId> {
@@ -1895,7 +1921,9 @@ impl Scene3DLayer {
     }
 
     fn oit_active(&mut self) -> bool {
-        if self.diagnostic_view.is_active()
+        // An overlay layer blends its translucent chunks directly, after the scene.
+        if self.draw_order == DrawOrder::Over
+            || self.diagnostic_view.is_active()
             || matches!(
                 self.visual_style,
                 VisualStyle::Technical | VisualStyle::Wireframe
@@ -1912,7 +1940,8 @@ impl Scene3DLayer {
 
     #[inline]
     fn oit_active_cached(&self) -> bool {
-        if self.diagnostic_view.is_active()
+        if self.draw_order == DrawOrder::Over
+            || self.diagnostic_view.is_active()
             || matches!(
                 self.visual_style,
                 VisualStyle::Technical | VisualStyle::Wireframe
@@ -1967,11 +1996,11 @@ impl Scene3DLayer {
         #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
         let want_storage = want_storage && self.profile_storage_transforms;
         let custom_lighting = self.lighting != SceneLighting::DEFAULT;
-        if self
-            .pipelines
-            .as_ref()
-            .is_some_and(|p| p.matches(ctx, section_aa, want_storage, custom_lighting))
-        {
+        let depth_write = self.draw_order != DrawOrder::Under;
+        if self.pipelines.as_ref().is_some_and(|p| {
+            p.matches(ctx, section_aa, want_storage, custom_lighting)
+                && p.depth_write == depth_write
+        }) {
             return;
         }
         self.views.clear();
@@ -1987,6 +2016,7 @@ impl Scene3DLayer {
             want_storage,
             &globals.layout,
             custom_lighting,
+            depth_write,
         ));
     }
 
@@ -2276,6 +2306,7 @@ impl Scene3DLayer {
         {
             let use_either = p.flat_support.is_some_and(|s| s.use_either)
                 || ctx.device.adapter_info().backend == wgpu::Backend::Gl;
+            let _depth = crate::shading::depth_write::scope(p.depth_write);
             self.style_pipelines = Some(StylePipelines::build(
                 ctx,
                 p.vertex_layout,
@@ -3306,8 +3337,17 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
         self.layer_id
     }
 
+    fn draw_order(&self) -> DrawOrder {
+        self.draw_order
+    }
+
     fn phases(&self) -> DrawPhaseMask {
-        let mut mask = DrawPhaseMask::OPAQUE;
+        // An overlay layer draws in the gizmo pass, after the scene and its post-processing.
+        let mut mask = if self.draw_order == DrawOrder::Over {
+            DrawPhaseMask::GIZMO
+        } else {
+            DrawPhaseMask::OPAQUE
+        };
         if self.visible_pick_chunks > 0 {
             mask = mask.union(DrawPhaseMask::PICKING);
         }
@@ -3331,6 +3371,9 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
     }
 
     fn pass_hooks(&self, viewport_id: ViewportId) -> PassHookMask {
+        if self.draw_order == DrawOrder::Over {
+            return PassHookMask::default();
+        }
         let caps_active = self.section_caps.enabled
             && !self.caps_suppressed()
             && self.section_cap_pipelines.is_some()
@@ -4623,6 +4666,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
         if self.has_repeated_pages
             && let Some(pipelines) = self.pipelines.as_mut()
         {
+            let _depth = crate::shading::depth_write::scope(pipelines.depth_write);
             if let Some(packed) = pipelines.packed.as_mut() {
                 packed.ensure_repeated(ctx, vertex_layout);
             }
@@ -6395,6 +6439,12 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
     fn paint(&self, phase: DrawPhase, pass: &mut wgpu::RenderPass<'_>, ctx: &PaintCtx<'_, W>) {
         let Some(p) = &self.pipelines else {
             return;
+        };
+        // An overlay layer paints its opaque work in the gizmo pass.
+        let phase = if phase == DrawPhase::Gizmo && self.draw_order == DrawOrder::Over {
+            DrawPhase::Opaque
+        } else {
+            phase
         };
         if let Some(globals) = self.globals.as_ref() {
             pass.set_bind_group(3, globals.bind_group(), &[]);

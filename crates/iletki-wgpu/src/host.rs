@@ -1455,7 +1455,7 @@ impl ViewportHost {
             pass.set_viewport(0.0, 0.0, aw as f32, ah as f32, 0.0, 1.0);
             pass.set_scissor_rect(0, 0, aw, ah);
             pass.set_bind_group(0, self.camera_gpu.bind_group(), &[]);
-            for layer in layers.iter() {
+            for layer in under_layers_first(layers) {
                 if layer.phases().contains(DrawPhase::Opaque) {
                     layer.paint(DrawPhase::Opaque, &mut pass, paint_ctx);
                     stats.layer_draws = stats.layer_draws.saturating_add(1);
@@ -1554,7 +1554,7 @@ impl ViewportHost {
             pass.set_viewport(0.0, 0.0, aw as f32, ah as f32, 0.0, 1.0);
             pass.set_scissor_rect(0, 0, aw, ah);
             pass.set_bind_group(0, self.camera_gpu.bind_group(), &[]);
-            for layer in layers.iter() {
+            for layer in under_layers_first(layers) {
                 if layer.uses_gpu_culling(self.id) && layer.phases().contains(DrawPhase::Opaque) {
                     layer.paint_phase2(DrawPhase::Opaque, &mut pass, paint_ctx);
                 }
@@ -1697,7 +1697,7 @@ impl ViewportHost {
             pass.set_scissor_rect(0, 0, aw, ah);
             pass.set_bind_group(0, self.camera_gpu.bind_group(), &[]);
 
-            for layer in layers.iter() {
+            for layer in under_layers_first(layers) {
                 if layer.phases().contains(DrawPhase::Opaque) {
                     layer.paint(DrawPhase::Opaque, &mut pass, paint_ctx);
                     stats.layer_draws = stats.layer_draws.saturating_add(1);
@@ -2816,6 +2816,18 @@ fn readback_texture_2d_blocking(
     encode_texture_readback(&mut encoder, texture, rect, layout, &staging);
     queue.submit(std::iter::once(encoder.finish()));
     map_staging_blocking(device, &staging, layout)
+}
+
+/// `layers` with [`crate::DrawOrder::Under`] layers first, each group in layer order.
+fn under_layers_first<'a, 'l, W>(
+    layers: &'a [&'l mut dyn ViewportLayer<W>],
+) -> impl Iterator<Item = &'a &'l mut dyn ViewportLayer<W>> {
+    let under =
+        |layer: &&&'l mut dyn ViewportLayer<W>| layer.draw_order() == crate::DrawOrder::Under;
+    layers
+        .iter()
+        .filter(under)
+        .chain(layers.iter().filter(move |l| !under(l)))
 }
 
 #[cfg(test)]

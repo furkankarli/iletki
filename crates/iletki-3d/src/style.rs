@@ -770,7 +770,9 @@ impl StylePipelines {
                         },
                         depth_stencil: Some(wgpu::DepthStencilState {
                             format: ctx.depth_format,
-                            depth_write_enabled: Some(depth_write),
+                            depth_write_enabled: Some(
+                                depth_write && crate::shading::depth_write::current(),
+                            ),
                             depth_compare: Some(depth_compare),
                             stencil: wgpu::StencilState::default(),
                             bias: wgpu::DepthBiasState::default(),

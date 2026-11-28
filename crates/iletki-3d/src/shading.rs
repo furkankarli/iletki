@@ -213,6 +213,8 @@ pub(crate) struct ScenePipelines {
     pub(crate) globals_layout: wgpu::BindGroupLayout,
     /// Colour shaders read the lighting uniform (`false` compiles the fixed default lighting).
     pub(crate) custom_lighting: bool,
+    /// Colour pipelines write depth (`false` for a [`iletki_wgpu::DrawOrder::Under`] layer).
+    pub(crate) depth_write: bool,
     pub(crate) pipeline_layout: wgpu::PipelineLayout,
     /// Outline mask pipelines without clip tests (1×, 4×) for chunks sections never cut, built
     /// by [`Self::ensure_unclipped_mask`] only while such chunks exist with clip planes active.
@@ -306,7 +308,7 @@ fn color_select_pipeline_with_cull<W>(
             },
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: ctx.depth_format,
-                depth_write_enabled: Some(!edges),
+                depth_write_enabled: Some(!edges && depth_write::current()),
                 depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
@@ -379,7 +381,7 @@ fn color_pipeline_with_cull<W>(
             },
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: ctx.depth_format,
-                depth_write_enabled: Some(!edges),
+                depth_write_enabled: Some(!edges && depth_write::current()),
                 depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
@@ -1393,7 +1395,9 @@ impl ScenePipelines {
         want_storage: bool,
         globals_layout: &wgpu::BindGroupLayout,
         custom_lighting: bool,
+        depth_write: bool,
     ) -> Self {
+        let _depth = depth_write::scope(depth_write);
         let section_aa = SectionAa::for_viewport(ctx);
         let flat_support = provoking::detect_flat_support(ctx.device, ctx.queue);
         let use_either = flat_support.is_some_and(|s| s.use_either)
@@ -1994,6 +1998,7 @@ impl ScenePipelines {
             object_layout,
             globals_layout: globals_layout.clone(),
             custom_lighting,
+            depth_write,
             pipeline_layout,
             unclipped_mask: None,
             dynamic_uniforms,
@@ -2019,6 +2024,7 @@ impl ScenePipelines {
 
     /// Builds [`Self::unclipped_mask`] once.
     pub(crate) fn ensure_unclipped_mask<W>(&mut self, ctx: &PrepareCtx<'_, W>) {
+        let _depth = depth_write::scope(self.depth_write);
         if self.unclipped_mask.is_some() {
             return;
         }
@@ -2057,6 +2063,7 @@ impl ScenePipelines {
     }
 
     pub(crate) fn ensure_select<W>(&mut self, ctx: &PrepareCtx<'_, W>) {
+        let _depth = depth_write::scope(self.depth_write);
         let section_aa = SectionAa::for_viewport(ctx);
         if self
             .select
@@ -2429,6 +2436,7 @@ impl ScenePipelines {
     /// SSBO, plus MRT selection variants when requested). Never called while only default material
     /// `0` is in use.
     pub(crate) fn ensure_materials<W>(&mut self, ctx: &PrepareCtx<'_, W>, need_select: bool) {
+        let _depth = depth_write::scope(self.depth_write);
         let section_aa = SectionAa::for_viewport(ctx);
         let use_either = self.flat_support.is_some_and(|s| s.use_either)
             || ctx.device.adapter_info().backend == wgpu::Backend::Gl;
@@ -3093,6 +3101,37 @@ impl ScenePipelines {
                 flat_section_shader,
                 repeated: None,
             });
+        }
+    }
+}
+
+/// Whether colour pipelines built on this thread write depth.
+///
+/// [`ScenePipelines`] builders run inside [`depth_write::scope`] with the layer's setting, so a
+/// [`iletki_wgpu::DrawOrder::Under`] layer gets the same pipelines without depth writes and the
+/// default build is unchanged.
+pub(crate) mod depth_write {
+    use std::cell::Cell;
+
+    thread_local! {
+        static WRITE: Cell<bool> = const { Cell::new(true) };
+    }
+
+    pub(crate) fn current() -> bool {
+        WRITE.with(Cell::get)
+    }
+
+    /// Sets the depth-write flag until the returned guard drops.
+    pub(crate) fn scope(write: bool) -> Guard {
+        Guard(WRITE.with(|w| w.replace(write)))
+    }
+
+    pub(crate) struct Guard(bool);
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let previous = self.0;
+            WRITE.with(|w| w.set(previous));
         }
     }
 }
