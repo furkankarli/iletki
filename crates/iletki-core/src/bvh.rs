@@ -4429,6 +4429,7 @@ impl SceneInstance {
     }
 
     /// Rigid placement of this instance (`rotation`, then translation by `origin`).
+    #[inline]
     #[must_use]
     pub fn transform(&self) -> RigidTransform3 {
         RigidTransform3 {
@@ -4438,6 +4439,7 @@ impl SceneInstance {
     }
 
     /// Maps a BLAS-local point (for example [`TriangleBvh::vertex`]) to world space.
+    #[inline]
     #[must_use]
     pub fn to_world(&self, local: Vec3) -> Vec3 {
         self.transform().transform_point(local)

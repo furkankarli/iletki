@@ -497,6 +497,7 @@ impl Quat {
     }
 
     /// Rotates vector `v` by this unit quaternion.
+    #[inline]
     #[must_use]
     pub fn rotate(self, v: Vec3) -> Vec3 {
         let qv = Vec3::new(self.x, self.y, self.z);
@@ -718,6 +719,7 @@ impl RigidTransform3 {
     }
 
     /// Returns `true` if the rotation and translation are finite.
+    #[inline]
     #[must_use]
     pub fn is_finite(&self) -> bool {
         let q = self.rotation;
@@ -729,12 +731,14 @@ impl RigidTransform3 {
     }
 
     /// Returns `true` if the rotation is not exactly [`Quat::IDENTITY`].
+    #[inline]
     #[must_use]
     pub fn has_rotation(&self) -> bool {
         self.rotation != Quat::IDENTITY
     }
 
     /// Maps local point `p` to world space.
+    #[inline]
     #[must_use]
     pub fn transform_point(&self, p: Vec3) -> Vec3 {
         if self.has_rotation() {
@@ -745,6 +749,7 @@ impl RigidTransform3 {
     }
 
     /// Rotates local direction `v` into world space.
+    #[inline]
     #[must_use]
     pub fn transform_vector(&self, v: Vec3) -> Vec3 {
         if self.has_rotation() {
@@ -755,6 +760,7 @@ impl RigidTransform3 {
     }
 
     /// Maps world point `p` to local space (`f64` subtraction first, then the inverse rotation).
+    #[inline]
     #[must_use]
     pub fn inverse_transform_point(&self, p: Vec3) -> Vec3 {
         let rel = p - self.translation;
@@ -766,6 +772,7 @@ impl RigidTransform3 {
     }
 
     /// Rotates world direction `v` into local space.
+    #[inline]
     #[must_use]
     pub fn inverse_transform_vector(&self, v: Vec3) -> Vec3 {
         if self.has_rotation() {
