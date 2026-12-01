@@ -40,6 +40,10 @@
   parts of edges behind them, so every edge pixel is drawn once, visible or hidden; translucent
   faces do not hide edges, and sections cut hidden edges too. While hidden edges are drawn the
   layer skips GPU occlusion culling.
+- Add silhouette outlines: `Scene3DLayer::set_silhouette` takes a `SilhouetteConfig { width_px,
+  color, depth_ratio }`. A pass after the scene is resolved draws an antialiased band of that
+  width on the near side of every depth jump of the viewport, around objects against the
+  background or against objects behind them. Picks are unchanged.
 - Existing APIs and default rendering are unchanged.
 
 ## 0.1.1

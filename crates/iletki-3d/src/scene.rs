@@ -29,6 +29,7 @@ use crate::section_cap::{
     compute_visible_cap_planes, plane_crosses_bounds,
 };
 use crate::shading::ScenePipelines;
+use crate::silhouette::{SilhouetteConfig, Silhouettes};
 use crate::storage_batch::{
     self, ChunkGpuExtra, ChunkTransformTable, StorageDraws, StorageViewBinding,
 };
@@ -512,6 +513,9 @@ pub struct Scene3DLayer {
     wide_edges: Option<WideEdges>,
     /// Geometry revision the wide-edge bind groups were made for.
     wide_edges_rev: Option<u64>,
+    /// Outlines at depth jumps ([`Self::set_silhouette`]).
+    silhouette: Option<SilhouetteConfig>,
+    silhouettes: Silhouettes,
     has_repeated_pages: bool,
     section_groups: Vec<Option<SectionGroup>>,
     section_relations: Vec<(SectionRelation, bool, bool)>,
@@ -627,6 +631,8 @@ impl Scene3DLayer {
             edge_style: EdgeStyle::default(),
             wide_edges: None,
             wide_edges_rev: None,
+            silhouette: None,
+            silhouettes: Silhouettes::default(),
             has_repeated_pages: false,
             section_groups: Vec::new(),
             section_relations: Vec::new(),
@@ -1650,6 +1656,22 @@ impl Scene3DLayer {
         self.edge_style
     }
 
+    /// Draws outlines where the scene's depth jumps ([`SilhouetteConfig`]), or none with
+    /// `None` (the default). The pass is built on first use; changing the colour or width only
+    /// updates a uniform.
+    pub fn set_silhouette(&mut self, silhouette: Option<SilhouetteConfig>) {
+        if self.silhouette != silhouette {
+            self.silhouette = silhouette;
+            self.revision.mark_static();
+        }
+    }
+
+    /// Returns the layer's [`SilhouetteConfig`], if any.
+    #[must_use]
+    pub fn silhouette(&self) -> Option<SilhouetteConfig> {
+        self.silhouette
+    }
+
     /// Returns the [`MaterialId`] assigned to chunk `id`, if `id` is live.
     #[must_use]
     pub fn chunk_material(&self, id: Chunk3DId) -> Option<MaterialId> {
@@ -2192,6 +2214,9 @@ impl Scene3DLayer {
     pub fn prune_closed_viewports(&mut self) -> usize {
         let previous = self.views.len();
         self.views.retain(|view| view.lifetime.is_alive());
+        let views = &self.views;
+        self.silhouettes
+            .retain(|id| views.iter().any(|view| view.id == id));
         previous - self.views.len()
     }
 
@@ -3667,11 +3692,16 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                         .as_ref()
                         .is_some_and(ViewStyleUniform::tech_edges_active)
             });
+        let silhouette_active = self.silhouette.is_some()
+            && self
+                .views
+                .iter()
+                .any(|view| view.id == viewport_id && !view.picking);
         let mut mask = PassHookMask::NONE;
         if caps_active || oit_active {
             mask = mask.union(PassHookMask::POST_OPAQUE);
         }
-        if gtao_active || tech_edges_active {
+        if gtao_active || tech_edges_active || silhouette_active {
             mask = mask.union(PassHookMask::POST_SCENE_RESOLVED);
         }
         mask
@@ -3727,6 +3757,10 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                     .filter(|s| s.tech_edges_active())
             {
                 style_u.encode_tech_edges(encoder, ctx, tech_pl, depth_sample, resolved_color);
+            }
+            if let Some(cfg) = self.silhouette {
+                self.silhouettes
+                    .encode(encoder, ctx, &cfg, depth_sample, resolved_color);
             }
             return;
         }
