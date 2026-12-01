@@ -2037,7 +2037,7 @@ impl ViewportHost {
             pass.set_viewport(0.0, 0.0, aw as f32, ah as f32, 0.0, 1.0);
             pass.set_scissor_rect(0, 0, aw, ah);
             pass.set_bind_group(0, self.camera_gpu.bind_group(), &[]);
-            for layer in layers.iter() {
+            for layer in under_layers_first(layers) {
                 if layer.phases().contains(DrawPhase::Opaque) {
                     layer.paint(DrawPhase::Opaque, &mut pass, scene_paint_ctx);
                     stats.layer_draws = stats.layer_draws.saturating_add(1);
@@ -2359,13 +2359,54 @@ impl ViewportHost {
             pass.set_viewport(0.0, 0.0, aw as f32, ah as f32, 0.0, 1.0);
             pass.set_scissor_rect(x0, y0, w, h);
             pass.set_bind_group(0, self.camera_gpu.bind_group(), &[]);
-            for layer in layers.iter() {
-                if layer.phases().contains(DrawPhase::Picking) {
+            let over =
+                |layer: &&mut dyn ViewportLayer<W>| layer.draw_order() == crate::DrawOrder::Over;
+            for layer in under_layers_first(layers) {
+                if layer.phases().contains(DrawPhase::Picking) && !over(layer) {
                     layer.paint(DrawPhase::Picking, &mut pass, &paint_ctx);
                 }
             }
             if let Some(timer) = &gpu_timer {
                 timer.end_stats(&mut pass);
+            }
+            drop(pass);
+            // `Over` layers pick over everything else, as they draw: a pass of their own on a
+            // cleared depth buffer, keeping the IDs picked so far.
+            if layers
+                .iter()
+                .any(|l| over(l) && l.phases().contains(DrawPhase::Picking))
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("iletki pick pass (over layers)"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: pick.id_view(),
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: pick.depth_view(),
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(0.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_viewport(0.0, 0.0, aw as f32, ah as f32, 0.0, 1.0);
+                pass.set_scissor_rect(x0, y0, w, h);
+                pass.set_bind_group(0, self.camera_gpu.bind_group(), &[]);
+                for layer in layers.iter().filter(|l| over(l)) {
+                    if layer.phases().contains(DrawPhase::Picking) {
+                        layer.paint(DrawPhase::Picking, &mut pass, &paint_ctx);
+                    }
+                }
             }
         }
         let depth_r32f = {

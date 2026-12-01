@@ -472,7 +472,8 @@ fn pick_pipeline(
         },
         depth_stencil: Some(wgpu::DepthStencilState {
             format: DEPTH_FORMAT,
-            depth_write_enabled: Some(true),
+            // An `Under` layer's picks never hide another layer's, as its colour never does.
+            depth_write_enabled: Some(depth_write::current()),
             depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),

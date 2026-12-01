@@ -403,14 +403,15 @@ impl<W> std::fmt::Debug for PaintCtx<'_, W> {
 #[non_exhaustive]
 pub enum DrawOrder {
     /// Drawn first in the opaque phase, without writing depth: every other layer covers it, and
-    /// it never hides them (ground grids, backdrops).
+    /// it never hides them (ground grids, backdrops). It is picked first too, so it never hides
+    /// another layer's picks.
     Under,
     /// Depth-tested with the other layers in layer order (the default).
     #[default]
     Normal,
     /// Drawn after the scene and its post-processing, over every other layer, depth-tested only
     /// against itself (overlays drawn through everything). Such a layer paints in the
-    /// [`DrawPhase::Gizmo`] phase.
+    /// [`DrawPhase::Gizmo`] phase. It is picked over the other layers in the same way.
     Over,
 }
 
@@ -426,9 +427,10 @@ pub trait ViewportLayer<W = ()>: wgpu::WasmNotSendSync {
     /// Declares which [`DrawPhase`]s this layer participates in. Unused phases are skipped cleanly.
     fn phases(&self) -> DrawPhaseMask;
 
-    /// Where this layer draws relative to the others' depth. The host paints
-    /// [`DrawOrder::Under`] layers before every other layer in the opaque phase; a layer that
-    /// returns [`DrawOrder::Over`] draws itself in the [`DrawPhase::Gizmo`] phase.
+    /// Where this layer draws relative to the others' depth. The host paints and picks
+    /// [`DrawOrder::Under`] layers before every other layer, and picks [`DrawOrder::Over`] layers
+    /// in a pass of their own after the others; an `Over` layer draws itself in the
+    /// [`DrawPhase::Gizmo`] phase.
     fn draw_order(&self) -> DrawOrder {
         DrawOrder::Normal
     }

@@ -23,7 +23,8 @@
 - Add layer draw order: `ViewportLayer::draw_order` (default `DrawOrder::Normal`) and
   `Scene3DLayer::set_draw_order`. `DrawOrder::Under` layers draw first without writing depth, so
   other layers always cover them; `DrawOrder::Over` layers draw after the scene and its
-  post-processing, over every other layer, in the same host and depth buffer.
+  post-processing, over every other layer, in the same host and depth buffer. Picking follows
+  the same order, in both viewport modes.
 - Add chunk-coloured section caps: `Scene3DLayer::set_section_cap_colors` with
   `SectionCapColors::FromChunk { weight }` mixes the cut chunk's face colour (vertex or palette)
   into each cap pixel, so sections are coloured by part. Palette recolouring updates the caps.

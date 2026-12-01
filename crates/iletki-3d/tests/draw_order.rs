@@ -5,8 +5,8 @@
 // Test helpers outside `#[test]` functions may panic on setup failure.
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
-use iletki_3d::{Mesh3D, Scene3DLayer, Vertex3D};
-use iletki_core::{Camera, PickId, Vec3};
+use iletki_3d::{Mesh3D, Scene3DLayer};
+use iletki_core::{Camera, PickId, Vec3, ViewportMode};
 use iletki_wgpu::{DrawOrder, RgbaImage, ViewportConfig, ViewportHost, ViewportLayer, wgpu};
 use std::future::Future;
 use std::pin::Pin;
@@ -46,13 +46,19 @@ fn device() -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
 const ORIGIN: Vec3 = Vec3::new(661_858.0, 4_491_159.0, 120.0);
 const PX: u32 = 128;
 
-fn host(device: &wgpu::Device, adapter: &wgpu::Adapter, msaa: u32) -> ViewportHost {
+fn host(
+    device: &wgpu::Device,
+    adapter: &wgpu::Adapter,
+    msaa: u32,
+    mode: ViewportMode,
+) -> ViewportHost {
     let mut host = ViewportHost::new_with_adapter(
         device,
         adapter,
         ViewportConfig {
             initial_px: [PX, PX],
             msaa_samples: msaa,
+            mode,
             upload_budget: iletki_core::UploadBudget::UNLIMITED,
             ..ViewportConfig::default()
         },
@@ -99,21 +105,13 @@ fn model_layer() -> Scene3DLayer {
     layer
 }
 
-/// A horizontal quad of `color` at height `z`, `half` wide.
+/// A horizontal, pickable quad of `color` at height `z`, `half` wide.
 fn quad_layer(id: u16, z: f64, half: f64, color: [u8; 4]) -> Scene3DLayer {
     let mut m = Mesh3D::at_origin(ORIGIN);
-    let n = [0.0, 0.0, 1.0];
-    let v = |x: f64, y: f64| Vertex3D::new([x as f32, y as f32, z as f32], n, color);
-    m.vertices = vec![
-        v(-half, -half),
-        v(half, -half),
-        v(half, half),
-        v(-half, -half),
-        v(half, half),
-        v(-half, half),
-    ];
-    m.local_bounds =
-        iletki_core::Bounds3::from_corners(Vec3::new(-half, -half, z), Vec3::new(half, half, z));
+    let v = |x: f64, y: f64| Vec3::new(x, y, z);
+    let pick = PickId::new(id, 1, 0);
+    m.push_triangle(v(-half, -half), v(half, -half), v(half, half), color, pick);
+    m.push_triangle(v(-half, -half), v(half, half), v(-half, half), color, pick);
     let mut layer = Scene3DLayer::new(id);
     layer.insert(m);
     layer
@@ -128,6 +126,32 @@ fn pixel(img: &RgbaImage, x: u32, y: u32) -> [u8; 4] {
         img.pixels[i + 3],
     ]
 }
+
+/// The layers picked around the centre of the view.
+fn picked_layers(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    host: &mut ViewportHost,
+    layers: &mut [&mut dyn ViewportLayer<()>],
+) -> Vec<u16> {
+    let mut ids: Vec<u16> = host
+        .pick_rect_blocking(device, queue, &(), layers, [PX / 2 - 1, PX / 2 - 1, 3, 3])
+        .unwrap()
+        .iter()
+        .map(|hit| hit.id.layer)
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+/// Every mode and sample count the host draws with.
+const SETUPS: [(ViewportMode, u32); 4] = [
+    (ViewportMode::OnDemand, 1),
+    (ViewportMode::OnDemand, 4),
+    (ViewportMode::Continuous, 1),
+    (ViewportMode::Continuous, 4),
+];
 
 /// Pixels where `a` and `b` differ.
 fn differing(a: &RgbaImage, b: &RgbaImage) -> usize {
@@ -145,8 +169,8 @@ fn under_layers_never_hide_other_layers() {
     let Some((adapter, device, queue)) = device() else {
         return;
     };
-    for msaa in [1, 4] {
-        let mut h = host(&device, &adapter, msaa);
+    for (mode, msaa) in SETUPS {
+        let mut h = host(&device, &adapter, msaa, mode);
         let mut model = model_layer();
         let alone = render(&device, &queue, &mut h, &mut [&mut model]);
         let centre = pixel(&alone, PX / 2, PX / 2);
@@ -157,7 +181,7 @@ fn under_layers_never_hide_other_layers() {
         assert_ne!(
             pixel(&normal, PX / 2, PX / 2),
             centre,
-            "msaa={msaa}: normal order"
+            "{mode:?} msaa={msaa}: normal order"
         );
 
         // ...and never as an under layer, whatever its place in the layer list.
@@ -191,12 +215,23 @@ fn under_layers_never_hide_other_layers() {
                         assert_eq!(
                             pixel(&img, x, y),
                             a,
-                            "msaa={msaa} under-first={order}: box pixel ({x}, {y})"
+                            "{mode:?} msaa={msaa} under-first={order}: box pixel ({x}, {y})"
                         );
                     }
                 }
             }
             assert!(box_pixels > 400, "the box is drawn ({box_pixels})");
+            // The ground is never picked over the box either.
+            let picked = if order {
+                picked_layers(&device, &queue, &mut h, &mut [&mut ground, &mut model])
+            } else {
+                picked_layers(&device, &queue, &mut h, &mut [&mut model, &mut ground])
+            };
+            assert_eq!(
+                picked,
+                vec![1],
+                "{mode:?} msaa={msaa} under-first={order}: picks"
+            );
         }
 
         // Back to normal: the same picture as before.
@@ -205,7 +240,7 @@ fn under_layers_never_hide_other_layers() {
         assert_eq!(
             differing(&again, &normal),
             0,
-            "msaa={msaa}: normal order restored"
+            "{mode:?} msaa={msaa}: normal order restored"
         );
     }
 }
@@ -215,8 +250,8 @@ fn over_layers_are_never_hidden_by_other_layers() {
     let Some((adapter, device, queue)) = device() else {
         return;
     };
-    for msaa in [1, 4] {
-        let mut h = host(&device, &adapter, msaa);
+    for (mode, msaa) in SETUPS {
+        let mut h = host(&device, &adapter, msaa, mode);
         let mut model = model_layer();
         // A small quad far below the box: hidden by it in the normal order.
         let mut overlay = quad_layer(3, -10.0, 0.6, [240, 220, 40, 255]);
@@ -227,7 +262,7 @@ fn over_layers_are_never_hidden_by_other_layers() {
         assert_ne!(
             pixel(&normal, PX / 2, PX / 2),
             centre,
-            "msaa={msaa}: hidden"
+            "{mode:?} msaa={msaa}: hidden"
         );
 
         overlay.set_draw_order(DrawOrder::Over);
@@ -240,7 +275,17 @@ fn over_layers_are_never_hidden_by_other_layers() {
             assert_eq!(
                 pixel(&img, PX / 2, PX / 2),
                 centre,
-                "msaa={msaa} overlay-last={order}: the overlay is drawn over the box"
+                "{mode:?} msaa={msaa} overlay-last={order}: the overlay is drawn over the box"
+            );
+            let picked = if order {
+                picked_layers(&device, &queue, &mut h, &mut [&mut model, &mut overlay])
+            } else {
+                picked_layers(&device, &queue, &mut h, &mut [&mut overlay, &mut model])
+            };
+            assert_eq!(
+                picked,
+                vec![3],
+                "{mode:?} msaa={msaa} overlay-last={order}: picks"
             );
         }
     }
