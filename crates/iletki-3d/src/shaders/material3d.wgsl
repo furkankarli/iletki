@@ -67,6 +67,10 @@ fn shade_mesh_material_custom(
     stored_rgb: vec3<f32>,
     alpha: f32,
 ) -> vec4<f32> {
+    // A zero normal marks flat colour (reference planes, fills): drawn unlit.
+    if (dot(normal, normal) < 0.25) {
+        return vec4<f32>(target_rgb, alpha);
+    }
     let l = iletki_lighting();
     // Display-space shading lights the stored sRGB values and converts the result.
     let display = (l.params.w & 1u) != 0u;

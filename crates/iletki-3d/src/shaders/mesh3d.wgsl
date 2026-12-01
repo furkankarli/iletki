@@ -191,6 +191,10 @@ fn shade_mesh_custom(
     color: vec4<f32>,
     is_front: bool,
 ) -> vec4<f32> {
+    // A zero normal marks flat colour (reference planes, fills): drawn unlit.
+    if (dot(normal, normal) < 0.25) {
+        return vec4<f32>(iletki_color_to_target(color.rgb), color.a);
+    }
     let l = iletki_lighting();
     let n_raw = normalize(normal);
     let n = select(-n_raw, n_raw, is_front);

@@ -1195,3 +1195,77 @@ fn view_axis_headlight_is_one_direction_per_view() {
         spread(&ortho)
     );
 }
+
+#[test]
+fn zero_normals_are_drawn_unlit_under_custom_lighting() {
+    let Some(adapter) = adapter() else {
+        return;
+    };
+    let Some((device, queue)) = device_with(&adapter, wgpu::Features::empty()) else {
+        return;
+    };
+    // An opaque quad and a translucent one beside it, both with zero normals, facing the camera.
+    let quad = |x0: f64, color: [u8; 4]| {
+        let v = |x: f64, y: f64| Vertex3D::new([x as f32, y as f32, 0.0], [0.0; 3], color);
+        [
+            v(x0, -2.0),
+            v(x0 + 3.0, -2.0),
+            v(x0 + 3.0, 2.0),
+            v(x0, -2.0),
+            v(x0 + 3.0, 2.0),
+            v(x0, 2.0),
+        ]
+    };
+    let mut mesh = Mesh3D::at_origin(ORIGIN);
+    mesh.vertices.extend(quad(-3.5, [200, 120, 40, 255]));
+    let mut glass = Mesh3D::at_origin(ORIGIN);
+    glass.vertices.extend(quad(0.5, [40, 160, 220, 110]));
+    for m in [&mut mesh, &mut glass] {
+        m.local_bounds =
+            Bounds3::from_corners(Vec3::new(-3.5, -2.0, 0.0), Vec3::new(3.5, 2.0, 0.0));
+    }
+    let mut scene = Scene3DLayer::new(1);
+    scene.insert(mesh);
+    scene.insert(glass);
+    let mut h = host(&device, &adapter, 64, 1);
+    *h.camera_mut() = Camera::perspective_3d(
+        ORIGIN + Vec3::new(0.0, 0.0, 9.0),
+        ORIGIN,
+        Vec3::Y,
+        60.0_f64.to_radians(),
+        0.05,
+    );
+    let px = |img: &RgbaImage, x: u32| {
+        let i = ((32 * img.width + x) * 4) as usize;
+        [img.pixels[i], img.pixels[i + 1], img.pixels[i + 2]]
+    };
+    // Two very different lightings, linear and display-space: the same flat colours.
+    let mut bright = SceneLighting::default();
+    bright.key_intensity = 2.0;
+    bright.headlight_intensity = 0.9;
+    bright.specular_intensity = 0.5;
+    let mut dim = SceneLighting::default();
+    dim.key_intensity = 0.1;
+    dim.fill_intensity = 0.0;
+    dim.sky_intensity = 0.1;
+    dim.display_space = true;
+    dim.headlight_from_view_axis = true;
+    scene.set_lighting(bright);
+    let a = render(&device, &queue, &mut h, &mut scene);
+    scene.set_lighting(dim);
+    let b = render(&device, &queue, &mut h, &mut scene);
+    let (opaque, translucent) = (px(&a, 14), px(&a, 46));
+    for (c, want) in opaque.iter().zip([200u8, 120, 40]) {
+        assert!(c.abs_diff(want) <= 1, "unlit opaque colour {opaque:?}");
+    }
+    assert_eq!(px(&b, 14), opaque, "opaque: independent of the lighting");
+    assert_eq!(
+        px(&b, 46),
+        translucent,
+        "translucent: independent of the lighting"
+    );
+    assert!(
+        translucent[2] > translucent[0],
+        "the translucent quad is drawn ({translucent:?})"
+    );
+}

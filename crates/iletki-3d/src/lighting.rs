@@ -17,7 +17,9 @@
 /// The diffuse shade of a surface with normal `n` is
 /// `min(mix(ground, sky, dot(n, up) * 0.5 + 0.5) + key + fill + headlight, max_diffuse)`,
 /// multiplied by `backface_tint` on back faces revealed by sections. The key light also adds a
-/// Blinn-Phong highlight with `specular_intensity` and `specular_power`.
+/// Blinn-Phong highlight with `specular_intensity` and `specular_power`. Vertices with a zero
+/// normal (reference planes, flat fills) are drawn unlit, in their own colour, under any
+/// non-default lighting.
 ///
 /// Diagnostic views and [`crate::VisualStyle::Technical`] keep their own fixed shading.
 #[derive(Debug, Clone, Copy, PartialEq)]
