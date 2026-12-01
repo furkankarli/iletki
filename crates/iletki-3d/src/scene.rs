@@ -33,9 +33,11 @@ use crate::storage_batch::{
     self, ChunkGpuExtra, ChunkTransformTable, StorageDraws, StorageViewBinding,
 };
 use crate::style::{
-    DiagnosticView, StylePipelines, StyleUniform, TechEdgeUniform, ViewStyleUniform, VisualStyle,
+    DiagnosticView, EdgeStyle, StylePipelines, StyleUniform, TechEdgeUniform, ViewStyleUniform,
+    VisualStyle,
 };
 use crate::vertex::{Mesh3D, Vertex3D};
+use crate::wide_edges::WideEdges;
 use bytemuck::{Pod, Zeroable};
 use iletki_core::{
     Bounds3, Camera, DrawPhase, DrawPhaseMask, Plane, Projection, Quat, Ray, RayHit,
@@ -504,6 +506,12 @@ pub struct Scene3DLayer {
     clip_exempt_chunks: usize,
     /// Where the layer draws relative to other layers ([`Self::set_draw_order`]).
     draw_order: DrawOrder,
+    /// How edges are drawn ([`Self::set_edge_style`]).
+    edge_style: EdgeStyle,
+    /// Wide-edge pipelines and bind groups, made the first time edges draw wide.
+    wide_edges: Option<WideEdges>,
+    /// Geometry revision the wide-edge bind groups were made for.
+    wide_edges_rev: Option<u64>,
     has_repeated_pages: bool,
     section_groups: Vec<Option<SectionGroup>>,
     section_relations: Vec<(SectionRelation, bool, bool)>,
@@ -616,6 +624,9 @@ impl Scene3DLayer {
             open_solid_chunks: 0,
             clip_exempt_chunks: 0,
             draw_order: DrawOrder::Normal,
+            edge_style: EdgeStyle::default(),
+            wide_edges: None,
+            wide_edges_rev: None,
             has_repeated_pages: false,
             section_groups: Vec::new(),
             section_relations: Vec::new(),
@@ -1623,6 +1634,22 @@ impl Scene3DLayer {
         self.draw_order
     }
 
+    /// Sets how mesh edges are drawn ([`EdgeStyle`]): their width in logical pixels and whether
+    /// wide edges are antialiased. Edges are not uploaded again; the first wide style builds the
+    /// wide-edge pipelines once, and 1 px edges draw exactly as before.
+    pub fn set_edge_style(&mut self, style: EdgeStyle) {
+        if self.edge_style != style {
+            self.edge_style = style;
+            self.revision.mark_static();
+        }
+    }
+
+    /// Returns the layer's [`EdgeStyle`].
+    #[must_use]
+    pub fn edge_style(&self) -> EdgeStyle {
+        self.edge_style
+    }
+
     /// Returns the [`MaterialId`] assigned to chunk `id`, if `id` is live.
     #[must_use]
     pub fn chunk_material(&self, id: Chunk3DId) -> Option<MaterialId> {
@@ -1878,6 +1905,152 @@ impl Scene3DLayer {
             )
     }
 
+    /// Whether edges draw as quads this frame: a wide [`EdgeStyle`] on a device and path that
+    /// can pull edge vertices from storage buffers.
+    fn wide_edges_active(&self) -> bool {
+        self.edge_style.is_wide()
+            && self.draws_edges()
+            && !self.uses_style_pipelines()
+            && self.pipelines.as_ref().is_some_and(|p| p.storage.is_some())
+    }
+
+    /// Whether this frame's edges draw wide: active, and prepared for the current geometry.
+    fn wide_edges_ready(&self) -> bool {
+        self.wide_edges_active()
+            && self.wide_edges_rev == Some(self.geometry_revision)
+            && self
+                .wide_edges
+                .as_ref()
+                .is_some_and(|w| w.pipelines().is_some())
+    }
+
+    /// Makes the wide-edge pipelines, parameters and bind groups for this frame's edges.
+    fn prepare_wide_edges<W>(&mut self, ctx: &PrepareCtx<'_, W>) {
+        if !self.wide_edges_active() {
+            return;
+        }
+        let Some(p) = self.pipelines.as_ref() else {
+            return;
+        };
+        let wide = self.wide_edges.get_or_insert_with(|| {
+            WideEdges::new(
+                ctx.device,
+                matches!(
+                    p.vertex_layout,
+                    crate::face_batch::VertexLayout::Interleaved
+                ),
+            )
+        });
+        wide.write_params(
+            ctx.queue,
+            self.edge_style.effective_width(),
+            self.edge_style.antialiased,
+        );
+        wide.ensure_pipelines(
+            ctx,
+            &p.object_layout,
+            &p.globals_layout,
+            p.custom_lighting,
+            true,
+        );
+        if self.wide_edges_rev == Some(self.geometry_revision) {
+            return;
+        }
+        wide.clear_groups();
+        for (index, entry) in self.chunks.iter().enumerate() {
+            match entry.as_ref().and_then(|chunk| chunk.edge_buf.as_ref()) {
+                Some(VertexRange::Direct(buffers)) => {
+                    wide.ensure_direct(ctx.device, index, buffers)
+                }
+                Some(VertexRange::Packed { page, .. }) => wide.ensure_page(ctx.device, page),
+                _ => {}
+            }
+        }
+        self.wide_edges_rev = Some(self.geometry_revision);
+    }
+
+    /// Draws `view`'s edges as wide quads in the opaque pass. Returns `false`, drawing nothing,
+    /// when they must draw as hardware lines (no wide pipelines yet, or packed pages without
+    /// storage transforms).
+    fn paint_wide_edges(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        view: &ViewObjects,
+        p: &ScenePipelines,
+        use_select: bool,
+        has_clip_planes: bool,
+    ) -> bool {
+        if !self.wide_edges_ready() {
+            return false;
+        }
+        let Some(wide) = self.wide_edges.as_ref() else {
+            return false;
+        };
+        let Some(pipelines) = wide.pipelines() else {
+            return false;
+        };
+        let targets = if use_select {
+            &pipelines.select
+        } else {
+            &pipelines.plain
+        };
+        let storage_bg = view
+            .storage_binding
+            .as_ref()
+            .and_then(StorageViewBinding::bind_group);
+        let use_storage = storage_bg.is_some() && view.storage_edges.has_packed();
+        if !use_storage && view.edges.has_packed() {
+            return false;
+        }
+        let direct = |pass: &mut wgpu::RenderPass<'_>, index: usize| {
+            let Some(object) = view.draws.get(index) else {
+                return;
+            };
+            if object.section_culled {
+                return;
+            }
+            let Some(Some(chunk)) = self.chunks.get(object.chunk) else {
+                return;
+            };
+            if !chunk.visible || !chunk.edge_buf.as_ref().is_some_and(VertexRange::is_direct) {
+                return;
+            }
+            let Some(group) = wide.direct_group(object.chunk) else {
+                return;
+            };
+            if !view.bind(pass, index, p.dynamic_uniforms) {
+                return;
+            }
+            pass.set_pipeline(if has_clip_planes && chunk.clip_exempt {
+                &targets.direct_unclipped
+            } else {
+                &targets.direct
+            });
+            pass.set_bind_group(2, group, &[]);
+            let count = chunk
+                .edge_count
+                .saturating_mul(crate::wide_edges::VERTEX_SCALE);
+            pass.draw(0..count, 0..1);
+        };
+        if use_storage
+            && let (Some(storage_bg), Some((page, repeated))) = (storage_bg, targets.page.as_ref())
+        {
+            view.storage_edges.paint_wide_edges(
+                pass,
+                storage_bg,
+                page,
+                repeated,
+                |page| wide.page_group(page),
+                direct,
+            );
+        } else {
+            for index in 0..view.draws.len() {
+                direct(pass, index);
+            }
+        }
+        true
+    }
+
     #[inline]
     fn draws_edges(&self) -> bool {
         !self.diagnostic_view.is_active() && self.visual_style != VisualStyle::Shaded
@@ -2018,9 +2191,22 @@ impl Scene3DLayer {
         let want_storage = want_storage && self.profile_storage_transforms;
         let custom_lighting = self.lighting != SceneLighting::DEFAULT;
         let depth_write = self.draw_order != DrawOrder::Under;
+        // Wide edges reach this many pixels from their centre line: faces sloping beside them
+        // are pushed back that far by their slope ([`crate::shading::face_bias`]).
+        let face_bias = if want_storage
+            && self.edge_style.is_wide()
+            && self.draws_edges()
+            && !self.uses_style_pipelines()
+        {
+            let half = self.edge_style.effective_width() * ctx.dpi_scale.max(1.0) * 0.5;
+            (half + 1.0).ceil() as u32
+        } else {
+            0
+        };
         if self.pipelines.as_ref().is_some_and(|p| {
             p.matches(ctx, section_aa, want_storage, custom_lighting)
                 && p.depth_write == depth_write
+                && p.face_bias == face_bias
         }) {
             return;
         }
@@ -2038,6 +2224,7 @@ impl Scene3DLayer {
             &globals.layout,
             custom_lighting,
             depth_write,
+            face_bias,
         ));
     }
 
@@ -2357,6 +2544,7 @@ impl Scene3DLayer {
             let use_either = p.flat_support.is_some_and(|s| s.use_either)
                 || ctx.device.adapter_info().backend == wgpu::Backend::Gl;
             let _depth = crate::shading::depth_write::scope(p.depth_write);
+            let _bias = crate::shading::face_bias::scope(p.face_bias);
             self.style_pipelines = Some(StylePipelines::build(
                 ctx,
                 p.vertex_layout,
@@ -4038,13 +4226,20 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
             max_buffer_size,
         );
         let mut uploaded_faces = Vec::new();
+        // Edge buffers are storage-readable where wide edges can be drawn ([`EdgeStyle`]).
+        let edge_usage = if p.storage.is_some() {
+            wgpu::BufferUsages::STORAGE
+        } else {
+            wgpu::BufferUsages::empty()
+        };
         let mut edge_builder = PageBuilder::new(
             vertex_layout,
             PageKind::Unindexed,
             repeat_pages,
             use_storage,
             max_buffer_size,
-        );
+        )
+        .with_extra_usage(edge_usage);
         let mut uploaded_edges = Vec::new();
         let mut uploaded_any = false;
 
@@ -4474,9 +4669,13 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                                 &mut uploaded_edges,
                             );
                         } else {
-                            chunk.edge_buf = Some(VertexRange::Direct(Box::new(
-                                VertexBuffers::upload(ctx.device, vertex_layout, &mesh.edges),
-                            )));
+                            chunk.edge_buf =
+                                Some(VertexRange::Direct(Box::new(VertexBuffers::upload_with(
+                                    ctx.device,
+                                    vertex_layout,
+                                    &mesh.edges,
+                                    edge_usage,
+                                ))));
                         }
                     }
                 }
@@ -4760,9 +4959,13 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                             &mut uploaded_edges,
                         );
                     } else {
-                        chunk.edge_buf = Some(VertexRange::Direct(Box::new(
-                            VertexBuffers::upload(ctx.device, vertex_layout, &mesh.edges),
-                        )));
+                        chunk.edge_buf =
+                            Some(VertexRange::Direct(Box::new(VertexBuffers::upload_with(
+                                ctx.device,
+                                vertex_layout,
+                                &mesh.edges,
+                                edge_usage,
+                            ))));
                     }
                 }
                 ctx.uploads.finish_upload();
@@ -4826,6 +5029,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
             && let Some(pipelines) = self.pipelines.as_mut()
         {
             let _depth = crate::shading::depth_write::scope(pipelines.depth_write);
+            let _bias = crate::shading::face_bias::scope(pipelines.face_bias);
             if let Some(packed) = pipelines.packed.as_mut() {
                 packed.ensure_repeated(ctx, vertex_layout);
             }
@@ -4864,6 +5068,9 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                 &mats.direct_material_layout,
                 p.dynamic_uniforms,
             );
+        }
+        if ctx.picking_rect_px().is_none() {
+            self.prepare_wide_edges(ctx);
         }
         let picking = ctx.picking_rect_px();
         let oit_active = picking.is_none() && self.oit_active();
@@ -4971,6 +5178,13 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
             self.prepare_gtao(ctx, index);
         }
         let draws_edges = self.draws_edges();
+        // Wide edges draw after the bundle, which then holds only faces.
+        let bundle_edges = draws_edges && !self.wide_edges_ready();
+        let edge_vertex_scale = if self.wide_edges_ready() {
+            crate::wide_edges::VERTEX_SCALE
+        } else {
+            0
+        };
         let uses_style = self.uses_style_pipelines();
         let Some(p) = self.pipelines.as_ref() else {
             return pending;
@@ -5067,7 +5281,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                 {
                     #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
                     let _visibility = iletki_wgpu::profiling::scope("scene.visibility");
-                    let uniforms = CullViewUniforms::build(
+                    let mut uniforms = CullViewUniforms::build(
                         ctx.camera,
                         ctx.logical_size,
                         ctx.dpi_scale,
@@ -5077,6 +5291,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                         self.backface_culling,
                         gpu_scene,
                     );
+                    uniforms.edge_vertex_scale = edge_vertex_scale;
                     if GpuCullView::ensure_and_update(
                         &mut view.gpu_cull,
                         ctx.device,
@@ -5415,7 +5630,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                         !ctx.camera.clip_planes().is_empty(),
                         self.use_antialiased_section,
                         bundle_backface_cull,
-                        draws_edges,
+                        bundle_edges,
                         oit_active,
                         is_xray,
                         uses_style,
@@ -6522,7 +6737,38 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
             repeated_slots: None,
             cull: None,
         };
-        gpu_scene.paint_phase2(pass, gpu_view, storage_bg, &face_pipelines, &edge_pipelines);
+        let wide = self
+            .wide_edges
+            .as_ref()
+            .filter(|_| self.wide_edges_ready())
+            .and_then(|w| {
+                let targets = w
+                    .pipelines()
+                    .map(|p| if use_select { &p.select } else { &p.plain })?;
+                let plain_bg = view
+                    .storage_binding
+                    .as_ref()
+                    .and_then(StorageViewBinding::bind_group)?;
+                Some((w, targets.page.as_ref()?, plain_bg))
+            });
+        if let Some((w, (page, repeated), plain_bg)) = wide {
+            gpu_scene.paint_phase2(pass, gpu_view, storage_bg, &face_pipelines, None);
+            gpu_scene.paint_wide_edges(pass, gpu_view, plain_bg, page, repeated, |pg| {
+                w.page_group(pg)
+            });
+            // Extra direct/repeated edges (hybrid scenes).
+            if view.has_edges && (view.storage_edges.has_packed() || !view.draws.is_empty()) {
+                self.paint_wide_edges(pass, view, p, use_select, has_clip_planes);
+            }
+            return;
+        }
+        gpu_scene.paint_phase2(
+            pass,
+            gpu_view,
+            storage_bg,
+            &face_pipelines,
+            Some(&edge_pipelines),
+        );
 
         // Draw any extra direct/repeated edges (hybrid scenes).
         if self.draws_edges()
@@ -6894,12 +7140,18 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                     && bundle_key.has_clip_planes == has_clip_planes
                     && bundle_key.section_aa == aa
                     && bundle_key.backface_cull == all_closed_cull
-                    && bundle_key.draws_edges == draws_edges
+                    && bundle_key.draws_edges == (draws_edges && !self.wide_edges_ready())
                     && bundle_key.oit_active == oit_active
                 {
                     pass.execute_bundles(std::iter::once(bundle));
                     // Restore @group(0) so subsequent layers in the same pass keep camera bindings.
                     pass.set_bind_group(0, ctx.camera_bind_group, &[]);
+                    if draws_edges && view.has_edges && self.wide_edges_ready() {
+                        if let Some(globals) = self.globals.as_ref() {
+                            pass.set_bind_group(3, globals.bind_group(), &[]);
+                        }
+                        self.paint_wide_edges(pass, view, p, use_select, has_clip_planes);
+                    }
                     return;
                 }
                 let packed = (!use_select)
@@ -6956,6 +7208,9 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                 ) in passes
                 {
                     if edges && (!view.has_edges || !draws_edges) {
+                        continue;
+                    }
+                    if edges && self.paint_wide_edges(pass, view, p, use_select, has_clip_planes) {
                         continue;
                     }
                     if !edges && is_xray {

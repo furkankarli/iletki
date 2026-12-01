@@ -13,6 +13,69 @@ use iletki_core::{Camera, Projection, Vec2};
 use iletki_wgpu::{CAMERA_WGSL, PassHookCtx, PrepareCtx, wgpu};
 use std::num::NonZeroU64;
 
+/// How [`crate::Scene3DLayer`] draws mesh edges ([`crate::Mesh3D::edges`]).
+///
+/// The default, 1 logical pixel, draws hardware lines exactly as before. Any other width draws
+/// each edge segment as a screen-space quad of that width with round ends, at every distance, in
+/// perspective and orthographic views, cut by sections like the hardware lines. While edges are
+/// wide, the layer's faces are pushed back by their own slope over the edge's reach, so faces
+/// beside an edge never cover its sides, while a face in front of an edge still hides it.
+///
+/// Wide edges need vertex-stage storage buffers (Vulkan, Metal, DX12, WebGPU). On OpenGL and
+/// WebGL2, with [`VisualStyle::Technical`] or [`VisualStyle::Wireframe`], and while the camera is
+/// too far from the scene for storage transforms, edges stay 1 px wide. Picking is unchanged:
+/// edges pick as 1 px lines.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct EdgeStyle {
+    /// Edge width in logical pixels (scaled by the viewport's DPI). Non-finite or non-positive
+    /// values mean `1.0`.
+    pub width_px: f32,
+    /// Analytic coverage at the sides of wide edges (smooth without MSAA). Hardware lines ignore
+    /// it.
+    pub antialiased: bool,
+}
+
+impl EdgeStyle {
+    /// Edges `width_px` logical pixels wide, antialiased.
+    #[must_use]
+    pub const fn new(width_px: f32) -> Self {
+        Self {
+            width_px,
+            antialiased: true,
+        }
+    }
+
+    /// Sets [`Self::antialiased`].
+    #[must_use]
+    pub const fn antialiased(mut self, antialiased: bool) -> Self {
+        self.antialiased = antialiased;
+        self
+    }
+
+    /// The width actually drawn: `width_px`, or `1.0` for invalid values.
+    #[must_use]
+    pub fn effective_width(&self) -> f32 {
+        if self.width_px.is_finite() && self.width_px > 0.0 {
+            self.width_px.min(256.0)
+        } else {
+            1.0
+        }
+    }
+
+    /// Whether edges draw as quads rather than 1 px hardware lines.
+    #[must_use]
+    pub fn is_wide(&self) -> bool {
+        (self.effective_width() - 1.0).abs() > f32::EPSILON
+    }
+}
+
+impl Default for EdgeStyle {
+    fn default() -> Self {
+        Self::new(1.0)
+    }
+}
+
 /// High-level CAD/BIM visual presentation style for [`crate::Scene3DLayer`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum VisualStyle {

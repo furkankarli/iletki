@@ -1133,6 +1133,65 @@ impl StorageDraws {
         }
     }
 
+    /// Replays a retained edge list as wide edges ([`crate::wide_edges`]): each packed range
+    /// draws three times as many vertices, pulled from the page bound at `@group(2)` by
+    /// `page_group`. `page` and `repeated` are the wide pipelines for normal and repeated pages;
+    /// `direct` draws a chunk with its own buffer. Pages without a group are skipped.
+    pub(crate) fn paint_wide_edges<'a>(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        storage_bg: &wgpu::BindGroup,
+        page: &wgpu::RenderPipeline,
+        repeated: &wgpu::RenderPipeline,
+        page_group: impl Fn(&GeometryPage) -> Option<&'a wgpu::BindGroup>,
+        mut direct: impl FnMut(&mut wgpu::RenderPass<'_>, usize),
+    ) {
+        let scale = crate::wide_edges::VERTEX_SCALE;
+        let mut group_bound = false;
+        let mut bound_page: Option<(*const GeometryPage, bool)> = None;
+        for command in &self.commands {
+            match command {
+                StorageDraw::Direct(index) => {
+                    group_bound = false;
+                    bound_page = None;
+                    direct(pass, *index);
+                }
+                StorageDraw::Packed {
+                    geometry,
+                    elements,
+                    instances,
+                    ..
+                } => {
+                    if !group_bound {
+                        pass.set_bind_group(1, storage_bg, &[]);
+                        group_bound = true;
+                    }
+                    let is_repeated = instances.is_some();
+                    let page_key = (Arc::as_ptr(geometry), is_repeated);
+                    if bound_page != Some(page_key) {
+                        let Some(group) = page_group(geometry) else {
+                            continue;
+                        };
+                        if is_repeated {
+                            let Some(slots) = geometry.repeated_chunk_ids() else {
+                                continue;
+                            };
+                            pass.set_pipeline(repeated);
+                            pass.set_vertex_buffer(0, slots.slice(..));
+                        } else {
+                            pass.set_pipeline(page);
+                        }
+                        pass.set_bind_group(2, group, &[]);
+                        bound_page = Some(page_key);
+                    }
+                    let vertices =
+                        elements.start.saturating_mul(scale)..elements.end.saturating_mul(scale);
+                    pass.draw(vertices, instances.clone().unwrap_or(0..1));
+                }
+            }
+        }
+    }
+
     /// Replays the retained draw list into `pass` with a single `@group(1)` storage binding.
     pub(crate) fn paint(
         &self,

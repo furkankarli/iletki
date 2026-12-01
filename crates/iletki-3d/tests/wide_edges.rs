@@ -1,0 +1,449 @@
+//! Headless GPU tests for `Scene3DLayer::set_edge_style`: wide edges cover their width in
+//! perspective and orthographic views at UTM coordinates, draw the same on every render path
+//! (own buffers, packed pages, repeated pages, GPU culling), are cut by sections and hidden by
+//! faces, and 1 px edges stay exactly as before.
+
+#![cfg(not(target_arch = "wasm32"))]
+// Test helpers outside `#[test]` functions may panic on setup failure.
+#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+
+use iletki_3d::{ChunkOptions, EdgeStyle, Mesh3D, Scene3DLayer};
+use iletki_core::{Camera, PickId, Plane, Vec3};
+use iletki_wgpu::{RgbaImage, ViewportConfig, ViewportHost, wgpu};
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll, Waker};
+
+fn block_on<F: Future>(fut: F) -> F::Output {
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut boxed: Pin<Box<F>> = Box::pin(fut);
+    loop {
+        if let Poll::Ready(v) = boxed.as_mut().poll(&mut cx) {
+            return v;
+        }
+        std::thread::yield_now();
+    }
+}
+
+fn adapter() -> Option<wgpu::Adapter> {
+    let instance =
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::LowPower,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+        ..wgpu::RequestAdapterOptions::default()
+    }))
+    .ok()
+}
+
+fn device_with(
+    adapter: &wgpu::Adapter,
+    extra: wgpu::Features,
+) -> Option<(wgpu::Device, wgpu::Queue)> {
+    let wanted = wgpu::Features::DEPTH32FLOAT_STENCIL8 | wgpu::Features::CLIP_DISTANCES | extra;
+    block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("iletki-3d wide edge test device"),
+        required_features: adapter.features() & wanted,
+        ..wgpu::DeviceDescriptor::default()
+    }))
+    .ok()
+}
+
+/// Wide edges need vertex-stage storage buffers; tests skip where they are missing.
+fn wide_capable(adapter: &wgpu::Adapter) -> bool {
+    adapter
+        .get_downlevel_capabilities()
+        .flags
+        .contains(wgpu::DownlevelFlags::VERTEX_STORAGE)
+}
+
+const ORIGIN: Vec3 = Vec3::new(661_858.0, 4_491_159.0, 120.0);
+
+fn host(device: &wgpu::Device, adapter: &wgpu::Adapter, px: u32, msaa: u32) -> ViewportHost {
+    ViewportHost::new_with_adapter(
+        device,
+        adapter,
+        ViewportConfig {
+            initial_px: [px, px],
+            msaa_samples: msaa,
+            clear_color: [0.0, 0.0, 0.0, 1.0],
+            upload_budget: iletki_core::UploadBudget::UNLIMITED,
+            ..ViewportConfig::default()
+        },
+    )
+    .unwrap()
+}
+
+fn render(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    host: &mut ViewportHost,
+    scene: &mut Scene3DLayer,
+) -> RgbaImage {
+    for _ in 0..3 {
+        let mut enc = device.create_command_encoder(&Default::default());
+        host.render_to_texture(device, queue, &mut enc, &(), &mut [scene]);
+        queue.submit([enc.finish()]);
+    }
+    host.readback_rgba_blocking(device, queue).unwrap()
+}
+
+fn srgb_to_linear(c: u8) -> f64 {
+    let c = f64::from(c) / 255.0;
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Coverage of a pure red edge on black at pixel `(x, y)`, in linear light.
+fn red(img: &RgbaImage, x: u32, y: u32) -> f64 {
+    srgb_to_linear(img.pixels[((y * img.width + x) * 4) as usize])
+}
+
+/// Coverage summed down column `x`: the edge's width in pixels where it crosses the column.
+fn column_width(img: &RgbaImage, x: u32) -> f64 {
+    (0..img.height).map(|y| red(img, x, y)).sum()
+}
+
+/// Pixels down column `x` at least half covered.
+fn column_pixels(img: &RgbaImage, x: u32) -> u32 {
+    (0..img.height).filter(|&y| red(img, x, y) >= 0.5).count() as u32
+}
+
+/// A horizontal red edge through the middle of the view, much longer than the view is wide.
+fn horizontal_edge() -> Scene3DLayer {
+    let mut mesh = Mesh3D::at_origin(ORIGIN);
+    mesh.push_edge_line(
+        Vec3::new(-50.0, 0.0, 0.0),
+        Vec3::new(50.0, 0.0, 0.0),
+        [255, 0, 0, 255],
+    );
+    let mut scene = Scene3DLayer::new(1);
+    scene.insert(mesh);
+    scene
+}
+
+fn top_down(perspective: bool) -> Camera {
+    let eye = ORIGIN + Vec3::new(0.0, 0.0, 10.0);
+    if perspective {
+        Camera::perspective_3d(eye, ORIGIN, Vec3::Y, 50.0_f64.to_radians(), 0.05)
+    } else {
+        Camera::ortho_3d(eye, ORIGIN, Vec3::Y, 12.0, 0.05, 1_000.0)
+    }
+}
+
+#[test]
+fn wide_edges_cover_their_width_in_perspective_and_orthographic() {
+    let Some(adapter) = adapter() else {
+        return;
+    };
+    let Some((device, queue)) = device_with(&adapter, wgpu::Features::empty()) else {
+        return;
+    };
+    if !wide_capable(&adapter) {
+        return;
+    }
+    let px = 96;
+    for msaa in [1, 4] {
+        for perspective in [true, false] {
+            let mut h = host(&device, &adapter, px, msaa);
+            *h.camera_mut() = top_down(perspective);
+            let mut scene = horizontal_edge();
+            for width in [1.5_f32, 3.0, 6.0, 11.0] {
+                for antialiased in [true, false] {
+                    scene.set_edge_style(EdgeStyle::new(width).antialiased(antialiased));
+                    let img = render(&device, &queue, &mut h, &mut scene);
+                    let label = format!(
+                        "msaa={msaa} perspective={perspective} width={width} aa={antialiased}"
+                    );
+                    for x in [px / 4, px / 2, 3 * px / 4] {
+                        // Hard sides snap to pixel centres: up to a pixel more or less.
+                        let tolerance = if antialiased { 0.75 } else { 1.0 };
+                        let covered = column_width(&img, x);
+                        assert!(
+                            (covered - f64::from(width)).abs() <= tolerance,
+                            "{label}: column {x} covers {covered:.2} px"
+                        );
+                        let pixels = column_pixels(&img, x);
+                        assert!(
+                            pixels.abs_diff(width.round() as u32) <= 1,
+                            "{label}: column {x} has {pixels} half-covered pixels"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn one_pixel_edges_are_unchanged_by_the_style() {
+    let Some(adapter) = adapter() else {
+        return;
+    };
+    let Some((device, queue)) = device_with(&adapter, wgpu::Features::empty()) else {
+        return;
+    };
+    let mut h = host(&device, &adapter, 64, 4);
+    *h.camera_mut() = top_down(true);
+    let mut scene = boxes(6, ChunkOptions::new(), |i| {
+        [40 + i as u8 * 30, 120, 200, 255]
+    });
+    let before = render(&device, &queue, &mut h, &mut scene);
+    scene.set_edge_style(EdgeStyle::new(1.0));
+    assert_eq!(
+        render(&device, &queue, &mut h, &mut scene).pixels,
+        before.pixels
+    );
+    scene.set_edge_style(EdgeStyle::new(4.0));
+    let wide = render(&device, &queue, &mut h, &mut scene);
+    if wide_capable(&adapter) {
+        assert_ne!(
+            wide.pixels, before.pixels,
+            "4 px edges differ from 1 px edges"
+        );
+    }
+    scene.set_edge_style(EdgeStyle::default());
+    assert_eq!(
+        render(&device, &queue, &mut h, &mut scene).pixels,
+        before.pixels,
+        "back to 1 px"
+    );
+}
+
+/// `count` boxes with white edges in a row, each a chunk inserted with `options`, coloured by
+/// `color`.
+fn boxes(count: u32, options: ChunkOptions, color: impl Fn(u32) -> [u8; 4]) -> Scene3DLayer {
+    let mut scene = Scene3DLayer::new(1);
+    for i in 0..count {
+        let x = f64::from(i) * 2.2 - f64::from(count) * 1.1;
+        let mut m = Mesh3D::at_origin(ORIGIN + Vec3::new(x, 0.0, 0.0));
+        m.push_box_with_edges(
+            Vec3::new(-0.8, -0.8, -0.8),
+            Vec3::new(0.8, 0.8, 0.8),
+            color(i),
+            [255, 255, 255, 255],
+            PickId::new(1, i + 1, 0),
+            false,
+        );
+        m.set_closed_solid(true);
+        scene.insert_with_options(m, options);
+    }
+    scene
+}
+
+/// Bad pixels (largest channel difference above 24) out of all.
+fn bad_fraction(a: &RgbaImage, b: &RgbaImage) -> f64 {
+    let bad = a
+        .pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(b.pixels.as_chunks::<4>().0)
+        .filter(|(x, y)| x.iter().zip(*y).any(|(p, q)| p.abs_diff(*q) > 24))
+        .count();
+    bad as f64 / f64::from(a.width * a.height)
+}
+
+#[test]
+fn wide_edges_draw_the_same_from_own_buffers_packed_and_repeated_pages() {
+    let Some(adapter) = adapter() else {
+        return;
+    };
+    let Some((device, queue)) = device_with(&adapter, wgpu::Features::empty()) else {
+        return;
+    };
+    if !wide_capable(&adapter) {
+        return;
+    }
+    let style = EdgeStyle::new(3.5);
+    for msaa in [1, 4] {
+        let mut h = host(&device, &adapter, 128, msaa);
+        *h.camera_mut() = Camera::perspective_3d(
+            ORIGIN + Vec3::new(3.0, -9.0, 7.0),
+            ORIGIN,
+            Vec3::Z,
+            60.0_f64.to_radians(),
+            0.05,
+        );
+        // Identical boxes pack into a repeated page; differently coloured ones into a normal
+        // page; unclipped ones keep their own buffers.
+        let same = |_| [60, 110, 190, 255];
+        let mut repeated = boxes(10, ChunkOptions::new(), same);
+        let mut own = boxes(10, ChunkOptions::new().clipped(false), same);
+        let mut packed = boxes(10, ChunkOptions::new(), |i| [60, 110, 190 + i as u8, 255]);
+        for scene in [&mut repeated, &mut own, &mut packed] {
+            scene.set_edge_style(style);
+        }
+        let a = render(&device, &queue, &mut h, &mut repeated);
+        let b = render(&device, &queue, &mut h, &mut own);
+        let c = render(&device, &queue, &mut h, &mut packed);
+        assert!(
+            bad_fraction(&a, &b) < 0.002,
+            "msaa={msaa}: repeated vs own buffers {}",
+            bad_fraction(&a, &b)
+        );
+        assert!(
+            bad_fraction(&a, &c) < 0.002,
+            "msaa={msaa}: repeated vs packed {}",
+            bad_fraction(&a, &c)
+        );
+        // The edges are drawn: white pixels well beyond what 1 px lines cover.
+        let white = |img: &RgbaImage| {
+            img.pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|p| p[0] > 200 && p[1] > 200 && p[2] > 200)
+                .count()
+        };
+        let mut thin = boxes(10, ChunkOptions::new(), same);
+        let thin_white = white(&render(&device, &queue, &mut h, &mut thin));
+        assert!(
+            white(&a) > thin_white * 2,
+            "msaa={msaa}: wide {} vs 1 px {thin_white}",
+            white(&a)
+        );
+    }
+}
+
+#[test]
+fn wide_edges_are_cut_by_sections_and_hidden_by_faces() {
+    let Some(adapter) = adapter() else {
+        return;
+    };
+    let Some((device, queue)) = device_with(&adapter, wgpu::Features::empty()) else {
+        return;
+    };
+    if !wide_capable(&adapter) {
+        return;
+    }
+    let px = 96;
+    let mut h = host(&device, &adapter, px, 1);
+    *h.camera_mut() = top_down(false);
+    let mut scene = horizontal_edge();
+    scene.set_edge_style(EdgeStyle::new(5.0));
+    // A section keeping x <= 0 removes the right half of the edge.
+    h.camera_mut()
+        .set_clip_planes(&[Plane::from_normal_point(Vec3::new(-1.0, 0.0, 0.0), ORIGIN).unwrap()]);
+    let cut = render(&device, &queue, &mut h, &mut scene);
+    assert!(column_width(&cut, px / 4) > 4.0, "the kept half is drawn");
+    assert!(
+        column_width(&cut, 3 * px / 4) < 0.05,
+        "the cut half is gone"
+    );
+    // Unclipped chunks keep the whole edge.
+    let mut whole = Scene3DLayer::new(1);
+    let mut mesh = Mesh3D::at_origin(ORIGIN);
+    mesh.push_edge_line(
+        Vec3::new(-50.0, 0.0, 0.0),
+        Vec3::new(50.0, 0.0, 0.0),
+        [255, 0, 0, 255],
+    );
+    whole.insert_with_options(mesh, ChunkOptions::new().clipped(false));
+    whole.set_edge_style(EdgeStyle::new(5.0));
+    let kept = render(&device, &queue, &mut h, &mut whole);
+    assert!(
+        column_width(&kept, 3 * px / 4) > 4.0,
+        "an unclipped edge stays whole"
+    );
+    h.camera_mut().set_clip_planes(&[]);
+
+    // A grey plate above the right half hides the edge there.
+    let mut plate = Mesh3D::at_origin(ORIGIN);
+    plate.push_box(
+        Vec3::new(1.0, -5.0, 0.5),
+        Vec3::new(30.0, 5.0, 1.0),
+        [90, 90, 90, 255],
+        PickId::new(1, 7, 0),
+        false,
+    );
+    scene.insert(plate);
+    let hidden = render(&device, &queue, &mut h, &mut scene);
+    assert!(
+        column_width(&hidden, px / 4) > 4.0,
+        "the uncovered half is drawn"
+    );
+    let x = 3 * px / 4;
+    assert!(
+        (0..px).all(|y| {
+            let i = ((y * px + x) * 4) as usize;
+            hidden.pixels[i].abs_diff(hidden.pixels[i + 1]) < 8
+        }),
+        "the covered half is hidden: only grey in column {x}"
+    );
+}
+
+#[test]
+fn gpu_culling_draws_the_same_wide_edges_as_cpu_culling() {
+    let Some(adapter) = adapter() else {
+        return;
+    };
+    if !adapter
+        .features()
+        .contains(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT)
+    {
+        return;
+    }
+    let Some((gpu_device, gpu_queue)) =
+        device_with(&adapter, wgpu::Features::MULTI_DRAW_INDIRECT_COUNT)
+    else {
+        return;
+    };
+    let Some((cpu_device, cpu_queue)) = device_with(&adapter, wgpu::Features::empty()) else {
+        return;
+    };
+    if !wide_capable(&adapter) {
+        return;
+    }
+    // 1200 boxes (above the GPU culling threshold), every tenth identical to its neighbours.
+    let grid = || {
+        let mut scene = Scene3DLayer::new(1);
+        for i in 0..1200u32 {
+            let (x, y) = (
+                f64::from(i % 40) * 1.5 - 30.0,
+                f64::from(i / 40) * 1.5 - 22.0,
+            );
+            let mut m = Mesh3D::at_origin(ORIGIN + Vec3::new(x, y, 0.0));
+            let color = if i % 10 == 0 {
+                [200, 80, 60, 255]
+            } else {
+                [60, 110, (i % 200) as u8, 255]
+            };
+            m.push_box_with_edges(
+                Vec3::new(-0.5, -0.5, -0.5),
+                Vec3::new(0.5, 0.5, 0.5),
+                color,
+                [255, 255, 255, 255],
+                PickId::new(1, i + 1, 0),
+                false,
+            );
+            m.set_closed_solid(true);
+            scene.insert(m);
+        }
+        scene.set_edge_style(EdgeStyle::new(2.5));
+        scene
+    };
+    let camera = Camera::perspective_3d(
+        ORIGIN + Vec3::new(4.0, -38.0, 22.0),
+        ORIGIN,
+        Vec3::Z,
+        60.0_f64.to_radians(),
+        0.05,
+    );
+    for msaa in [1, 4] {
+        let mut gh = host(&gpu_device, &adapter, 160, msaa);
+        *gh.camera_mut() = camera.clone();
+        let mut ch = host(&cpu_device, &adapter, 160, msaa);
+        *ch.camera_mut() = camera.clone();
+        let mut gs = grid();
+        let mut cs = grid();
+        let g = render(&gpu_device, &gpu_queue, &mut gh, &mut gs);
+        let c = render(&cpu_device, &cpu_queue, &mut ch, &mut cs);
+        let bad = bad_fraction(&g, &c);
+        assert!(bad < 0.003, "msaa={msaa}: GPU vs CPU culling {bad}");
+    }
+}

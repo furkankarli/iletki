@@ -31,7 +31,8 @@ struct CullViewUniforms {
     repeated_indexed_count: u32,
     repeated_non_indexed_count: u32,
     cull_flags: u32,
-    _pad1: u32,
+    // Vertices drawn per edge vertex: 0 or 1 for hardware lines, 3 for wide edges.
+    edge_vertex_scale: u32,
 };
 
 struct ChunkTransformGpu {

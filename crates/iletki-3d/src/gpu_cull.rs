@@ -348,12 +348,14 @@ fn cull_phase2(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
     if (has_edges && edge_vis) {
+        let edge_scale = max(u.edge_vertex_scale, 1u);
         if ((item.flags & FLAG_EDGE_REPEATED) != 0u) {
+            // `edge_first` is the argument index of a repeated bucket, not a vertex.
             emit_repeated(
                 item.edge_bucket,
                 item.edge_indirect_base,
                 item.edge_first,
-                item.edge_count,
+                item.edge_count * edge_scale,
                 item.chunk_index,
                 (item.flags & FLAG_EDGE_INDEXED) != 0u,
             );
@@ -361,8 +363,8 @@ fn cull_phase2(@builtin(global_invocation_id) gid: vec3<u32>) {
             emit_draw(
                 item.edge_bucket,
                 item.edge_indirect_base,
-                item.edge_first,
-                item.edge_count,
+                item.edge_first * edge_scale,
+                item.edge_count * edge_scale,
                 0,
                 (item.flags & FLAG_EDGE_INDEXED) != 0u,
             );
@@ -390,7 +392,8 @@ pub(crate) struct CullViewUniforms {
     pub(crate) repeated_indexed_count: u32,
     pub(crate) repeated_non_indexed_count: u32,
     pub(crate) cull_flags: u32,
-    pub(crate) _pad1: u32,
+    /// Vertices drawn per edge vertex: `0` or `1` for hardware lines, three for wide edges.
+    pub(crate) edge_vertex_scale: u32,
 }
 
 impl CullViewUniforms {
@@ -451,7 +454,7 @@ impl CullViewUniforms {
             repeated_indexed_count: scene.repeated_indexed_count,
             repeated_non_indexed_count: scene.repeated_non_indexed_count,
             cull_flags,
-            _pad1: 0,
+            edge_vertex_scale: 0,
         }
     }
 }
@@ -1080,7 +1083,7 @@ impl GpuCullScene {
         view: &GpuCullView,
         storage_bg: &wgpu::BindGroup,
         face_pipelines: &PaintPipelines<'_>,
-        edge_pipelines: &PaintPipelines<'_>,
+        edge_pipelines: Option<&PaintPipelines<'_>>,
     ) {
         self.paint_buckets(
             pass,
@@ -1096,8 +1099,56 @@ impl GpuCullScene {
             face_pipelines,
             BucketKind::TranslucentFace,
         );
-        if self.has_edges {
+        if self.has_edges
+            && let Some(edge_pipelines) = edge_pipelines
+        {
             self.paint_buckets(pass, view, storage_bg, edge_pipelines, BucketKind::Edge);
+        }
+    }
+
+    /// Replays the GPU-culled edge buckets as wide edges ([`crate::wide_edges`]): the culling
+    /// pass wrote their vertex ranges three times longer, and each page is bound at
+    /// `@group(2)` by `page_group`.
+    pub(crate) fn paint_wide_edges<'a>(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        view: &GpuCullView,
+        storage_bg: &wgpu::BindGroup,
+        page: &wgpu::RenderPipeline,
+        repeated: &wgpu::RenderPipeline,
+        page_group: impl Fn(&GeometryPage) -> Option<&'a wgpu::BindGroup>,
+    ) {
+        if !self.has_edges {
+            return;
+        }
+        pass.set_bind_group(1, storage_bg, &[]);
+        for (bucket_idx, bucket) in self.buckets.iter().enumerate() {
+            if bucket.kind != BucketKind::Edge || bucket.max_draws == 0 {
+                continue;
+            }
+            let Some(group) = page_group(&bucket.page) else {
+                continue;
+            };
+            pass.set_bind_group(2, group, &[]);
+            let indirect_offset =
+                u64::from(bucket.indirect_base).saturating_mul(DRAW_NON_INDEXED_STRIDE);
+            if bucket.repeated_elements != 0 {
+                pass.set_pipeline(repeated);
+                let byte_start = u64::from(bucket.instance_base).saturating_mul(4);
+                let byte_end = u64::from(bucket.instance_base.saturating_add(bucket.max_draws))
+                    .saturating_mul(4);
+                pass.set_vertex_buffer(0, view.repeated_instances_buf.slice(byte_start..byte_end));
+                pass.draw_indirect(&view.non_indexed_args_buf, indirect_offset);
+            } else {
+                pass.set_pipeline(page);
+                pass.multi_draw_indirect_count(
+                    &view.non_indexed_args_buf,
+                    indirect_offset,
+                    &view.bucket_counts_buf,
+                    (bucket_idx as u64).saturating_mul(4),
+                    bucket.max_draws,
+                );
+            }
         }
     }
 

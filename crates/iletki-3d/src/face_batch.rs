@@ -101,11 +101,21 @@ impl VertexBuffers {
         layout: VertexLayout,
         vertices: &[Vertex3D],
     ) -> Self {
+        Self::upload_with(device, layout, vertices, wgpu::BufferUsages::empty())
+    }
+
+    /// [`Self::upload`] with `extra` buffer usages (`STORAGE` for edges that may draw wide).
+    pub(crate) fn upload_with(
+        device: &wgpu::Device,
+        layout: VertexLayout,
+        vertices: &[Vertex3D],
+        extra: wgpu::BufferUsages,
+    ) -> Self {
         let buffer = |label, contents| {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some(label),
                 contents,
-                usage: wgpu::BufferUsages::VERTEX,
+                usage: wgpu::BufferUsages::VERTEX | extra,
             })
         };
         match layout {
@@ -128,6 +138,15 @@ impl VertexBuffers {
                     buffer("iletki-3d shade attrs", bytemuck::cast_slice(&attrs)),
                 ])
             }
+        }
+    }
+
+    /// The position buffer and the buffer holding colours (the same buffer when interleaved),
+    /// and whether they are interleaved [`Vertex3D`]s.
+    pub(crate) fn storage_views(&self) -> (&wgpu::Buffer, &wgpu::Buffer, bool) {
+        match self {
+            Self::Interleaved(buffer) => (buffer, buffer, true),
+            Self::Separate([positions, attrs]) => (positions, attrs, false),
         }
     }
 
@@ -214,6 +233,10 @@ impl GeometryPage {
 
     pub(crate) fn slots(&self) -> &wgpu::Buffer {
         &self.slots
+    }
+
+    pub(crate) fn vertex_buffers(&self) -> &VertexBuffers {
+        &self.vertices
     }
 
     pub(crate) fn picks(&self) -> Option<&wgpu::Buffer> {
@@ -465,6 +488,8 @@ pub(crate) struct PageBuilder {
     repeatable: bool,
     global_slots: bool,
     layout: VertexLayout,
+    /// Extra usages of the page's vertex and slot buffers (`STORAGE` for wide edges).
+    extra_usage: wgpu::BufferUsages,
 }
 
 impl PageBuilder {
@@ -499,7 +524,14 @@ impl PageBuilder {
             repeatable,
             global_slots,
             layout,
+            extra_usage: wgpu::BufferUsages::empty(),
         }
+    }
+
+    /// Adds `usage` to the page buffers' usages.
+    pub(crate) fn with_extra_usage(mut self, usage: wgpu::BufferUsages) -> Self {
+        self.extra_usage = usage;
+        self
     }
 
     pub(crate) fn supports(device: &wgpu::Device) -> bool {
@@ -715,12 +747,17 @@ impl PageBuilder {
             ))
         };
         let page = Arc::new(GeometryPage {
-            vertices: VertexBuffers::upload(device, self.layout, &self.vertices),
+            vertices: VertexBuffers::upload_with(
+                device,
+                self.layout,
+                &self.vertices,
+                self.extra_usage,
+            ),
             indices,
             slots: make_buffer(
                 "iletki-3d geometry slots",
                 bytemuck::cast_slice(&self.slots),
-                wgpu::BufferUsages::VERTEX,
+                wgpu::BufferUsages::VERTEX | self.extra_usage,
             ),
             picks: (!self.picks.is_empty()).then(|| {
                 make_buffer(

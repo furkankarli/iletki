@@ -30,6 +30,11 @@
 - Add chunk-coloured section caps: `Scene3DLayer::set_section_cap_colors` with
   `SectionCapColors::FromChunk { weight }` mixes the cut chunk's face colour (vertex or palette)
   into each cap pixel, so sections are coloured by part. Palette recolouring updates the caps.
+- Add wide mesh edges: `Scene3DLayer::set_edge_style` takes an `EdgeStyle { width_px,
+  antialiased }`. Edges other than 1 px wide draw as screen-space quads with round ends and
+  analytic coverage, pulled from the existing edge buffers, on every render path including GPU
+  culling, and are cut by sections. While edges are wide, faces are pushed back by their own
+  slope so they never cover an edge's sides. OpenGL and WebGL2 keep 1 px edges.
 - Existing APIs and default rendering are unchanged.
 
 ## 0.1.1

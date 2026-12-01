@@ -40,6 +40,7 @@ mod shading;
 mod storage_batch;
 pub mod style;
 pub mod vertex;
+mod wide_edges;
 
 pub use bvh::{SceneRayHit, triangle_bvh_from_mesh3d};
 pub use gizmo::{GizmoAxis, TransformGizmoLayer};
@@ -50,5 +51,5 @@ pub use lighting::SceneLighting;
 pub use material::{Material3D, MaterialFlags, MaterialId};
 pub use scene::{Chunk3DId, ChunkOptions, Scene3DLayer};
 pub use section_cap::{SectionCapColors, SectionCapConfig, SectionCapPattern};
-pub use style::{DiagnosticView, VisualStyle};
+pub use style::{DiagnosticView, EdgeStyle, VisualStyle};
 pub use vertex::{Mesh3D, Vertex3D, palette_index_color};

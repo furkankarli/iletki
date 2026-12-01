@@ -215,6 +215,8 @@ pub(crate) struct ScenePipelines {
     pub(crate) custom_lighting: bool,
     /// Colour pipelines write depth (`false` for a [`iletki_wgpu::DrawOrder::Under`] layer).
     pub(crate) depth_write: bool,
+    /// Face pipelines push faces back by their slope over this many pixels ([`face_bias`]).
+    pub(crate) face_bias: u32,
     pub(crate) pipeline_layout: wgpu::PipelineLayout,
     /// Outline mask pipelines without clip tests (1×, 4×) for chunks sections never cut, built
     /// by [`Self::ensure_unclipped_mask`] only while such chunks exist with clip planes active.
@@ -311,7 +313,11 @@ fn color_select_pipeline_with_cull<W>(
                 depth_write_enabled: Some(!edges && depth_write::current()),
                 depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
                 stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
+                bias: if edges {
+                    wgpu::DepthBiasState::default()
+                } else {
+                    face_bias::state()
+                },
             }),
             multisample: wgpu::MultisampleState {
                 count: ctx.msaa_samples,
@@ -384,7 +390,11 @@ fn color_pipeline_with_cull<W>(
                 depth_write_enabled: Some(!edges && depth_write::current()),
                 depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
                 stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
+                bias: if edges {
+                    wgpu::DepthBiasState::default()
+                } else {
+                    face_bias::state()
+                },
             }),
             multisample: wgpu::MultisampleState {
                 count: ctx.msaa_samples,
@@ -1397,8 +1407,10 @@ impl ScenePipelines {
         globals_layout: &wgpu::BindGroupLayout,
         custom_lighting: bool,
         depth_write: bool,
+        face_bias: u32,
     ) -> Self {
         let _depth = depth_write::scope(depth_write);
+        let _bias = face_bias::scope(face_bias);
         let section_aa = SectionAa::for_viewport(ctx);
         let flat_support = provoking::detect_flat_support(ctx.device, ctx.queue);
         let use_either = flat_support.is_some_and(|s| s.use_either)
@@ -2000,6 +2012,7 @@ impl ScenePipelines {
             globals_layout: globals_layout.clone(),
             custom_lighting,
             depth_write,
+            face_bias,
             pipeline_layout,
             unclipped_mask: None,
             dynamic_uniforms,
@@ -2026,6 +2039,7 @@ impl ScenePipelines {
     /// Builds [`Self::unclipped_mask`] once.
     pub(crate) fn ensure_unclipped_mask<W>(&mut self, ctx: &PrepareCtx<'_, W>) {
         let _depth = depth_write::scope(self.depth_write);
+        let _bias = face_bias::scope(self.face_bias);
         if self.unclipped_mask.is_some() {
             return;
         }
@@ -2065,6 +2079,7 @@ impl ScenePipelines {
 
     pub(crate) fn ensure_select<W>(&mut self, ctx: &PrepareCtx<'_, W>) {
         let _depth = depth_write::scope(self.depth_write);
+        let _bias = face_bias::scope(self.face_bias);
         let section_aa = SectionAa::for_viewport(ctx);
         if self
             .select
@@ -2438,6 +2453,7 @@ impl ScenePipelines {
     /// `0` is in use.
     pub(crate) fn ensure_materials<W>(&mut self, ctx: &PrepareCtx<'_, W>, need_select: bool) {
         let _depth = depth_write::scope(self.depth_write);
+        let _bias = face_bias::scope(self.face_bias);
         let section_aa = SectionAa::for_viewport(ctx);
         let use_either = self.flat_support.is_some_and(|s| s.use_either)
             || ctx.device.adapter_info().backend == wgpu::Backend::Gl;
@@ -3111,6 +3127,46 @@ impl ScenePipelines {
 /// [`ScenePipelines`] builders run inside [`depth_write::scope`] with the layer's setting, so a
 /// [`iletki_wgpu::DrawOrder::Under`] layer gets the same pipelines without depth writes and the
 /// default build is unchanged.
+/// Face pipelines built inside [`face_bias::scope`] push faces back by their own slope over that
+/// many pixels: wide edges ([`crate::EdgeStyle`]) are drawn at their centre line's depth, and a
+/// face sloping away beside an edge would otherwise cover its sides. `0` (the default) builds
+/// faces without depth bias.
+pub(crate) mod face_bias {
+    use iletki_wgpu::wgpu;
+    use std::cell::Cell;
+
+    thread_local! {
+        static PIXELS: Cell<u32> = const { Cell::new(0) };
+    }
+
+    /// The depth bias of face pipelines built now (Reversed-Z: toward the far plane).
+    pub(crate) fn state() -> wgpu::DepthBiasState {
+        let pixels = PIXELS.with(Cell::get);
+        if pixels == 0 {
+            return wgpu::DepthBiasState::default();
+        }
+        wgpu::DepthBiasState {
+            constant: 0,
+            slope_scale: -(pixels as f32),
+            clamp: 0.0,
+        }
+    }
+
+    /// Sets the bias in pixels until the returned guard drops.
+    pub(crate) fn scope(pixels: u32) -> Guard {
+        Guard(PIXELS.with(|p| p.replace(pixels)))
+    }
+
+    pub(crate) struct Guard(u32);
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let previous = self.0;
+            PIXELS.with(|p| p.set(previous));
+        }
+    }
+}
+
 pub(crate) mod depth_write {
     use std::cell::Cell;
 
