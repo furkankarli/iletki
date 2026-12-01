@@ -35,6 +35,11 @@
   analytic coverage, pulled from the existing edge buffers, on every render path including GPU
   culling, and are cut by sections. While edges are wide, faces are pushed back by their own
   slope so they never cover an edge's sides. OpenGL and WebGL2 keep 1 px edges.
+- Add hidden edges: `EdgeStyle::hidden` takes a `HiddenEdgeStyle { color, width_px, dash }`
+  (`EdgeDash` in screen pixels). A second edge pass after the layer's opaque faces draws the
+  parts of edges behind them, so every edge pixel is drawn once, visible or hidden; translucent
+  faces do not hide edges, and sections cut hidden edges too. While hidden edges are drawn the
+  layer skips GPU occlusion culling.
 - Existing APIs and default rendering are unchanged.
 
 ## 0.1.1

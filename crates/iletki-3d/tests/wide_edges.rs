@@ -7,7 +7,7 @@
 // Test helpers outside `#[test]` functions may panic on setup failure.
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
-use iletki_3d::{ChunkOptions, EdgeStyle, Mesh3D, Scene3DLayer};
+use iletki_3d::{ChunkOptions, EdgeDash, EdgeStyle, HiddenEdgeStyle, Mesh3D, Scene3DLayer};
 use iletki_core::{Camera, PickId, Plane, Vec3};
 use iletki_wgpu::{RgbaImage, ViewportConfig, ViewportHost, wgpu};
 use std::future::Future;
@@ -446,4 +446,313 @@ fn gpu_culling_draws_the_same_wide_edges_as_cpu_culling() {
         let bad = bad_fraction(&g, &c);
         assert!(bad < 0.003, "msaa={msaa}: GPU vs CPU culling {bad}");
     }
+}
+
+/// A grey box with red edges, seen from above a corner: three of its edges are behind it.
+fn red_edged_box(faces: bool) -> Mesh3D {
+    let mut m = Mesh3D::at_origin(ORIGIN);
+    m.push_box_with_edges(
+        Vec3::new(-2.0, -2.0, -2.0),
+        Vec3::new(2.0, 2.0, 2.0),
+        [120, 120, 120, 255],
+        [255, 0, 0, 255],
+        PickId::new(1, 1, 0),
+        false,
+    );
+    if !faces {
+        m.vertices.clear();
+        m.pick_ids.clear();
+    }
+    m.set_closed_solid(true);
+    m
+}
+
+fn corner_camera() -> Camera {
+    Camera::perspective_3d(
+        ORIGIN + Vec3::new(7.0, -8.0, 6.0),
+        ORIGIN,
+        Vec3::Z,
+        50.0_f64.to_radians(),
+        0.05,
+    )
+}
+
+/// Pixels that are edge red: `strict` only fully covered ones on any background, otherwise also
+/// nearly covered ones blended over a grey face.
+fn red_pixels(img: &RgbaImage, strict: bool) -> Vec<bool> {
+    let (r, rest) = if strict { (230, 25) } else { (200, 70) };
+    img.pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|p| p[0] > r && p[1] < rest && p[2] < rest)
+        .collect()
+}
+
+#[test]
+fn hidden_and_visible_edges_together_are_every_edge() {
+    let Some(adapter) = adapter() else {
+        return;
+    };
+    let Some((device, queue)) = device_with(&adapter, wgpu::Features::empty()) else {
+        return;
+    };
+    if !wide_capable(&adapter) {
+        return;
+    }
+    for (width, msaa) in [(2.0_f32, 1), (3.0, 1), (3.0, 4)] {
+        let mut h = host(&device, &adapter, 128, msaa);
+        *h.camera_mut() = corner_camera();
+        let label = format!("width={width} msaa={msaa}");
+        let hidden = HiddenEdgeStyle::new([255, 0, 0, 255]).width(width);
+        let mut wire = Scene3DLayer::new(1);
+        wire.insert(red_edged_box(false));
+        wire.set_edge_style(EdgeStyle::new(width));
+        let mut visible = Scene3DLayer::new(1);
+        visible.insert(red_edged_box(true));
+        visible.set_edge_style(EdgeStyle::new(width));
+        let mut both = Scene3DLayer::new(1);
+        both.insert(red_edged_box(true));
+        both.set_edge_style(EdgeStyle::new(width).hidden(Some(hidden)));
+        let wire = render(&device, &queue, &mut h, &mut wire);
+        let front = render(&device, &queue, &mut h, &mut visible);
+        let drawn = render(&device, &queue, &mut h, &mut both);
+        let (all, all_near) = (red_pixels(&wire, true), red_pixels(&wire, false));
+        let front = red_pixels(&front, false);
+        let (drawn, drawn_near) = (red_pixels(&drawn, true), red_pixels(&drawn, false));
+        let count = |m: &[bool]| m.iter().filter(|x| **x).count();
+        // Every fully covered edge pixel of the wireframe is an edge pixel with hidden edges on
+        // (possibly blended over the face behind it).
+        let missing = all
+            .iter()
+            .zip(&drawn_near)
+            .filter(|(a, d)| **a && !**d)
+            .count();
+        assert!(
+            missing * 100 <= count(&all),
+            "{label}: {missing} of {} edge pixels missing",
+            count(&all)
+        );
+        // Hidden edges add pixels the visible edges alone do not draw.
+        let added = drawn
+            .iter()
+            .zip(&front)
+            .filter(|(d, f)| **d && !**f)
+            .count();
+        assert!(
+            added * 10 > count(&all),
+            "{label}: hidden edges add only {added} pixels of {}",
+            count(&all)
+        );
+        // Nothing is drawn as an edge that is not one.
+        let extra = drawn
+            .iter()
+            .zip(&all_near)
+            .filter(|(d, a)| **d && !**a)
+            .count();
+        assert!(
+            extra * 100 <= count(&all),
+            "{label}: {extra} stray edge pixels"
+        );
+    }
+}
+
+#[test]
+fn hidden_edges_follow_their_occluder_and_sections() {
+    let Some(adapter) = adapter() else {
+        return;
+    };
+    let Some((device, queue)) = device_with(&adapter, wgpu::Features::empty()) else {
+        return;
+    };
+    if !wide_capable(&adapter) {
+        return;
+    }
+    let px = 96;
+    let mut h = host(&device, &adapter, px, 1);
+    *h.camera_mut() = top_down(false);
+    // A red edge under a grey plate: hidden edges show it in blue.
+    let mut scene = horizontal_edge();
+    let mut plate = Mesh3D::at_origin(ORIGIN);
+    plate.push_box(
+        Vec3::new(-30.0, -5.0, 0.5),
+        Vec3::new(30.0, 5.0, 1.0),
+        [90, 90, 90, 255],
+        PickId::new(1, 7, 0),
+        false,
+    );
+    let plate = scene.insert(plate);
+    let blue = [0, 0, 255, 255];
+    scene.set_edge_style(EdgeStyle::new(1.0).hidden(Some(HiddenEdgeStyle::new(blue).width(4.0))));
+    let is_blue = |img: &RgbaImage, x: u32| {
+        (0..px).any(|y| {
+            let i = ((y * px + x) * 4) as usize;
+            img.pixels[i + 2] > 200 && img.pixels[i] < 60
+        })
+    };
+    let covered = render(&device, &queue, &mut h, &mut scene);
+    assert!(
+        is_blue(&covered, px / 2),
+        "the edge under the plate is drawn hidden"
+    );
+    // Moved away (transforms place the chunk in the world), the plate hides nothing.
+    scene.set_transform(
+        plate,
+        iletki_core::RigidTransform3::from_translation(ORIGIN + Vec3::new(0.0, 40.0, 0.0)),
+    );
+    let moved = render(&device, &queue, &mut h, &mut scene);
+    assert!(
+        !is_blue(&moved, px / 2),
+        "no hidden edge once the plate moves"
+    );
+    assert!(
+        column_width(&moved, px / 2) > 0.5,
+        "the edge is visible again"
+    );
+    scene.set_transform(
+        plate,
+        iletki_core::RigidTransform3::from_translation(ORIGIN),
+    );
+    let back = render(&device, &queue, &mut h, &mut scene);
+    assert!(
+        is_blue(&back, px / 2),
+        "hidden again once the plate is back"
+    );
+    scene.set_visible(plate, false);
+    let gone = render(&device, &queue, &mut h, &mut scene);
+    assert!(
+        !is_blue(&gone, px / 2),
+        "no hidden edge once the plate is hidden"
+    );
+    scene.set_visible(plate, true);
+    // A section keeping x <= 0 cuts the hidden edge too.
+    h.camera_mut()
+        .set_clip_planes(&[Plane::from_normal_point(Vec3::new(-1.0, 0.0, 0.0), ORIGIN).unwrap()]);
+    let cut = render(&device, &queue, &mut h, &mut scene);
+    assert!(is_blue(&cut, px / 4), "the kept half stays hidden-drawn");
+    assert!(!is_blue(&cut, 3 * px / 4), "the cut half is gone");
+}
+
+#[test]
+fn hidden_edges_dash_along_each_segment() {
+    let Some(adapter) = adapter() else {
+        return;
+    };
+    let Some((device, queue)) = device_with(&adapter, wgpu::Features::empty()) else {
+        return;
+    };
+    if !wide_capable(&adapter) {
+        return;
+    }
+    let px = 128;
+    let mut h = host(&device, &adapter, px, 1);
+    *h.camera_mut() = top_down(false);
+    let mut scene = horizontal_edge();
+    let mut plate = Mesh3D::at_origin(ORIGIN);
+    plate.push_box(
+        Vec3::new(-30.0, -5.0, 0.5),
+        Vec3::new(30.0, 5.0, 1.0),
+        [0, 0, 0, 255],
+        PickId::new(1, 7, 0),
+        false,
+    );
+    scene.insert(plate);
+    let style = |dash| {
+        EdgeStyle::new(1.0).hidden(Some(
+            HiddenEdgeStyle::new([255, 0, 0, 255]).width(3.0).dash(dash),
+        ))
+    };
+    // Columns whose centre rows the hidden edge covers, away from the view's sides.
+    let covered = |img: &RgbaImage| {
+        (8..px - 8)
+            .filter(|&x| red(img, x, px / 2 - 1).max(red(img, x, px / 2)) > 0.5)
+            .count() as f64
+            / f64::from(px - 16)
+    };
+    scene.set_edge_style(style(None));
+    let solid = covered(&render(&device, &queue, &mut h, &mut scene));
+    assert!(solid > 0.99, "solid hidden edge: {solid}");
+    scene.set_edge_style(style(Some(EdgeDash::new(6.0, 3.0))));
+    let dashed = covered(&render(&device, &queue, &mut h, &mut scene));
+    assert!(
+        (dashed - 6.0 / 9.0).abs() < 0.06,
+        "6 px dashes and 3 px gaps cover {dashed}"
+    );
+}
+
+#[test]
+fn gpu_culling_devices_draw_the_same_hidden_edges() {
+    let Some(adapter) = adapter() else {
+        return;
+    };
+    if !adapter
+        .features()
+        .contains(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT)
+        || !wide_capable(&adapter)
+    {
+        return;
+    }
+    let Some((gpu_device, gpu_queue)) =
+        device_with(&adapter, wgpu::Features::MULTI_DRAW_INDIRECT_COUNT)
+    else {
+        return;
+    };
+    let Some((cpu_device, cpu_queue)) = device_with(&adapter, wgpu::Features::empty()) else {
+        return;
+    };
+    // 1200 boxes behind a wall: GPU occlusion would drop them; their hidden edges must show.
+    let grid = || {
+        let mut scene = Scene3DLayer::new(1);
+        let mut wall = Mesh3D::at_origin(ORIGIN + Vec3::new(0.0, -6.0, 0.0));
+        wall.push_box(
+            Vec3::new(-40.0, -0.2, -5.0),
+            Vec3::new(40.0, 0.2, 5.0),
+            [150, 150, 150, 255],
+            PickId::new(1, 9_999, 0),
+            false,
+        );
+        scene.insert(wall);
+        for i in 0..1200u32 {
+            let (x, y) = (f64::from(i % 40) * 1.5 - 30.0, f64::from(i / 40) * 1.5);
+            let mut m = Mesh3D::at_origin(ORIGIN + Vec3::new(x, y, 0.0));
+            m.push_box_with_edges(
+                Vec3::new(-0.5, -0.5, -0.5),
+                Vec3::new(0.5, 0.5, 0.5),
+                [60, 110, (i % 200) as u8, 255],
+                [255, 255, 255, 255],
+                PickId::new(1, i + 1, 0),
+                false,
+            );
+            m.set_closed_solid(true);
+            scene.insert(m);
+        }
+        scene.set_edge_style(
+            EdgeStyle::new(2.0).hidden(Some(HiddenEdgeStyle::new([255, 60, 60, 255]))),
+        );
+        scene
+    };
+    let camera = Camera::perspective_3d(
+        ORIGIN + Vec3::new(0.0, -30.0, 3.0),
+        ORIGIN + Vec3::new(0.0, 20.0, 0.0),
+        Vec3::Z,
+        60.0_f64.to_radians(),
+        0.05,
+    );
+    let mut gh = host(&gpu_device, &adapter, 160, 1);
+    *gh.camera_mut() = camera.clone();
+    let mut ch = host(&cpu_device, &adapter, 160, 1);
+    *ch.camera_mut() = camera;
+    let g = render(&gpu_device, &gpu_queue, &mut gh, &mut grid());
+    let c = render(&cpu_device, &cpu_queue, &mut ch, &mut grid());
+    let reddish = |img: &RgbaImage| {
+        img.pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[0] > 120 && p[1] < 100)
+            .count()
+    };
+    assert!(reddish(&c) > 200, "hidden edges show behind the wall");
+    let bad = bad_fraction(&g, &c);
+    assert!(bad < 0.003, "GPU vs CPU culling devices: {bad}");
 }

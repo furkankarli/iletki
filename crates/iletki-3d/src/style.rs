@@ -34,6 +34,9 @@ pub struct EdgeStyle {
     /// Analytic coverage at the sides of wide edges (smooth without MSAA). Hardware lines ignore
     /// it.
     pub antialiased: bool,
+    /// Edges behind faces drawn in their own style ([`HiddenEdgeStyle`]); `None` (the default)
+    /// leaves them out.
+    pub hidden: Option<HiddenEdgeStyle>,
 }
 
 impl EdgeStyle {
@@ -43,7 +46,15 @@ impl EdgeStyle {
         Self {
             width_px,
             antialiased: true,
+            hidden: None,
         }
+    }
+
+    /// Sets [`Self::hidden`].
+    #[must_use]
+    pub const fn hidden(mut self, hidden: Option<HiddenEdgeStyle>) -> Self {
+        self.hidden = hidden;
+        self
     }
 
     /// Sets [`Self::antialiased`].
@@ -73,6 +84,91 @@ impl EdgeStyle {
 impl Default for EdgeStyle {
     fn default() -> Self {
         Self::new(1.0)
+    }
+}
+
+/// How edges behind faces are drawn ([`EdgeStyle::hidden`]), as CAD hidden lines.
+///
+/// A second edge pass after the layer's opaque faces draws the parts of edges that lie behind
+/// them, so every edge pixel is drawn once, visible or hidden. Faces drawn by layers painted
+/// later still cover hidden edges they are in front of. Translucent faces do not hide edges.
+/// Sections cut hidden edges like visible ones. Hidden edges need what wide edges need; while
+/// they are drawn, the layer does not use GPU occlusion culling, which would drop the hidden
+/// edges of occluded chunks.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct HiddenEdgeStyle {
+    /// Colour (sRGB, straight alpha) of every hidden edge.
+    pub color: [u8; 4],
+    /// Width in logical pixels.
+    pub width_px: f32,
+    /// Dashes along each segment, restarting at its start; `None` draws solid lines.
+    pub dash: Option<EdgeDash>,
+}
+
+impl HiddenEdgeStyle {
+    /// Solid 1 px hidden edges in `color`.
+    #[must_use]
+    pub const fn new(color: [u8; 4]) -> Self {
+        Self {
+            color,
+            width_px: 1.0,
+            dash: None,
+        }
+    }
+
+    /// Sets [`Self::width_px`].
+    #[must_use]
+    pub const fn width(mut self, width_px: f32) -> Self {
+        self.width_px = width_px;
+        self
+    }
+
+    /// Sets [`Self::dash`].
+    #[must_use]
+    pub const fn dash(mut self, dash: Option<EdgeDash>) -> Self {
+        self.dash = dash;
+        self
+    }
+
+    /// The width drawn: `width_px`, or `1.0` for invalid values.
+    #[must_use]
+    pub fn effective_width(&self) -> f32 {
+        if self.width_px.is_finite() && self.width_px > 0.0 {
+            self.width_px.min(256.0)
+        } else {
+            1.0
+        }
+    }
+}
+
+/// A repeating dash and gap along an edge, in logical pixels on screen.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct EdgeDash {
+    /// Drawn length.
+    pub dash_px: f32,
+    /// Gap length.
+    pub gap_px: f32,
+}
+
+impl EdgeDash {
+    /// The common CAD hidden-line pattern: 6 px dashes, 3 px gaps.
+    pub const HIDDEN: Self = Self::new(6.0, 3.0);
+
+    /// `dash_px` drawn, `gap_px` left out. Non-finite or non-positive lengths draw solid lines.
+    #[must_use]
+    pub const fn new(dash_px: f32, gap_px: f32) -> Self {
+        Self { dash_px, gap_px }
+    }
+
+    /// `[dash, gap]` when both are valid.
+    pub(crate) fn lengths(&self) -> Option<[f32; 2]> {
+        (self.dash_px.is_finite()
+            && self.gap_px.is_finite()
+            && self.dash_px > 0.0
+            && self.gap_px > 0.0)
+            .then_some([self.dash_px, self.gap_px])
     }
 }
 

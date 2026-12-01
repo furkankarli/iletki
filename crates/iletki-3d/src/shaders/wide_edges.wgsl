@@ -10,6 +10,13 @@ struct WideEdgeParams {
     // 1: interleaved `Vertex3D` words (7 per vertex); 0: separate position and shade buffers.
     interleaved: u32,
     _pad: u32,
+    // Hidden edges (`HiddenEdgeStyle`): sRGB colour with straight alpha, width in logical
+    // pixels, and dash and gap lengths in logical pixels (0: solid).
+    hidden_color: vec4<f32>,
+    hidden_width_px: f32,
+    dash_px: f32,
+    gap_px: f32,
+    _pad2: u32,
 };
 
 @group(2) @binding(0)
@@ -69,8 +76,13 @@ fn wide_offscreen() -> WideEdgeOut {
 }
 
 // Expands the segment `start`..`start + 1` (line-list vertices) under `placement` into corner
-// `vertex_index % 6` of its screen-space quad.
-fn wide_edge_vertex(vertex_index: u32, start: u32, placement: ObjectUniforms) -> WideEdgeOut {
+// `vertex_index % 6` of its screen-space quad, `width_px` logical pixels wide.
+fn wide_edge_vertex(
+    vertex_index: u32,
+    start: u32,
+    placement: ObjectUniforms,
+    width_px: f32,
+) -> WideEdgeOut {
     let corner = wide_corner(vertex_index);
     var a: VertIn;
     a.position = wide_vertex_position(start);
@@ -114,7 +126,7 @@ fn wide_edge_vertex(vertex_index: u32, start: u32, placement: ObjectUniforms) ->
     let len = length(delta);
     let dir = select(vec2<f32>(1.0, 0.0), delta / len, len > 1e-6);
     let normal = vec2<f32>(-dir.y, dir.x);
-    let half_width = max(wide_params.width_px * iletki_camera.dpi_scale, 0.0) * 0.5;
+    let half_width = max(width_px * iletki_camera.dpi_scale, 0.0) * 0.5;
     // Room for the coverage ramp (antialiased) or for the hard side's pixel centres.
     let reach = half_width + select(0.5, 1.0, wide_params.antialiased > 0.5);
     let at_end = corner.x > 0.5;
@@ -134,9 +146,9 @@ fn wide_edge_vertex(vertex_index: u32, start: u32, placement: ObjectUniforms) ->
     return out;
 }
 
-// Coverage of the capsule of the edge's width around the segment, at this fragment.
-fn wide_edge_coverage(local: vec3<f32>) -> f32 {
-    let half_width = max(wide_params.width_px * iletki_camera.dpi_scale, 0.0) * 0.5;
+// Coverage of the capsule `width_px` logical pixels wide around the segment, at this fragment.
+fn wide_edge_coverage(local: vec3<f32>, width_px: f32) -> f32 {
+    let half_width = max(width_px * iletki_camera.dpi_scale, 0.0) * 0.5;
     let beyond = max(max(-local.x, local.x - local.z), 0.0);
     let d = length(vec2<f32>(beyond, local.y));
     if (wide_params.antialiased > 0.5) {
@@ -149,7 +161,7 @@ fn wide_edge_coverage(local: vec3<f32>) -> f32 {
 // back by their own slope over the edge's reach while edges are wide (`face_bias`), so the faces
 // an edge bounds never cover its sides.
 fn wide_edge_color(in: WideEdgeOut) -> vec4<f32> {
-    let coverage = wide_edge_coverage(in.local);
+    let coverage = wide_edge_coverage(in.local, wide_params.width_px);
     if (coverage <= 0.0) {
         discard;
     }
@@ -167,4 +179,33 @@ fn fs_wide_edge(in: WideEdgeOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_wide_edge_unclipped(in: WideEdgeOut) -> @location(0) vec4<f32> {
     return wide_edge_color(in);
+}
+
+// Hidden edges: the style's colour and width, dashed from each segment's start.
+fn wide_hidden_color(in: WideEdgeOut) -> vec4<f32> {
+    var coverage = wide_edge_coverage(in.local, wide_params.hidden_width_px);
+    if (wide_params.dash_px > 0.0) {
+        let dash = wide_params.dash_px * iletki_camera.dpi_scale;
+        let period = dash + wide_params.gap_px * iletki_camera.dpi_scale;
+        let t = in.local.x - floor(in.local.x / period) * period;
+        coverage = select(0.0, coverage, t < dash);
+    }
+    if (coverage <= 0.0) {
+        discard;
+    }
+    let c = wide_params.hidden_color;
+    return vec4<f32>(iletki_color_to_target(c.rgb), c.a * coverage);
+}
+
+@fragment
+fn fs_wide_hidden(in: WideEdgeOut) -> @location(0) vec4<f32> {
+    if (iletki_is_clipped(in.pos_rel)) {
+        discard;
+    }
+    return wide_hidden_color(in);
+}
+
+@fragment
+fn fs_wide_hidden_unclipped(in: WideEdgeOut) -> @location(0) vec4<f32> {
+    return wide_hidden_color(in);
 }

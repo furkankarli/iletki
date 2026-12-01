@@ -51,5 +51,5 @@ pub use lighting::SceneLighting;
 pub use material::{Material3D, MaterialFlags, MaterialId};
 pub use scene::{Chunk3DId, ChunkOptions, Scene3DLayer};
 pub use section_cap::{SectionCapColors, SectionCapConfig, SectionCapPattern};
-pub use style::{DiagnosticView, EdgeStyle, VisualStyle};
+pub use style::{DiagnosticView, EdgeDash, EdgeStyle, HiddenEdgeStyle, VisualStyle};
 pub use vertex::{Mesh3D, Vertex3D, palette_index_color};

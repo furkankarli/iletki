@@ -24,9 +24,15 @@ struct WideEdgeParamsGpu {
     antialiased: f32,
     interleaved: u32,
     _pad: u32,
+    hidden_color: [f32; 4],
+    hidden_width_px: f32,
+    dash_px: f32,
+    gap_px: f32,
+    _pad2: u32,
 }
 
-/// Pipelines for one colour-target layout (plain, or with the selection-ID attachment).
+/// Pipelines of one pass (visible or hidden edges) for one colour-target layout (plain, or with
+/// the selection-ID attachment).
 pub(crate) struct WideEdgeTargets {
     pub(crate) direct: wgpu::RenderPipeline,
     pub(crate) direct_unclipped: wgpu::RenderPipeline,
@@ -37,6 +43,8 @@ pub(crate) struct WideEdgeTargets {
 pub(crate) struct WideEdgePipelines {
     pub(crate) plain: WideEdgeTargets,
     pub(crate) select: WideEdgeTargets,
+    /// Hidden edges ([`crate::HiddenEdgeStyle`]), built while the style has them.
+    pub(crate) hidden: Option<(WideEdgeTargets, WideEdgeTargets)>,
 }
 
 /// What the pipelines were built for.
@@ -47,6 +55,7 @@ struct PipelineKey {
     msaa: u32,
     custom_lighting: bool,
     storage: bool,
+    hidden: bool,
 }
 
 /// A layer's wide-edge state: the parameter uniform, the `@group(2)` bind groups of its edge
@@ -112,13 +121,25 @@ impl WideEdges {
         }
     }
 
-    /// Writes the style's width and coverage mode.
-    pub(crate) fn write_params(&mut self, queue: &wgpu::Queue, width_px: f32, antialiased: bool) {
+    /// Writes the style's widths, coverage mode, hidden-edge colour and dashes.
+    pub(crate) fn write_params(&mut self, queue: &wgpu::Queue, style: &crate::EdgeStyle) {
+        let hidden = style.hidden;
+        let color = hidden.map_or([0.0; 4], |h| h.color.map(|c| f32::from(c) / 255.0));
+        let hidden_width = hidden.map_or(1.0, |h| h.effective_width());
+        let [dash_px, gap_px] = hidden
+            .and_then(|h| h.dash)
+            .and_then(|d| d.lengths())
+            .unwrap_or([0.0, 0.0]);
         let value = WideEdgeParamsGpu {
-            width_px,
-            antialiased: if antialiased { 1.0 } else { 0.0 },
+            width_px: style.effective_width(),
+            antialiased: if style.antialiased { 1.0 } else { 0.0 },
             interleaved: u32::from(self.interleaved),
             _pad: 0,
+            hidden_color: color,
+            hidden_width_px: hidden_width,
+            dash_px,
+            gap_px,
+            _pad2: 0,
         };
         if self.params_value != Some(value) {
             queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&value));
@@ -134,6 +155,7 @@ impl WideEdges {
         globals_layout: &wgpu::BindGroupLayout,
         custom_lighting: bool,
         storage: bool,
+        hidden: bool,
     ) {
         let key = PipelineKey {
             color: ctx.color_format,
@@ -141,6 +163,7 @@ impl WideEdges {
             msaa: ctx.msaa_samples,
             custom_lighting,
             storage,
+            hidden,
         };
         if self.pipelines.as_ref().is_some_and(|(k, _)| *k == key) {
             return;
@@ -202,35 +225,38 @@ impl WideEdges {
             step_mode: wgpu::VertexStepMode::Instance,
             attributes: &wgpu::vertex_attr_array![3 => Uint32],
         })];
-        let targets = |select: bool| {
-            let build = |shader, layout, vertex, fragment, buffers: &[_]| {
-                pipeline(ctx, shader, layout, vertex, fragment, buffers, select)
+        // Visible edges pass where nothing nearer was drawn; hidden edges only behind faces.
+        let targets = |select: bool, hidden: bool| {
+            let (kind, compare) = if hidden {
+                ("hidden", wgpu::CompareFunction::Less)
+            } else {
+                ("edge", wgpu::CompareFunction::GreaterEqual)
+            };
+            let build = |shader, layout, vertex: &str, fragment: &str, buffers: &[_]| {
+                pipeline(
+                    ctx,
+                    shader,
+                    layout,
+                    &format!("vs_wide_{kind}_{vertex}"),
+                    &format!("fs_wide_{kind}{fragment}"),
+                    buffers,
+                    select,
+                    compare,
+                )
             };
             WideEdgeTargets {
-                direct: build(
-                    &direct_shader,
-                    &direct_layout,
-                    "vs_wide_edge_direct",
-                    "fs_wide_edge",
-                    &[],
-                ),
+                direct: build(&direct_shader, &direct_layout, "direct", "", &[]),
                 direct_unclipped: build(
                     &direct_shader,
                     &direct_layout,
-                    "vs_wide_edge_direct",
-                    "fs_wide_edge_unclipped",
+                    "direct",
+                    "_unclipped",
                     &[],
                 ),
                 page: storage_parts.as_ref().map(|(shader, layout)| {
                     (
-                        build(shader, layout, "vs_wide_edge_page", "fs_wide_edge", &[]),
-                        build(
-                            shader,
-                            layout,
-                            "vs_wide_edge_repeated",
-                            "fs_wide_edge",
-                            &slot,
-                        ),
+                        build(shader, layout, "page", "", &[]),
+                        build(shader, layout, "repeated", "", &slot),
                     )
                 }),
             }
@@ -238,8 +264,9 @@ impl WideEdges {
         self.pipelines = Some((
             key,
             WideEdgePipelines {
-                plain: targets(false),
-                select: targets(true),
+                plain: targets(false, false),
+                select: targets(true, false),
+                hidden: hidden.then(|| (targets(false, true), targets(true, true))),
             },
         ));
     }
@@ -322,6 +349,7 @@ impl WideEdges {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pipeline<W>(
     ctx: &PrepareCtx<'_, W>,
     shader: &wgpu::ShaderModule,
@@ -330,6 +358,7 @@ fn pipeline<W>(
     fragment: &str,
     buffers: &[Option<wgpu::VertexBufferLayout<'_>>],
     select: bool,
+    compare: wgpu::CompareFunction,
 ) -> wgpu::RenderPipeline {
     let color = Some(wgpu::ColorTargetState {
         format: ctx.color_format,
@@ -368,7 +397,7 @@ fn pipeline<W>(
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: ctx.depth_format,
                 depth_write_enabled: Some(false),
-                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                depth_compare: Some(compare),
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
             }),
