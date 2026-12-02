@@ -5,8 +5,8 @@
 // Test helpers outside `#[test]` functions may panic on setup failure.
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
-use iletki_3d::{Mesh3D, Scene3DLayer};
-use iletki_core::{Camera, PickId, Vec3, ViewportMode};
+use iletki_3d::{ChunkOptions, Mesh3D, Scene3DLayer, VisualStyle};
+use iletki_core::{Camera, PickId, Plane, Vec3, ViewportMode};
 use iletki_wgpu::{DrawOrder, RgbaImage, ViewportConfig, ViewportHost, ViewportLayer, wgpu};
 use std::future::Future;
 use std::pin::Pin;
@@ -23,24 +23,56 @@ fn block_on<F: Future>(fut: F) -> F::Output {
     }
 }
 
-fn device() -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
+static DEVICE_INIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn adapter() -> Option<wgpu::Adapter> {
+    let _guard = DEVICE_INIT_LOCK
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
     let instance =
         wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-    let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+    let options = wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::LowPower,
         compatible_surface: None,
         force_fallback_adapter: false,
         ..wgpu::RequestAdapterOptions::default()
-    }))
-    .ok()?;
+    };
+    let adapter = block_on(instance.request_adapter(&options))
+        .or_else(|_| {
+            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..options
+            }))
+        })
+        .ok();
+    if let Ok(expected) = std::env::var("ILETKI_EXPECT_BACKEND") {
+        let actual = adapter.as_ref().map(|a| a.get_info().backend);
+        assert_eq!(
+            actual.map(|b| format!("{b:?}").to_ascii_lowercase()),
+            Some(expected.to_ascii_lowercase()),
+            "requested draw_order test backend is missing"
+        );
+    }
+    adapter
+}
+
+fn device_with(extra: wgpu::Features) -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
+    let adapter = adapter()?;
+    let _guard = DEVICE_INIT_LOCK
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    let wanted = wgpu::Features::DEPTH32FLOAT_STENCIL8 | wgpu::Features::CLIP_DISTANCES | extra;
     let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("iletki-3d draw order test device"),
-        required_features: adapter.features()
-            & (wgpu::Features::DEPTH32FLOAT_STENCIL8 | wgpu::Features::CLIP_DISTANCES),
+        required_features: adapter.features() & wanted,
         ..wgpu::DeviceDescriptor::default()
     }))
     .ok()?;
     Some((adapter, device, queue))
+}
+
+fn device() -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
+    device_with(wgpu::Features::empty())
 }
 
 const ORIGIN: Vec3 = Vec3::new(661_858.0, 4_491_159.0, 120.0);
@@ -289,4 +321,145 @@ fn over_layers_are_never_hidden_by_other_layers() {
             );
         }
     }
+}
+
+#[test]
+fn large_under_and_over_layers_respect_order_with_gpu_cull_device() {
+    let Some((adapter, device, queue)) = device_with(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT)
+    else {
+        return;
+    };
+    let mut h = host(&device, &adapter, 1, ViewportMode::Continuous);
+    let mut model = model_layer();
+    let alone = render(&device, &queue, &mut h, &mut [&mut model]);
+    let model_centre = pixel(&alone, PX / 2, PX / 2);
+
+    // 1,100 packed boxes (> GPU-culling threshold) in an Under layer, with a red slab above the
+    // model at z = 0.0: it must never enter two-phase GPU culling or overwrite the Normal model.
+    let mut under = quad_layer(2, 0.0, 40.0, [200, 60, 60, 255]);
+    for i in 0..1_100u32 {
+        let mut m = Mesh3D::at_origin(
+            ORIGIN
+                + Vec3::new(
+                    f64::from(i % 40) * 0.2 - 4.0,
+                    f64::from(i / 40) * 0.2 - 3.0,
+                    0.2,
+                ),
+        );
+        m.push_box(
+            Vec3::new(-0.08, -0.08, -0.05),
+            Vec3::new(0.08, 0.08, 0.05),
+            [200, 60, 60, 255],
+            PickId::new(2, i + 10, 0),
+            false,
+        );
+        m.set_closed_solid(true);
+        under.insert(m);
+    }
+    under.set_draw_order(DrawOrder::Under);
+
+    let img_under = render(&device, &queue, &mut h, &mut [&mut model, &mut under]);
+    assert!(
+        !<Scene3DLayer as ViewportLayer<()>>::uses_gpu_culling(&under, h.id()),
+        "Under layer must not enable two-phase GPU culling"
+    );
+    assert_eq!(
+        pixel(&img_under, PX / 2, PX / 2),
+        model_centre,
+        "large Under layer must never cover the Normal model"
+    );
+
+    // 1,100 packed edged boxes in an Over layer, with a yellow box behind the model at z = -10.0:
+    // every face and edge must draw over the Normal model even on a GPU-culling device.
+    let mut over = Scene3DLayer::new(3);
+    for i in 0..1_100u32 {
+        let mut m = Mesh3D::at_origin(
+            ORIGIN
+                + Vec3::new(
+                    f64::from(i % 40) * 0.02 - 0.4,
+                    f64::from(i / 40) * 0.02 - 0.3,
+                    -10.0,
+                ),
+        );
+        m.push_box_with_edges(
+            Vec3::new(-0.008, -0.008, -0.008),
+            Vec3::new(0.008, 0.008, 0.008),
+            [240, 220, 40, 255],
+            [255, 255, 255, 255],
+            PickId::new(3, i + 10, 0),
+            false,
+        );
+        m.set_closed_solid(true);
+        over.insert(m);
+    }
+    let mut center_box = Mesh3D::at_origin(ORIGIN);
+    center_box.push_box_with_edges(
+        Vec3::new(-0.8, -0.8, -10.5),
+        Vec3::new(0.8, 0.8, -9.5),
+        [240, 220, 40, 255],
+        [255, 255, 255, 255],
+        PickId::new(3, 9_999, 0),
+        false,
+    );
+    center_box.set_closed_solid(true);
+    over.insert(center_box);
+    over.set_draw_order(DrawOrder::Over);
+
+    let img_over = render(&device, &queue, &mut h, &mut [&mut model, &mut over]);
+    assert!(
+        !<Scene3DLayer as ViewportLayer<()>>::uses_gpu_culling(&over, h.id()),
+        "Over layer must not enable two-phase GPU culling"
+    );
+    let c = pixel(&img_over, PX / 2, PX / 2);
+    assert!(
+        c[0] > 150 && c[1] > 130 && c[2] < 120,
+        "large Over layer must draw yellow faces over the Normal model, got {c:?}"
+    );
+}
+
+#[test]
+fn under_style_unclipped_chunks_never_write_depth() {
+    let Some((adapter, device, queue)) = device() else {
+        return;
+    };
+    let mut h = host(&device, &adapter, 1, ViewportMode::OnDemand);
+    // Clip plane keeping x <= 10 (keeps the model, triggers unclipped style pipelines on Under).
+    h.camera_mut().set_clip_planes(&[Plane::from_normal_point(
+        Vec3::new(-1.0, 0.0, 0.0),
+        ORIGIN + Vec3::new(10.0, 0.0, 0.0),
+    )
+    .unwrap()]);
+    let mut model = model_layer();
+    let alone = render(&device, &queue, &mut h, &mut [&mut model]);
+    let centre = pixel(&alone, PX / 2, PX / 2);
+
+    // Unclipped Under quad above the model in Technical style: must still not write depth.
+    let mut m = Mesh3D::at_origin(ORIGIN);
+    let v = |x: f64, y: f64| Vec3::new(x, y, 0.0);
+    let pick = PickId::new(2, 1, 0);
+    m.push_triangle(
+        v(-20.0, -20.0),
+        v(20.0, -20.0),
+        v(20.0, 20.0),
+        [200, 60, 60, 255],
+        pick,
+    );
+    m.push_triangle(
+        v(-20.0, -20.0),
+        v(20.0, 20.0),
+        v(-20.0, 20.0),
+        [200, 60, 60, 255],
+        pick,
+    );
+    let mut under = Scene3DLayer::new(2);
+    under.insert_with_options(m, ChunkOptions::new().clipped(false));
+    under.set_draw_order(DrawOrder::Under);
+    under.set_visual_style(VisualStyle::Technical);
+
+    let img = render(&device, &queue, &mut h, &mut [&mut under, &mut model]);
+    assert_eq!(
+        pixel(&img, PX / 2, PX / 2),
+        centre,
+        "Under layer unclipped Technical style chunk must not hide the Normal model"
+    );
 }

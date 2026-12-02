@@ -17,6 +17,16 @@ use std::sync::Arc;
 /// Vertices drawn per edge vertex: six per two-vertex segment.
 pub(crate) const VERTEX_SCALE: u32 = 3;
 
+/// Read-only storage buffers bound in the vertex stage (1 transform table + 3 edge buffers).
+const VERTEX_STORAGE_BINDINGS: u32 = 4;
+
+/// Returns whether `device` can run wide / hidden quad edges via vertex-stage storage reads.
+#[must_use]
+pub(crate) fn supports(device: &wgpu::Device) -> bool {
+    iletki_wgpu::cull::supports_vertex_storage(device)
+        && device.limits().max_storage_buffers_per_shader_stage >= VERTEX_STORAGE_BINDINGS
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable, PartialEq)]
 struct WideEdgeParamsGpu {

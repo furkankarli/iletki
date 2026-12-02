@@ -1935,7 +1935,10 @@ impl Scene3DLayer {
         (self.edge_style.is_wide() || self.edge_style.hidden.is_some())
             && self.draws_edges()
             && !self.uses_style_pipelines()
-            && self.pipelines.as_ref().is_some_and(|p| p.storage.is_some())
+            && self
+                .pipelines
+                .as_ref()
+                .is_some_and(|p| p.storage.is_some() && p.wide_edges_supported)
     }
 
     /// Whether hidden edges ([`crate::HiddenEdgeStyle`]) are drawn this frame.
@@ -2238,10 +2241,16 @@ impl Scene3DLayer {
             .into_iter()
             .chain(self.edge_style.hidden.map(|h| h.effective_width()))
             .fold(0.0_f32, f32::max);
+        let dpi = if ctx.dpi_scale.is_finite() && ctx.dpi_scale > 0.0 {
+            ctx.dpi_scale.clamp(1.0, 16.0)
+        } else {
+            1.0
+        };
+        let want_wide = want_storage && crate::wide_edges::supports(ctx.device);
         let face_bias =
-            if want_storage && reach > 0.0 && self.draws_edges() && !self.uses_style_pipelines() {
-                let half = reach * ctx.dpi_scale.max(1.0) * 0.5;
-                (half + 1.0).ceil() as u32
+            if want_wide && reach > 0.0 && self.draws_edges() && !self.uses_style_pipelines() {
+                let half = reach * dpi * 0.5;
+                ((half + 1.0).ceil() as u32).min(256)
             } else {
                 0
             };
@@ -2611,6 +2620,8 @@ impl Scene3DLayer {
         {
             let use_either = p.flat_support.is_some_and(|s| s.use_either)
                 || ctx.device.adapter_info().backend == wgpu::Backend::Gl;
+            let _depth = crate::shading::depth_write::scope(p.depth_write);
+            let _bias = crate::shading::face_bias::scope(p.face_bias);
             self.style_pipelines_unclipped = Some(StylePipelines::build(
                 ctx,
                 p.vertex_layout,
@@ -5132,8 +5143,12 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
         let oit_active = picking.is_none() && self.oit_active();
         let is_xray = self.is_xray_active();
         // Hidden edges need every chunk's edges, also of chunks GPU occlusion culling drops.
+        // `Under` and `Over` layers do not use two-phase Hi-Z occlusion culling: `Over` paints in
+        // the gizmo pass (where Phase 2 never runs) and `Under` must finish before `Normal` layers
+        // write depth so it never overwrites them in Phase 2.
         let want_gpu_cull = use_storage
             && picking.is_none()
+            && self.draw_order == DrawOrder::Normal
             && !self.uses_style_pipelines()
             && !is_xray
             && !self.hidden_edges_active()
@@ -6638,7 +6653,8 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
     }
 
     fn uses_gpu_culling(&self, viewport_id: ViewportId) -> bool {
-        self.gpu_cull_pipelines.is_some()
+        self.draw_order == DrawOrder::Normal
+            && self.gpu_cull_pipelines.is_some()
             && self.gpu_cull_scene.is_some()
             && self
                 .views

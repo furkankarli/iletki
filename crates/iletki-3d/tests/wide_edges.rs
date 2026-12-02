@@ -25,22 +25,46 @@ fn block_on<F: Future>(fut: F) -> F::Output {
     }
 }
 
+static DEVICE_INIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn adapter() -> Option<wgpu::Adapter> {
+    let _guard = DEVICE_INIT_LOCK
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
     let instance =
         wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-    block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+    let options = wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::LowPower,
         compatible_surface: None,
         force_fallback_adapter: false,
         ..wgpu::RequestAdapterOptions::default()
-    }))
-    .ok()
+    };
+    let adapter = block_on(instance.request_adapter(&options))
+        .or_else(|_| {
+            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..options
+            }))
+        })
+        .ok();
+    if let Ok(expected) = std::env::var("ILETKI_EXPECT_BACKEND") {
+        let actual = adapter.as_ref().map(|a| a.get_info().backend);
+        assert_eq!(
+            actual.map(|b| format!("{b:?}").to_ascii_lowercase()),
+            Some(expected.to_ascii_lowercase()),
+            "requested wide_edges test backend is missing"
+        );
+    }
+    adapter
 }
 
 fn device_with(
     adapter: &wgpu::Adapter,
     extra: wgpu::Features,
 ) -> Option<(wgpu::Device, wgpu::Queue)> {
+    let _guard = DEVICE_INIT_LOCK
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
     let wanted = wgpu::Features::DEPTH32FLOAT_STENCIL8 | wgpu::Features::CLIP_DISTANCES | extra;
     block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("iletki-3d wide edge test device"),
@@ -50,12 +74,15 @@ fn device_with(
     .ok()
 }
 
-/// Wide edges need vertex-stage storage buffers; tests skip where they are missing.
+/// Wide edges need non-GL vertex-stage storage buffers (`supports_vertex_storage`, >= 4 bindings);
+/// tests skip wide-edge width assertions where OpenGL / downlevel adapters stay on 1 px lines.
 fn wide_capable(adapter: &wgpu::Adapter) -> bool {
-    adapter
-        .get_downlevel_capabilities()
-        .flags
-        .contains(wgpu::DownlevelFlags::VERTEX_STORAGE)
+    adapter.get_info().backend != wgpu::Backend::Gl
+        && adapter
+            .get_downlevel_capabilities()
+            .flags
+            .contains(wgpu::DownlevelFlags::VERTEX_STORAGE)
+        && adapter.limits().max_storage_buffers_per_shader_stage >= 4
 }
 
 const ORIGIN: Vec3 = Vec3::new(661_858.0, 4_491_159.0, 120.0);
@@ -441,10 +468,19 @@ fn gpu_culling_draws_the_same_wide_edges_as_cpu_culling() {
         *ch.camera_mut() = camera.clone();
         let mut gs = grid();
         let mut cs = grid();
-        let g = render(&gpu_device, &gpu_queue, &mut gh, &mut gs);
-        let c = render(&cpu_device, &cpu_queue, &mut ch, &mut cs);
-        let bad = bad_fraction(&g, &c);
-        assert!(bad < 0.003, "msaa={msaa}: GPU vs CPU culling {bad}");
+        // Verify both 1 px repeated edges and 2.5 px wide repeated edges match CPU culling.
+        for style in [EdgeStyle::default(), EdgeStyle::new(2.5)] {
+            gs.set_edge_style(style);
+            cs.set_edge_style(style);
+            let g = render(&gpu_device, &gpu_queue, &mut gh, &mut gs);
+            let c = render(&cpu_device, &cpu_queue, &mut ch, &mut cs);
+            let bad = bad_fraction(&g, &c);
+            assert!(
+                bad < 0.003,
+                "msaa={msaa} width={}: GPU vs CPU culling {bad}",
+                style.width_px
+            );
+        }
     }
 }
 
@@ -755,4 +791,42 @@ fn gpu_culling_devices_draw_the_same_hidden_edges() {
     assert!(reddish(&c) > 200, "hidden edges show behind the wall");
     let bad = bad_fraction(&g, &c);
     assert!(bad < 0.003, "GPU vs CPU culling devices: {bad}");
+}
+
+#[test]
+fn constrained_vertex_storage_limit_degrades_wide_edges_cleanly() {
+    let Some(adapter) = adapter() else {
+        return;
+    };
+    if adapter.get_info().backend == wgpu::Backend::Gl
+        || adapter.limits().max_storage_buffers_per_shader_stage < 2
+    {
+        return;
+    }
+    let _guard = DEVICE_INIT_LOCK
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    let mut limits = wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits());
+    limits.max_storage_buffers_per_shader_stage = 2;
+    let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("iletki-3d constrained storage limit test device"),
+        required_features: wgpu::Features::empty(),
+        required_limits: limits,
+        ..wgpu::DeviceDescriptor::default()
+    })) else {
+        return;
+    };
+    drop(_guard);
+    let mut h = host(&device, &adapter, 64, 1);
+    *h.camera_mut() = top_down(true);
+    let mut scene = boxes(4, ChunkOptions::new(), |_| [80, 120, 180, 255]);
+    let baseline = render(&device, &queue, &mut h, &mut scene);
+    scene.set_edge_style(
+        EdgeStyle::new(4.0).hidden(Some(HiddenEdgeStyle::new([255, 0, 0, 255]).width(3.0))),
+    );
+    let degraded = render(&device, &queue, &mut h, &mut scene);
+    assert_eq!(
+        degraded.pixels, baseline.pixels,
+        "devices with fewer than 4 vertex storage buffers must stay on 1 px edges without error"
+    );
 }

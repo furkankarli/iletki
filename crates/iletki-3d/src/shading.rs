@@ -217,6 +217,8 @@ pub(crate) struct ScenePipelines {
     pub(crate) depth_write: bool,
     /// Face pipelines push faces back by their slope over this many pixels ([`face_bias`]).
     pub(crate) face_bias: u32,
+    /// Device supports the vertex-stage storage bindings required by [`crate::wide_edges`].
+    pub(crate) wide_edges_supported: bool,
     pub(crate) pipeline_layout: wgpu::PipelineLayout,
     /// Outline mask pipelines without clip tests (1×, 4×) for chunks sections never cut, built
     /// by [`Self::ensure_unclipped_mask`] only while such chunks exist with clip planes active.
@@ -2013,6 +2015,7 @@ impl ScenePipelines {
             custom_lighting,
             depth_write,
             face_bias,
+            wide_edges_supported: crate::wide_edges::supports(ctx.device),
             pipeline_layout,
             unclipped_mask: None,
             dynamic_uniforms,
