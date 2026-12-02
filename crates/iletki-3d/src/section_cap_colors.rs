@@ -28,7 +28,7 @@ struct CapFaceOut {
     @builtin(position) clip_pos: vec4<f32>,
     @location(0) plane_dist: f32,
     // Flat: indexed flat chunks hold a face's colour on its provoking vertex only.
-    @location(1) @interpolate(flat, first) color: vec4<f32>,
+    @location(1) @interpolate(flat) color: vec4<f32>,
 };
 
 fn cap_face_vertex(position: vec3<f32>, color: vec4<f32>, placement: ObjectUniforms) -> CapFaceOut {
@@ -366,5 +366,13 @@ mod tests {
         let src = fill_wgsl().expect("the fill shader still has the base colour line");
         assert!(src.contains("cap_face_color"));
         assert!(!src.contains(FILL_BASE_LINE));
+    }
+
+    #[test]
+    fn color_helpers_adapt_flat_interpolation_for_opengl() {
+        let gl = provoking::adapt_flat_sampling(COLOR_HELPERS, true);
+        assert!(gl.contains("@interpolate(flat, either)"));
+        assert!(!gl.contains("@interpolate(flat, first)"));
+        assert!(!gl.contains("@interpolate(flat)"));
     }
 }
