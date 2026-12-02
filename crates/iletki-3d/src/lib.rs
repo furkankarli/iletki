@@ -19,6 +19,7 @@
 
 pub mod bvh;
 mod cluster;
+mod contact_shadow;
 mod face_batch;
 pub mod gizmo;
 mod globals;
@@ -45,6 +46,7 @@ pub mod vertex;
 mod wide_edges;
 
 pub use bvh::{SceneRayHit, triangle_bvh_from_mesh3d};
+pub use contact_shadow::ContactShadowConfig;
 pub use gizmo::{GizmoAxis, TransformGizmoLayer};
 pub use grid::{Grid3DConfig, GridPlane, InfiniteGrid3DLayer};
 pub use ground_shadow::GroundShadowConfig;

@@ -4,6 +4,7 @@
 
 use crate::bvh::{SceneRayHit, triangle_bvh_from_mesh3d};
 use crate::cluster;
+use crate::contact_shadow::{ContactShadowConfig, ContactShadows};
 use crate::face_batch::{
     self, GeometryPage, PageBuilder, PageKind, PaintPipelines, VertexBuffers, VertexRange,
 };
@@ -520,6 +521,9 @@ pub struct Scene3DLayer {
     /// Cached top-down soft ground shadow ([`Self::set_ground_shadow`]).
     ground_shadow: Option<GroundShadowConfig>,
     ground_shadows: GroundShadows,
+    /// Screen-space contact shadows marched toward the key light ([`Self::set_contact_shadows`]).
+    contact_shadows: Option<ContactShadowConfig>,
+    contact_shadow_pass: ContactShadows,
     /// Incremented on chunk transform or visibility mutations that do not bump `geometry_revision`.
     caster_transform_rev: u64,
     has_repeated_pages: bool,
@@ -641,6 +645,8 @@ impl Scene3DLayer {
             silhouettes: Silhouettes::default(),
             ground_shadow: None,
             ground_shadows: GroundShadows::default(),
+            contact_shadows: None,
+            contact_shadow_pass: ContactShadows::default(),
             caster_transform_rev: 1,
             has_repeated_pages: false,
             section_groups: Vec::new(),
@@ -1706,6 +1712,29 @@ impl Scene3DLayer {
         self.ground_shadow
     }
 
+    /// Configures screen-space contact shadows marched toward [`SceneLighting::key_direction`]
+    /// ([`ContactShadowConfig`]), or disables them with `None` (the default).
+    ///
+    /// Runs in `PostSceneResolved` after GTAO with multiplicative blending. Automatically degrades
+    /// to a no-op on backends without sampleable depth (such as OpenGL and WebGL2) and while
+    /// diagnostic, wireframe or X-Ray views are active.
+    pub fn set_contact_shadows(&mut self, contact_shadows: Option<ContactShadowConfig>) {
+        let clean = contact_shadows.map(ContactShadowConfig::sanitized);
+        if self.contact_shadows != clean {
+            self.contact_shadows = clean;
+            if clean.is_none() {
+                self.contact_shadow_pass.clear();
+            }
+            self.revision.mark_static();
+        }
+    }
+
+    /// Returns the layer's [`ContactShadowConfig`], if any.
+    #[must_use]
+    pub fn contact_shadows(&self) -> Option<ContactShadowConfig> {
+        self.contact_shadows
+    }
+
     #[inline]
     fn ground_shadow_active(&self) -> bool {
         self.ground_shadow.is_some()
@@ -2263,6 +2292,8 @@ impl Scene3DLayer {
             .retain(|id| views.iter().any(|view| view.id == id));
         self.ground_shadows
             .prune_views(|id| views.iter().any(|view| view.id == id));
+        self.contact_shadow_pass
+            .retain(|id| views.iter().any(|view| view.id == id));
         previous - self.views.len()
     }
 
@@ -3754,6 +3785,13 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                 .views
                 .iter()
                 .any(|view| view.id == viewport_id && !view.picking && view.silhouette_active);
+        let contact_shadow_active = self.contact_shadows.is_some()
+            && self.draw_order == DrawOrder::Normal
+            && !self.gtao_suppressed()
+            && self
+                .views
+                .iter()
+                .any(|view| view.id == viewport_id && !view.picking && view.contact_shadow_active);
         let mut mask = PassHookMask::NONE;
         if self.ground_shadow_active() && self.ground_shadows.needs_rebuild() {
             mask = mask.union(PassHookMask::PRE_SCENE);
@@ -3761,7 +3799,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
         if caps_active || oit_active {
             mask = mask.union(PassHookMask::POST_OPAQUE);
         }
-        if gtao_active || tech_edges_active || silhouette_active {
+        if gtao_active || contact_shadow_active || tech_edges_active || silhouette_active {
             mask = mask.union(PassHookMask::POST_SCENE_RESOLVED);
         }
         mask
@@ -3813,6 +3851,24 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                     depth_sample,
                 );
                 targets.encode(encoder, gtao_pl, ctx.active_px, resolved_color);
+            }
+            if let Some(cfg) = self.contact_shadows
+                && self.draw_order == DrawOrder::Normal
+                && !self.gtao_suppressed()
+                && self
+                    .views
+                    .get(view_idx)
+                    .is_some_and(|view| view.contact_shadow_active)
+            {
+                let key_dir = self.lighting.sanitized().key_direction;
+                self.contact_shadow_pass.encode(
+                    encoder,
+                    ctx,
+                    &cfg,
+                    key_dir,
+                    depth_sample,
+                    resolved_color,
+                );
             }
             if self.visual_style == VisualStyle::Technical
                 && !self.diagnostic_view.is_active()
@@ -5307,14 +5363,19 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
             self.prepare_style(ctx, index);
             self.prepare_oit(ctx, index, use_storage, oit_active);
             self.prepare_gtao(ctx, index);
-            let sil_active = self.silhouette.is_some()
-                && !matches!(
+            let depth_sampleable =
+                !matches!(
                     ctx.camera.projection,
                     iletki_core::Projection::Ortho2D { .. }
-                )
-                && gtao::supports_depth_sampling(ctx.device, ctx.depth_format, ctx.msaa_samples);
+                ) && gtao::supports_depth_sampling(ctx.device, ctx.depth_format, ctx.msaa_samples);
+            let sil_active = self.silhouette.is_some() && depth_sampleable;
+            let cs_active = self.contact_shadows.is_some()
+                && self.draw_order == DrawOrder::Normal
+                && !self.gtao_suppressed()
+                && depth_sampleable;
             if let Some(view) = self.views.get_mut(index) {
                 view.silhouette_active = sil_active;
+                view.contact_shadow_active = cs_active;
             }
             if let Some(cfg) = self.ground_shadow
                 && self.draw_order == DrawOrder::Normal

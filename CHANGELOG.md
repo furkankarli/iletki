@@ -50,6 +50,11 @@
   alpha-blended quad on `dot(p, up) = height` after opaque geometry. The mask is reused across
   camera orbits, updates automatically when casters change and works on all backends including
   OpenGL and WebGL2.
+- Add screen-space contact shadows: `Scene3DLayer::set_contact_shadows` takes a
+  `ContactShadowConfig { strength, max_distance, steps, thickness, bias }`. A `PostSceneResolved`
+  pass marches over resolved scene depth toward `SceneLighting::key_direction` and multiplies
+  directional contact darkening onto surfaces after ambient occlusion. Background pixels and picks
+  are unchanged; backends without sampleable depth (OpenGL, WebGL2) degrade cleanly to a no-op.
 - Existing APIs and default rendering are unchanged.
 
 ## 0.1.1
