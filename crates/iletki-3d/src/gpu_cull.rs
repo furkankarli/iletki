@@ -664,6 +664,10 @@ pub(crate) struct GpuCullScene {
     pub(crate) has_edges: bool,
     pub(crate) extra_chunks: Vec<usize>,
     items_buf: wgpu::Buffer,
+    /// Constant 1-draw indirect count buffer for repeated buckets so every indirect call in the
+    /// pass uses `multi_draw_*_indirect_count` (works around Mesa Lavapipe leaking a previous
+    /// zero-count `vkCmdDrawIndexedIndirectCount` into a subsequent `vkCmdDrawIndirect`).
+    one_draw_count_buf: wgpu::Buffer,
 }
 
 impl GpuCullScene {
@@ -1024,6 +1028,11 @@ impl GpuCullScene {
             contents: bytemuck::cast_slice(&items),
             usage: wgpu::BufferUsages::STORAGE,
         });
+        let one_draw_count_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("iletki-3d gpu cull repeated draw count"),
+            contents: bytemuck::cast_slice(&[1u32]),
+            usage: wgpu::BufferUsages::INDIRECT,
+        });
 
         Some(Self {
             generation,
@@ -1039,6 +1048,7 @@ impl GpuCullScene {
             has_edges,
             extra_chunks,
             items_buf,
+            one_draw_count_buf,
         })
     }
 
@@ -1065,6 +1075,7 @@ impl GpuCullScene {
             Self::paint_one_bucket(
                 pass,
                 view,
+                &self.one_draw_count_buf,
                 storage_bg,
                 pipelines,
                 bucket_idx,
@@ -1121,7 +1132,6 @@ impl GpuCullScene {
         if !self.has_edges {
             return;
         }
-        pass.set_bind_group(1, storage_bg, &[]);
         for (bucket_idx, bucket) in self.buckets.iter().enumerate() {
             if bucket.kind != BucketKind::Edge || bucket.max_draws == 0 {
                 continue;
@@ -1129,18 +1139,27 @@ impl GpuCullScene {
             let Some(group) = page_group(&bucket.page) else {
                 continue;
             };
-            pass.set_bind_group(2, group, &[]);
             let indirect_offset =
                 u64::from(bucket.indirect_base).saturating_mul(DRAW_NON_INDEXED_STRIDE);
             if bucket.repeated_elements != 0 {
                 pass.set_pipeline(repeated);
+                pass.set_bind_group(1, storage_bg, &[]);
+                pass.set_bind_group(2, group, &[]);
                 let byte_start = u64::from(bucket.instance_base).saturating_mul(4);
                 let byte_end = u64::from(bucket.instance_base.saturating_add(bucket.max_draws))
                     .saturating_mul(4);
                 pass.set_vertex_buffer(0, view.repeated_instances_buf.slice(byte_start..byte_end));
-                pass.draw_indirect(&view.non_indexed_args_buf, indirect_offset);
+                pass.multi_draw_indirect_count(
+                    &view.non_indexed_args_buf,
+                    indirect_offset,
+                    &self.one_draw_count_buf,
+                    0,
+                    1,
+                );
             } else {
                 pass.set_pipeline(page);
+                pass.set_bind_group(1, storage_bg, &[]);
+                pass.set_bind_group(2, group, &[]);
                 pass.multi_draw_indirect_count(
                     &view.non_indexed_args_buf,
                     indirect_offset,
@@ -1171,6 +1190,7 @@ impl GpuCullScene {
             Self::paint_one_bucket(
                 pass,
                 view,
+                &self.one_draw_count_buf,
                 storage_bg,
                 pipelines,
                 bucket_idx,
@@ -1186,6 +1206,7 @@ impl GpuCullScene {
     fn paint_one_bucket(
         pass: &mut wgpu::RenderPass<'_>,
         view: &GpuCullView,
+        one_draw_count_buf: &wgpu::Buffer,
         storage_bg: &wgpu::BindGroup,
         pipelines: &PaintPipelines<'_>,
         bucket_idx: usize,
@@ -1249,11 +1270,23 @@ impl GpuCullScene {
                 pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint16);
                 let indirect_offset =
                     u64::from(bucket.indirect_base).saturating_mul(DRAW_INDEXED_STRIDE);
-                pass.draw_indexed_indirect(&view.indexed_args_buf, indirect_offset);
+                pass.multi_draw_indexed_indirect_count(
+                    &view.indexed_args_buf,
+                    indirect_offset,
+                    one_draw_count_buf,
+                    0,
+                    1,
+                );
             } else {
                 let indirect_offset =
                     u64::from(bucket.indirect_base).saturating_mul(DRAW_NON_INDEXED_STRIDE);
-                pass.draw_indirect(&view.non_indexed_args_buf, indirect_offset);
+                pass.multi_draw_indirect_count(
+                    &view.non_indexed_args_buf,
+                    indirect_offset,
+                    one_draw_count_buf,
+                    0,
+                    1,
+                );
             }
             *bound_page = None;
         } else {
