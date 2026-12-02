@@ -24,16 +24,37 @@ fn block_on<F: Future>(fut: F) -> F::Output {
     }
 }
 
+static DEVICE_INIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn device() -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
+    let _guard = DEVICE_INIT_LOCK
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
     let instance =
         wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-    let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+    let options = wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::LowPower,
         compatible_surface: None,
         force_fallback_adapter: false,
         ..wgpu::RequestAdapterOptions::default()
-    }))
-    .ok()?;
+    };
+    let adapter = block_on(instance.request_adapter(&options))
+        .or_else(|_| {
+            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..options
+            }))
+        })
+        .ok();
+    if let Ok(expected) = std::env::var("ILETKI_EXPECT_BACKEND") {
+        let actual = adapter.as_ref().map(|a| a.get_info().backend);
+        assert_eq!(
+            actual.map(|b| format!("{b:?}").to_ascii_lowercase()),
+            Some(expected.to_ascii_lowercase()),
+            "requested silhouette test backend is missing"
+        );
+    }
+    let adapter = adapter?;
     let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("iletki-3d silhouette test device"),
         required_features: adapter.features()
@@ -42,6 +63,11 @@ fn device() -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
     }))
     .ok()?;
     Some((adapter, device, queue))
+}
+
+/// Silhouettes sample scene depth; OpenGL targets disable depth sampling and degrade to a no-op.
+fn silhouette_capable(adapter: &wgpu::Adapter) -> bool {
+    adapter.get_info().backend != wgpu::Backend::Gl
 }
 
 const ORIGIN: Vec3 = Vec3::new(661_858.0, 4_491_159.0, 120.0);
@@ -134,6 +160,13 @@ fn outlines_lie_on_objects_with_their_width() {
                 let plain = render(&device, &queue, &mut h, &mut scene);
                 scene.set_silhouette(Some(SilhouetteConfig::new(GREEN).width(width)));
                 let outlined = render(&device, &queue, &mut h, &mut scene);
+                if !silhouette_capable(&adapter) {
+                    assert_eq!(
+                        outlined.pixels, plain.pixels,
+                        "{label}: OpenGL degrades silhouettes cleanly to a no-op"
+                    );
+                    continue;
+                }
                 let background = pixel(&plain, 0, 0);
                 for y in 0..PX {
                     for x in 0..PX {
@@ -177,6 +210,13 @@ fn objects_in_front_of_others_are_outlined() {
     let plain = render(&device, &queue, &mut h, &mut scene);
     scene.set_silhouette(Some(SilhouetteConfig::new(GREEN).width(2.0)));
     let outlined = render(&device, &queue, &mut h, &mut scene);
+    if !silhouette_capable(&adapter) {
+        assert_eq!(
+            outlined.pixels, plain.pixels,
+            "OpenGL degrades silhouettes cleanly to a no-op"
+        );
+        return;
+    }
     // The small box's border (the scene's middle third): outlined on the small box, inside it.
     let y = PX / 2;
     let small_left = (0..PX)
@@ -224,4 +264,53 @@ fn outlines_leave_picks_and_the_default_unchanged() {
         plain.pixels,
         "no silhouette: the picture as before"
     );
+}
+
+#[test]
+fn orthographic_silhouettes_work_with_negative_near_and_hostile_dpi() {
+    let Some((adapter, device, queue)) = device() else {
+        return;
+    };
+    let mut h = host(&device, &adapter, 1, false);
+    // Camera sits at z = +2 with negative near (-1000..1000): the foreground box (top at z = +6)
+    // has negative eye-space depth (-4.0), and the background box (top at z = +2) sits at depth 0.
+    let eye = ORIGIN + Vec3::new(0.0, 0.0, 2.0);
+    *h.camera_mut() = Camera::ortho_3d(eye, ORIGIN, Vec3::Y, 14.0, -1_000.0, 1_000.0);
+    let mut scene = Scene3DLayer::new(1);
+    scene.insert(box_mesh(6.0, 2.0, 1));
+    scene.insert(box_mesh(1.5, 6.0, 2));
+    let plain = render(&device, &queue, &mut h, &mut scene);
+    scene.set_silhouette(Some(SilhouetteConfig::new(GREEN).width(2.0)));
+    let outlined = render(&device, &queue, &mut h, &mut scene);
+    if !silhouette_capable(&adapter) {
+        assert_eq!(outlined.pixels, plain.pixels);
+        return;
+    }
+    // Flat interior of the negative-depth face must stay untouched (no sign-flip solid fill).
+    assert_eq!(
+        pixel(&outlined, PX / 2, PX / 2),
+        pixel(&plain, PX / 2, PX / 2),
+        "negative-depth ortho face interior must not be filled"
+    );
+    // Depth jump of 4.0 world units > 14.0 * 0.05 outlines the foreground box cleanly.
+    let y = PX / 2;
+    let band: f64 = (PX / 4..PX / 2).map(|x| green(&outlined, x, y)).sum();
+    assert!(
+        (band - 2.0).abs() <= 0.75,
+        "negative-near ortho foreground band: {band:.2}"
+    );
+    // Raising depth_ratio above the jump removes the interior silhouette.
+    scene.set_silhouette(Some(
+        SilhouetteConfig::new(GREEN).width(2.0).depth_ratio(10.0),
+    ));
+    let loose = render(&device, &queue, &mut h, &mut scene);
+    let loose_band: f64 = (PX / 4..PX / 2).map(|x| green(&loose, x, y)).sum();
+    assert!(
+        loose_band < 0.05,
+        "negative-near ortho above depth_ratio: {loose_band:.2}"
+    );
+    // Hostile DPI scale keeps radius bounded and renders without hanging or crashing.
+    h.resize(&device, [PX, PX], 1_000.0);
+    scene.set_silhouette(Some(SilhouetteConfig::new(GREEN).width(8.0)));
+    let _ = render(&device, &queue, &mut h, &mut scene);
 }

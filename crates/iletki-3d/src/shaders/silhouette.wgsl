@@ -12,7 +12,7 @@ struct SilhouetteUniform {
     radius: i32,
     // Bit 0: perspective (linear depth is near / z); otherwise orthographic.
     flags: u32,
-    // Perspective: (near, 0); orthographic: (far, far - near).
+    // Perspective: (near, 0); orthographic: (far - near, view_height).
     depth_params: vec2<f32>,
     active_px: vec2<u32>,
 };
@@ -39,12 +39,9 @@ fn sil_depth(c: vec2<i32>) -> f32 {
     __DEPTH_LOAD__
 }
 
-// Distance along the view direction for a Reversed-Z depth (larger is farther).
-fn sil_linear(z: f32) -> f32 {
-    if ((sil.flags & 1u) != 0u) {
-        return sil.depth_params.x / max(z, 1e-12);
-    }
-    return sil.depth_params.x - z * sil.depth_params.y;
+// Eye-space distance for infinite Reversed-Z perspective depth (larger is farther).
+fn sil_persp_linear(z: f32) -> f32 {
+    return sil.depth_params.x / max(z, 1e-12);
 }
 
 @fragment
@@ -55,7 +52,12 @@ fn fs_silhouette(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     if (z <= 0.0) {
         discard;
     }
-    let near = sil_linear(z);
+    let is_persp = (sil.flags & 1u) != 0u;
+    let near_limit = select(
+        sil.depth_params.y * sil.depth_ratio,
+        sil_persp_linear(z) * (1.0 + sil.depth_ratio),
+        is_persp,
+    );
     var best = 1e9;
     let r = sil.radius;
     for (var dy = -r; dy <= r; dy = dy + 1) {
@@ -65,7 +67,12 @@ fn fs_silhouette(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                 continue;
             }
             let zq = sil_depth(p + vec2<i32>(dx, dy));
-            if (zq <= 0.0 || sil_linear(zq) > near * (1.0 + sil.depth_ratio)) {
+            let jumped = select(
+                (z - zq) * sil.depth_params.x > near_limit,
+                sil_persp_linear(zq) > near_limit,
+                is_persp,
+            );
+            if (zq <= 0.0 || jumped) {
                 best = d;
             }
         }

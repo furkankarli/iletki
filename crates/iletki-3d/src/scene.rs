@@ -1658,7 +1658,8 @@ impl Scene3DLayer {
 
     /// Draws outlines where the scene's depth jumps ([`SilhouetteConfig`]), or none with
     /// `None` (the default). The pass is built on first use; changing the colour or width only
-    /// updates a uniform.
+    /// updates a uniform. Automatically degrades to a no-op on backends without sampleable depth
+    /// (such as OpenGL and WebGL2).
     pub fn set_silhouette(&mut self, silhouette: Option<SilhouetteConfig>) {
         if self.silhouette != silhouette {
             self.silhouette = silhouette;
@@ -3696,7 +3697,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
             && self
                 .views
                 .iter()
-                .any(|view| view.id == viewport_id && !view.picking);
+                .any(|view| view.id == viewport_id && !view.picking && view.silhouette_active);
         let mut mask = PassHookMask::NONE;
         if caps_active || oit_active {
             mask = mask.union(PassHookMask::POST_OPAQUE);
@@ -3758,7 +3759,12 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
             {
                 style_u.encode_tech_edges(encoder, ctx, tech_pl, depth_sample, resolved_color);
             }
-            if let Some(cfg) = self.silhouette {
+            if let Some(cfg) = self.silhouette
+                && self
+                    .views
+                    .get(view_idx)
+                    .is_some_and(|view| view.silhouette_active)
+            {
                 self.silhouettes
                     .encode(encoder, ctx, &cfg, depth_sample, resolved_color);
             }
@@ -5228,6 +5234,15 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
             self.prepare_style(ctx, index);
             self.prepare_oit(ctx, index, use_storage, oit_active);
             self.prepare_gtao(ctx, index);
+            let sil_active = self.silhouette.is_some()
+                && !matches!(
+                    ctx.camera.projection,
+                    iletki_core::Projection::Ortho2D { .. }
+                )
+                && gtao::supports_depth_sampling(ctx.device, ctx.depth_format, ctx.msaa_samples);
+            if let Some(view) = self.views.get_mut(index) {
+                view.silhouette_active = sil_active;
+            }
         }
         let draws_edges = self.draws_edges();
         // Wide edges draw after the bundle, which then holds only faces.

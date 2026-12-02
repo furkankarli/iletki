@@ -5,17 +5,22 @@
 //! is allocated until a silhouette is set, and each viewport keeps one small uniform buffer.
 
 use bytemuck::{Pod, Zeroable};
-use iletki_core::{Projection, ViewportId};
+use iletki_core::{Camera, Projection, ViewportId};
 use iletki_wgpu::{PassHookCtx, wgpu};
 use std::collections::HashMap;
 use std::num::NonZeroU64;
+
+/// Maximum outline width in physical pixels (keeps the fragment search radius bounded under
+/// hostile DPI scales).
+const MAX_PHYSICAL_WIDTH_PX: f32 = 32.0;
 
 /// Outlines drawn around every object of the scene, where depth jumps: object borders against
 /// the background or against objects behind them ([`crate::Scene3DLayer::set_silhouette`]).
 ///
 /// The outline lies on the near object, so it never covers the background. It is drawn from the
 /// depth of the whole viewport, after ambient occlusion, once per layer that sets it. Picking is
-/// unchanged.
+/// unchanged. On backends without sampleable depth (such as OpenGL and WebGL2), silhouettes
+/// automatically degrade to a no-op.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct SilhouetteConfig {
@@ -23,8 +28,9 @@ pub struct SilhouetteConfig {
     pub width_px: f32,
     /// Outline colour, sRGB with straight alpha.
     pub color: [u8; 4],
-    /// Smallest relative depth jump that counts as a silhouette: `0.05` outlines an object
-    /// 5 % farther away than the one in front of it.
+    /// Smallest relative depth jump that counts as a silhouette: in perspective, `0.05` outlines
+    /// an object 5 % farther away than the one in front of it; in orthographic views, `0.05`
+    /// outlines jumps larger than 5 % of the camera's `view_height`.
     pub depth_ratio: f32,
 }
 
@@ -84,21 +90,62 @@ struct SilhouetteUniform {
 
 impl SilhouetteUniform {
     fn new<W>(cfg: &SilhouetteConfig, ctx: &PassHookCtx<'_, W>) -> Option<Self> {
-        let (flags, depth_params) = match ctx.camera.projection {
+        Self::from_params(
+            cfg,
+            ctx.camera,
+            ctx.color_format,
+            ctx.dpi_scale,
+            ctx.active_px,
+        )
+    }
+
+    fn from_params(
+        cfg: &SilhouetteConfig,
+        camera: &Camera,
+        color_format: wgpu::TextureFormat,
+        dpi_scale: f32,
+        active_px: [u32; 2],
+    ) -> Option<Self> {
+        let (flags, depth_params) = match camera.projection {
             Projection::Perspective3D { near, .. } => {
                 let near = if near.is_finite() && near > 1e-9 {
-                    near
+                    let n = near as f32;
+                    if n.is_finite() && n > 0.0 { n } else { 0.01 }
                 } else {
                     0.01
                 };
-                (1, [near as f32, 0.0])
+                (1, [near, 0.0])
             }
-            Projection::Ortho3D { near, far, .. } => (0, [far as f32, (far - near) as f32]),
+            Projection::Ortho3D {
+                view_height,
+                near,
+                far,
+                ..
+            } => {
+                let span = if near.is_finite() && far.is_finite() && far > near {
+                    let s = (far - near) as f32;
+                    if s.is_finite() && s > 0.0 { s } else { 2000.0 }
+                } else {
+                    2000.0
+                };
+                let scale = if view_height.is_finite() && view_height > 1e-9 {
+                    let h = view_height as f32;
+                    if h.is_finite() && h > 0.0 { h } else { 10.0 }
+                } else {
+                    10.0
+                };
+                (0, [span, scale])
+            }
             Projection::Ortho2D { .. } => return None,
         };
-        let width = cfg.sanitized_width() * ctx.dpi_scale.max(0.5);
+        let dpi = if dpi_scale.is_finite() && dpi_scale > 0.0 {
+            dpi_scale.clamp(0.5, 16.0)
+        } else {
+            1.0
+        };
+        let width = (cfg.sanitized_width() * dpi).min(MAX_PHYSICAL_WIDTH_PX);
         let srgb = matches!(
-            ctx.color_format,
+            color_format,
             wgpu::TextureFormat::Rgba8UnormSrgb | wgpu::TextureFormat::Bgra8UnormSrgb
         );
         let channel = |c: u8| {
@@ -123,7 +170,7 @@ impl SilhouetteUniform {
             radius: (width + 0.5).ceil() as i32,
             flags,
             depth_params,
-            active_px: ctx.active_px,
+            active_px,
         })
     }
 }
@@ -329,5 +376,73 @@ impl Silhouettes {
     /// Forgets viewports that are gone.
     pub(crate) fn retain(&mut self, alive: impl Fn(ViewportId) -> bool) {
         self.views.retain(|id, _| alive(*id));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iletki_core::{Quat, Vec3};
+
+    #[test]
+    fn uniform_sanitizes_hostile_dpi_and_ortho_bounds() {
+        let cfg = SilhouetteConfig::new([0, 255, 0, 255])
+            .width(f32::INFINITY)
+            .depth_ratio(-2.0);
+        let mut ortho = Camera::ortho_3d(
+            Vec3::new(0.0, 0.0, 20.0),
+            Vec3::ZERO,
+            Vec3::Y,
+            14.0,
+            -1_000.0,
+            1_000.0,
+        );
+        for dpi in [f32::NAN, f32::INFINITY, -5.0, 0.0, 1e9] {
+            let u = SilhouetteUniform::from_params(
+                &cfg,
+                &ortho,
+                wgpu::TextureFormat::Rgba8UnormSrgb,
+                dpi,
+                [128, 128],
+            )
+            .expect("ortho camera produces silhouette uniform");
+            assert_eq!(u.flags, 0);
+            assert!(u.width_px.is_finite() && u.width_px <= MAX_PHYSICAL_WIDTH_PX);
+            assert!(u.radius >= 1 && u.radius <= 33, "radius={}", u.radius);
+            assert_eq!(u.depth_params, [2_000.0, 14.0]);
+            assert!((u.depth_ratio - 0.05).abs() < 1e-6);
+        }
+
+        // Direct mutation with hostile non-finite / inverted Ortho3D bounds never produces NaN/Inf.
+        ortho.projection = Projection::Ortho3D {
+            position: Vec3::ZERO,
+            rotation: Quat::IDENTITY,
+            view_height: f64::NAN,
+            near: 100.0,
+            far: -100.0,
+        };
+        let u = SilhouetteUniform::from_params(
+            &SilhouetteConfig::new([255, 255, 255, 255]).width(8.0),
+            &ortho,
+            wgpu::TextureFormat::Rgba8Unorm,
+            100.0,
+            [64, 64],
+        )
+        .expect("sanitized ortho uniform");
+        assert!(u.depth_params[0].is_finite() && u.depth_params[0] > 0.0);
+        assert!(u.depth_params[1].is_finite() && u.depth_params[1] > 0.0);
+        assert!(u.radius <= 33);
+
+        // 2D cameras never run silhouettes.
+        assert!(
+            SilhouetteUniform::from_params(
+                &cfg,
+                &Camera::ortho_2d(iletki_core::Vec2::ZERO, 1.0),
+                wgpu::TextureFormat::Rgba8Unorm,
+                1.0,
+                [64, 64],
+            )
+            .is_none()
+        );
     }
 }
