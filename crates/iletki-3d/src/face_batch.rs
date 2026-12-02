@@ -31,7 +31,7 @@ pub(crate) enum PageKind {
     IndexedFlat,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum VertexLayout {
     Interleaved,
     Separate,

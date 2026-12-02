@@ -11,6 +11,7 @@ use crate::globals::{SceneGlobalsGpu, ScenePalette};
 use crate::gpu_cull::{
     self, CullChunkInput, CullViewUniforms, GpuCullPipelines, GpuCullScene, GpuCullView,
 };
+use crate::ground_shadow::{GroundCaster, GroundShadowConfig, GroundShadows};
 use crate::gtao::{self, GtaoConfig, GtaoPipelines, GtaoUniform, ViewGtaoState, ViewGtaoTargets};
 use crate::lighting::SceneLighting;
 use crate::material::{Material3D, MaterialId, MaterialTable};
@@ -516,6 +517,11 @@ pub struct Scene3DLayer {
     /// Outlines at depth jumps ([`Self::set_silhouette`]).
     silhouette: Option<SilhouetteConfig>,
     silhouettes: Silhouettes,
+    /// Cached top-down soft ground shadow ([`Self::set_ground_shadow`]).
+    ground_shadow: Option<GroundShadowConfig>,
+    ground_shadows: GroundShadows,
+    /// Incremented on chunk transform or visibility mutations that do not bump `geometry_revision`.
+    caster_transform_rev: u64,
     has_repeated_pages: bool,
     section_groups: Vec<Option<SectionGroup>>,
     section_relations: Vec<(SectionRelation, bool, bool)>,
@@ -633,6 +639,9 @@ impl Scene3DLayer {
             wide_edges_rev: None,
             silhouette: None,
             silhouettes: Silhouettes::default(),
+            ground_shadow: None,
+            ground_shadows: GroundShadows::default(),
+            caster_transform_rev: 1,
             has_repeated_pages: false,
             section_groups: Vec::new(),
             section_relations: Vec::new(),
@@ -994,6 +1003,7 @@ impl Scene3DLayer {
             let local_bounds = entry.placed_bounds;
             let trusted = entry.section_bounds_trusted;
             entry.origin = origin;
+            self.caster_transform_rev = self.caster_transform_rev.wrapping_add(1);
             if self.selected_slots.contains(id.index) {
                 self.selected_bounds_revision = self.selected_bounds_revision.wrapping_add(1);
             }
@@ -1172,6 +1182,7 @@ impl Scene3DLayer {
                 if is_direct {
                     self.geometry_revision = self.geometry_revision.wrapping_add(1);
                 }
+                self.caster_transform_rev = self.caster_transform_rev.wrapping_add(1);
                 if let Some(bvh) = self.cpu_bvh.as_mut() {
                     bvh.set_visible(id.index, visible);
                 }
@@ -1671,6 +1682,35 @@ impl Scene3DLayer {
     #[must_use]
     pub fn silhouette(&self) -> Option<SilhouetteConfig> {
         self.silhouette
+    }
+
+    /// Projects a cached, camera-independent soft shadow of visible opaque chunks onto a world
+    /// plane ([`GroundShadowConfig`]), or disables it with `None` (the default).
+    ///
+    /// When `None`, zero textures, pipelines or render passes are allocated. Reuses the cached
+    /// blurred mask across camera orbits and refreshes automatically when casters change.
+    pub fn set_ground_shadow(&mut self, ground_shadow: Option<GroundShadowConfig>) {
+        let clean = ground_shadow.map(GroundShadowConfig::sanitized);
+        if self.ground_shadow != clean {
+            self.ground_shadow = clean;
+            if clean.is_none() {
+                self.ground_shadows.clear();
+            }
+            self.revision.mark_static();
+        }
+    }
+
+    /// Returns the layer's [`GroundShadowConfig`], if any.
+    #[must_use]
+    pub fn ground_shadow(&self) -> Option<GroundShadowConfig> {
+        self.ground_shadow
+    }
+
+    #[inline]
+    fn ground_shadow_active(&self) -> bool {
+        self.ground_shadow.is_some()
+            && self.draw_order == DrawOrder::Normal
+            && !self.gtao_suppressed()
     }
 
     /// Returns the [`MaterialId`] assigned to chunk `id`, if `id` is live.
@@ -2221,6 +2261,8 @@ impl Scene3DLayer {
         let views = &self.views;
         self.silhouettes
             .retain(|id| views.iter().any(|view| view.id == id));
+        self.ground_shadows
+            .prune_views(|id| views.iter().any(|view| view.id == id));
         previous - self.views.len()
     }
 
@@ -3650,6 +3692,9 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
         if any_selected {
             mask = mask.union(DrawPhaseMask::OUTLINE_MASK);
         }
+        if self.ground_shadow_active() && self.ground_shadows.has_casters() {
+            mask = mask.union(DrawPhaseMask::TRANSPARENT);
+        }
         mask
     }
 
@@ -3710,6 +3755,9 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                 .iter()
                 .any(|view| view.id == viewport_id && !view.picking && view.silhouette_active);
         let mut mask = PassHookMask::NONE;
+        if self.ground_shadow_active() && self.ground_shadows.needs_rebuild() {
+            mask = mask.union(PassHookMask::PRE_SCENE);
+        }
         if caps_active || oit_active {
             mask = mask.union(PassHookMask::POST_OPAQUE);
         }
@@ -3727,6 +3775,16 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
     ) {
         let [aw, ah] = ctx.active_px;
         if aw == 0 || ah == 0 {
+            return;
+        }
+        if stage == PassHookStage::PreScene {
+            if self.ground_shadow_active() {
+                let chunks = &self.chunks;
+                self.ground_shadows.encode_pre_scene(encoder, ctx, |slot| {
+                    let chunk = chunks.get(slot)?.as_ref()?;
+                    Some((chunk.vertex_buf.as_ref()?, chunk.vertex_count))
+                });
+            }
             return;
         }
         let Some(view_idx) = self
@@ -5257,6 +5315,50 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                 && gtao::supports_depth_sampling(ctx.device, ctx.depth_format, ctx.msaa_samples);
             if let Some(view) = self.views.get_mut(index) {
                 view.silhouette_active = sil_active;
+            }
+            if let Some(cfg) = self.ground_shadow
+                && self.draw_order == DrawOrder::Normal
+                && !self.gtao_suppressed()
+                && let Some(p) = self.pipelines.as_ref()
+            {
+                let vertex_layout = p.vertex_layout;
+                let storage_layout = p.storage.as_ref().map(|s| &s.layout);
+                let caster_rev = (self.geometry_revision, self.caster_transform_rev);
+                let chunks = &self.chunks;
+                let materials = &self.materials;
+                let transform_table = &self.transform_table;
+                self.ground_shadows.prepare(
+                    ctx,
+                    &cfg,
+                    caster_rev,
+                    vertex_layout,
+                    storage_layout,
+                    transform_table,
+                    || {
+                        chunks
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(slot, entry)| {
+                                let chunk = entry.as_ref()?;
+                                if !chunk.visible
+                                    || chunk.vertex_count == 0
+                                    || Self::chunk_is_translucent(chunk, materials)
+                                {
+                                    return None;
+                                }
+                                let vertex_buf = chunk.vertex_buf.as_ref()?;
+                                Some(GroundCaster {
+                                    slot,
+                                    origin: chunk.origin,
+                                    placed_bounds: chunk.placed_bounds,
+                                    rotation: chunk.gpu_rotation,
+                                    object_flags: chunk.object_flags(),
+                                    vertex_buf,
+                                })
+                            })
+                            .collect()
+                    },
+                );
             }
         }
         let draws_edges = self.draws_edges();
@@ -6925,6 +7027,12 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
     }
 
     fn paint(&self, phase: DrawPhase, pass: &mut wgpu::RenderPass<'_>, ctx: &PaintCtx<'_, W>) {
+        if phase == DrawPhase::Transparent {
+            if self.ground_shadow_active() {
+                self.ground_shadows.paint(pass, ctx);
+            }
+            return;
+        }
         let Some(p) = &self.pipelines else {
             return;
         };

@@ -44,6 +44,12 @@
   color, depth_ratio }`. A pass after the scene is resolved draws an antialiased band of that
   width on the near side of every depth jump of the viewport, around objects against the
   background or against objects behind them. Picks are unchanged.
+- Add cached ground shadows: `Scene3DLayer::set_ground_shadow` takes a `GroundShadowConfig { up,
+  height, opacity, blur_texels, resolution }`. Visible opaque chunks render top-down into a cached
+  `R8Unorm` mask softened by a two-pass separable Gaussian blur and drawn as an unclipped
+  alpha-blended quad on `dot(p, up) = height` after opaque geometry. The mask is reused across
+  camera orbits, updates automatically when casters change and works on all backends including
+  OpenGL and WebGL2.
 - Existing APIs and default rendering are unchanged.
 
 ## 0.1.1
