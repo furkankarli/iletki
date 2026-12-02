@@ -26,22 +26,46 @@ fn block_on<F: Future>(fut: F) -> F::Output {
     }
 }
 
+static DEVICE_INIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn adapter() -> Option<wgpu::Adapter> {
+    let _guard = DEVICE_INIT_LOCK
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
     let instance =
         wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-    block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+    let options = wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::LowPower,
         compatible_surface: None,
         force_fallback_adapter: false,
         ..wgpu::RequestAdapterOptions::default()
-    }))
-    .ok()
+    };
+    let adapter = block_on(instance.request_adapter(&options))
+        .or_else(|_| {
+            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..options
+            }))
+        })
+        .ok();
+    if let Ok(expected) = std::env::var("ILETKI_EXPECT_BACKEND") {
+        let actual = adapter.as_ref().map(|a| a.get_info().backend);
+        assert_eq!(
+            actual.map(|b| format!("{b:?}").to_ascii_lowercase()),
+            Some(expected.to_ascii_lowercase()),
+            "requested section_exemption test backend is missing"
+        );
+    }
+    adapter
 }
 
 fn device_with(
     adapter: &wgpu::Adapter,
     extra: wgpu::Features,
 ) -> Option<(wgpu::Device, wgpu::Queue)> {
+    let _guard = DEVICE_INIT_LOCK
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
     let wanted = wgpu::Features::DEPTH32FLOAT_STENCIL8 | wgpu::Features::CLIP_DISTANCES | extra;
     block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("iletki-3d section exemption test device"),
@@ -221,8 +245,9 @@ fn unclipped_chunks_are_drawn_whole_on_every_path_while_others_stay_cut() {
 
                 // Reference geometry alone: the section must change nothing.
                 let mut alone = scene_with(reference_meshes([60, 200, 90, 255]), Vec::new(), false);
+                let cap_cfg = SectionCapConfig::solid([0.85, 0.35, 0.25, 1.0]);
                 if caps {
-                    alone.set_section_caps(SectionCapConfig::default());
+                    alone.set_section_caps(cap_cfg);
                 }
                 let whole = render(&device, &queue, &mut h, &mut alone, false);
                 let sectioned = render(&device, &queue, &mut h, &mut alone, true);
@@ -242,8 +267,8 @@ fn unclipped_chunks_are_drawn_whole_on_every_path_while_others_stay_cut() {
                 );
                 let mut ordinary_only = scene_with(Vec::new(), ordinary_meshes(), false);
                 if caps {
-                    mixed.set_section_caps(SectionCapConfig::default());
-                    ordinary_only.set_section_caps(SectionCapConfig::default());
+                    mixed.set_section_caps(cap_cfg);
+                    ordinary_only.set_section_caps(cap_cfg);
                 }
                 let mixed_cut = render(&device, &queue, &mut h, &mut mixed, true);
                 let ordinary_cut = render(&device, &queue, &mut h, &mut ordinary_only, true);

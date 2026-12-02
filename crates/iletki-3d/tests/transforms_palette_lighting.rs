@@ -33,22 +33,46 @@ fn block_on<F: Future>(fut: F) -> F::Output {
     }
 }
 
+static DEVICE_INIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn adapter() -> Option<wgpu::Adapter> {
+    let _guard = DEVICE_INIT_LOCK
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
     let instance =
         wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-    block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+    let options = wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::LowPower,
         compatible_surface: None,
         force_fallback_adapter: false,
         ..wgpu::RequestAdapterOptions::default()
-    }))
-    .ok()
+    };
+    let adapter = block_on(instance.request_adapter(&options))
+        .or_else(|_| {
+            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..options
+            }))
+        })
+        .ok();
+    if let Ok(expected) = std::env::var("ILETKI_EXPECT_BACKEND") {
+        let actual = adapter.as_ref().map(|a| a.get_info().backend);
+        assert_eq!(
+            actual.map(|b| format!("{b:?}").to_ascii_lowercase()),
+            Some(expected.to_ascii_lowercase()),
+            "requested transforms_palette_lighting test backend is missing"
+        );
+    }
+    adapter
 }
 
 fn device_with(
     adapter: &wgpu::Adapter,
     extra: wgpu::Features,
 ) -> Option<(wgpu::Device, wgpu::Queue)> {
+    let _guard = DEVICE_INIT_LOCK
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
     let wanted = wgpu::Features::DEPTH32FLOAT_STENCIL8 | wgpu::Features::CLIP_DISTANCES | extra;
     block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("iletki-3d transform test device"),
