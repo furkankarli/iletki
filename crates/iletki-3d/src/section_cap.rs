@@ -489,7 +489,7 @@ impl SectionCapPipelines {
             });
 
         let base_wgsl = provoking::adapt_flat_sampling(
-            &format!("{CAMERA_WGSL}\n{}", crate::globals::MESH3D_WITH_STUB),
+            &format!("{CAMERA_WGSL}\n{}", crate::globals::mesh3d_with_stub()),
             use_either_flat,
         );
         let stencil_prefix = if use_clip_distances {

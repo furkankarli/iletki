@@ -176,7 +176,7 @@ impl TransformGizmoLayer {
                 usage: wgpu::BufferUsages::VERTEX,
             });
 
-        let wgsl = format!("{CAMERA_WGSL}\n{}", crate::globals::MESH3D_WITH_STUB);
+        let wgsl = format!("{CAMERA_WGSL}\n{}", crate::globals::mesh3d_with_stub());
         let shader = ctx
             .device
             .create_shader_module(wgpu::ShaderModuleDescriptor {

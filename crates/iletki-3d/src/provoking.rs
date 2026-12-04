@@ -657,7 +657,7 @@ mod tests {
     #[test]
     fn make_flat_color_wgsl_handles_windows_crlf_line_endings() {
         let shaders = [
-            crate::globals::MESH3D_WITH_STUB,
+            crate::globals::mesh3d_with_stub(),
             include_str!("shaders/sampled_section.wgsl"),
             include_str!("shaders/raster_section.wgsl"),
             include_str!("shaders/mesh3d_select.wgsl"),

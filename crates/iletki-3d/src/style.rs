@@ -811,7 +811,7 @@ impl StylePipelines {
             .contains(wgpu::Features::POLYGON_MODE_LINE);
         let raw_base = format!(
             "{CAMERA_WGSL}\n{}\n{}",
-            crate::globals::MESH3D_WITH_STUB,
+            crate::globals::mesh3d_with_stub(),
             include_str!("shaders/style3d.wgsl")
         );
         // The variant for chunks sections never cut reads no clip planes and has no section AA.
@@ -1321,7 +1321,7 @@ mod tests {
     fn flat_style_wgsl_only_modifies_style_out_and_not_vert_in() {
         let base = format!(
             "{}\n{}",
-            crate::globals::MESH3D_WITH_STUB,
+            crate::globals::mesh3d_with_stub(),
             include_str!("shaders/style3d.wgsl")
         );
         let variants = [

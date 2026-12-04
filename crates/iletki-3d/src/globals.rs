@@ -7,6 +7,7 @@
 use crate::lighting::{LightingGpu, SceneLighting};
 use iletki_wgpu::wgpu;
 use std::ops::Range;
+use std::sync::LazyLock;
 
 /// Palette texture row width; rows grow in powers of two.
 const PALETTE_ROW: u32 = 1024;
@@ -17,28 +18,58 @@ pub(crate) const MESH3D_WITH_GLOBALS: &str = concat!(
     "\n",
     include_str!("shaders/mesh3d.wgsl")
 );
-/// `mesh3d.wgsl` with the bound scene globals (colour pipelines that bind `@group(3)`).
-///
-/// With `custom_lighting == false` the lighting test is the literal `false`, so drivers compile
-/// exactly the original fixed shading code. A uniform branch alone changes RADV's floating-point
-/// code generation, so the default must not read the lighting uniform at all.
-pub(crate) fn mesh3d_with_globals(custom_lighting: bool) -> String {
-    if custom_lighting {
-        MESH3D_WITH_GLOBALS.to_owned()
-    } else {
-        MESH3D_WITH_GLOBALS.replace(
-            "    return scene_lighting.params.x != 0u;",
-            "    return false;",
-        )
-    }
-}
-
 /// `mesh3d.wgsl` with fixed lighting and no palette (pipelines without `@group(3)`).
-pub(crate) const MESH3D_WITH_STUB: &str = concat!(
+const MESH3D_WITH_STUB_RAW: &str = concat!(
     include_str!("shaders/scene_globals_stub.wgsl"),
     "\n",
     include_str!("shaders/mesh3d.wgsl")
 );
+
+const CUSTOM_MESH_BRANCH: &str = "    if (iletki_lighting_is_custom()) {\n        return shade_mesh_custom(pos_rel, normal, color, is_front);\n    }\n";
+const CUSTOM_MESH_FN_START: &str = "\nfn shade_mesh_custom(";
+const CUSTOM_MESH_FN_END: &str = "\n@fragment\nfn fs_lit(";
+
+fn strip_custom_mesh_lighting(src: &str) -> String {
+    let without_branch = src.replacen(CUSTOM_MESH_BRANCH, "", 1);
+    if let Some((head, tail)) = without_branch.split_once(CUSTOM_MESH_FN_START)
+        && let Some((_, rest)) = tail.split_once(CUSTOM_MESH_FN_END)
+    {
+        let mut out = String::with_capacity(head.len() + CUSTOM_MESH_FN_END.len() + rest.len());
+        out.push_str(head);
+        out.push_str(CUSTOM_MESH_FN_END);
+        out.push_str(rest);
+        return out;
+    }
+    without_branch
+}
+
+static MESH3D_WITH_GLOBALS_FIXED: LazyLock<String> = LazyLock::new(|| {
+    strip_custom_mesh_lighting(&MESH3D_WITH_GLOBALS.replace(
+        "    return scene_lighting.params.x != 0u;",
+        "    return false;",
+    ))
+});
+
+static MESH3D_WITH_STUB_FIXED: LazyLock<String> =
+    LazyLock::new(|| strip_custom_mesh_lighting(MESH3D_WITH_STUB_RAW));
+
+/// `mesh3d.wgsl` with the bound scene globals (colour pipelines that bind `@group(3)`).
+///
+/// With `custom_lighting == false` the lighting test is the literal `false` and the custom
+/// `shade_mesh_custom` branch/function is omitted so drivers compile the minimal original
+/// fixed shading code without reading the lighting uniform.
+pub(crate) fn mesh3d_with_globals(custom_lighting: bool) -> &'static str {
+    if custom_lighting {
+        MESH3D_WITH_GLOBALS
+    } else {
+        MESH3D_WITH_GLOBALS_FIXED.as_str()
+    }
+}
+
+/// `mesh3d.wgsl` with fixed lighting and no palette (pipelines without `@group(3)`).
+pub(crate) fn mesh3d_with_stub() -> &'static str {
+    MESH3D_WITH_STUB_FIXED.as_str()
+}
 
 /// CPU copy of the palette, used for GPU uploads and translucency routing.
 #[derive(Default)]
@@ -294,7 +325,12 @@ mod tests {
         let fixed = mesh3d_with_globals(false);
         assert!(MESH3D_WITH_GLOBALS.contains("    return scene_lighting.params.x != 0u;"));
         assert!(!fixed.contains("scene_lighting.params.x != 0u"));
-        assert!(mesh3d_with_globals(true).contains("scene_lighting.params.x != 0u"));
+        assert!(!fixed.contains("shade_mesh_custom"));
+        assert!(fixed.contains("fn iletki_light_view_dir("));
+        assert!(!mesh3d_with_stub().contains("shade_mesh_custom"));
+        let custom = mesh3d_with_globals(true);
+        assert!(custom.contains("scene_lighting.params.x != 0u"));
+        assert!(custom.contains("fn shade_mesh_custom("));
     }
 
     #[test]
