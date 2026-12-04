@@ -63,6 +63,14 @@ static NEXT_CHUNK_ID: AtomicU64 = AtomicU64::new(1);
 const SECTION_GROUP_SIZE: usize = 32;
 // Keep tiny packed objects together in groups that need raster clipping anyway.
 const MAX_DEFERRED_SECTION_VERTICES: usize = 64;
+/// Upper input-vertex bound for Morton clustering: `FaceRanges` is only retained on packed
+/// pages (`<= face_batch::MAX_VERTICES` output vertices), so larger direct chunks would discard
+/// the cluster list after sorting.
+const MAX_CLUSTER_VERTICES: usize = face_batch::MAX_VERTICES * 6;
+/// Upper input-vertex bound for CPU hash-table deduplication: keeps every packable chunk
+/// eligible for provoking/exact indexing while preventing multi-gigabyte hash-table spikes on
+/// monolithic multi-million-triangle direct chunks.
+const MAX_DEDUP_VERTICES: usize = 524_288;
 // Above this chunk count, project one shared conservative world envelope instead of per-chunk AABBs.
 const LARGE_SELECTION_ENVELOPE_THRESHOLD: usize = 128;
 
@@ -4519,6 +4527,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                 mesh: Arc<Mesh3D>,
                 pack: bool,
                 pack_edges: bool,
+                can_cluster: bool,
                 /// `Some(translucent)` for palette-indexed chunks (alpha comes from the palette).
                 palette_translucent: Option<bool>,
             }
@@ -4551,9 +4560,13 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                     pack_geometry && !chunk.clip_exempt && PageBuilder::can_pack(&mesh.vertices, 3);
                 let pack_edges =
                     pack_geometry && !chunk.clip_exempt && PageBuilder::can_pack(&mesh.edges, 2);
+                let can_cluster = pack_geometry
+                    && !chunk.clip_exempt
+                    && mesh.vertices.len() <= MAX_CLUSTER_VERTICES;
                 let picks_slice = (mesh.pick_ids.len() == mesh.vertices.len())
                     .then_some(mesh.pick_ids.as_slice());
                 let likely_indexed = use_indexed
+                    && mesh.vertices.len() <= MAX_DEDUP_VERTICES
                     && mesh.vertices.len().is_multiple_of(3)
                     && (flat_corner.is_some()
                         && provoking::first_triangle_is_flat(&mesh.vertices, picks_slice));
@@ -4589,6 +4602,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                         mesh,
                         pack,
                         pack_edges,
+                        can_cluster,
                         palette_translucent: chunk.palette_colors.then_some(chunk.has_translucent),
                     });
                 }
@@ -4609,7 +4623,8 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                         .unwrap_or_else(|| job.mesh.vertices.iter().any(|v| v.color[3] < 255));
                     #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
                     let prep_start = std::time::Instant::now();
-                    let clusters = if !has_translucent
+                    let clusters = if job.can_cluster
+                        && !has_translucent
                         && job.mesh.vertices.len() >= cluster::MIN_CLUSTER_TRIS * 3
                     {
                         let mesh_mut = Arc::make_mut(&mut job.mesh);
@@ -4624,7 +4639,10 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                     let picks = (job.mesh.pick_ids.len() == job.mesh.vertices.len())
                         .then_some(job.mesh.pick_ids.as_slice());
                     let mut indexed_mode: Option<bool> = None;
-                    if use_indexed && job.mesh.vertices.len().is_multiple_of(3) {
+                    if use_indexed
+                        && job.mesh.vertices.len() <= MAX_DEDUP_VERTICES
+                        && job.mesh.vertices.len().is_multiple_of(3)
+                    {
                         if let Some(corner) = flat_corner
                             && provoking::is_flat_eligible(&job.mesh.vertices, picks)
                         {
@@ -4952,6 +4970,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                 let picks_slice = (mesh.pick_ids.len() == mesh.vertices.len())
                     .then_some(mesh.pick_ids.as_slice());
                 let likely_indexed = use_indexed
+                    && mesh.vertices.len() <= MAX_DEDUP_VERTICES
                     && mesh.vertices.len().is_multiple_of(3)
                     && (flat_corner.is_some()
                         && provoking::first_triangle_is_flat(&mesh.vertices, picks_slice));
@@ -5016,8 +5035,11 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                     chunk.vertex_count = u32::try_from(mesh.vertices.len()).unwrap_or(0);
                     #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
                     let prep_start = std::time::Instant::now();
-                    let clusters = if !chunk.has_translucent
+                    let clusters = if pack_geometry
+                        && !chunk.clip_exempt
+                        && !chunk.has_translucent
                         && mesh.vertices.len() >= cluster::MIN_CLUSTER_TRIS * 3
+                        && mesh.vertices.len() <= MAX_CLUSTER_VERTICES
                     {
                         let mesh_mut = Arc::make_mut(&mut mesh);
                         cluster::cluster_mesh_triangles(
@@ -5031,7 +5053,10 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                     let picks = (mesh.pick_ids.len() == mesh.vertices.len())
                         .then_some(mesh.pick_ids.as_slice());
                     let mut indexed_mode: Option<bool> = None; // Some(true)=flat, Some(false)=smooth
-                    if use_indexed && mesh.vertices.len().is_multiple_of(3) {
+                    if use_indexed
+                        && mesh.vertices.len() <= MAX_DEDUP_VERTICES
+                        && mesh.vertices.len().is_multiple_of(3)
+                    {
                         if let Some(corner) = flat_corner
                             && provoking::is_flat_eligible(&mesh.vertices, picks)
                         {
@@ -7975,5 +8000,13 @@ mod tests {
         let id = scene.insert_with_options(mesh, ChunkOptions::new().palette_indexed(true));
         let entry = scene.chunks.get(id.index).and_then(|s| s.as_ref());
         assert_eq!(entry.map(ChunkEntry::palette_used), Some(&[1, 2, 3, 5][..]));
+    }
+
+    #[test]
+    fn oversized_upload_bounds_keep_packable_chunks_eligible() {
+        const {
+            assert!(MAX_CLUSTER_VERTICES >= face_batch::MAX_VERTICES);
+            assert!(MAX_DEDUP_VERTICES >= MAX_CLUSTER_VERTICES);
+        }
     }
 }
