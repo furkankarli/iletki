@@ -42,6 +42,7 @@ mod shading;
 mod silhouette;
 mod storage_batch;
 pub mod style;
+mod trace;
 pub mod vertex;
 mod wide_edges;
 

@@ -1339,6 +1339,7 @@ impl GroundShadows {
 
         // Pass 1: top-down orthographic coverage mask (`R8Unorm`, cleared to 0).
         {
+            let gpu_timer = crate::trace::PassTimer::new("iletki-3d ground shadow mask");
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("iletki-3d ground shadow mask"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1351,7 +1352,7 @@ impl GroundShadows {
                     },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes: gpu_timer.render_writes(),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -1414,6 +1415,7 @@ impl GroundShadows {
                     &tex.blur_v_bg,
                 ),
             ] {
+                let gpu_timer = crate::trace::PassTimer::new(label);
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some(label),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1426,7 +1428,7 @@ impl GroundShadows {
                         },
                     })],
                     depth_stencil_attachment: None,
-                    timestamp_writes: None,
+                    timestamp_writes: gpu_timer.render_writes(),
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });

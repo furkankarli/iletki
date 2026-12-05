@@ -462,6 +462,7 @@ impl ContactShadows {
             return;
         };
         let [aw, ah] = ctx.active_px;
+        let gpu_timer = crate::trace::PassTimer::new("iletki-3d contact shadow");
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("iletki-3d contact shadow"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -474,7 +475,7 @@ impl ContactShadows {
                 },
             })],
             depth_stencil_attachment: None,
-            timestamp_writes: None,
+            timestamp_writes: gpu_timer.render_writes(),
             occlusion_query_set: None,
             multiview_mask: None,
         });

@@ -2214,22 +2214,30 @@ impl Scene3DLayer {
                 .saturating_mul(crate::wide_edges::VERTEX_SCALE);
             pass.draw(0..count, 0..1);
         };
-        if use_storage
-            && let (Some(storage_bg), Some((page, repeated))) = (storage_bg, targets.page.as_ref())
-        {
-            view.storage_edges.paint_wide_edges(
-                pass,
-                storage_bg,
-                page,
-                repeated,
-                |page| wide.page_group(page),
-                direct,
-            );
+        let label = if hidden {
+            "iletki-3d hidden edges"
         } else {
-            for index in 0..view.draws.len() {
-                direct(pass, index);
+            "iletki-3d wide edges"
+        };
+        crate::trace::in_pass(pass, label, |pass| {
+            if use_storage
+                && let (Some(storage_bg), Some((page, repeated))) =
+                    (storage_bg, targets.page.as_ref())
+            {
+                view.storage_edges.paint_wide_edges(
+                    pass,
+                    storage_bg,
+                    page,
+                    repeated,
+                    |page| wide.page_group(page),
+                    direct,
+                );
+            } else {
+                for index in 0..view.draws.len() {
+                    direct(pass, index);
+                }
             }
-        }
+        });
         true
     }
 
@@ -7092,8 +7100,10 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
             });
         if let Some((w, (page, repeated), plain_bg)) = wide {
             gpu_scene.paint_phase2(pass, gpu_view, storage_bg, &face_pipelines, None);
-            gpu_scene.paint_wide_edges(pass, gpu_view, plain_bg, page, repeated, |pg| {
-                w.page_group(pg)
+            crate::trace::in_pass(pass, "iletki-3d wide edges gpu cull", |pass| {
+                gpu_scene.paint_wide_edges(pass, gpu_view, plain_bg, page, repeated, |pg| {
+                    w.page_group(pg)
+                });
             });
             // Extra direct/repeated edges (hybrid scenes).
             if view.has_edges && (view.storage_edges.has_packed() || !view.draws.is_empty()) {
@@ -7183,7 +7193,9 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
     fn paint(&self, phase: DrawPhase, pass: &mut wgpu::RenderPass<'_>, ctx: &PaintCtx<'_, W>) {
         if phase == DrawPhase::Transparent {
             if self.ground_shadow_active() {
-                self.ground_shadows.paint(pass, ctx);
+                crate::trace::in_pass(pass, "iletki-3d ground shadow quad", |pass| {
+                    self.ground_shadows.paint(pass, ctx);
+                });
             }
             return;
         }
