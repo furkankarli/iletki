@@ -23,9 +23,11 @@ struct GroundQuadOut {
     @location(0) uv: vec2<f32>,
 };
 
+// The selection target is `Rg16Uint` (a slot ID split into two 16-bit halves). The pipeline
+// masks it, so the shadow never changes a selection; the output only has to match the target.
 struct GroundQuadSelectOut {
     @location(0) color: vec4<f32>,
-    @location(1) select_id: u32,
+    @location(1) select_id: vec2<u32>,
 };
 
 @vertex
@@ -65,6 +67,6 @@ fn fs_ground_shadow(in: GroundQuadOut) -> @location(0) vec4<f32> {
 fn fs_ground_shadow_select(in: GroundQuadOut) -> GroundQuadSelectOut {
     var out: GroundQuadSelectOut;
     out.color = eval_ground_shadow(in.uv);
-    out.select_id = 0u;
+    out.select_id = vec2<u32>(0u);
     return out;
 }

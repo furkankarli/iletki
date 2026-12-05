@@ -1,10 +1,12 @@
 //! Ground shadow tests: coverage darkening, blur spread, orbit caching, transform/visibility
-//! updates, sections, Y-up planes, UTM `f64` precision, hostile inputs and pick preservation.
+//! updates, sections, Y-up planes, UTM `f64` precision, hostile inputs, and unchanged picks and
+//! selection previews.
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 use iletki_3d::{GroundShadowConfig, Mesh3D, Scene3DLayer};
 use iletki_core::{Camera, PickId, Plane, Quat, RigidTransform3, UploadBudget, Vec3, ViewportMode};
 use iletki_wgpu::{PassHookStage, RgbaImage, ViewportConfig, ViewportHost, ViewportLayer, wgpu};
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Mutex;
@@ -29,6 +31,12 @@ fn block_on<F: Future>(future: F) -> F::Output {
 }
 
 fn gpu_device() -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
+    gpu_device_with(false)
+}
+
+/// `full_limits` asks for the adapter's own limits, which the compute selection preview needs;
+/// otherwise the device keeps WebGL2 limits so the tests cover the most restricted backend.
+fn gpu_device_with(full_limits: bool) -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
     let _guard = DEVICE_INIT_LOCK
         .lock()
         .unwrap_or_else(|poison| poison.into_inner());
@@ -71,8 +79,11 @@ fn gpu_device() -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
     let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("iletki-3d ground_shadow test"),
         required_features: adapter.features() & wanted,
-        required_limits:
-            wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits()),
+        required_limits: if full_limits {
+            adapter.limits()
+        } else {
+            wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits())
+        },
         ..Default::default()
     }))
     .ok()?;
@@ -424,4 +435,188 @@ fn ground_shadow_handles_utm_y_up_sections_repeated_chunks_and_hostile_inputs() 
             .resolution(0),
     ));
     let _ = render(&device, &queue, &mut y_host, &mut y_scene);
+}
+
+/// Every way of selecting with the shadow on: exact click and marquee picks, an asynchronous
+/// hover pick, and the colour-frame marquee preview, whose pipeline once failed validation.
+#[derive(Debug, PartialEq, Eq)]
+struct Selection {
+    click: Vec<u64>,
+    marquee: Vec<u64>,
+    hover: Vec<u64>,
+    preview: Option<BTreeSet<u32>>,
+}
+
+fn select(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    host: &mut ViewportHost,
+    scene: &mut Scene3DLayer,
+    point: (u32, u32),
+    rect: [u32; 4],
+) -> Selection {
+    let ids = |hits: Vec<iletki_core::PickHit>| -> Vec<u64> {
+        hits.into_iter().map(|hit| hit.id.to_u64()).collect()
+    };
+    let (x, y) = point;
+    let click = ids(host
+        .pick_rect_blocking(device, queue, &(), &mut [&mut *scene], [x, y, 1, 1])
+        .unwrap());
+    let marquee = ids(host
+        .pick_rect_blocking(device, queue, &(), &mut [&mut *scene], rect)
+        .unwrap());
+    let mut pending = host
+        .begin_pick_rect(device, queue, &(), &mut [&mut *scene], [x, y, 1, 1])
+        .unwrap();
+    let hover = loop {
+        match pending.try_read() {
+            Poll::Ready(hits) => break ids(hits.unwrap()),
+            Poll::Pending => {
+                let _ = device.poll(wgpu::PollType::Poll);
+                std::thread::yield_now();
+            }
+        }
+    };
+    let preview = host.supports_color_frame_selection(device).then(|| {
+        host.set_color_frame_selection_rect(Some(rect));
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        host.render_to_texture(device, queue, &mut enc, &(), &mut [&mut *scene]);
+        queue.submit([enc.finish()]);
+        let mut pending = host.take_color_frame_selection_preview(device).unwrap();
+        let slots = loop {
+            match pending.try_read() {
+                Poll::Ready(slots) => break slots.unwrap(),
+                Poll::Pending => {
+                    let _ = device.poll(wgpu::PollType::Poll);
+                    std::thread::yield_now();
+                }
+            }
+        };
+        host.set_color_frame_selection_rect(None);
+        slots.into_iter().collect()
+    });
+    Selection {
+        click,
+        marquee,
+        hover,
+        preview,
+    }
+}
+
+/// The first pixel of the orange box.
+fn box_pixel(img: &RgbaImage) -> Option<(u32, u32)> {
+    (0..HEIGHT)
+        .flat_map(|y| (0..WIDTH).map(move |x| (x, y)))
+        .find(|&(x, y)| {
+            let p = pixel(img, x, y);
+            i32::from(p[0]) > i32::from(p[2]) + 60
+        })
+}
+
+/// The first pixel the shadow darkens that shows background without it.
+fn shadow_only_pixel(plain: &RgbaImage, shadowed: &RgbaImage) -> Option<(u32, u32)> {
+    let bg = (BG_COLOR[0] * 255.0).round() as i32;
+    (0..HEIGHT)
+        .flat_map(|y| (0..WIDTH).map(move |x| (x, y)))
+        .find(|&(x, y)| {
+            let (p, s) = (pixel(plain, x, y), pixel(shadowed, x, y));
+            (0..3).all(|c| (i32::from(p[c]) - bg).abs() <= 2)
+                && i32::from(s[0]) + 8 < i32::from(p[0])
+        })
+}
+
+#[test]
+fn ground_shadow_leaves_picks_hover_and_selection_previews_unchanged() {
+    let Some((adapter, device, queue)) = gpu_device_with(true) else {
+        return;
+    };
+    let backend = adapter.get_info().backend;
+    let cam = Camera::perspective_3d(
+        Vec3::new(0.0, -5.2, 3.0),
+        Vec3::new(0.0, 0.0, 0.6),
+        Vec3::Z,
+        45.0_f64.to_radians(),
+        0.1,
+    );
+    // A pick ID that needs all 64 bits: the highest layer, object and sub-object values.
+    let wide_id = PickId::new(u16::MAX - 1, u32::MAX - 2, u16::MAX - 3);
+    for msaa in [1u32, 4] {
+        let mut host = make_host(&adapter, &device, msaa, cam.clone());
+        let mut scene = Scene3DLayer::new(u16::MAX - 1);
+        // Empty chunks first put the box at slot 65,536, whose slot ID needs both 16-bit halves
+        // of the `Rg16Uint` selection target.
+        for _ in 0..=u32::from(u16::MAX) {
+            let _ = scene.insert(Mesh3D::at_origin(Vec3::ZERO));
+        }
+        let mut mesh = Mesh3D::at_origin(Vec3::ZERO);
+        mesh.push_box(
+            Vec3::new(-0.7, -0.7, 1.2),
+            Vec3::new(0.7, 0.7, 2.2),
+            [210, 120, 70, 255],
+            wide_id,
+            false,
+        );
+        let id = scene.insert(mesh);
+        assert_eq!(scene.chunk_id_at_slot(65_536), Some(id));
+
+        let plain = render(&device, &queue, &mut host, &mut scene);
+        let point = box_pixel(&plain).expect("the box is not in view");
+        let full = [0, 0, WIDTH, HEIGHT];
+        let before = select(&device, &queue, &mut host, &mut scene, point, full);
+        assert!(
+            before.click.contains(&wide_id.to_u64()),
+            "msaa={msaa}: the box must be picked with its full 64-bit ID: {before:?}"
+        );
+        // Every backend but OpenGL runs the 4x preview (`scene3d` tests the same support).
+        if msaa == 4 && backend != wgpu::Backend::Gl {
+            assert!(
+                before.preview.is_some(),
+                "the selection preview did not run"
+            );
+        }
+        if let Some(preview) = &before.preview {
+            assert_eq!(
+                preview.iter().copied().collect::<Vec<_>>(),
+                vec![65_536],
+                "msaa={msaa}: the preview must name the box's slot"
+            );
+        }
+
+        scene.set_ground_shadow(Some(
+            GroundShadowConfig::new(0.0).opacity(0.6).blur_texels(0.0),
+        ));
+        let shadowed = render(&device, &queue, &mut host, &mut scene);
+        let after = select(&device, &queue, &mut host, &mut scene, point, full);
+        assert_eq!(
+            before, after,
+            "msaa={msaa}: the ground shadow changed a selection"
+        );
+
+        // The shadow on empty ground is not selectable by any path.
+        let (x, y) = shadow_only_pixel(&plain, &shadowed).expect("no shadow-only pixel");
+        let rect = [x.saturating_sub(1), y.saturating_sub(1), 3, 3];
+        let on_shadow = select(&device, &queue, &mut host, &mut scene, (x, y), rect);
+        let empty = Selection {
+            click: Vec::new(),
+            marquee: Vec::new(),
+            hover: Vec::new(),
+            preview: on_shadow.preview.as_ref().map(|_| BTreeSet::new()),
+        };
+        assert_eq!(
+            on_shadow, empty,
+            "msaa={msaa}: the shadow at ({x}, {y}) was selected"
+        );
+
+        // Turning the shadow off again gives the same selections and image as before.
+        scene.set_ground_shadow(None);
+        assert_eq!(
+            select(&device, &queue, &mut host, &mut scene, point, full),
+            before,
+            "msaa={msaa}: selections differ after the shadow was turned off"
+        );
+        assert_eq!(
+            render(&device, &queue, &mut host, &mut scene).pixels,
+            plain.pixels
+        );
+    }
 }

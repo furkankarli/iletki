@@ -49,7 +49,7 @@
   `R8Unorm` mask softened by a two-pass separable Gaussian blur and drawn as an unclipped
   alpha-blended quad on `dot(p, up) = height` after opaque geometry. The mask is reused across
   camera orbits, updates automatically when casters change and works on all backends including
-  OpenGL and WebGL2.
+  OpenGL and WebGL2. Picks and colour-frame selection previews are unchanged.
 - Add screen-space contact shadows: `Scene3DLayer::set_contact_shadows` takes a
   `ContactShadowConfig { strength, max_distance, steps, thickness, bias }`. A `PostSceneResolved`
   pass marches over resolved scene depth toward `SceneLighting::key_direction` and multiplies
