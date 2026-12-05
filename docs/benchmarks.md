@@ -107,7 +107,8 @@ divide the requested width between two views. For the synthetic grid, select
 `20000/split`, `100000/split`, or `100000/wide-dual` through `ILETKI_ASSEMBLY_CASE`.
 After 60 warm-up frames, each of these workloads records 360 orbit samples.
 Use `ILETKI_ASSEMBLY_ORBIT_ONLY=1` to skip the separate picking workloads during
-timing repetitions. `ILETKI_ASSEMBLY_SIGNATURES=1` records both views at each of the 30
+timing repetitions. `ILETKI_ASSEMBLY_STATIC_CAMERA=1` repaints the first orbit view every
+frame instead, so the `orbit` rows time a static camera. `ILETKI_ASSEMBLY_SIGNATURES=1` records both views at each of the 30
 orbit angles after timing and profiling. The angle in degrees is the orbit frame
 number modulo 30, multiplied by 12.
 `ILETKI_ASSEMBLY_VISIBILITY_EDITS=1` toggles visibility for the same subset.
@@ -326,11 +327,16 @@ ILETKI_ASSEMBLY_MESH=out/hospital/hospital.iltmesh ILETKI_ASSEMBLY_SIZE=1920x108
 ```
 
 `fixture-decode` and `scene-insert` separate binary fixture reading from insertion into
-the viewport layer. `first-frame` and `streaming-complete` use GPU-completed frames.
+the viewport layer. `first-frame` and `streaming-complete` use GPU-completed frames;
+the `cpu_ms` of `first-frame` is preparation and encoding, and the rest of its `wall_ms`
+waits for the GPU. With `ILETKI_PROFILE=1` the first frame is captured too, so these two
+timings are named `first-frame-profiled` and `streaming-complete-profiled` and never mix
+with timing runs; the capture shows pipeline creation (`scene.pipelines`,
+`scene.style_pipelines`, `scene.section_cap_pipelines`) and uploads.
 On Linux, GNU time records peak process RSS. The optional `memory.csv` records live
-allocations and reserved blocks reported by wgpu at open, first frame, completed
-upload, steady state, picking and close. These are allocator snapshots. An unavailable
-allocator report leaves the fields empty.
+allocations and reserved blocks reported by wgpu, and the process's resident and peak
+resident set size, at open, first frame, completed upload, steady state, picking and
+close. These are snapshots. An unavailable report leaves the fields empty.
 
 Set `ILETKI_ASSEMBLY_CASE=100000/wide` and unset `ILETKI_ASSEMBLY_MESH` to run the
 100,000-chunk synthetic control. Its `scene-build` timing includes generating each
@@ -354,6 +360,68 @@ has to be visible in at least one validated reference frame. Set
 `ILETKI_ASSEMBLY_IMAGES=1` to save three row-major RGBA8 frames per viewport from
 that orbit (or combine with `ILETKI_ASSEMBLY_ALL_IMAGES=1` to save all 30 poses).
 The filenames include the output size.
+
+### CAD look, pass timings and A/B comparisons
+
+`ILETKI_ASSEMBLY_PRESET=cad` draws the model with the full CAD look preset: 1.3 px aliased
+wide edges, 1 px hidden edges, back-face culling, studio lighting, a rotating section with
+hatched caps coloured by the cut part, a 1.5 px silhouette at 2 % depth jumps, a ground shadow
+under the model and contact shadows. A triangle-only fixture such as the Hospital gets boundary
+and crease edges sharper than 30° first (2,357,458 segments for the Hospital; the
+`feature-edges` row records the count and the time, outside `scene-insert`). Each part also
+works alone, and `0` removes it from the preset:
+
+| Variable | Effect |
+| --- | --- |
+| `ILETKI_ASSEMBLY_FEATURE_EDGES=<degrees>` | Boundary and crease edges for triangle-only fixtures |
+| `ILETKI_ASSEMBLY_EDGE_WIDTH=<px>` | Wide model edges |
+| `ILETKI_ASSEMBLY_HIDDEN_EDGES=solid\|dash` | Hidden edges, 1 px |
+| `ILETKI_ASSEMBLY_SILHOUETTE=<px>` | Depth silhouettes |
+| `ILETKI_ASSEMBLY_GROUND_SHADOW=1` | Ground shadow at the bottom of the scene |
+| `ILETKI_ASSEMBLY_CONTACT_SHADOWS=1` | Screen-space contact shadows |
+| `ILETKI_ASSEMBLY_BACKFACE_CULL=1`, `ILETKI_ASSEMBLY_STUDIO_LIGHT=1` | Back-face culling and studio lighting |
+| `ILETKI_ASSEMBLY_SECTION_CAPS=solid\|hatch\|cross` | Section caps |
+
+For example, `ILETKI_ASSEMBLY_PRESET=cad ILETKI_ASSEMBLY_HIDDEN_EDGES=0` measures the
+look without hidden edges.
+
+Profiling captures (`ILETKI_PROFILE=1` here, `PROFILE_PASSES=<n>` in `extreme_bench`) time
+whole passes and, where the adapter supports timestamps inside passes, the draws within them:
+wide, hidden and GPU-culled edges, the ground shadow quad, point splats and each CSM cascade.
+Silhouettes, contact and ground shadows, EDL, CSM and the compute culling passes are timed as
+passes. Captures add queries and readbacks, so run them separately from timing runs and never
+read frame times from a profiled run.
+
+`docs/benchmarks/repro/assembly-ab.sh` compares two revisions. It builds each in its own git
+worktree and target directory with the same features, then runs every workload on every
+adapter in alternating order (base then head, then head then base), with a cooldown before
+each run. The benchmark is pinned to `PIN_CPUS` and `telemetry.sh` samples the GPU under test
+and the CPU once a second on other CPUs: GPU temperature, power (package power on an APU),
+shader and memory clocks, load and VRAM, CPU temperature and clock. The manifest records both
+revisions, toolchain, kernel, governor, power profile, AC state, Vulkan loader and driver
+packages, and the fixture checksum.
+
+```sh
+WORK_DIR=out/bench/ab-work RUNS=5 \
+  docs/benchmarks/repro/assembly-ab.sh main
+MODE=profile RUNS=1 WORKLOADS=hospital-cad \
+  docs/benchmarks/repro/assembly-ab.sh main
+python3 docs/benchmarks/repro/summarize-ab.py out/bench/ab-<time>-<base>-<head>
+```
+
+The summary gives, per adapter, workload and frame type, the median over runs of each run's
+p50, p95 and p99, the largest frame, the CPU p50 and the range of the per-run p50 values. It
+calls a change clear only when both sides have at least three runs and the head and base p50
+ranges do not overlap. It also lists load timings, per-run temperature, power, clock and memory
+peaks, and in profile mode the median of every pass. Compare revisions only with the same
+features, Vulkan loader, driver, power profile and AC state.
+
+In `extreme_bench`, every orbit line reports the largest frame next to p50, p95 and p99.
+`PROFILE_PASSES=<n>` prints the median of `n` captured frames after each orbit, LiDAR included.
+The CPU suites time STL, OBJ (1.2 million triangles, about 55 MB) and LAS parsing with two
+untimed and ten timed runs and report the median and range. The first ray query, which builds
+every part's BVH, is reported on its own. OSNAP and selection take one untimed pass over the
+same screen points, then report all queries and hits and misses separately.
 
 ## Full-geometry 60 Hz and 120 Hz measurements
 

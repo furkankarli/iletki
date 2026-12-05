@@ -4,6 +4,7 @@
 //! -- <output-dir> <variant> <run>`. Set `ILETKI_PRIMARY_ONLY=1` to run the acceptance fixture.
 //! Set `ILETKI_ASSEMBLY_CASE=20000/wide` to isolate a particular size and view.
 //! Set `ILETKI_ASSEMBLY_MESH` to load a tessellated model fixture instead of the synthetic grid.
+//! Set `ILETKI_ASSEMBLY_PRESET=cad` to draw with the full CAD look preset (see `apply_look`).
 
 #![allow(clippy::print_stderr)]
 
@@ -22,8 +23,10 @@ mod assembly_fixture;
 mod native {
     use iletki::gpu::{RgbaImage, profiling, wgpu};
     use iletki::{
-        Camera, Chunk3DId, DiagnosticView, GtaoConfig, Mesh3D, PickHit, PickId, Plane,
-        Scene3DLayer, SectionCapConfig, Vec3, ViewportConfig, ViewportHost, VisualStyle,
+        Camera, Chunk3DId, ContactShadowConfig, DiagnosticView, EdgeDash, EdgeStyle,
+        GroundShadowConfig, GtaoConfig, HiddenEdgeStyle, Mesh3D, PickHit, PickId, Plane,
+        Scene3DLayer, SceneLighting, SectionCapColors, SectionCapConfig, SectionCapPattern,
+        SilhouetteConfig, Vec3, ViewportConfig, ViewportHost, VisualStyle,
     };
     use std::fs::{self, File};
     use std::future::Future;
@@ -56,9 +59,29 @@ mod native {
         Section,
     }
 
+    /// `ILETKI_ASSEMBLY_PRESET=cad` turns on the full CAD look preset at once.
+    fn cad_preset() -> Result<bool, Error> {
+        match std::env::var("ILETKI_ASSEMBLY_PRESET").as_deref() {
+            Err(_) => Ok(false),
+            Ok("cad") => Ok(true),
+            Ok(_) => Err("expected cad for ILETKI_ASSEMBLY_PRESET".into()),
+        }
+    }
+
+    /// The value of a look switch: unset falls back to the preset (`Some("")` when it is on), and
+    /// `0` turns the part off, so `ILETKI_ASSEMBLY_SILHOUETTE=0` drops it from the preset.
+    fn knob(name: &str, preset: bool) -> Option<String> {
+        match std::env::var(name) {
+            Ok(value) if value == "0" => None,
+            Ok(value) => Some(value),
+            Err(_) => preset.then(String::new),
+        }
+    }
+
     impl Style {
         fn from_env() -> Result<Self, Error> {
             match std::env::var("ILETKI_ASSEMBLY_STYLE").as_deref() {
+                Err(_) if cad_preset()? => Ok(Self::Section),
                 Err(_) | Ok("faces") => Ok(Self::Faces),
                 Ok("edges") => Ok(Self::Edges),
                 Ok("edges-section") => Ok(Self::Section),
@@ -209,8 +232,14 @@ mod native {
             if std::env::var_os("ILETKI_ASSEMBLY_SAMPLED_SECTION").is_none() {
                 required_features |= adapter.features() & wgpu::Features::CLIP_DISTANCES;
             }
-            if std::env::var_os("ILETKI_ASSEMBLY_SECTION_CAPS").is_some() {
+            if knob("ILETKI_ASSEMBLY_SECTION_CAPS", cad_preset()?).is_some() {
                 required_features |= adapter.features() & wgpu::Features::DEPTH32FLOAT_STENCIL8;
+            }
+            if std::env::var_os("ILETKI_PROFILE").is_some() {
+                // Timestamps inside passes split edge, splat and cascade draws; timing runs
+                // leave the device exactly as before.
+                required_features |=
+                    adapter.features() & wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES;
             }
             let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                 required_features,
@@ -235,6 +264,19 @@ mod native {
             })?;
             Ok(())
         }
+    }
+
+    /// Resident and peak resident set size from `/proc/self/status`; empty where unavailable.
+    fn process_memory() -> [String; 2] {
+        let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
+        ["VmRSS:", "VmHWM:"].map(|key| {
+            status
+                .lines()
+                .find_map(|line| line.strip_prefix(key))
+                .and_then(|rest| rest.trim().strip_suffix("kB"))
+                .and_then(|kib| kib.trim().parse::<u64>().ok())
+                .map_or_else(String::new, |kib| (kib * 1024).to_string())
+        })
     }
 
     fn hash_bytes(bytes: impl IntoIterator<Item = u8>) -> u64 {
@@ -376,9 +418,10 @@ mod native {
                     )
                 },
             );
+            let [rss, peak] = process_memory();
             writeln!(
                 output,
-                "{},{},{stage},{allocated},{reserved}",
+                "{},{},{stage},{allocated},{reserved},{rss},{peak}",
                 case.chunks, case.view
             )
         }
@@ -392,8 +435,19 @@ mod native {
             edits: &[(Chunk3DId, Vec3)],
         ) -> Result<(), Error> {
             let gpu = self.gpu;
+            // A profiled first frame pays for its timestamp queries: its timings get their own
+            // names so they never mix with those of timing runs.
+            let profile_load = std::env::var_os("ILETKI_PROFILE").is_some();
+            let (first_name, complete_name) = if profile_load {
+                ("first-frame-profiled", "streaming-complete-profiled")
+            } else {
+                ("first-frame", "streaming-complete")
+            };
             let stream_start = Instant::now();
             for frame in 0..=case.chunks {
+                if frame == 0 && profile_load {
+                    profiling::begin(&gpu.device);
+                }
                 let start = Instant::now();
                 let mut encoder = gpu.device.create_command_encoder(&Default::default());
                 let mut streaming = main
@@ -406,15 +460,22 @@ mod native {
                         .stats
                         .streaming_pending;
                 }
-                gpu.wait(gpu.queue.submit([encoder.finish()]))?;
+                let commands = encoder.finish();
+                // `cpu_ms` is preparation and encoding; the rest of `wall_ms` waits for the GPU.
+                let encode = elapsed_ms(start);
+                gpu.wait(gpu.queue.submit([commands]))?;
                 if frame == 0 {
-                    self.record(case, "first-frame", frame, 0.0, elapsed_ms(start), "")?;
+                    self.record(case, first_name, frame, encode, elapsed_ms(start), "")?;
+                    if profile_load {
+                        let capture = profiling::finish(&gpu.device, &gpu.queue)?;
+                        record_capture(&mut self.profile, "first-frame", frame, capture)?;
+                    }
                     self.record_memory(case, "first-frame")?;
                 }
                 if !streaming {
                     self.record(
                         case,
-                        "streaming-complete",
+                        complete_name,
                         frame,
                         0.0,
                         elapsed_ms(stream_start),
@@ -440,6 +501,8 @@ mod native {
             let edit_scene = std::env::var_os("ILETKI_ASSEMBLY_EDITS").is_some();
             let edit_visibility = std::env::var_os("ILETKI_ASSEMBLY_VISIBILITY_EDITS").is_some();
             let overlap = std::env::var_os("ILETKI_ASSEMBLY_OVERLAP").is_some();
+            // Every frame repaints the first orbit view (and section plane).
+            let static_camera = std::env::var_os("ILETKI_ASSEMBLY_STATIC_CAMERA").is_some();
             let trace_end = WARMUP + samples + traces;
             let mut model_seen = false;
             for frame in 0..trace_end + if signatures { ORBIT_PERIOD } else { 0 } {
@@ -457,9 +520,10 @@ mod native {
                         }
                     }
                 }
-                *main.camera_mut() = case.camera(frame, false);
+                let view = if static_camera { 0 } else { frame };
+                *main.camera_mut() = case.camera(view, false);
                 if let Some(second) = second.as_mut() {
-                    *second.camera_mut() = case.camera(frame, true);
+                    *second.camera_mut() = case.camera(view, true);
                 }
                 let trace = (WARMUP + samples..trace_end).contains(&frame);
                 if trace {
@@ -715,7 +779,9 @@ mod native {
         }
     }
 
-    fn make_smooth_scene(pack: bool) -> (Scene3DLayer, Vec<(Chunk3DId, Vec3)>, Vec3, f64, usize) {
+    type SmoothScene = (Scene3DLayer, Vec<(Chunk3DId, Vec3)>, Vec3, f64, f64, usize);
+
+    fn make_smooth_scene(pack: bool) -> SmoothScene {
         use iletki::{Bounds3, Vertex3D};
 
         let mut scene = Scene3DLayer::new(1);
@@ -805,14 +871,168 @@ mod native {
         }
         let focus = bounds.center().unwrap_or(Vec3::ZERO);
         let radius = bounds.radius() * 2.2;
-        (scene, edits, focus, radius, triangles)
+        (scene, edits, focus, radius, bounds.min.z, triangles)
     }
 
     fn elapsed_ms(start: Instant) -> f64 {
         start.elapsed().as_secs_f64() * 1000.0
     }
 
-    fn apply_m6_env(scene: &mut Scene3DLayer) -> Result<(), Error> {
+    /// Feature edges for a triangle-only fixture: boundary and non-manifold edges and creases
+    /// sharper than `crease_deg` between faces that share an edge's exact end points. Returns the
+    /// number of segments added. Edges are emitted in a fixed order, so runs draw the same image.
+    fn add_feature_edges(mesh: &mut Mesh3D, crease_deg: f32) -> usize {
+        use std::collections::HashMap;
+
+        type Key = ([u32; 3], [u32; 3]);
+        let crease_cos = crease_deg.to_radians().cos();
+        let mut shared: HashMap<Key, ([f32; 3], u32, bool)> = HashMap::new();
+        for triangle in mesh.vertices.as_chunks::<3>().0 {
+            let [a, b, c] = triangle.each_ref().map(|vertex| vertex.position);
+            let (u, v) = (
+                [b[0] - a[0], b[1] - a[1], b[2] - a[2]],
+                [c[0] - a[0], c[1] - a[1], c[2] - a[2]],
+            );
+            let cross = [
+                u[1] * v[2] - u[2] * v[1],
+                u[2] * v[0] - u[0] * v[2],
+                u[0] * v[1] - u[1] * v[0],
+            ];
+            let length = cross.iter().map(|x| x * x).sum::<f32>().sqrt();
+            if !(length.is_finite() && length > 0.0) {
+                continue;
+            }
+            let normal = cross.map(|x| x / length);
+            for (p, q) in [(a, b), (b, c), (c, a)] {
+                let (p, q) = (p.map(f32::to_bits), q.map(f32::to_bits));
+                let key = if p <= q { (p, q) } else { (q, p) };
+                let entry = shared.entry(key).or_insert((normal, 0, false));
+                if entry.1 > 0 {
+                    let cos: f32 = entry.0.iter().zip(normal).map(|(x, y)| x * y).sum();
+                    entry.2 |= cos < crease_cos;
+                }
+                entry.1 += 1;
+            }
+        }
+        let mut edges: Vec<Key> = shared
+            .into_iter()
+            .filter(|(_, (_, faces, crease))| *faces != 2 || *crease)
+            .map(|(key, _)| key)
+            .collect();
+        edges.sort_unstable();
+        let point = |bits: [u32; 3]| {
+            let [x, y, z] = bits.map(|bits| f64::from(f32::from_bits(bits)));
+            Vec3::new(x, y, z)
+        };
+        for &(p, q) in &edges {
+            mesh.push_edge_line(point(p), point(q), [24, 32, 40, 255]);
+        }
+        edges.len()
+    }
+
+    /// Studio lighting preset for a view looking down.
+    fn studio_lighting() -> SceneLighting {
+        let mut light = SceneLighting::default();
+        // `normalize(0.8 · back + (-0.3, 0.2, 0.6))` with `back` pointing up.
+        let key: [f32; 3] = [-0.3, 0.2, 1.4];
+        let length = key.iter().map(|v| v * v).sum::<f32>().sqrt();
+        light.key_direction = key.map(|v| v / length);
+        light.key_color = [1.0; 3];
+        light.key_intensity = 0.38;
+        light.fill_intensity = 0.0;
+        light.headlight_intensity = 0.25;
+        light.sky_color = [1.0; 3];
+        light.ground_color = [1.0; 3];
+        light.sky_intensity = 0.42;
+        light.ground_intensity = 0.42;
+        light.specular_intensity = 0.25;
+        light.specular_power = 40.0;
+        light.max_diffuse = 8.0;
+        light.backface_tint = 1.0;
+        light.display_space = true;
+        light.headlight_from_view_axis = true;
+        light
+    }
+
+    /// CAD look switches. `ILETKI_ASSEMBLY_PRESET=cad` turns all of them on at once (1.3 px
+    /// aliased edges, 1 px hidden edges, back-face culling, studio light, hatched caps coloured by
+    /// the cut part, a 1.5 px silhouette, a ground shadow under the model and contact shadows).
+    /// Each switch also works alone; `0` removes it from the preset:
+    ///
+    /// - `ILETKI_ASSEMBLY_FEATURE_EDGES=<degrees>`: give a triangle-only fixture boundary and
+    ///   crease edges (`30` in the preset; see `add_feature_edges`).
+    /// - `ILETKI_ASSEMBLY_EDGE_WIDTH=<px>`: wide model edges (`1.3` in the preset).
+    /// - `ILETKI_ASSEMBLY_HIDDEN_EDGES=solid|dash`: hidden edges (`solid` in the preset).
+    /// - `ILETKI_ASSEMBLY_SILHOUETTE=<px>`: depth silhouettes at 2 % depth jumps (`1.5`).
+    /// - `ILETKI_ASSEMBLY_GROUND_SHADOW=1`: a ground shadow at the bottom of the scene.
+    /// - `ILETKI_ASSEMBLY_CONTACT_SHADOWS=1`: screen-space contact shadows.
+    /// - `ILETKI_ASSEMBLY_BACKFACE_CULL=1` and `ILETKI_ASSEMBLY_STUDIO_LIGHT=1`.
+    /// - `ILETKI_ASSEMBLY_SECTION_CAPS=solid|hatch|cross` (`hatch` from the cut part in the preset).
+    fn apply_look(scene: &mut Scene3DLayer, ground: f64) -> Result<(), Error> {
+        let preset = cad_preset()?;
+        let width = knob("ILETKI_ASSEMBLY_EDGE_WIDTH", preset);
+        let hidden = knob("ILETKI_ASSEMBLY_HIDDEN_EDGES", preset);
+        if width.is_some() || hidden.is_some() {
+            let mut style = scene.edge_style().antialiased(!preset);
+            if let Some(raw) = width {
+                let px = if raw.is_empty() { 1.3 } else { raw.parse()? };
+                style = EdgeStyle::new(px).antialiased(!preset);
+            }
+            let hidden = match hidden.as_deref() {
+                None => None,
+                Some("" | "1" | "solid") => Some(None),
+                Some("dash") => Some(Some(EdgeDash::HIDDEN)),
+                Some(_) => return Err("expected solid or dash for HIDDEN_EDGES".into()),
+            };
+            if let Some(dash) = hidden {
+                style = style.hidden(Some(
+                    HiddenEdgeStyle::new([128, 132, 140, 255])
+                        .width(1.0)
+                        .dash(dash),
+                ));
+            }
+            scene.set_edge_style(style);
+        }
+        if let Some(raw) = knob("ILETKI_ASSEMBLY_SILHOUETTE", preset) {
+            let px = if raw.is_empty() || raw == "1" {
+                1.5
+            } else {
+                raw.parse()?
+            };
+            scene.set_silhouette(Some(
+                SilhouetteConfig::new([24, 28, 34, 255])
+                    .width(px)
+                    .depth_ratio(0.02),
+            ));
+        }
+        if knob("ILETKI_ASSEMBLY_GROUND_SHADOW", preset).is_some() {
+            scene.set_ground_shadow(Some(GroundShadowConfig::new(ground)));
+        }
+        if knob("ILETKI_ASSEMBLY_CONTACT_SHADOWS", preset).is_some() {
+            scene.set_contact_shadows(Some(ContactShadowConfig::default()));
+        }
+        if knob("ILETKI_ASSEMBLY_BACKFACE_CULL", preset).is_some() {
+            scene.set_backface_culling(true);
+        }
+        if knob("ILETKI_ASSEMBLY_STUDIO_LIGHT", preset).is_some() {
+            scene.set_lighting(studio_lighting());
+        }
+        if knob("ILETKI_ASSEMBLY_SECTION_CAPS", preset).is_some_and(|raw| raw.is_empty()) {
+            let tint = [0.92, 0.90, 0.86];
+            scene.set_section_caps(SectionCapConfig {
+                enabled: true,
+                color: [tint[0], tint[1], tint[2], 1.0],
+                pattern: SectionCapPattern::Hatch,
+                hatch_color: [tint[0] * 0.6, tint[1] * 0.6, tint[2] * 0.6, 1.0],
+                ..SectionCapConfig::default()
+            });
+            scene.set_section_cap_colors(SectionCapColors::FromChunk { weight: 0.65 });
+        }
+        Ok(())
+    }
+
+    fn apply_m6_env(scene: &mut Scene3DLayer, ground: f64) -> Result<(), Error> {
+        apply_look(scene, ground)?;
         if let Ok(raw) = std::env::var("ILETKI_ASSEMBLY_GTAO") {
             let radius = if raw == "1" || raw.eq_ignore_ascii_case("true") {
                 0.75
@@ -821,7 +1041,9 @@ mod native {
             };
             scene.set_gtao(GtaoConfig::with_radius(radius));
         }
-        if let Ok(raw) = std::env::var("ILETKI_ASSEMBLY_SECTION_CAPS") {
+        if let Ok(raw) = std::env::var("ILETKI_ASSEMBLY_SECTION_CAPS")
+            && !matches!(raw.as_str(), "" | "0")
+        {
             let cfg = match raw.as_str() {
                 "solid" => SectionCapConfig::solid([0.85, 0.28, 0.22, 1.0]),
                 "hatch" => {
@@ -906,7 +1128,7 @@ mod native {
             let mut output = BufWriter::new(File::create(output.join("memory.csv"))?);
             writeln!(
                 output,
-                "chunks,view,stage,gpu_allocated_bytes,gpu_reserved_bytes"
+                "chunks,view,stage,gpu_allocated_bytes,gpu_reserved_bytes,rss_bytes,rss_peak_bytes"
             )?;
             Some(output)
         } else {
@@ -941,8 +1163,8 @@ mod native {
         );
         if std::env::var_os("ILETKI_ASSEMBLY_SMOOTH").is_some() {
             let started = Instant::now();
-            let (mut scene, edits, focus, radius, triangles) = make_smooth_scene(pack);
-            apply_m6_env(&mut scene)?;
+            let (mut scene, edits, focus, radius, ground, triangles) = make_smooth_scene(pack);
+            apply_m6_env(&mut scene, ground)?;
             let case = Case {
                 chunks: 500,
                 view: "model",
@@ -983,11 +1205,35 @@ mod native {
                 model: Some((focus, radius)),
                 style,
             };
+            let mut meshes = fixture.meshes;
+            if let Some(raw) = knob("ILETKI_ASSEMBLY_FEATURE_EDGES", cad_preset()?) {
+                let crease = if raw.is_empty() || raw == "1" {
+                    30.0
+                } else {
+                    raw.parse()?
+                };
+                let started = Instant::now();
+                let segments: usize = meshes
+                    .iter_mut()
+                    .filter(|mesh| mesh.edges.is_empty())
+                    .map(|mesh| add_feature_edges(mesh, crease))
+                    .sum();
+                let derive_ms = elapsed_ms(started);
+                eprintln!("feature edges: {segments} segments at {crease} degrees");
+                bench.record(
+                    case,
+                    "feature-edges",
+                    0,
+                    0.0,
+                    derive_ms,
+                    &segments.to_string(),
+                )?;
+            }
             let insert_started = Instant::now();
             let mut scene = Scene3DLayer::new(1);
             scene.set_profile_batch_geometry(pack);
             let mut edits = Vec::new();
-            for (index, mesh) in fixture.meshes.into_iter().enumerate() {
+            for (index, mesh) in meshes.into_iter().enumerate() {
                 let origin = mesh.origin;
                 let id = scene.insert(mesh);
                 if index % 100 == 0 {
@@ -995,7 +1241,7 @@ mod native {
                 }
             }
             let insert_ms = elapsed_ms(insert_started);
-            apply_m6_env(&mut scene)?;
+            apply_m6_env(&mut scene, fixture.bounds.min.z)?;
             eprintln!(
                 "model: {chunks} chunks, {} triangles, {:?} pixels",
                 fixture.triangles, bench.size
@@ -1029,7 +1275,7 @@ mod native {
                 ran_case = true;
                 let started = Instant::now();
                 let (mut scene, edits) = case.make_scene(bench.variant != "visibility-only", pack);
-                apply_m6_env(&mut scene)?;
+                apply_m6_env(&mut scene, 0.0)?;
                 bench.record(case, "scene-build", 0, 0.0, elapsed_ms(started), "")?;
                 bench.run_case(case, scene, &edits)?;
             }

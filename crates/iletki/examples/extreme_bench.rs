@@ -10,11 +10,13 @@
 //!
 //! Real-model suites read fixtures from `ILETKI_BENCH_FIXTURES` (default:
 //! `out/hospital-viewport-benchmark`): `hospital.glb` and `hospital-opaque.iltmesh`. Suites
-//! skip a missing fixture and say so. Every GPU line reports wall-clock p50/p95/p99 after warm-up
-//! and the CPU encode+submit p50. Use `docs/benchmarks/repro/extreme-bench.sh` for pinned,
+//! skip a missing fixture and say so. Every GPU line reports wall-clock p50/p95/p99/max after
+//! warm-up and the CPU encode+submit p50. Use `docs/benchmarks/repro/extreme-bench.sh` for pinned,
 //! repeated runs that record adapter, driver, revision and fixture hashes.
 //!
-//! Environment toggles: `PROFILE_PASSES=1` (GPU pass timings), `DUMP_FRAMES=1` (frame samples),
+//! Environment toggles: `PROFILE_PASSES=<n>` (median GPU pass timings of `n` extra frames after
+//! each measured orbit, `1` when not a number; keep these runs apart from timing runs),
+//! `DUMP_FRAMES=1` (frame samples),
 //! `BENCH_WARMUP` / `BENCH_FRAMES` (warm-up and measured frames per orbit, default 15 / 60),
 //! `INST_HIZ=1` (instanced occlusion culling), `POINTS_GPU_CULL=0` (CPU point-leaf culling),
 //! `LIDAR_CASES=20M_pts,5M_pts` (subset of LiDAR cases).
@@ -103,6 +105,29 @@ mod native {
         t.elapsed().as_secs_f64() * 1e3
     }
 
+    /// Median, minimum and maximum milliseconds of `runs` timed calls after `warmup` untimed ones.
+    fn repeat_ms<T>(
+        warmup: usize,
+        runs: usize,
+        mut f: impl FnMut() -> Result<T, Error>,
+    ) -> Result<(T, f64, f64, f64), Error> {
+        for _ in 0..warmup {
+            std::hint::black_box(f()?);
+        }
+        let mut times = Vec::with_capacity(runs);
+        let mut last = None;
+        for _ in 0..runs.max(1) {
+            let t0 = Instant::now();
+            let out = f()?;
+            times.push(ms(t0));
+            last = Some(std::hint::black_box(out));
+        }
+        let s = stats(&mut times);
+        let min = times.first().copied().unwrap_or(0.0);
+        let out = last.ok_or("no timed run")?;
+        Ok((out, s.p50, min, s.max))
+    }
+
     fn us(t: Instant) -> f64 {
         t.elapsed().as_secs_f64() * 1e6
     }
@@ -113,6 +138,7 @@ mod native {
         p50: f64,
         p95: f64,
         p99: f64,
+        max: f64,
         mean: f64,
     }
 
@@ -127,6 +153,7 @@ mod native {
             p50: at(50),
             p95: at(95),
             p99: at(99),
+            max: samples.last().copied().unwrap_or(0.0),
             mean: samples.iter().sum::<f64>() / n as f64,
         }
     }
@@ -144,10 +171,11 @@ mod native {
 
         fn line(&self) -> String {
             format!(
-                "wall p50={:6.2}ms p95={:6.2}ms p99={:6.2}ms ({:6.1} FPS) cpu_p50={:5.3}ms",
+                "wall p50={:6.2}ms p95={:6.2}ms p99={:6.2}ms max={:6.2}ms ({:6.1} FPS) cpu_p50={:5.3}ms",
                 self.wall.p50,
                 self.wall.p95,
                 self.wall.p99,
+                self.wall.max,
                 self.fps(),
                 self.cpu.p50
             )
@@ -281,28 +309,59 @@ mod native {
                 wall: stats(&mut wall),
                 cpu: stats(&mut cpu),
             };
-            if std::env::var_os("PROFILE_PASSES").is_some() {
-                *host.camera_mut() = cam_fn(warmup + frames);
+            self.profile(host, layers, &cam_fn, warmup + frames);
+            out
+        }
+
+        /// With `PROFILE_PASSES` set, captures that many more frames of the orbit, continuing
+        /// from `first`, and prints the median time of each GPU pass and CPU scope. The capture
+        /// frames are never part of the timing statistics.
+        fn profile<F: Fn(usize) -> Camera>(
+            &self,
+            host: &mut ViewportHost,
+            layers: &mut [&mut dyn ViewportLayer<()>],
+            cam_fn: &F,
+            first: usize,
+        ) {
+            let Some(count) = std::env::var("PROFILE_PASSES")
+                .ok()
+                .map(|raw| raw.parse::<usize>().unwrap_or(1).max(1))
+            else {
+                return;
+            };
+            let mut gpu: Vec<(&'static str, Vec<f64>)> = Vec::new();
+            let mut cpu: Vec<(&'static str, Vec<f64>)> = Vec::new();
+            let mut counters = Vec::new();
+            for i in 0..count {
+                *host.camera_mut() = cam_fn(first + i);
                 iletki::gpu::profiling::begin(&self.device);
                 self.frame(host, layers);
-                if let Ok(cap) = iletki::gpu::profiling::finish(&self.device, &self.queue) {
-                    let g: Vec<String> = cap
-                        .gpu
-                        .iter()
-                        .map(|(n, d)| format!("{n}={:.2}ms", d.as_secs_f64() * 1e3))
-                        .collect();
-                    let c: Vec<String> = cap
-                        .counters
-                        .iter()
-                        .map(|(n, v)| format!("{n}={v}"))
-                        .collect();
-                    println!("  [PROFILE GPU] {}", g.join(" | "));
-                    if !c.is_empty() {
-                        println!("  [PROFILE CNT] {}", c.join(" | "));
+                let Ok(cap) = iletki::gpu::profiling::finish(&self.device, &self.queue) else {
+                    continue;
+                };
+                for (into, timings) in [(&mut gpu, cap.gpu), (&mut cpu, cap.cpu)] {
+                    for (label, time) in timings {
+                        let time = time.as_secs_f64() * 1e3;
+                        match into.iter_mut().find(|(seen, _)| *seen == label) {
+                            Some((_, samples)) => samples.push(time),
+                            None => into.push((label, vec![time])),
+                        }
                     }
                 }
+                counters = cap.counters;
             }
-            out
+            let medians = |rows: Vec<(&'static str, Vec<f64>)>| {
+                rows.into_iter()
+                    .map(|(label, mut samples)| format!("{label}={:.3}ms", stats(&mut samples).p50))
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            };
+            println!("  [PROFILE GPU median of {count}] {}", medians(gpu));
+            println!("  [PROFILE CPU median of {count}] {}", medians(cpu));
+            if !counters.is_empty() {
+                let c: Vec<String> = counters.iter().map(|(n, v)| format!("{n}={v}")).collect();
+                println!("  [PROFILE CNT last frame] {}", c.join(" | "));
+            }
         }
     }
 
@@ -727,6 +786,8 @@ mod native {
             wall: stats(&mut wall),
             cpu: stats(&mut cpu),
         };
+        gpu.profile(host, &mut [&mut *layer], &cam_fn, warmup + frames);
+        let _ = layer.take();
         (orbit, stats(&mut layer_ms))
     }
 
@@ -993,21 +1054,22 @@ mod native {
         for _ in 0..stl_tris {
             stl.extend_from_slice(&rec);
         }
+        // Parsers run 2 untimed and 10 timed times; lines report the median (min..max).
         let stl_mb = stl.len() as f64 / (1024.0 * 1024.0);
-        let t0 = Instant::now();
-        let stl_scene = load_stl_bytes(&stl)?;
-        let stl_ms = ms(t0);
+        let (stl_scene, stl_ms, stl_min, stl_max) = repeat_ms(2, 10, || Ok(load_stl_bytes(&stl)?))?;
         println!(
-            "[IO Binary STL 1M] size={stl_mb:5.1}MB verts={} | parse={stl_ms:6.1}ms ({:6.1} MB/s, {:.2} M tri/s)",
+            "[IO Binary STL 1M] size={stl_mb:5.1}MB verts={} | parse median={stl_ms:6.1}ms ({stl_min:.1}..{stl_max:.1}) ({:6.1} MB/s, {:.2} M tri/s)",
             stl_scene.meshes.first().map_or(0, |m| m.positions.len()),
             stl_mb / (stl_ms / 1e3),
             1.0 / (stl_ms / 1e3)
         );
 
-        let mut obj = String::with_capacity(14_000_000);
+        // 1.2M triangles make a ~55 MB file, large enough to time steady parsing throughput.
+        let obj_tris = 1_200_000u32;
+        let mut obj = String::with_capacity(64_000_000);
         {
             use std::fmt::Write as _;
-            for i in 0..100_002u32 {
+            for i in 0..obj_tris + 2 {
                 let _ = writeln!(
                     obj,
                     "v {:.3} {:.3} {:.3}",
@@ -1016,16 +1078,15 @@ mod native {
                     1.0
                 );
             }
-            for i in 1..=100_000u32 {
+            for i in 1..=obj_tris {
                 let _ = writeln!(obj, "f {} {} {}", i, i + 1, i + 2);
             }
         }
         let obj_mb = obj.len() as f64 / (1024.0 * 1024.0);
-        let t0 = Instant::now();
-        let obj_scene = load_obj_bytes(obj.as_bytes())?;
-        let obj_ms = ms(t0);
+        let (obj_scene, obj_ms, obj_min, obj_max) =
+            repeat_ms(2, 10, || Ok(load_obj_bytes(obj.as_bytes())?))?;
         println!(
-            "[IO OBJ 100k tris] size={obj_mb:5.1}MB verts={} | parse={obj_ms:6.1}ms ({:6.1} MB/s)",
+            "[IO OBJ 1.2M tris] size={obj_mb:5.1}MB verts={} | parse median={obj_ms:6.1}ms ({obj_min:.1}..{obj_max:.1}) ({:6.1} MB/s)",
             obj_scene.meshes.first().map_or(0, |m| m.positions.len()),
             obj_mb / (obj_ms / 1e3)
         );
@@ -1059,21 +1120,20 @@ mod native {
             put(&mut las, 131 + i * 8, &v.to_le_bytes());
         }
         let las_mb = las.len() as f64 / (1024.0 * 1024.0);
-        let t0 = Instant::now();
-        let cloud = load_las_bytes(&las)?;
-        let las_ms = ms(t0);
+        let (cloud, las_ms, _, _) = repeat_ms(2, 10, || Ok(load_las_bytes(&las)?))?;
         struct NullSink(usize);
         impl PointSink for NullSink {
             fn push_point(&mut self, _: Vec3, _: [u8; 4], _: f32, _: u8) {
                 self.0 += 1;
             }
         }
-        let t1 = Instant::now();
-        let mut sink = NullSink(0);
-        let _ = stream_las_bytes(&las, &mut sink)?;
-        let stream_ms = ms(t1);
+        let (sink, stream_ms, _, _) = repeat_ms(2, 10, || {
+            let mut sink = NullSink(0);
+            let _ = stream_las_bytes(&las, &mut sink)?;
+            Ok(sink)
+        })?;
         println!(
-            "[IO LAS 1.2  5M  ] size={las_mb:5.1}MB pts={} | load={las_ms:5.1}ms ({:6.1} MB/s) | stream={stream_ms:5.1}ms ({:6.1} MB/s, sink={})",
+            "[IO LAS 1.2  5M  ] size={las_mb:5.1}MB pts={} | load median={las_ms:5.1}ms ({:6.1} MB/s) | stream median={stream_ms:5.1}ms ({:6.1} MB/s, sink={})",
             cloud.points.len(),
             las_mb / (las_ms / 1e3),
             las_mb / (stream_ms / 1e3),
@@ -1156,6 +1216,13 @@ mod native {
             Vec2::new(x0 + (i % cols) as f64 * dx, y0 + (i / cols) as f64 * sy)
         };
 
+        // The first query builds every part's BVH on demand; it is reported on its own so the
+        // query statistics describe built trees.
+        let first_query_ms = cam.screen_ray(point(0, 25, dy), vp).map_or(0.0, |r| {
+            let t = Instant::now();
+            std::hint::black_box(bvh.raycast(r, &[], RAY_MAX_T));
+            ms(t)
+        });
         let mut ray = Vec::with_capacity(500);
         let mut ray_hits = 0usize;
         for i in 0..500 {
@@ -1168,8 +1235,8 @@ mod native {
         }
         let s = stats(&mut ray);
         println!(
-            "[Raycast {tag}] hits={ray_hits}/500 | p50={:7.2}µs p95={:7.2}µs p99={:7.2}µs mean={:7.2}µs",
-            s.p50, s.p95, s.p99, s.mean
+            "[Raycast {tag}] first={first_query_ms:.1}ms | hits={ray_hits}/500 | p50={:7.2}µs p95={:7.2}µs p99={:7.2}µs max={:7.2}µs mean={:7.2}µs",
+            s.p50, s.p95, s.p99, s.max, s.mean
         );
 
         let snap_cfg = SnapConfig {
@@ -1178,23 +1245,35 @@ mod native {
             visible_only: true,
             ..SnapConfig::default()
         };
-        for pass in ["cold", "warm"] {
+        // One untimed pass over the same points first: the timed pass reports steady queries,
+        // with hits (a snap found) and misses split, since a miss searches the whole tolerance.
+        for timed in [false, true] {
             let mut snap = Vec::with_capacity(300);
+            let mut hit_us = Vec::with_capacity(300);
+            let mut miss_us = Vec::with_capacity(300);
             let mut occ = Vec::with_capacity(300);
-            let mut hits = 0usize;
             for i in 0..300 {
                 iletki::reset_occlusion_raycast_count();
                 let t = Instant::now();
                 let h = snap_scene(bvh, cam, point(i, 20, dy * 1.2), vp, snap_cfg);
-                snap.push(us(t));
+                let took = us(t);
+                snap.push(took);
                 occ.push(iletki::last_occlusion_raycast_count() as f64);
-                hits += usize::from(h.is_some());
+                if h.is_some() {
+                    hit_us.push(took);
+                } else {
+                    miss_us.push(took);
+                }
             }
-            let s = stats(&mut snap);
-            let o = stats(&mut occ);
+            if !timed {
+                continue;
+            }
+            let hits = hit_us.len();
+            let (s, o) = (stats(&mut snap), stats(&mut occ));
+            let (h, m) = (stats(&mut hit_us), stats(&mut miss_us));
             println!(
-                "[OSNAP {tag} {pass}] hits={hits}/300 | p50={:7.2}µs p95={:7.2}µs p99={:7.2}µs mean={:7.2}µs | occ_rays p50={:.0} p95={:.0}",
-                s.p50, s.p95, s.p99, s.mean, o.p50, o.p95
+                "[OSNAP {tag}] hits={hits}/300 | p50={:7.2}µs p95={:7.2}µs p99={:7.2}µs max={:7.2}µs mean={:7.2}µs | hit p50={:.2} p95={:.2} | miss p50={:.2} p95={:.2} | occ_rays p50={:.0} p95={:.0}",
+                s.p50, s.p95, s.p99, s.max, s.mean, h.p50, h.p95, m.p50, m.p95, o.p50, o.p95
             );
         }
 
@@ -1205,17 +1284,24 @@ mod native {
             layer_filter: None,
         };
         let mut sel = Vec::with_capacity(200);
-        let mut hits = 0usize;
+        let (mut hit_us, mut miss_us) = (Vec::new(), Vec::new());
         for i in 0..200 {
             let t = Instant::now();
             let h = select_scene(bvh, cam, point(i, 20, dy * 1.6), vp, filter);
-            sel.push(us(t));
-            hits += usize::from(!h.is_empty());
+            let took = us(t);
+            sel.push(took);
+            if h.is_empty() {
+                miss_us.push(took);
+            } else {
+                hit_us.push(took);
+            }
         }
+        let hits = hit_us.len();
         let s = stats(&mut sel);
+        let (h, m) = (stats(&mut hit_us), stats(&mut miss_us));
         println!(
-            "[Select {tag}] hits={hits}/200 | p50={:7.2}µs p95={:7.2}µs p99={:7.2}µs mean={:7.2}µs",
-            s.p50, s.p95, s.p99, s.mean
+            "[Select {tag}] hits={hits}/200 | p50={:7.2}µs p95={:7.2}µs p99={:7.2}µs max={:7.2}µs mean={:7.2}µs | hit p50={:.2} p95={:.2} | miss p50={:.2} p95={:.2}",
+            s.p50, s.p95, s.p99, s.max, s.mean, h.p50, h.p95, m.p50, m.p95
         );
     }
 
