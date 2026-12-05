@@ -17,13 +17,17 @@ use crate::gtao::{self, GtaoConfig, GtaoPipelines, GtaoUniform, ViewGtaoState, V
 use crate::lighting::SceneLighting;
 use crate::material::{Material3D, MaterialId, MaterialTable};
 use crate::objects::{
-    FaceRanges, OpaqueBundleKey, PickVolume, PreparedObject, SectionGroup, SectionRelation,
-    SectionVolume, ViewObjects, bounds_cover_vertices,
+    FaceRanges, OpaqueBundleKey, PickRelation, PickVolume, PreparedObject, SectionGroup,
+    SectionRelation, SectionVolume, ViewObjects, bounds_cover_vertices,
 };
 use crate::oit::{
     self, OitDirectUniform, OitGlobalUniform, OitPipelines, ViewOitState, ViewOitTargets,
 };
 use crate::outline_bounds::OutlineUpdate;
+use crate::pick_bvh::{
+    PICK_FLAG_INSIDE_BOTH, PICK_FLAG_INSIDE_PICK, PackedPickSpan, PickBvh, PickBvhEntry,
+    PickCandidateSet,
+};
 use crate::provoking::{self, DedupScratch};
 use crate::section::SectionAa;
 use crate::section_cap::{
@@ -569,6 +573,8 @@ pub struct Scene3DLayer {
     has_repeated_pages: bool,
     section_groups: Vec<Option<SectionGroup>>,
     section_relations: Vec<(SectionRelation, bool, bool)>,
+    pick_bvh: Option<CachedPickBvh>,
+    pick_scratch: PickCandidateSet,
     scene_envelope: Option<SceneEnvelope>,
     transform_table: ChunkTransformTable,
     gpu_cull_pipelines: Option<GpuCullPipelines>,
@@ -691,6 +697,8 @@ impl Scene3DLayer {
             has_repeated_pages: false,
             section_groups: Vec::new(),
             section_relations: Vec::new(),
+            pick_bvh: None,
+            pick_scratch: PickCandidateSet::default(),
             scene_envelope: None,
             transform_table: ChunkTransformTable::default(),
             gpu_cull_pipelines: None,
@@ -1362,6 +1370,7 @@ impl Scene3DLayer {
                 *group = None;
             }
             self.scene_envelope = None;
+            self.pick_bvh = None;
             self.geometry_revision = self.geometry_revision.wrapping_add(1);
             self.selected_revision = self.selected_revision.wrapping_add(1);
             self.selected_bounds_revision = self.selected_bounds_revision.wrapping_add(1);
@@ -6409,125 +6418,314 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
             let storage_pick = p.storage.as_ref().is_some_and(|s| s.pick.is_some());
             #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
             let storage_pick = storage_pick && self.profile_batch_picking;
-            self.section_relations.clear();
-            if group_visibility && section_volume.is_some() {
-                self.section_groups
-                    .resize_with(self.chunks.len().div_ceil(SECTION_GROUP_SIZE), || None);
-                for (cached, chunks) in self
-                    .section_groups
-                    .iter_mut()
-                    .zip(self.chunks.chunks(SECTION_GROUP_SIZE))
-                {
-                    let group = cached.get_or_insert_with(|| {
-                        let mut bounds = SectionGroup::default();
-                        for chunk in chunks.iter().flatten() {
-                            if chunk.section_bounds_trusted {
-                                bounds.include(chunk.origin, chunk.placed_bounds());
-                            } else if chunk.vertex_count != 0 || chunk.edge_count != 0 {
-                                bounds.mark_untrusted();
-                            }
-                        }
-                        bounds
-                    });
-                    let relation = section_volume
-                        .as_ref()
-                        .map_or(SectionRelation::Crossing, |volume| {
-                            group.section_relation(volume, cam_pos)
-                        });
-                    let skip = relation == SectionRelation::Outside && group.all_trusted();
-                    self.section_relations.push((relation, false, skip));
-                }
-            }
             #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
             let mut omitted_face_vertices = 0usize;
             #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
             let mut candidates = 0usize;
-            for (group_index, chunks) in self.chunks.chunks(SECTION_GROUP_SIZE).enumerate() {
-                let (relation, _, skip_group) = self
-                    .section_relations
-                    .get(group_index)
-                    .copied()
-                    .unwrap_or((SectionRelation::Crossing, false, false));
-                if skip_group {
-                    continue;
+            let chunks = &self.chunks;
+            let mut emit_pick_chunk = |chunk_idx: usize, flags: u8| {
+                let Some(Some(chunk)) = chunks.get(chunk_idx) else {
+                    return;
+                };
+                if !chunk.visible || !chunk.has_picks || chunk.vertex_count == 0 {
+                    return;
                 }
-                let pick_section = section_volume
-                    .as_ref()
-                    .filter(|_| relation != SectionRelation::Inside);
-                for (slot, chunk) in chunks.iter().enumerate() {
-                    let Some(chunk) = chunk else { continue };
-                    if !chunk.visible || !chunk.has_picks || chunk.vertex_count == 0 {
-                        continue;
+                let Some(geometry) = &chunk.vertex_buf else {
+                    return;
+                };
+                let (pick_inside, sec_inside, offset_rel) = if flags == PICK_FLAG_INSIDE_BOTH {
+                    (true, true, None)
+                } else if flags == PICK_FLAG_INSIDE_PICK {
+                    if chunk.clip_exempt || section_volume.is_none() {
+                        (true, true, None)
+                    } else {
+                        let offset = (chunk.origin - cam_pos).to_f32();
+                        let sec_in = if let Some(sv) = section_volume.as_ref()
+                            && chunk.pick_bounds_trusted
+                        {
+                            match sv.classify_bounds(chunk.placed_bounds(), offset) {
+                                SectionRelation::Outside => return,
+                                SectionRelation::Inside => true,
+                                SectionRelation::Crossing => false,
+                            }
+                        } else {
+                            false
+                        };
+                        (true, sec_in, Some(offset))
                     }
-                    let offset_rel = (chunk.origin - cam_pos).to_f32();
-                    if let Some(volume) = &pick_volume
-                        && ((relation == SectionRelation::Outside && chunk.section_bounds_trusted)
-                            || (chunk.pick_bounds_trusted
-                                && !volume.intersects(
-                                    chunk.placed_bounds(),
-                                    offset_rel,
-                                    pick_section.filter(|_| !chunk.clip_exempt),
-                                )))
-                    {
-                        continue;
-                    }
-                    let Some(geometry) = &chunk.vertex_buf else {
-                        continue;
+                } else {
+                    let offset = (chunk.origin - cam_pos).to_f32();
+                    let (pick_in, sec_in) = if chunk.pick_bounds_trusted {
+                        let pick_in = if let Some(pv) = pick_volume.as_ref() {
+                            match pv.classify(chunk.placed_bounds(), offset, true) {
+                                PickRelation::Outside => return,
+                                PickRelation::Inside => true,
+                                PickRelation::Crossing => false,
+                            }
+                        } else {
+                            true
+                        };
+                        let sec_in = if chunk.clip_exempt {
+                            true
+                        } else if let Some(sv) = section_volume.as_ref() {
+                            match sv.classify_bounds(chunk.placed_bounds(), offset) {
+                                SectionRelation::Outside => return,
+                                SectionRelation::Inside => true,
+                                SectionRelation::Crossing => false,
+                            }
+                        } else {
+                            true
+                        };
+                        (pick_in, sec_in)
+                    } else {
+                        (false, chunk.clip_exempt || section_volume.is_none())
                     };
-                    #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+                    (pick_in, sec_in, Some(offset))
+                };
+                #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+                {
+                    candidates += 1;
+                }
+                if storage_pick && !geometry.is_direct() {
+                    if let Some(ranges) = &chunk.face_ranges
+                        && (!pick_inside || !sec_inside)
                     {
-                        candidates += 1;
-                    }
-                    if storage_pick && !geometry.is_direct() {
-                        if let Some(ranges) = &chunk.face_ranges {
-                            let section_ref = section_volume.as_ref().filter(|_| {
-                                relation != SectionRelation::Inside || !chunk.section_bounds_trusted
-                            });
-                            if pick_volume.is_some() || section_ref.is_some() {
-                                let _omitted = ranges.visit_visible(
-                                    |cluster| {
-                                        let bounds = chunk.place_local_bounds(cluster.bounds);
-                                        pick_volume.as_ref().map_or_else(
-                                            || {
-                                                section_ref
-                                                    .is_none_or(|s| !s.excludes(bounds, offset_rel))
-                                            },
-                                            |volume| {
-                                                volume.intersects(bounds, offset_rel, section_ref)
-                                            },
-                                        )
-                                    },
-                                    |range| {
-                                        if let Some(sub) = geometry.packed_subrange(range) {
-                                            view.storage_faces.push(&sub, 0);
-                                        }
-                                    },
-                                );
-                                #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
-                                {
-                                    omitted_face_vertices += _omitted as usize;
-                                }
-                            } else {
-                                view.storage_faces.push(geometry, 0);
+                        let pick_ref = pick_volume.as_ref().filter(|_| !pick_inside);
+                        let sec_ref = section_volume
+                            .as_ref()
+                            .filter(|_| !sec_inside && !chunk.clip_exempt);
+                        if pick_ref.is_some() || sec_ref.is_some() {
+                            let offset =
+                                offset_rel.unwrap_or_else(|| (chunk.origin - cam_pos).to_f32());
+                            let _omitted = ranges.visit_visible(
+                                |cluster| {
+                                    let bounds = chunk.place_local_bounds(cluster.bounds);
+                                    pick_ref.map_or_else(
+                                        || sec_ref.is_none_or(|s| !s.excludes(bounds, offset)),
+                                        |volume| volume.intersects(bounds, offset, sec_ref),
+                                    )
+                                },
+                                |range| {
+                                    view.storage_faces.push_packed_subrange(geometry, range);
+                                },
+                            );
+                            #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+                            {
+                                omitted_face_vertices += _omitted as usize;
                             }
                         } else {
                             view.storage_faces.push(geometry, 0);
                         }
                     } else {
-                        let draw_index = view.draws.len();
-                        let uniforms = chunk.object_uniforms(offset_rel);
-                        view.draws.push(PreparedObject {
-                            chunk: group_index * SECTION_GROUP_SIZE + slot,
-                            section_culled: false,
-                            bridge_section_gap: false,
-                            direct_slot: Some(view.direct_uniforms.len()),
-                            uniforms,
-                        });
-                        view.direct_uniforms.push(uniforms);
-                        if storage_pick {
-                            view.storage_faces.push(geometry, draw_index);
-                        }
+                        view.storage_faces.push(geometry, 0);
                     }
+                } else {
+                    let offset = offset_rel.unwrap_or_else(|| (chunk.origin - cam_pos).to_f32());
+                    let draw_index = view.draws.len();
+                    let uniforms = chunk.object_uniforms(offset);
+                    view.draws.push(PreparedObject {
+                        chunk: chunk_idx,
+                        section_culled: false,
+                        bridge_section_gap: false,
+                        direct_slot: Some(view.direct_uniforms.len()),
+                        uniforms,
+                    });
+                    view.direct_uniforms.push(uniforms);
+                    if storage_pick {
+                        view.storage_faces.push(geometry, draw_index);
+                    }
+                }
+            };
+            if group_visibility && storage_pick {
+                let pick_rev = (self.geometry_revision, self.caster_transform_rev);
+                let rebuild_bvh = self.pick_bvh.as_ref().is_none_or(|c| c.rev != pick_rev);
+                if rebuild_bvh {
+                    self.pick_bvh = Some(build_pick_bvh(pick_rev, chunks));
+                }
+                if let Some(cached) = self.pick_bvh.as_ref() {
+                    let bvh = &cached.bvh;
+                    let pages = &cached.pages;
+                    bvh.query(
+                        pick_volume.as_ref(),
+                        section_volume.as_ref(),
+                        cam_pos,
+                        chunks.len(),
+                        &mut self.pick_scratch,
+                    );
+                    self.pick_scratch.visit_in_order(|chunk_idx, flags| {
+                        if let Some(span) = bvh.packed_span(chunk_idx)
+                            && (flags == PICK_FLAG_INSIDE_BOTH || !span.needs_chunk_check())
+                        {
+                            #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+                            {
+                                candidates += 1;
+                            }
+                            view.storage_faces.push_staged_packed_span(
+                                span.page_idx(),
+                                span.base_vertex,
+                                span.elem_start,
+                                span.elem_end,
+                            );
+                            return;
+                        }
+                        let Some(Some(chunk)) = chunks.get(chunk_idx) else {
+                            return;
+                        };
+                        if !chunk.visible || !chunk.has_picks || chunk.vertex_count == 0 {
+                            return;
+                        }
+                        if chunk.vertex_buf.is_none() {
+                            return;
+                        }
+                        let (pick_inside, sec_inside, offset_rel) =
+                            if flags == PICK_FLAG_INSIDE_BOTH {
+                                (true, true, None)
+                            } else if flags == PICK_FLAG_INSIDE_PICK {
+                                if chunk.clip_exempt || section_volume.is_none() {
+                                    (true, true, None)
+                                } else {
+                                    let offset = (chunk.origin - cam_pos).to_f32();
+                                    let sec_in = if let Some(sv) = section_volume.as_ref()
+                                        && chunk.pick_bounds_trusted
+                                    {
+                                        match sv.classify_bounds(chunk.placed_bounds(), offset) {
+                                            SectionRelation::Outside => return,
+                                            SectionRelation::Inside => true,
+                                            SectionRelation::Crossing => false,
+                                        }
+                                    } else {
+                                        false
+                                    };
+                                    (true, sec_in, Some(offset))
+                                }
+                            } else {
+                                let offset = (chunk.origin - cam_pos).to_f32();
+                                let (pick_in, sec_in) = if chunk.pick_bounds_trusted {
+                                    let pick_in = if let Some(pv) = pick_volume.as_ref() {
+                                        match pv.classify(chunk.placed_bounds(), offset, true) {
+                                            PickRelation::Outside => return,
+                                            PickRelation::Inside => true,
+                                            PickRelation::Crossing => false,
+                                        }
+                                    } else {
+                                        true
+                                    };
+                                    let sec_in = if chunk.clip_exempt {
+                                        true
+                                    } else if let Some(sv) = section_volume.as_ref() {
+                                        match sv.classify_bounds(chunk.placed_bounds(), offset) {
+                                            SectionRelation::Outside => return,
+                                            SectionRelation::Inside => true,
+                                            SectionRelation::Crossing => false,
+                                        }
+                                    } else {
+                                        true
+                                    };
+                                    (pick_in, sec_in)
+                                } else {
+                                    (false, chunk.clip_exempt || section_volume.is_none())
+                                };
+                                (pick_in, sec_in, Some(offset))
+                            };
+                        #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+                        {
+                            candidates += 1;
+                        }
+                        if let Some(span) = bvh.packed_span(chunk_idx) {
+                            if let Some(ranges) = &chunk.face_ranges
+                                && (!pick_inside || !sec_inside)
+                            {
+                                let pick_ref = pick_volume.as_ref().filter(|_| !pick_inside);
+                                let sec_ref = section_volume
+                                    .as_ref()
+                                    .filter(|_| !sec_inside && !chunk.clip_exempt);
+                                if pick_ref.is_some() || sec_ref.is_some() {
+                                    let offset = offset_rel
+                                        .unwrap_or_else(|| (chunk.origin - cam_pos).to_f32());
+                                    let _omitted = ranges.visit_visible(
+                                        |cluster| {
+                                            let bounds = chunk.place_local_bounds(cluster.bounds);
+                                            pick_ref.map_or_else(
+                                                || {
+                                                    sec_ref
+                                                        .is_none_or(|s| !s.excludes(bounds, offset))
+                                                },
+                                                |volume| volume.intersects(bounds, offset, sec_ref),
+                                            )
+                                        },
+                                        |range| {
+                                            let start = span.elem_start.saturating_add(range.start);
+                                            let end = span
+                                                .elem_start
+                                                .saturating_add(range.end)
+                                                .min(span.elem_end);
+                                            view.storage_faces.push_staged_packed_span(
+                                                span.page_idx(),
+                                                span.base_vertex,
+                                                start,
+                                                end,
+                                            );
+                                        },
+                                    );
+                                    #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+                                    {
+                                        omitted_face_vertices += _omitted as usize;
+                                    }
+                                    return;
+                                }
+                            }
+                            view.storage_faces.push_staged_packed_span(
+                                span.page_idx(),
+                                span.base_vertex,
+                                span.elem_start,
+                                span.elem_end,
+                            );
+                        } else {
+                            let offset =
+                                offset_rel.unwrap_or_else(|| (chunk.origin - cam_pos).to_f32());
+                            let draw_index = view.draws.len();
+                            let uniforms = chunk.object_uniforms(offset);
+                            view.draws.push(PreparedObject {
+                                chunk: chunk_idx,
+                                section_culled: false,
+                                bridge_section_gap: false,
+                                direct_slot: Some(view.direct_uniforms.len()),
+                                uniforms,
+                            });
+                            view.direct_uniforms.push(uniforms);
+                            view.storage_faces.push_staged_direct(draw_index);
+                        }
+                    });
+                    // Group pre-coalesced spans per geometry page in O(N) time so each active page
+                    // binds once; use multi-draw indirect on marquee-sized batches while keeping
+                    // small click/hover lists free of indirect buffer uploads.
+                    const MIN_PICK_INDIRECT_DRAWS: usize = 128;
+                    view.storage_faces.finish_grouped_packed(
+                        ctx.device,
+                        ctx.queue,
+                        pages,
+                        MIN_PICK_INDIRECT_DRAWS,
+                    );
+                }
+            } else if group_visibility {
+                let pick_rev = (self.geometry_revision, self.caster_transform_rev);
+                let rebuild_bvh = self.pick_bvh.as_ref().is_none_or(|c| c.rev != pick_rev);
+                if rebuild_bvh {
+                    self.pick_bvh = Some(build_pick_bvh(pick_rev, chunks));
+                }
+                if let Some(cached) = self.pick_bvh.as_ref() {
+                    cached.bvh.query(
+                        pick_volume.as_ref(),
+                        section_volume.as_ref(),
+                        cam_pos,
+                        chunks.len(),
+                        &mut self.pick_scratch,
+                    );
+                    self.pick_scratch.visit_in_order(emit_pick_chunk);
+                }
+            } else {
+                for chunk_idx in 0..chunks.len() {
+                    emit_pick_chunk(chunk_idx, crate::pick_bvh::PICK_FLAG_CROSSING);
                 }
             }
             #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
@@ -7965,6 +8163,100 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
             _ => {}
         }
     }
+}
+
+struct CachedPickBvh {
+    rev: (u64, u64),
+    bvh: PickBvh,
+    pages: Vec<Arc<GeometryPage>>,
+}
+
+fn build_pick_bvh(rev: (u64, u64), chunks: &[Option<ChunkEntry>]) -> CachedPickBvh {
+    let mut pages: Vec<Arc<GeometryPage>> = Vec::new();
+    let mut page_map: HashMap<usize, u32> = HashMap::new();
+    let mut last_ptr: usize = 0;
+    let mut last_idx: u32 = 0;
+    let bvh = PickBvh::build(
+        chunks.len(),
+        chunks.iter().enumerate().filter_map(|(idx, entry)| {
+            let chunk = entry.as_ref()?;
+            if !chunk.visible || !chunk.has_picks || chunk.vertex_count == 0 {
+                return None;
+            }
+            let geometry = chunk.vertex_buf.as_ref()?;
+            let chunk_index = u32::try_from(idx).ok()?;
+            let placed = chunk.placed_bounds();
+            let trusted = chunk.pick_bounds_trusted
+                && chunk.origin.is_finite()
+                && !placed.is_empty()
+                && placed.min.is_finite()
+                && placed.max.is_finite();
+            let needs_chunk_check = chunk.face_ranges.is_some() || !trusted;
+            let packed = if let VertexRange::Packed {
+                page,
+                elements,
+                base_vertex,
+                ..
+            } = geometry
+                && elements.start < elements.end
+            {
+                let ptr = Arc::as_ptr(page) as usize;
+                let page_idx = if ptr == last_ptr && !pages.is_empty() {
+                    last_idx
+                } else if let Some(&existing) = page_map.get(&ptr) {
+                    last_ptr = ptr;
+                    last_idx = existing;
+                    existing
+                } else if let Ok(new_idx) = u32::try_from(pages.len())
+                    && new_idx < (1u32 << 31) - 1
+                {
+                    pages.push(Arc::clone(page));
+                    page_map.insert(ptr, new_idx);
+                    last_ptr = ptr;
+                    last_idx = new_idx;
+                    new_idx
+                } else {
+                    u32::MAX
+                };
+                if page_idx != u32::MAX {
+                    PackedPickSpan::new(
+                        page_idx,
+                        *base_vertex,
+                        elements.start,
+                        elements.end,
+                        needs_chunk_check,
+                    )
+                } else {
+                    PackedPickSpan::NONE
+                }
+            } else {
+                PackedPickSpan::NONE
+            };
+            let (world, max_local_extent) = if trusted {
+                let wmin = chunk.origin + placed.min;
+                let wmax = chunk.origin + placed.max;
+                let ext = placed
+                    .min
+                    .x
+                    .abs()
+                    .max(placed.max.x.abs())
+                    .max(placed.min.y.abs().max(placed.max.y.abs()))
+                    .max(placed.min.z.abs().max(placed.max.z.abs()));
+                (Bounds3::from_corners(wmin, wmax), ext)
+            } else {
+                (Bounds3::EMPTY, 0.0)
+            };
+            Some(PickBvhEntry {
+                chunk_index,
+                world,
+                max_local_extent,
+                trusted,
+                clip_exempt: chunk.clip_exempt,
+                packed,
+            })
+        }),
+    );
+    CachedPickBvh { rev, bvh, pages }
 }
 
 impl SpatialQuery for Scene3DLayer {

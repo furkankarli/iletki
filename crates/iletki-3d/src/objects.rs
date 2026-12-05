@@ -356,10 +356,11 @@ fn translated_corner(local: Vec3, [ox, oy, oz]: [f32; 3]) -> [f32; 3] {
 /// Conservative rejection for the color and picking section passes.
 pub(crate) struct SectionVolume {
     planes: [[f64; 4]; MAX_CLIP_PLANES],
+    abs_planes: [[f64; 4]; MAX_CLIP_PLANES],
     count: usize,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SectionRelation {
     Outside,
     Inside,
@@ -474,10 +475,42 @@ impl SectionGroup {
     }
 }
 
+/// Conservative camera-relative `(center, half_ext, max_abs)` box for a finite world-space box
+/// enclosing chunks whose local coordinates stay within `max_local_extent`. Expands `half_ext` by
+/// a tight `f32`-rounding margin so every member's `rounded_bounds` lies inside.
+#[inline]
+pub(crate) fn rel_center_extent(
+    center: Vec3,
+    half_ext: Vec3,
+    max_local_extent: f64,
+    camera: Vec3,
+) -> Option<([f64; 3], [f64; 3], [f64; 3])> {
+    let cx = center.x - camera.x;
+    let cy = center.y - camera.y;
+    let cz = center.z - camera.z;
+    let mx0 = cx.abs() + half_ext.x;
+    let my0 = cy.abs() + half_ext.y;
+    let mz0 = cz.abs() + half_ext.z;
+    let max_abs = mx0.max(my0).max(mz0);
+    let pad = 4.0 * f64::from(f32::EPSILON) * (max_abs + max_local_extent)
+        + 2.0 * f64::from(f32::MIN_POSITIVE);
+    if !pad.is_finite() {
+        return None;
+    }
+    let e = [half_ext.x + pad, half_ext.y + pad, half_ext.z + pad];
+    let m = [mx0 + pad, my0 + pad, mz0 + pad];
+    Some(([cx, cy, cz], e, m))
+}
+
 impl SectionVolume {
     pub(crate) fn new(camera: &Camera) -> Self {
         let mut planes = [[0.0; 4]; MAX_CLIP_PLANES];
-        for (dst, plane) in planes.iter_mut().zip(camera.clip_planes()) {
+        let mut abs_planes = [[0.0; 4]; MAX_CLIP_PLANES];
+        for ((dst, abs_dst), plane) in planes
+            .iter_mut()
+            .zip(abs_planes.iter_mut())
+            .zip(camera.clip_planes())
+        {
             let coefficients = plane.to_camera_relative_f32(camera.position_3d());
             let [x, y, z, d] = coefficients;
             // Public plane fields can bypass normalization. Keep planes whose normals might
@@ -487,11 +520,14 @@ impl SectionVolume {
                     .into_iter()
                     .all(|n| n == 0.0 || (n.is_normal() && n.abs() <= 1.0))
             {
-                *dst = coefficients.map(f64::from);
+                let p = coefficients.map(f64::from);
+                *dst = p;
+                *abs_dst = p.map(f64::abs);
             }
         }
         Self {
             planes,
+            abs_planes,
             count: camera.clip_planes().len(),
         }
     }
@@ -501,6 +537,51 @@ impl SectionVolume {
             return false;
         };
         self.classify(lo, hi, false) == SectionRelation::Outside
+    }
+
+    pub(crate) fn classify_bounds(&self, bounds: Bounds3, offset: [f32; 3]) -> SectionRelation {
+        let Some((lo, hi)) = rounded_bounds(bounds, offset) else {
+            return SectionRelation::Crossing;
+        };
+        self.classify(lo, hi, true)
+    }
+
+    /// Branchless center/half-extent classification against all active section planes.
+    #[inline]
+    pub(crate) fn classify_center_extent(
+        &self,
+        [cx, cy, cz]: [f64; 3],
+        [ex, ey, ez]: [f64; 3],
+        [mx, my, mz]: [f64; 3],
+        check_inside: bool,
+    ) -> SectionRelation {
+        let tolerance = f64::from(1e-4_f32);
+        let mut inside = check_inside;
+        for (&[x, y, z, d], &[ax, ay, az, ad]) in
+            self.planes.iter().zip(&self.abs_planes).take(self.count)
+        {
+            let magnitude = ax * mx + ay * my + az * mz + ad;
+            let error = (magnitude + tolerance) * (16.0 * f64::from(f32::EPSILON));
+            if magnitude >= f64::from(f32::MAX) * 0.5 || !error.is_finite() {
+                inside = false;
+                continue;
+            }
+            let center_d = x * cx + y * cy + z * cz + d;
+            let radius = ax * ex + ay * ey + az * ez;
+            let support = center_d + radius;
+            if support.is_finite() && support + error < -tolerance {
+                return SectionRelation::Outside;
+            }
+            if inside {
+                let minimum = center_d - radius;
+                inside = minimum.is_finite() && minimum - error >= -tolerance;
+            }
+        }
+        if inside {
+            SectionRelation::Inside
+        } else {
+            SectionRelation::Crossing
+        }
     }
 
     fn classify(
@@ -547,10 +628,18 @@ impl SectionVolume {
     }
 }
 
+/// Classification of an AABB against a [`PickVolume`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PickRelation {
+    Outside,
+    Crossing,
+    Inside,
+}
+
 /// Four homogeneous side planes for the pick rectangle. Testing the camera-relative f32
 /// bounds in f64 avoids rounding world-space positions a second, different way.
 pub(crate) struct PickVolume {
-    planes: [(Vec4, Vec4); 4],
+    planes: [(Vec4, Vec3, Vec4); 4],
 }
 
 impl PickVolume {
@@ -572,20 +661,20 @@ impl PickVolume {
         let side = |row: Vec4, sign: f64, edge: f64| {
             let combine = |a: f64, b: f64| a * sign + b * edge;
             let magnitude = |a: f64, b: f64| a.abs() + (b * edge).abs();
-            (
-                Vec4::new(
-                    combine(row.x, w_row.x),
-                    combine(row.y, w_row.y),
-                    combine(row.z, w_row.z),
-                    combine(row.w, w_row.w),
-                ),
-                Vec4::new(
-                    magnitude(row.x, w_row.x),
-                    magnitude(row.y, w_row.y),
-                    magnitude(row.z, w_row.z),
-                    magnitude(row.w, w_row.w),
-                ),
-            )
+            let p = Vec4::new(
+                combine(row.x, w_row.x),
+                combine(row.y, w_row.y),
+                combine(row.z, w_row.z),
+                combine(row.w, w_row.w),
+            );
+            let abs_p = Vec3::new(p.x.abs(), p.y.abs(), p.z.abs());
+            let m = Vec4::new(
+                magnitude(row.x, w_row.x),
+                magnitude(row.y, w_row.y),
+                magnitude(row.z, w_row.z),
+                magnitude(row.w, w_row.w),
+            );
+            (p, abs_p, m)
         };
         Self {
             planes: [
@@ -597,30 +686,105 @@ impl PickVolume {
         }
     }
 
+    /// Branchless center/half-extent classification against the four pick frustum planes.
+    #[inline]
+    pub(crate) fn classify_center_extent(
+        &self,
+        [cx, cy, cz]: [f64; 3],
+        [ex, ey, ez]: [f64; 3],
+        [mx, my, mz]: [f64; 3],
+        check_inside: bool,
+    ) -> PickRelation {
+        let mut inside = check_inside;
+        for &(p, abs_p, m) in &self.planes {
+            let magnitude = m.x * mx + m.y * my + m.z * mz + m.w;
+            let rounding =
+                magnitude * (16.0 * f64::from(f32::EPSILON)) + f64::from(f32::MIN_POSITIVE);
+            if magnitude >= f64::from(f32::MAX) * 0.5 || !rounding.is_finite() {
+                inside = false;
+                continue;
+            }
+            let center_d = p.x * cx + p.y * cy + p.z * cz + p.w;
+            let radius = abs_p.x * ex + abs_p.y * ey + abs_p.z * ez;
+            let far_dist = center_d + radius;
+            if far_dist.is_finite() && far_dist < -rounding {
+                return PickRelation::Outside;
+            }
+            if inside {
+                let near_dist = center_d - radius;
+                inside = near_dist.is_finite() && near_dist >= rounding;
+            }
+        }
+        if inside {
+            PickRelation::Inside
+        } else {
+            PickRelation::Crossing
+        }
+    }
+
+    fn classify_rel_box(
+        &self,
+        [lx, ly, lz]: [f64; 3],
+        [hx, hy, hz]: [f64; 3],
+        check_inside: bool,
+    ) -> PickRelation {
+        let [mx, my, mz] = [
+            lx.abs().max(hx.abs()),
+            ly.abs().max(hy.abs()),
+            lz.abs().max(hz.abs()),
+        ];
+        let mut inside = check_inside;
+        for &(p, _, m) in &self.planes {
+            let (near_x, far_x) = if p.x >= 0.0 { (lx, hx) } else { (hx, lx) };
+            let (near_y, far_y) = if p.y >= 0.0 { (ly, hy) } else { (hy, ly) };
+            let (near_z, far_z) = if p.z >= 0.0 { (lz, hz) } else { (hz, lz) };
+            let magnitude = m.x * mx + m.y * my + m.z * mz + m.w;
+            let rounding =
+                magnitude * (16.0 * f64::from(f32::EPSILON)) + f64::from(f32::MIN_POSITIVE);
+            if magnitude >= f64::from(f32::MAX) * 0.5 || !rounding.is_finite() {
+                inside = false;
+                continue;
+            }
+            let far_dist = p.x * far_x + p.y * far_y + p.z * far_z + p.w;
+            if far_dist.is_finite() && far_dist < -rounding {
+                return PickRelation::Outside;
+            }
+            if inside {
+                let near_dist = p.x * near_x + p.y * near_y + p.z * near_z + p.w;
+                inside = near_dist.is_finite() && near_dist >= rounding;
+            }
+        }
+        if inside {
+            PickRelation::Inside
+        } else {
+            PickRelation::Crossing
+        }
+    }
+
+    pub(crate) fn classify(
+        &self,
+        bounds: Bounds3,
+        offset: [f32; 3],
+        check_inside: bool,
+    ) -> PickRelation {
+        let Some((lo, hi)) = rounded_bounds(bounds, offset) else {
+            return PickRelation::Crossing;
+        };
+        self.classify_rel_box(lo, hi, check_inside)
+    }
+
     pub(crate) fn intersects(
         &self,
         bounds: Bounds3,
         offset: [f32; 3],
         section: Option<&SectionVolume>,
     ) -> bool {
-        let Some((lo @ [lx, ly, lz], hi @ [hx, hy, hz])) = rounded_bounds(bounds, offset) else {
+        let Some((lo, hi)) = rounded_bounds(bounds, offset) else {
             return true;
         };
-        let [mx, my, mz] = [
-            lx.abs().max(hx.abs()),
-            ly.abs().max(hy.abs()),
-            lz.abs().max(hz.abs()),
-        ];
-        let support = |a: f64, low, high| a * if a >= 0.0 { high } else { low };
-        self.planes.iter().all(|(p, m)| {
-            let distance = support(p.x, lx, hx) + support(p.y, ly, hy) + support(p.z, lz, hz) + p.w;
-            let magnitude = m.x * mx + m.y * my + m.z * mz + m.w;
-            let rounding =
-                magnitude * (16.0 * f64::from(f32::EPSILON)) + f64::from(f32::MIN_POSITIVE);
-            // Uncertain precision or overflow always keeps the object in the candidate set.
-            !distance.is_finite() || magnitude >= f64::from(f32::MAX) * 0.5 || distance >= -rounding
-        }) && section
-            .is_none_or(|volume| volume.classify(lo, hi, false) != SectionRelation::Outside)
+        self.classify_rel_box(lo, hi, false) != PickRelation::Outside
+            && section
+                .is_none_or(|volume| volume.classify(lo, hi, false) != SectionRelation::Outside)
     }
 }
 

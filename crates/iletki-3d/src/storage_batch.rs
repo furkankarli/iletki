@@ -723,6 +723,273 @@ impl StorageDraws {
         });
     }
 
+    /// Appends a subrange of a packed `geometry` without cloning the page `Arc` unless a new
+    /// draw command is started.
+    pub(crate) fn push_packed_subrange(&mut self, geometry: &VertexRange, subrange: Range<u32>) {
+        let VertexRange::Packed {
+            page,
+            elements,
+            base_vertex,
+            ..
+        } = geometry
+        else {
+            return;
+        };
+        let len = elements.end.saturating_sub(elements.start);
+        if subrange.start >= subrange.end || subrange.end > len {
+            return;
+        }
+        let start = elements.start.saturating_add(subrange.start);
+        let end = elements.start.saturating_add(subrange.end);
+        self.indirect.active = false;
+        self.section_gap_end = None;
+        if let Some(StorageDraw::Packed {
+            geometry: prev_page,
+            elements: range,
+            base_vertex: prev_base_vertex,
+            instances: None,
+        }) = self.commands.last_mut()
+            && Arc::ptr_eq(prev_page, page)
+            && *prev_base_vertex == *base_vertex
+            && range.end == start
+        {
+            range.end = end;
+            return;
+        }
+        self.commands.push(StorageDraw::Packed {
+            geometry: page.clone(),
+            elements: start..end,
+            base_vertex: *base_vertex,
+            instances: None,
+        });
+    }
+
+    /// Stages a pre-indexed packed draw span without cloning `Arc<GeometryPage>`, coalescing
+    /// contiguous ranges on the same page and base vertex immediately on the fly.
+    #[inline]
+    pub(crate) fn push_staged_packed_span(
+        &mut self,
+        page_idx: u32,
+        base_vertex: i32,
+        start: u32,
+        end: u32,
+    ) {
+        if start >= end {
+            return;
+        }
+        if let Some((prev_page, prev_bv, _, prev_end)) = self.indirect.raw_ranges.last_mut()
+            && *prev_page == page_idx
+            && *prev_bv == base_vertex
+            && *prev_end == start
+        {
+            *prev_end = end;
+            return;
+        }
+        self.indirect
+            .raw_ranges
+            .push((page_idx, base_vertex, start, end));
+    }
+
+    /// Stages a direct (non-packed) draw index alongside staged packed spans.
+    #[inline]
+    pub(crate) fn push_staged_direct(&mut self, draw_index: usize) {
+        self.indirect.direct.push(draw_index);
+    }
+
+    fn flush_staged_to_commands(&mut self, pages: &[Arc<GeometryPage>]) {
+        self.indirect.active = false;
+        for &slot in &self.indirect.direct {
+            self.commands.push(StorageDraw::Direct(slot));
+        }
+        self.indirect.direct.clear();
+        for &(page_idx, base_vertex, start, end) in &self.indirect.raw_ranges {
+            let Some(page) = pages.get(page_idx as usize) else {
+                continue;
+            };
+            self.commands.push(StorageDraw::Packed {
+                geometry: page.clone(),
+                elements: start..end,
+                base_vertex,
+                instances: None,
+            });
+        }
+        self.indirect.raw_ranges.clear();
+    }
+
+    /// Groups pre-coalesced staged packed spans by `page_idx` in O(N) time (preserving caller
+    /// order within each page) so each active geometry page binds at most once, packing into
+    /// per-page `multi_draw_indexed_indirect` groups when the draw count reaches `min_indirect_draws`.
+    pub(crate) fn finish_grouped_packed(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pages: &[Arc<GeometryPage>],
+        min_indirect_draws: usize,
+    ) {
+        if self.indirect.raw_ranges.is_empty() {
+            if !self.indirect.direct.is_empty() {
+                self.flush_staged_to_commands(pages);
+            }
+            return;
+        }
+        let use_indirect = self.indirect.raw_ranges.len() >= min_indirect_draws
+            && device
+                .features()
+                .contains(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT);
+        if !use_indirect {
+            self.flush_staged_to_commands(pages);
+            return;
+        }
+
+        let num_pages = pages.len();
+        self.indirect.rep_counts.clear();
+        self.indirect.rep_counts.resize(num_pages, 0);
+        for &(page_idx, _, start, end) in &self.indirect.raw_ranges {
+            if start < end
+                && let Some(count) = self.indirect.rep_counts.get_mut(page_idx as usize)
+            {
+                *count = count.saturating_add(1);
+            }
+        }
+
+        self.indirect.rep_offsets.clear();
+        self.indirect.rep_offsets.resize(num_pages, 0);
+        let mut running_indexed: u32 = 0;
+        let mut running_non_indexed: u32 = 0;
+        for (page_idx, &count) in self.indirect.rep_counts.iter().enumerate() {
+            if count == 0 {
+                continue;
+            }
+            let Some(page) = pages.get(page_idx) else {
+                continue;
+            };
+            let indexed = page.indices().is_some();
+            let first_arg = if indexed {
+                let Some(next) = running_indexed.checked_add(count) else {
+                    self.indirect.groups.clear();
+                    self.flush_staged_to_commands(pages);
+                    return;
+                };
+                let first = running_indexed;
+                running_indexed = next;
+                first
+            } else {
+                let Some(next) = running_non_indexed.checked_add(count) else {
+                    self.indirect.groups.clear();
+                    self.flush_staged_to_commands(pages);
+                    return;
+                };
+                let first = running_non_indexed;
+                running_non_indexed = next;
+                first
+            };
+            if let Some(off) = self.indirect.rep_offsets.get_mut(page_idx) {
+                *off = first_arg;
+            }
+            self.indirect.groups.push(IndirectPageGroup {
+                geometry: page.clone(),
+                indexed,
+                first_arg,
+                arg_count: count,
+            });
+        }
+
+        if self.indirect.groups.is_empty() {
+            for &slot in &self.indirect.direct {
+                self.commands.push(StorageDraw::Direct(slot));
+            }
+            self.indirect.reset();
+            return;
+        }
+
+        self.indirect
+            .indexed_args
+            .resize(running_indexed as usize, DrawIndexedIndirectArgs::zeroed());
+        self.indirect
+            .non_indexed_args
+            .resize(running_non_indexed as usize, DrawIndirectArgs::zeroed());
+        for &(page_idx, base_vertex, start, end) in &self.indirect.raw_ranges {
+            let count = end.saturating_sub(start);
+            if count == 0 {
+                continue;
+            }
+            let Some(page) = pages.get(page_idx as usize) else {
+                continue;
+            };
+            let Some(cursor) = self.indirect.rep_offsets.get_mut(page_idx as usize) else {
+                continue;
+            };
+            let slot = *cursor as usize;
+            *cursor = cursor.saturating_add(1);
+            if page.indices().is_some() {
+                if let Some(dst) = self.indirect.indexed_args.get_mut(slot) {
+                    *dst = DrawIndexedIndirectArgs {
+                        index_count: count,
+                        instance_count: 1,
+                        first_index: start,
+                        base_vertex,
+                        first_instance: 0,
+                    };
+                }
+            } else if let Some(dst) = self.indirect.non_indexed_args.get_mut(slot) {
+                *dst = DrawIndirectArgs {
+                    vertex_count: count,
+                    instance_count: 1,
+                    first_vertex: start,
+                    first_instance: 0,
+                };
+            }
+        }
+        self.indirect.raw_ranges.clear();
+        self.upload_indirect_buffers(device, queue);
+        self.indirect.active = true;
+    }
+
+    fn upload_indirect_buffers(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        if !self.indirect.indexed_args.is_empty() {
+            let needed = self.indirect.indexed_args.len();
+            if self.indirect.indexed_buf.is_none() || self.indirect.indexed_capacity < needed {
+                let capacity = needed.max(64).next_power_of_two();
+                let byte_size = (capacity as u64).saturating_mul(DRAW_INDEXED_STRIDE);
+                self.indirect.indexed_buf = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("iletki-3d mask indirect indexed args"),
+                    size: byte_size,
+                    usage: wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
+                self.indirect.indexed_capacity = capacity;
+            }
+            if let Some(buf) = &self.indirect.indexed_buf {
+                queue.write_buffer(buf, 0, bytemuck::cast_slice(&self.indirect.indexed_args));
+            }
+        }
+
+        if !self.indirect.non_indexed_args.is_empty() {
+            let needed = self.indirect.non_indexed_args.len();
+            if self.indirect.non_indexed_buf.is_none()
+                || self.indirect.non_indexed_capacity < needed
+            {
+                let capacity = needed.max(64).next_power_of_two();
+                let byte_size = (capacity as u64).saturating_mul(DRAW_NON_INDEXED_STRIDE);
+                self.indirect.non_indexed_buf =
+                    Some(device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("iletki-3d mask indirect args"),
+                        size: byte_size,
+                        usage: wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    }));
+                self.indirect.non_indexed_capacity = capacity;
+            }
+            if let Some(buf) = &self.indirect.non_indexed_buf {
+                queue.write_buffer(
+                    buf,
+                    0,
+                    bytemuck::cast_slice(&self.indirect.non_indexed_args),
+                );
+            }
+        }
+    }
+
     /// Rebuilds an order-independent draw list directly from `(chunk_slot, geometry)` pairs without
     /// per-chunk `Arc::clone` refcount traffic, coalesces contiguous ranges per geometry page, and
     /// uploads per-page multi-draw indirect buffers when supported and worthwhile.
@@ -912,49 +1179,7 @@ impl StorageDraws {
             return;
         }
 
-        if !self.indirect.indexed_args.is_empty() {
-            let needed = self.indirect.indexed_args.len();
-            if self.indirect.indexed_buf.is_none() || self.indirect.indexed_capacity < needed {
-                let capacity = needed.max(64).next_power_of_two();
-                let byte_size = (capacity as u64).saturating_mul(DRAW_INDEXED_STRIDE);
-                self.indirect.indexed_buf = Some(device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("iletki-3d mask indirect indexed args"),
-                    size: byte_size,
-                    usage: wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                }));
-                self.indirect.indexed_capacity = capacity;
-            }
-            if let Some(buf) = &self.indirect.indexed_buf {
-                queue.write_buffer(buf, 0, bytemuck::cast_slice(&self.indirect.indexed_args));
-            }
-        }
-
-        if !self.indirect.non_indexed_args.is_empty() {
-            let needed = self.indirect.non_indexed_args.len();
-            if self.indirect.non_indexed_buf.is_none()
-                || self.indirect.non_indexed_capacity < needed
-            {
-                let capacity = needed.max(64).next_power_of_two();
-                let byte_size = (capacity as u64).saturating_mul(DRAW_NON_INDEXED_STRIDE);
-                self.indirect.non_indexed_buf =
-                    Some(device.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("iletki-3d mask indirect args"),
-                        size: byte_size,
-                        usage: wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
-                        mapped_at_creation: false,
-                    }));
-                self.indirect.non_indexed_capacity = capacity;
-            }
-            if let Some(buf) = &self.indirect.non_indexed_buf {
-                queue.write_buffer(
-                    buf,
-                    0,
-                    bytemuck::cast_slice(&self.indirect.non_indexed_args),
-                );
-            }
-        }
-
+        self.upload_indirect_buffers(device, queue);
         self.indirect.active = true;
     }
 
@@ -1285,7 +1510,7 @@ impl StorageDraws {
                 }
             }
         }
-        if self.indirect.active && !picking {
+        if self.indirect.active {
             for &index in &self.indirect.direct {
                 direct(pass, index);
             }
@@ -1311,6 +1536,12 @@ impl StorageDraws {
                         group.geometry.bind_vertices(pass)
                     };
                     pass.set_vertex_buffer(slot_binding, group.geometry.slots().slice(..));
+                    if picking {
+                        let Some(picks) = group.geometry.picks() else {
+                            continue;
+                        };
+                        pass.set_vertex_buffer(slot_binding + 1, picks.slice(..));
+                    }
                     if group.indexed {
                         if let (Some(indices), Some(buf)) =
                             (group.geometry.indices(), self.indirect.indexed_buf.as_ref())

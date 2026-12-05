@@ -33,6 +33,7 @@ pub mod material;
 mod objects;
 mod oit;
 mod outline_bounds;
+mod pick_bvh;
 mod provoking;
 pub mod scene;
 mod section;

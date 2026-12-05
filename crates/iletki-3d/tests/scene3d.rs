@@ -4164,3 +4164,199 @@ fn render_bundle_cache_matches_across_orbit_grid_and_invalidations() {
         "removing chunks must invalidate cached RenderBundle"
     );
 }
+
+#[test]
+fn pick_bvh_matches_linear_scan_across_sections_transforms_visibility_and_async() {
+    let instance =
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    let Some(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::LowPower,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+        ..wgpu::RequestAdapterOptions::default()
+    }))
+    .or_else(|_| {
+        block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: None,
+            force_fallback_adapter: true,
+            ..wgpu::RequestAdapterOptions::default()
+        }))
+    })
+    .ok() else {
+        return;
+    };
+    let required_features = adapter.features()
+        & (wgpu::Features::DEPTH32FLOAT_STENCIL8 | wgpu::Features::MULTI_DRAW_INDIRECT_COUNT);
+    let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("iletki-3d pick_bvh test device"),
+        required_features,
+        required_limits: adapter.limits(),
+        ..Default::default()
+    })) else {
+        return;
+    };
+
+    let mut host = ViewportHost::new(
+        &device,
+        ViewportConfig {
+            initial_px: [256, 256],
+            msaa_samples: 1,
+            mode: ViewportMode::OnDemand,
+            ..ViewportConfig::default()
+        },
+    )
+    .unwrap();
+    let mut scene = Scene3DLayer::new(1);
+
+    // Insert 196 chunks in scrambled spatial order (triggers multi_draw_indexed_indirect on
+    // marquee when supported) plus one clip-exempt direct chunk on the clipped side.
+    let mut chunk_ids = Vec::with_capacity(197);
+    for i in 0..196u32 {
+        let gx = f64::from((i * 11) % 14) - 6.5;
+        let gy = f64::from((i * 5) % 14) - 6.5;
+        let gz = f64::from(i % 3) * 0.6;
+        let mut mesh = Mesh3D::at_origin(Vec3::new(gx, gy, gz));
+        mesh.push_box(
+            Vec3::new(-0.35, -0.35, -0.35),
+            Vec3::new(0.35, 0.35, 0.35),
+            [180, 190, 210, 255],
+            PickId::new(1, i + 1, 0),
+            false,
+        );
+        chunk_ids.push(scene.insert(mesh));
+    }
+    let exempt_pick = PickId::new(2, 999, 0);
+    let mut exempt_mesh = Mesh3D::at_origin(Vec3::new(-4.0, 0.0, 1.5));
+    exempt_mesh.push_box(
+        Vec3::new(-0.6, -0.6, -0.6),
+        Vec3::new(0.6, 0.6, 0.6),
+        [250, 100, 100, 255],
+        exempt_pick,
+        false,
+    );
+    let exempt_id =
+        scene.insert_with_options(exempt_mesh, iletki_3d::ChunkOptions::new().clipped(false));
+    chunk_ids.push(exempt_id);
+
+    let mut cam = Camera::perspective_3d(
+        Vec3::new(0.0, -18.0, 14.0),
+        Vec3::ZERO,
+        Vec3::Z,
+        55.0_f64.to_radians(),
+        0.1,
+    );
+    cam.set_clip_planes(&[Plane::from_normal_point(Vec3::X, Vec3::ZERO).unwrap()]);
+    *host.camera_mut() = cam;
+
+    // Upload all geometry cleanly before picking.
+    let mut enc = device.create_command_encoder(&Default::default());
+    host.render_to_texture(&device, &queue, &mut enc, &(), &mut [&mut scene]);
+    queue.submit([enc.finish()]);
+
+    let click_rect = [126, 126, 5, 5];
+    let marquee_rect = [32, 32, 192, 192];
+
+    // Blocking pick and async PendingPick must return identical hits & depths.
+    let blocking_marquee = host
+        .pick_rect_blocking(&device, &queue, &(), &mut [&mut scene], marquee_rect)
+        .unwrap();
+    assert!(
+        blocking_marquee.len() >= 20,
+        "expected marquee to hit many chunks, got {}",
+        blocking_marquee.len()
+    );
+    assert!(
+        blocking_marquee
+            .iter()
+            .any(|h| h.id.object == exempt_pick.object),
+        "clip-exempt chunk on clipped side must remain pickable through BVH"
+    );
+
+    let mut pending = host
+        .begin_pick_rect(&device, &queue, &(), &mut [&mut scene], marquee_rect)
+        .unwrap();
+    let async_marquee = loop {
+        match pending.try_read() {
+            Poll::Ready(res) => break res.unwrap(),
+            Poll::Pending => std::thread::yield_now(),
+        }
+    };
+    assert_eq!(
+        blocking_marquee
+            .iter()
+            .map(|h| (h.id, h.depth.to_bits()))
+            .collect::<Vec<_>>(),
+        async_marquee
+            .iter()
+            .map(|h| (h.id, h.depth.to_bits()))
+            .collect::<Vec<_>>(),
+        "begin_pick_rect async readback must match pick_rect_blocking bit-for-bit"
+    );
+
+    // When profiling toggles are compiled in, BVH path must match linear scan bit-for-bit.
+    #[cfg(feature = "profiling")]
+    {
+        for rect in [click_rect, marquee_rect] {
+            scene.set_profile_section_groups(true);
+            let bvh_hits = host
+                .pick_rect_blocking(&device, &queue, &(), &mut [&mut scene], rect)
+                .unwrap();
+            scene.set_profile_section_groups(false);
+            let linear_hits = host
+                .pick_rect_blocking(&device, &queue, &(), &mut [&mut scene], rect)
+                .unwrap();
+            scene.set_profile_section_groups(true);
+            assert_eq!(
+                bvh_hits
+                    .iter()
+                    .map(|h| (h.id, h.depth.to_bits()))
+                    .collect::<Vec<_>>(),
+                linear_hits
+                    .iter()
+                    .map(|h| (h.id, h.depth.to_bits()))
+                    .collect::<Vec<_>>(),
+                "PickBvh must match linear pick scan bit-for-bit for rect {rect:?}"
+            );
+        }
+    }
+
+    // Visibility and transform mutations must invalidate PickBvh immediately.
+    let target_chunk = chunk_ids[0];
+    let target_obj = 1u32;
+    scene.set_visible(target_chunk, false);
+    let after_hide = host
+        .pick_rect_blocking(&device, &queue, &(), &mut [&mut scene], marquee_rect)
+        .unwrap();
+    assert!(
+        after_hide.iter().all(|h| h.id.object != target_obj),
+        "hiding a chunk must invalidate PickBvh and exclude it from pick hits"
+    );
+
+    // Move & rotate chunk directly to the center of the click rect and re-show it.
+    scene.set_visible(target_chunk, true);
+    scene.set_transform(
+        target_chunk,
+        iletki_core::RigidTransform3::new(
+            iletki_core::Quat::from_axis_angle(Vec3::Z, 0.5),
+            Vec3::new(0.2, -10.0, 8.0),
+        ),
+    );
+    let after_move = host
+        .pick_rect_blocking(&device, &queue, &(), &mut [&mut scene], click_rect)
+        .unwrap();
+    assert!(
+        after_move.iter().any(|h| h.id.object == target_obj),
+        "moving and rotating a chunk into the click rect must invalidate PickBvh"
+    );
+
+    // Removing the moved chunk must invalidate PickBvh and drop it from hits.
+    scene.remove(target_chunk);
+    let after_remove = host
+        .pick_rect_blocking(&device, &queue, &(), &mut [&mut scene], click_rect)
+        .unwrap();
+    assert!(
+        after_remove.iter().all(|h| h.id.object != target_obj),
+        "removing a chunk must invalidate PickBvh"
+    );
+}
