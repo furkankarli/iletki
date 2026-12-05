@@ -24,7 +24,9 @@ use iletki_core::{
     RigOutcome, TargetSize, Vec2, ViewportCommand, ViewportId, ViewportInput, ViewportMode,
 };
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::future::Future;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -150,6 +152,7 @@ pub struct ViewportHost {
     pick_targets: Option<PickTargets>,
     depth_copy: Option<DepthCopyPipeline>,
     pick_readback: PickBufferCache,
+    pick_decode: PickDecodeCache,
     selection_preview_rect: Option<[u32; 4]>,
     selection_targets: Option<SelectionPreviewTargets>,
     selection_reducer: Option<SelectionPreviewReducer>,
@@ -251,6 +254,7 @@ impl ViewportHost {
             pick_targets: None,
             depth_copy: None,
             pick_readback: Arc::default(),
+            pick_decode: Arc::default(),
             selection_preview_rect: None,
             selection_targets: None,
             selection_reducer: None,
@@ -2213,13 +2217,13 @@ impl ViewportHost {
         rect_px: [u32; 4],
     ) -> Result<PendingPick, ViewportError> {
         let staged = self.submit_pick_rect(device, queue, world, layers, rect_px)?;
+        let map = request_staging_map(&staged.buffer, staged.total_bytes as u64);
         Ok(PendingPick {
             #[cfg(not(target_arch = "wasm32"))]
             device: device.clone(),
             camera: self.camera.clone(),
             dpi_scale: self.dpi_scale,
-            id_map: request_staging_map(&staged.buffers.ids),
-            depth_map: request_staging_map(&staged.buffers.depth),
+            map,
             staged: Some(staged),
         })
     }
@@ -2253,14 +2257,21 @@ impl ViewportHost {
         rect_px: [u32; 4],
     ) -> Result<Vec<PickHit>, ViewportError> {
         let staged = self.submit_pick_rect(device, queue, world, layers, rect_px)?;
-        let (id_bytes, depth_bytes) = {
+        {
             let _profile = crate::trace::scope("pick.readback");
-            (
-                map_staging_blocking(device, &staged.buffers.ids, staged.id_layout)?,
-                map_staging_blocking(device, &staged.buffers.depth, staged.depth_layout)?,
-            )
-        };
-        Ok(staged.decode(&self.camera, self.dpi_scale, &id_bytes, &depth_bytes))
+            let slice = staged.buffer.slice(0..staged.total_bytes as u64);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |res| {
+                let _ = tx.send(res);
+            });
+            device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .map_err(|_| ViewportError::BufferMapFailed)?;
+            rx.recv()
+                .map_err(|_| ViewportError::BufferMapFailed)?
+                .map_err(|_| ViewportError::BufferMapFailed)?;
+        }
+        staged.decode_mapped(&self.camera, self.dpi_scale)
     }
 
     fn submit_pick_rect<W>(
@@ -2288,6 +2299,13 @@ impl ViewportHost {
         let max_buffer_size = device.limits().max_buffer_size;
         let id_layout = StagingLayout::compute(w, h, 8, max_buffer_size)?;
         let depth_layout = StagingLayout::compute(w, h, 4, max_buffer_size)?;
+        let depth_offset = id_layout.total_bytes;
+        let total_bytes = depth_offset
+            .checked_add(depth_layout.total_bytes)
+            .ok_or(ViewportError::RegionTooLarge)?;
+        if total_bytes > MAX_READBACK_BYTES || total_bytes as u64 > max_buffer_size {
+            return Err(ViewportError::RegionTooLarge);
+        }
 
         self.streaming_pending |= self
             .prepare_layers(device, queue, world, layers, Some([x0, y0, w, h]), false)
@@ -2424,46 +2442,48 @@ impl ViewportHost {
             )
         };
 
-        // Copy both ID and depth sub-rects into staging buffers in the SAME command submission.
-        let buffers = self
+        // Copy both ID and depth sub-rects into one combined staging buffer in the SAME submission.
+        let buffer = self
             .pick_readback
             .lock()
             .ok()
             .and_then(|mut available| {
-                if available.as_ref().is_some_and(|buffers| {
-                    buffers.ids.size() >= id_layout.total_bytes as u64
-                        && buffers.depth.size() >= depth_layout.total_bytes as u64
-                }) {
+                if available
+                    .as_ref()
+                    .is_some_and(|buf| buf.size() >= total_bytes as u64)
+                {
                     available.take()
                 } else {
                     None
                 }
             })
-            .unwrap_or_else(|| PickBuffers {
-                ids: readback_buffer(device, id_layout),
-                depth: readback_buffer(device, depth_layout),
-            });
-        encode_texture_readback(
+            .unwrap_or_else(|| readback_buffer_bytes(device, total_bytes as u64));
+        encode_texture_readback_at(
             &mut encoder,
             pick.id_texture(),
             [x0, y0, w, h],
             id_layout,
-            &buffers.ids,
+            &buffer,
+            0,
         );
-        encode_texture_readback(
+        encode_texture_readback_at(
             &mut encoder,
             &depth_r32f,
             [0, 0, w, h],
             depth_layout,
-            &buffers.depth,
+            &buffer,
+            depth_offset as u64,
         );
         queue.submit(std::iter::once(encoder.finish()));
 
         Ok(StagedPick {
-            buffers,
+            buffer,
             cache: Arc::clone(&self.pick_readback),
+            decode_cache: Arc::clone(&self.pick_decode),
             id_layout,
             depth_layout,
+            depth_offset,
+            total_bytes,
             rect: [x0, y0, w, h],
             logical,
         })
@@ -2472,8 +2492,10 @@ impl ViewportHost {
 
 #[derive(Clone, Copy)]
 struct StagingLayout {
+    #[cfg(not(target_arch = "wasm32"))]
     unpadded_row: u32,
     padded_row: u32,
+    #[cfg(not(target_arch = "wasm32"))]
     height: u32,
     total_bytes: usize,
 }
@@ -2503,49 +2525,77 @@ impl StagingLayout {
             return Err(ViewportError::RegionTooLarge);
         }
         Ok(Self {
+            #[cfg(not(target_arch = "wasm32"))]
             unpadded_row,
             padded_row,
+            #[cfg(not(target_arch = "wasm32"))]
             height,
             total_bytes,
         })
     }
 }
 
-struct PickBuffers {
-    ids: wgpu::Buffer,
-    depth: wgpu::Buffer,
-}
-
-type PickBufferCache = Arc<Mutex<Option<PickBuffers>>>;
+type PickBufferCache = Arc<Mutex<Option<wgpu::Buffer>>>;
+type PickDecodeCache = Arc<Mutex<PickDecodeScratch>>;
 
 struct StagedPick {
-    buffers: PickBuffers,
+    buffer: wgpu::Buffer,
     cache: PickBufferCache,
+    decode_cache: PickDecodeCache,
     id_layout: StagingLayout,
     depth_layout: StagingLayout,
+    depth_offset: usize,
+    total_bytes: usize,
     rect: [u32; 4],
     logical: Vec2,
 }
 
 impl StagedPick {
-    // Both buffers have been read and unmapped by the caller. A dropped or failed request never
-    // returns its buffers to the cache.
-    fn decode(self, camera: &Camera, dpi_scale: f32, ids: &[u8], depths: &[u8]) -> Vec<PickHit> {
-        let size = self
-            .buffers
-            .ids
-            .size()
-            .saturating_add(self.buffers.depth.size());
-        if size <= MAX_CACHED_PICK_BYTES
+    /// Decodes directly from the mapped combined staging buffer without intermediate copies,
+    /// unmaps it, and returns it to the host cache.
+    fn decode_mapped(self, camera: &Camera, dpi_scale: f32) -> Result<Vec<PickHit>, ViewportError> {
+        let hits = {
+            let slice = self.buffer.slice(0..self.total_bytes as u64);
+            let mapped = slice
+                .get_mapped_range()
+                .map_err(|_| ViewportError::BufferMapFailed)?;
+            let ids = mapped
+                .get(0..self.id_layout.total_bytes)
+                .ok_or(ViewportError::BufferMapFailed)?;
+            let depths = mapped
+                .get(self.depth_offset..self.total_bytes)
+                .ok_or(ViewportError::BufferMapFailed)?;
+            let mut local_scratch;
+            let mut guard = self.decode_cache.try_lock().ok();
+            let scratch = match guard.as_deref_mut() {
+                Some(shared) => shared,
+                None => {
+                    local_scratch = PickDecodeScratch::default();
+                    &mut local_scratch
+                }
+            };
+            decode_pick_hits_strided(
+                camera,
+                self.logical,
+                dpi_scale,
+                self.rect,
+                ids,
+                self.id_layout.padded_row as usize,
+                depths,
+                self.depth_layout.padded_row as usize,
+                scratch,
+            )
+        };
+        self.buffer.unmap();
+        if self.buffer.size() <= MAX_CACHED_PICK_BYTES
             && let Ok(mut available) = self.cache.lock()
-            && available.as_ref().is_none_or(|buffers| {
-                self.buffers.ids.size() >= buffers.ids.size()
-                    && self.buffers.depth.size() >= buffers.depth.size()
-            })
+            && available
+                .as_ref()
+                .is_none_or(|buf| self.buffer.size() >= buf.size())
         {
-            *available = Some(self.buffers);
+            *available = Some(self.buffer);
         }
-        decode_pick_hits(camera, self.logical, dpi_scale, self.rect, ids, depths)
+        Ok(hits)
     }
 }
 
@@ -2568,21 +2618,38 @@ fn stencil_ops(
         .then_some(wgpu::Operations { load, store })
 }
 
-fn readback_buffer(device: &wgpu::Device, layout: StagingLayout) -> wgpu::Buffer {
+fn readback_buffer_bytes(device: &wgpu::Device, size: u64) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("iletki readback staging"),
-        size: layout.total_bytes as u64,
+        size: size.max(wgpu::COPY_BUFFER_ALIGNMENT),
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn readback_buffer(device: &wgpu::Device, layout: StagingLayout) -> wgpu::Buffer {
+    readback_buffer_bytes(device, layout.total_bytes as u64)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn encode_texture_readback(
     encoder: &mut wgpu::CommandEncoder,
     texture: &wgpu::Texture,
     rect: [u32; 4],
     layout: StagingLayout,
     staging: &wgpu::Buffer,
+) {
+    encode_texture_readback_at(encoder, texture, rect, layout, staging, 0);
+}
+
+fn encode_texture_readback_at(
+    encoder: &mut wgpu::CommandEncoder,
+    texture: &wgpu::Texture,
+    rect: [u32; 4],
+    layout: StagingLayout,
+    staging: &wgpu::Buffer,
+    offset: u64,
 ) {
     let [x, y, width, height] = rect;
     encoder.copy_texture_to_buffer(
@@ -2595,7 +2662,7 @@ fn encode_texture_readback(
         wgpu::TexelCopyBufferInfo {
             buffer: staging,
             layout: wgpu::TexelCopyBufferLayout {
-                offset: 0,
+                offset,
                 bytes_per_row: Some(layout.padded_row),
                 rows_per_image: Some(height),
             },
@@ -2608,6 +2675,7 @@ fn encode_texture_readback(
     );
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn extract_mapped_rows(
     staging: &wgpu::Buffer,
     layout: StagingLayout,
@@ -2645,8 +2713,7 @@ pub struct PendingPick {
     device: wgpu::Device,
     camera: Camera,
     dpi_scale: f32,
-    id_map: Arc<Mutex<MapState>>,
-    depth_map: Arc<Mutex<MapState>>,
+    map: Arc<Mutex<MapState>>,
     staged: Option<StagedPick>,
 }
 
@@ -2690,22 +2757,13 @@ impl PendingPick {
                 .poll(wgpu::PollType::Poll)
                 .map_err(|_| ViewportError::BufferMapFailed)?;
 
-            let id_ready = map_is_ready(&self.id_map, wake)?;
-            let depth_ready = map_is_ready(&self.depth_map, wake)?;
-            if !id_ready || !depth_ready {
+            if !map_is_ready(&self.map, wake)? {
                 return Poll::Pending;
             }
         }
 
         let staged = self.staged.take().ok_or(ViewportError::PickAlreadyRead)?;
-        let id_bytes = extract_mapped_rows(&staged.buffers.ids, staged.id_layout)?;
-        let depth_bytes = extract_mapped_rows(&staged.buffers.depth, staged.depth_layout)?;
-        Poll::Ready(Ok(staged.decode(
-            &self.camera,
-            self.dpi_scale,
-            &id_bytes,
-            &depth_bytes,
-        )))
+        Poll::Ready(staged.decode_mapped(&self.camera, self.dpi_scale))
     }
 }
 
@@ -2731,14 +2789,14 @@ fn map_is_ready(state: &Mutex<MapState>, wake: Option<&Waker>) -> Result<bool, V
     }
 }
 
-fn request_staging_map(staging: &wgpu::Buffer) -> Arc<Mutex<MapState>> {
+fn request_staging_map(staging: &wgpu::Buffer, len: u64) -> Arc<Mutex<MapState>> {
     let state = Arc::new(Mutex::new(MapState {
         result: None,
         waker: None,
     }));
     let cb_state = Arc::clone(&state);
     staging
-        .slice(..)
+        .slice(0..len)
         .map_async(wgpu::MapMode::Read, move |result| {
             let wake = cb_state.lock().ok().and_then(|mut guard| {
                 guard.result = Some(result);
@@ -2771,6 +2829,42 @@ fn map_staging_blocking(
     extract_mapped_rows(staging, layout)
 }
 
+/// Fast non-cryptographic hasher for internal `u64` pick-ID deduplication during readback decode.
+#[derive(Default)]
+struct PickIdHasher(u64);
+
+impl Hasher for PickIdHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h = h.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ u64::from(b);
+        }
+        self.0 = h ^ (h >> 32);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        let mut x = i.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        x ^= x >> 32;
+        self.0 = x;
+    }
+}
+
+/// Reusable deduplication scratch for [`decode_pick_hits_strided`], retaining both the SIMD
+/// hash map and compact 16-byte winner buffer across picks with zero per-call heap allocations.
+#[derive(Default)]
+struct PickDecodeScratch {
+    indices: HashMap<u64, u32, BuildHasherDefault<PickIdHasher>>,
+    winners: Vec<(u64, f32, u32)>,
+}
+
+#[cfg(test)]
 fn decode_pick_hits(
     camera: &Camera,
     logical: Vec2,
@@ -2779,49 +2873,122 @@ fn decode_pick_hits(
     id_bytes: &[u8],
     depth_bytes: &[u8],
 ) -> Vec<PickHit> {
+    let width = rect[2] as usize;
+    let mut scratch = PickDecodeScratch::default();
+    decode_pick_hits_strided(
+        camera,
+        logical,
+        dpi_scale,
+        rect,
+        id_bytes,
+        width.saturating_mul(8),
+        depth_bytes,
+        width.saturating_mul(4),
+        &mut scratch,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_pick_hits_strided(
+    camera: &Camera,
+    logical: Vec2,
+    dpi_scale: f32,
+    rect: [u32; 4],
+    id_bytes: &[u8],
+    id_stride: usize,
+    depth_bytes: &[u8],
+    depth_stride: usize,
+    scratch: &mut PickDecodeScratch,
+) -> Vec<PickHit> {
     let _profile = crate::trace::scope("pick.decode");
     let [x0, y0, w, h] = rect;
     let width = w as usize;
-    let mut indices = HashMap::new();
-    let mut winners = Vec::<(u64, f32, usize)>::new();
-    let inv_dpi = 1.0 / f64::from(dpi_scale);
-    let (ids, _) = id_bytes.as_chunks::<8>();
-    let (depths, _) = depth_bytes.as_chunks::<4>();
-
-    for (pixel, (id, depth)) in ids
-        .iter()
-        .zip(depths)
-        .take(width.saturating_mul(h as usize))
-        .enumerate()
-    {
-        let id = u64::from_le_bytes(*id);
-        if id == 0 {
-            continue;
-        }
-        let depth = f32::from_le_bytes(*depth);
-        let index = *indices.entry(id).or_insert_with(|| {
-            let index = winners.len();
-            winners.push((id, depth, pixel));
-            index
-        });
-        // Keep the first pixel at equal depths and retain encounter order across IDs.
-        if let Some(winner) = winners.get_mut(index)
-            && depth > winner.1
-        {
-            *winner = (id, depth, pixel);
-        }
-    }
-    // Sort nearest-first (highest Reversed-Z depth first).
-    winners.sort_by(|a, b| b.1.total_cmp(&a.1));
-    if winners.is_empty() {
+    let height = h as usize;
+    if width == 0 || height == 0 {
         return Vec::new();
     }
+    let id_row_bytes = width.saturating_mul(8);
+    let depth_row_bytes = width.saturating_mul(4);
+    scratch.indices.clear();
+    scratch.winners.clear();
+    let inv_dpi = 1.0 / f64::from(dpi_scale);
+
+    // 1-entry horizontal run-length cache with register-resident best depth: skips both hash
+    // lookups and `winners` loads/bounds checks on consecutive pixels of the same pick ID.
+    let mut last_id: u64 = 0;
+    let mut last_idx: usize = 0;
+    let mut last_depth: f32 = f32::NEG_INFINITY;
+
+    for row in 0..height {
+        let id_start = row.saturating_mul(id_stride);
+        let depth_start = row.saturating_mul(depth_stride);
+        let (Some(id_row), Some(depth_row)) = (
+            id_bytes.get(id_start..id_start.saturating_add(id_row_bytes)),
+            depth_bytes.get(depth_start..depth_start.saturating_add(depth_row_bytes)),
+        ) else {
+            break;
+        };
+        let (ids, _) = id_row.as_chunks::<8>();
+        let (depths, _) = depth_row.as_chunks::<4>();
+        let row_base = row.saturating_mul(width);
+        for (col, (id_raw, depth_raw)) in ids.iter().zip(depths).enumerate() {
+            let id = u64::from_le_bytes(*id_raw);
+            if id == 0 {
+                continue;
+            }
+            let depth = f32::from_le_bytes(*depth_raw);
+            let pixel = row_base.saturating_add(col) as u32;
+            if id == last_id {
+                if depth > last_depth {
+                    last_depth = depth;
+                    if let Some(winner) = scratch.winners.get_mut(last_idx) {
+                        winner.1 = depth;
+                        winner.2 = pixel;
+                    }
+                }
+                continue;
+            }
+            // Keep the first pixel at equal depths and retain encounter order across IDs.
+            match scratch.indices.entry(id) {
+                Entry::Occupied(entry) => {
+                    let index = *entry.get() as usize;
+                    last_id = id;
+                    last_idx = index;
+                    if let Some(winner) = scratch.winners.get_mut(index) {
+                        if depth > winner.1 {
+                            winner.1 = depth;
+                            winner.2 = pixel;
+                            last_depth = depth;
+                        } else {
+                            last_depth = winner.1;
+                        }
+                    }
+                }
+                Entry::Vacant(entry) => {
+                    let index = scratch.winners.len();
+                    let idx_u32 = u32::try_from(index).unwrap_or(u32::MAX);
+                    entry.insert(idx_u32);
+                    scratch.winners.push((id, depth, pixel));
+                    last_id = id;
+                    last_idx = index;
+                    last_depth = depth;
+                }
+            }
+        }
+    }
+    if scratch.winners.is_empty() {
+        return Vec::new();
+    }
+    // Sort nearest-first (highest Reversed-Z depth first).
+    scratch.winners.sort_by(|a, b| b.1.total_cmp(&a.1));
     let unproject = camera.depth_unprojector(logical);
-    winners
-        .into_iter()
-        .map(|(id, depth, pixel)| {
-            let col = (pixel % width) as u32;
-            let row = (pixel / width) as u32;
+    let width_u32 = w;
+    scratch
+        .winners
+        .iter()
+        .map(|&(id, depth, pixel)| {
+            let col = pixel % width_u32;
+            let row = pixel / width_u32;
             let screen_pt = Vec2::new(
                 (f64::from(x0.saturating_add(col)) + 0.5) * inv_dpi,
                 (f64::from(y0.saturating_add(row)) + 0.5) * inv_dpi,
@@ -2899,5 +3066,96 @@ mod tests {
             first.world_pos,
             camera.unproject_depth(Vec2::new(2.25, 2.25), 0.5, logical)
         );
+    }
+
+    #[test]
+    fn pick_decoding_handles_padded_row_strides_runs_ties_and_scratch_reuse() {
+        let a = PickId::new(1, 1, 1);
+        let b = PickId::new(1, 2, 2);
+        let c = PickId::new(1, 3, 3);
+        let zero = PickId::NONE;
+        let width = 4usize;
+        let height = 3usize;
+        let id_stride = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
+        let depth_stride = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
+        let mut id_bytes = vec![0xAAu8; id_stride * height];
+        let mut depth_bytes = vec![0xBBu8; depth_stride * height];
+
+        let rows_id = [[zero, a, a, b], [a, c, c, zero], [b, b, c, a]];
+        let rows_depth = [
+            [0.9_f32, 0.4, 0.6, 0.7],
+            [0.6, 0.7, 0.5, 0.99],
+            [0.7, 0.7, 0.8, 0.2],
+        ];
+        for r in 0..height {
+            for col in 0..width {
+                let id_off = r * id_stride + col * 8;
+                id_bytes[id_off..id_off + 8]
+                    .copy_from_slice(&rows_id[r][col].to_u64().to_le_bytes());
+                let d_off = r * depth_stride + col * 4;
+                depth_bytes[d_off..d_off + 4].copy_from_slice(&rows_depth[r][col].to_le_bytes());
+            }
+        }
+        let camera =
+            Camera::perspective_3d(Vec3::new(0.0, -4.0, 0.0), Vec3::ZERO, Vec3::Z, 1.0, 0.1);
+        let logical = Vec2::new(16.0, 12.0);
+        let mut scratch = PickDecodeScratch::default();
+        let hits = decode_pick_hits_strided(
+            &camera,
+            logical,
+            1.0,
+            [1, 2, width as u32, height as u32],
+            &id_bytes,
+            id_stride,
+            &depth_bytes,
+            depth_stride,
+            &mut scratch,
+        );
+        // Nearest-first: c (0.8 at col=2,row=2), b (0.7 at col=3,row=0 — first pixel tie),
+        // a (0.6 at col=2,row=0 — first pixel tie before row=1 col=0).
+        assert_eq!(hits.iter().map(|h| h.id).collect::<Vec<_>>(), [c, b, a]);
+        assert_eq!(
+            hits[0].world_pos,
+            camera.unproject_depth(Vec2::new(3.5, 4.5), 0.8, logical)
+        );
+        assert_eq!(
+            hits[1].world_pos,
+            camera.unproject_depth(Vec2::new(4.5, 2.5), 0.7, logical)
+        );
+        assert_eq!(
+            hits[2].world_pos,
+            camera.unproject_depth(Vec2::new(3.5, 2.5), 0.6, logical)
+        );
+
+        // Reusing the same scratch for a tiny 1x1 pick must leave zero stale hits behind.
+        let single_id = b.to_u64().to_le_bytes();
+        let single_depth = 0.3_f32.to_le_bytes();
+        let reused = decode_pick_hits_strided(
+            &camera,
+            logical,
+            1.0,
+            [0, 0, 1, 1],
+            &single_id,
+            8,
+            &single_depth,
+            4,
+            &mut scratch,
+        );
+        assert_eq!(reused.len(), 1);
+        assert_eq!(reused[0].id, b);
+
+        // Hostile zero-size region never panics.
+        let empty = decode_pick_hits_strided(
+            &camera,
+            logical,
+            1.0,
+            [0, 0, 0, 4],
+            &id_bytes,
+            id_stride,
+            &depth_bytes,
+            depth_stride,
+            &mut scratch,
+        );
+        assert!(empty.is_empty());
     }
 }
