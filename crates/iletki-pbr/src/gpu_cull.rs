@@ -1284,9 +1284,10 @@ impl PbrCullView {
         encoder.clear_buffer(counts, 0, None);
         let (wg_x, wg_y, _) =
             dispatch_grid_2d(scene.item_count, WORKGROUP_SIZE, pipelines.max_wg_x);
+        let gpu_timer = crate::trace::PassTimer::new("iletki-pbr csm cull");
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("iletki-pbr csm cull"),
-            timestamp_writes: None,
+            timestamp_writes: gpu_timer.compute_writes(),
         });
         pass.set_pipeline(&pipelines.csm_cull);
         pass.set_bind_group(0, bg, &[]);
@@ -1305,27 +1306,30 @@ impl PbrCullView {
             dispatch_grid_2d(scene.item_count, WORKGROUP_SIZE, pipelines.max_wg_x);
         let bucket_wgs = scene.bucket_count.div_ceil(WORKGROUP_SIZE).max(1);
         {
+            let gpu_timer = crate::trace::PassTimer::new("iletki-pbr gpu cull p1 count");
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("iletki-pbr gpu cull p1 count"),
-                timestamp_writes: None,
+                timestamp_writes: gpu_timer.compute_writes(),
             });
             pass.set_pipeline(&pipelines.p1_count);
             pass.set_bind_group(0, &self.main_bg, &[]);
             pass.dispatch_workgroups(wg_x, wg_y, 1);
         }
         {
+            let gpu_timer = crate::trace::PassTimer::new("iletki-pbr gpu cull p1 prefix");
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("iletki-pbr gpu cull p1 prefix"),
-                timestamp_writes: None,
+                timestamp_writes: gpu_timer.compute_writes(),
             });
             pass.set_pipeline(&pipelines.p1_prefix);
             pass.set_bind_group(0, &self.main_bg, &[]);
             pass.dispatch_workgroups(bucket_wgs, 1, 1);
         }
         {
+            let gpu_timer = crate::trace::PassTimer::new("iletki-pbr gpu cull p1 scatter");
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("iletki-pbr gpu cull p1 scatter"),
-                timestamp_writes: None,
+                timestamp_writes: gpu_timer.compute_writes(),
             });
             pass.set_pipeline(&pipelines.p1_scatter);
             pass.set_bind_group(0, &self.main_bg, &[]);
@@ -1361,9 +1365,10 @@ impl PbrCullView {
         };
         let (wg_x, wg_y, _) =
             dispatch_grid_2d(scene.item_count, WORKGROUP_SIZE, pipelines.max_wg_x);
+        let gpu_timer = crate::trace::PassTimer::new("iletki-pbr gpu cull p2 hiz");
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("iletki-pbr gpu cull p2 hiz"),
-            timestamp_writes: None,
+            timestamp_writes: gpu_timer.compute_writes(),
         });
         pass.set_pipeline(&pipelines.p2_hiz);
         pass.set_bind_group(0, &self.main_bg, &[]);

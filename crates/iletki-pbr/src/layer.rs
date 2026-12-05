@@ -43,6 +43,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_MESH_ID: AtomicU64 = AtomicU64::new(1);
 
+/// GPU timestamp span labels for the shadow cascades in profiling captures.
+const CSM_CASCADE_SPANS: [&str; 3] = [
+    "iletki-pbr csm cascade 0",
+    "iletki-pbr csm cascade 1",
+    "iletki-pbr csm cascade 2",
+];
+
 const UNIFORM_VS_SUFFIX: &str = r#"
 struct PbrObjectUniform {
     offset_rel: vec3<f32>,
@@ -2529,6 +2536,7 @@ impl<W> ViewportLayer<W> for PbrScene3DLayer {
         }
 
         let res = atlas.resolution;
+        let gpu_timer = crate::trace::PassTimer::new("iletki-pbr csm shadow pass");
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("iletki-pbr csm shadow pass"),
             color_attachments: &[],
@@ -2540,7 +2548,7 @@ impl<W> ViewportLayer<W> for PbrScene3DLayer {
                 }),
                 stencil_ops: None,
             }),
-            timestamp_writes: None,
+            timestamp_writes: gpu_timer.render_writes(),
             occlusion_query_set: None,
             multiview_mask: None,
         });
@@ -2572,30 +2580,39 @@ impl<W> ViewportLayer<W> for PbrScene3DLayer {
                     (ci as u64).saturating_mul(u64::from(scene.total_shadow_draws));
                 let cascade_cnt_base =
                     (ci as u64).saturating_mul(u64::from(scene.shadow_bucket_count));
-                for (sb_idx, sb) in scene.shadow_buckets.iter().enumerate() {
-                    if sb.max_draws == 0 {
-                        continue;
+                let label = CSM_CASCADE_SPANS
+                    .get(ci)
+                    .copied()
+                    .unwrap_or("iletki-pbr csm cascade");
+                crate::trace::in_pass(&mut pass, label, |pass| {
+                    for (sb_idx, sb) in scene.shadow_buckets.iter().enumerate() {
+                        if sb.max_draws == 0 {
+                            continue;
+                        }
+                        let Some(slots) = sb.page.slots() else {
+                            continue;
+                        };
+                        pass.set_vertex_buffer(0, sb.page.positions().slice(..));
+                        pass.set_vertex_buffer(1, slots.slice(..));
+                        pass.set_index_buffer(
+                            sb.page.indices().slice(..),
+                            wgpu::IndexFormat::Uint16,
+                        );
+                        let indirect_off = cascade_arg_base
+                            .saturating_add(u64::from(sb.indirect_base))
+                            .saturating_mul(DRAW_INDEXED_INDIRECT_STRIDE);
+                        let count_off = cascade_cnt_base
+                            .saturating_add(sb_idx as u64)
+                            .saturating_mul(4);
+                        pass.multi_draw_indexed_indirect_count(
+                            shadow_args,
+                            indirect_off,
+                            shadow_counts,
+                            count_off,
+                            sb.max_draws,
+                        );
                     }
-                    let Some(slots) = sb.page.slots() else {
-                        continue;
-                    };
-                    pass.set_vertex_buffer(0, sb.page.positions().slice(..));
-                    pass.set_vertex_buffer(1, slots.slice(..));
-                    pass.set_index_buffer(sb.page.indices().slice(..), wgpu::IndexFormat::Uint16);
-                    let indirect_off = cascade_arg_base
-                        .saturating_add(u64::from(sb.indirect_base))
-                        .saturating_mul(DRAW_INDEXED_INDIRECT_STRIDE);
-                    let count_off = cascade_cnt_base
-                        .saturating_add(sb_idx as u64)
-                        .saturating_mul(4);
-                    pass.multi_draw_indexed_indirect_count(
-                        shadow_args,
-                        indirect_off,
-                        shadow_counts,
-                        count_off,
-                        sb.max_draws,
-                    );
-                }
+                });
             }
             return;
         }

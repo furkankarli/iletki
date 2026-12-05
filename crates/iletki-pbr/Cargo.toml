@@ -10,6 +10,10 @@ repository.workspace = true
 readme = "README.md"
 documentation = "https://docs.rs/iletki-pbr"
 
+[features]
+# Benchmark captures: GPU pass timings (native only, no new dependencies).
+profiling = ["iletki-wgpu/profiling"]
+
 [dependencies]
 iletki-core.workspace = true
 iletki-wgpu.workspace = true

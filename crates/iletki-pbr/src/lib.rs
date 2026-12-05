@@ -18,6 +18,7 @@ pub mod mesh;
 mod object_table;
 mod packing;
 mod page;
+mod trace;
 
 pub use environment::{DirectionalLight, EnvironmentPreset, PbrEnvironment, ShadowConfig, ToneMap};
 pub use layer::{PbrGeometryStats, PbrMeshId, PbrPlugin, PbrScene3DLayer};

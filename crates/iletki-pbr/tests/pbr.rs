@@ -671,3 +671,102 @@ fn pbr_mirrored_closed_solid_backface_cull_and_varying_picks_parity() {
         "varying per-vertex PickIds on mirrored box must resolve distinct face sub-IDs, got {subs:?}"
     );
 }
+
+#[cfg(feature = "profiling")]
+#[test]
+fn csm_shadow_pass_reports_gpu_timing_without_changing_the_image() {
+    use iletki_wgpu::profiling;
+
+    let instance =
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    let Ok(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::LowPower,
+        ..wgpu::RequestAdapterOptions::default()
+    })) else {
+        return;
+    };
+    if !adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+        return;
+    }
+    let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("iletki-pbr profiling test device"),
+        required_features: wgpu::Features::TIMESTAMP_QUERY
+            | (adapter.features() & wgpu::Features::DEPTH32FLOAT_STENCIL8),
+        ..wgpu::DeviceDescriptor::default()
+    })) else {
+        return;
+    };
+
+    let utm = Vec3::new(661_858.0, 4_491_159.0, 120.0);
+    let mut layer = PbrScene3DLayer::new(10);
+    let matte = layer.insert_material(PbrMaterial::metallic_roughness(
+        [0.85, 0.85, 0.85, 1.0],
+        0.0,
+        0.9,
+    ));
+    for (i, (min, max)) in [
+        (Vec3::new(-6.0, -6.0, -0.2), Vec3::new(6.0, 6.0, 0.0)),
+        (Vec3::new(-1.2, -1.2, 2.2), Vec3::new(1.2, 1.2, 2.7)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut mesh = PbrMesh::at_origin(utm).with_material(matte);
+        mesh.push_box(min, max, PickId::new(10, i as u32 + 1, 0));
+        layer.insert_mesh(mesh);
+    }
+    layer.set_environment(PbrEnvironment {
+        sun: DirectionalLight {
+            direction: Vec3::new(0.0, 0.0, -1.0),
+            color: [1.0, 1.0, 1.0],
+            intensity: 4.5,
+        },
+        shadows: ShadowConfig {
+            enabled: true,
+            ..ShadowConfig::default()
+        },
+        ..PbrEnvironment::default()
+    });
+    let mut host = ViewportHost::new(
+        &device,
+        ViewportConfig {
+            color_format: wgpu::TextureFormat::Rgba8Unorm,
+            msaa_samples: 1,
+            upload_budget: UploadBudget::UNLIMITED,
+            initial_px: [96, 64],
+            ..ViewportConfig::default()
+        },
+    )
+    .unwrap();
+    *host.camera_mut() = Camera::perspective_3d(
+        utm + Vec3::new(0.0, -7.5, 2.0),
+        utm + Vec3::new(0.0, 0.0, 0.3),
+        Vec3::Z,
+        45.0_f64.to_radians(),
+        0.1,
+    );
+    let frame = |host: &mut ViewportHost, layer: &mut PbrScene3DLayer| {
+        let mut enc = device.create_command_encoder(&Default::default());
+        host.render_to_texture(&device, &queue, &mut enc, &(), &mut [layer]);
+        queue.submit([enc.finish()]);
+    };
+    frame(&mut host, &mut layer);
+    let before = host.readback_rgba_blocking(&device, &queue).unwrap();
+
+    // On-demand hosts reuse the cached frame; touching the camera repaints the same view.
+    let _ = host.camera_mut();
+    profiling::begin(&device);
+    frame(&mut host, &mut layer);
+    let capture = profiling::finish(&device, &queue).unwrap();
+    let after = host.readback_rgba_blocking(&device, &queue).unwrap();
+
+    assert!(
+        capture
+            .gpu
+            .iter()
+            .any(|(label, _)| *label == "iletki-pbr csm shadow pass"),
+        "missing CSM timing in {:?}",
+        capture.gpu
+    );
+    assert_eq!(before.pixels, after.pixels, "a capture changed the image");
+}

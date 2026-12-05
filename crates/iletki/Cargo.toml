@@ -31,7 +31,13 @@ threaded = [
     "iletki-points?/threaded",
     "iletki-io?/threaded",
 ]
-profiling = ["wgpu", "iletki-wgpu/profiling", "iletki-3d?/profiling", "iletki-kit?/profiling"]
+profiling = [
+    "wgpu",
+    "iletki-wgpu/profiling",
+    "iletki-3d?/profiling",
+    "iletki-kit?/profiling",
+    "iletki-pbr?/profiling",
+]
 
 [[example]]
 name = "webgpu_smoke"
