@@ -1,6 +1,7 @@
 // Wide mesh edges (`Scene3DLayer::set_edge_style`): each segment of an edge line list is drawn as
-// a screen-space quad of six vertices, pulled from the chunk's own edge vertex buffer. Appended
-// to the mesh shader (and the storage-transform WGSL for packed pages).
+// a screen-space quad of four unique vertices with a shared pattern index buffer
+// (`[0, 1, 2, 0, 2, 3] + 4k`), pulled from the edge vertex buffer. Section clip planes are applied
+// along the 1D segment in the vertex shader so the fragment stage needs no `pos_rel` or clip loop.
 
 struct WideEdgeParams {
     // Edge width in logical pixels.
@@ -33,10 +34,14 @@ var<uniform> wide_params: WideEdgeParams;
 
 struct WideEdgeOut {
     @builtin(position) clip_pos: vec4<f32>,
-    @location(0) pos_rel: vec3<f32>,
-    @location(1) color: vec4<f32>,
+    @location(0) color: vec4<f32>,
     // Pixel coordinates along and across the segment, and the segment length in pixels.
-    @location(2) @interpolate(linear) local: vec3<f32>,
+    @location(1) @interpolate(linear) local: vec3<f32>,
+};
+
+struct WideHiddenOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) @interpolate(linear) local: vec3<f32>,
 };
 
 fn wide_vertex_position(i: u32) -> vec3<f32> {
@@ -49,19 +54,18 @@ fn wide_vertex_color(i: u32) -> vec4<f32> {
     return unpack4x8unorm(wide_attrs[word]);
 }
 
-// The first line-list vertex of the segment `vertex_index` belongs to.
+// The first line-list vertex of the segment `vertex_index` belongs to (4 unique vertices/segment).
 fn wide_segment_start(vertex_index: u32) -> u32 {
-    return (vertex_index / 6u) * 2u;
+    return (vertex_index >> 2u) << 1u;
 }
 
-// Corner `vertex_index % 6` of the quad: which end (0 start, 1 end) and which side (-1, +1).
+// Corner `vertex_index & 3u` of the quad: which end (0 start, 1 end) and which side (-1, +1).
+// Pattern indices `[0, 1, 2, 0, 2, 3]` preserve the exact ABC / ACD triangulation.
 fn wide_corner(vertex_index: u32) -> vec2<f32> {
-    switch (vertex_index % 6u) {
+    switch (vertex_index & 3u) {
         case 0u: { return vec2<f32>(0.0, -1.0); }
         case 1u: { return vec2<f32>(1.0, -1.0); }
         case 2u: { return vec2<f32>(1.0, 1.0); }
-        case 3u: { return vec2<f32>(0.0, -1.0); }
-        case 4u: { return vec2<f32>(1.0, 1.0); }
         default: { return vec2<f32>(0.0, 1.0); }
     }
 }
@@ -69,57 +73,71 @@ fn wide_corner(vertex_index: u32) -> vec2<f32> {
 fn wide_offscreen() -> WideEdgeOut {
     var out: WideEdgeOut;
     out.clip_pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
-    out.pos_rel = vec3<f32>(0.0);
     out.color = vec4<f32>(0.0);
     out.local = vec3<f32>(0.0);
     return out;
 }
 
+fn wide_hidden_offscreen() -> WideHiddenOut {
+    var out: WideHiddenOut;
+    out.clip_pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+    out.local = vec3<f32>(0.0);
+    return out;
+}
+
+struct WideQuadGeom {
+    clip_pos: vec4<f32>,
+    local: vec3<f32>,
+    // Homogeneous parameter along the quad in [0, 1] for perspective-interpolated attributes.
+    u: f32,
+    valid: bool,
+};
+
 // Expands the segment `start`..`start + 1` (line-list vertices) under `placement` into corner
-// `vertex_index % 6` of its screen-space quad, `width_px` logical pixels wide.
-fn wide_edge_vertex(
+// `vertex_index & 3u` of its screen-space quad, `width_px` logical pixels wide.
+fn wide_quad_geom(
     vertex_index: u32,
     start: u32,
     placement: ObjectUniforms,
     width_px: f32,
-) -> WideEdgeOut {
+    apply_clip_planes: bool,
+) -> WideQuadGeom {
+    var g: WideQuadGeom;
+    g.valid = false;
+    let half_vp = iletki_camera.viewport_px * 0.5;
+    if (half_vp.x <= 0.0 || half_vp.y <= 0.0) {
+        return g;
+    }
     let corner = wide_corner(vertex_index);
-    var a: VertIn;
-    a.position = wide_vertex_position(start);
-    a.normal = vec3<f32>(0.0);
-    a.color = wide_vertex_color(start);
-    var b: VertIn;
-    b.position = wide_vertex_position(start + 1u);
-    b.normal = vec3<f32>(0.0);
-    b.color = wide_vertex_color(start + 1u);
-    let va = mesh_vertex_with_object(a, placement);
-    let vb = mesh_vertex_with_object(b, placement);
-    var ca = va.clip_pos;
-    var cb = vb.clip_pos;
-    var pa = va.pos_rel;
-    var pb = vb.pos_rel;
+    var pa = object_position(placement, wide_vertex_position(start));
+    var pb = object_position(placement, wide_vertex_position(start + 1u));
+    var ca = iletki_project_3d(pa);
+    var cb = iletki_project_3d(pb);
     // Keep the part in front of the near plane (Reversed-Z: `z <= w`).
     let da = ca.w - ca.z;
     let db = cb.w - cb.z;
     if (da < 0.0 && db < 0.0) {
-        return wide_offscreen();
+        return g;
     }
     if (da < 0.0) {
         let t = da / (da - db);
         ca = mix(ca, cb, t);
-        pa = mix(pa, pb, t);
+        if (apply_clip_planes) {
+            pa = mix(pa, pb, t);
+        }
     } else if (db < 0.0) {
         let t = db / (db - da);
         cb = mix(cb, ca, t);
-        pb = mix(pb, pa, t);
+        if (apply_clip_planes) {
+            pb = mix(pb, pa, t);
+        }
     }
     if (ca.w <= 0.0 || cb.w <= 0.0) {
-        return wide_offscreen();
+        return g;
     }
     // The same depth pull-in as hardware-line edges (`edge_vertex_with_object`).
     ca.z = min(ca.z * 1.0008 + 1e-5, ca.w);
     cb.z = min(cb.z * 1.0008 + 1e-5, cb.w);
-    let half_vp = iletki_camera.viewport_px * 0.5;
     let sa = ca.xy / ca.w * half_vp;
     let sb = cb.xy / cb.w * half_vp;
     let delta = sb - sa;
@@ -130,19 +148,104 @@ fn wide_edge_vertex(
     // Room for the coverage ramp (antialiased) or for the hard side's pixel centres.
     let reach = half_width + select(0.5, 1.0, wide_params.antialiased > 0.5);
     let at_end = corner.x > 0.5;
-    let along = select(-reach, reach, at_end);
-    let offset = dir * along + normal * (corner.y * reach);
-    var clip = select(ca, cb, at_end);
-    clip = vec4<f32>(clip.xy + offset / half_vp * clip.w, clip.zw);
-    // World position for section clipping, carried past the end by the same pixel distance.
-    let end_pos = select(pa, pb, at_end);
-    let past = select(0.0, reach / len, len > 1e-6);
-    let pos_rel = end_pos + (pb - pa) * select(-past, past, at_end);
+
+    var u_min = 0.0;
+    var u_max = 1.0;
+    if (apply_clip_planes) {
+        let count = min(iletki_camera.clip_plane_count, 6u);
+        if (count > 0u) {
+            // World position carried past the ends by the same pixel reach as the quad corners.
+            let past = select(0.0, reach / len, len > 1e-6);
+            let dp = pb - pa;
+            let pa_ext = pa - dp * past;
+            let pb_ext = pb + dp * past;
+            for (var i: u32 = 0u; i < count; i = i + 1u) {
+                let plane = iletki_camera.clip_planes[i];
+                let fa = dot(plane.xyz, pa_ext) + plane.w + ILETKI_CLIP_TOLERANCE;
+                let fb = dot(plane.xyz, pb_ext) + plane.w + ILETKI_CLIP_TOLERANCE;
+                if (fa < 0.0 && fb < 0.0) {
+                    return g;
+                }
+                if (fa < 0.0) {
+                    let denom = fa - fb;
+                    u_min = max(u_min, select(1.0, fa / denom, denom != 0.0));
+                } else if (fb < 0.0) {
+                    let denom = fa - fb;
+                    u_max = min(u_max, select(0.0, fa / denom, denom != 0.0));
+                }
+            }
+            if (u_min > u_max) {
+                return g;
+            }
+        }
+    }
+
+    if (u_min > 0.0 || u_max < 1.0) {
+        let u = select(u_min, u_max, at_end);
+        let side = normal * (corner.y * reach);
+        let off0 = dir * (-reach) + side;
+        let off1 = dir * reach + side;
+        let v0 = vec4<f32>(ca.xy + off0 / half_vp * ca.w, ca.zw);
+        let v1 = vec4<f32>(cb.xy + off1 / half_vp * cb.w, cb.zw);
+        g.clip_pos = mix(v0, v1, u);
+        // `local` uses `@interpolate(linear)` (screen-space), so evaluate at screen fraction `s`.
+        let denom_w = (1.0 - u) * ca.w + u * cb.w;
+        let s = select(u, (u * cb.w) / denom_w, denom_w > 0.0);
+        g.local = vec3<f32>(mix(-reach, len + reach, s), corner.y * reach, len);
+        g.u = u;
+    } else {
+        let along = select(-reach, reach, at_end);
+        let offset = dir * along + normal * (corner.y * reach);
+        var clip = select(ca, cb, at_end);
+        clip = vec4<f32>(clip.xy + offset / half_vp * clip.w, clip.zw);
+        g.clip_pos = clip;
+        g.local = vec3<f32>(select(-reach, len + reach, at_end), corner.y * reach, len);
+        g.u = select(0.0, 1.0, at_end);
+    }
+    g.valid = true;
+    return g;
+}
+
+fn wide_edge_vertex(
+    vertex_index: u32,
+    start: u32,
+    placement: ObjectUniforms,
+    width_px: f32,
+    apply_clip_planes: bool,
+) -> WideEdgeOut {
+    let g = wide_quad_geom(vertex_index, start, placement, width_px, apply_clip_planes);
+    if (!g.valid) {
+        return wide_offscreen();
+    }
+    var raw_color: vec4<f32>;
+    if (g.u <= 0.0) {
+        raw_color = wide_vertex_color(start);
+    } else if (g.u >= 1.0) {
+        raw_color = wide_vertex_color(start + 1u);
+    } else {
+        raw_color = mix(wide_vertex_color(start), wide_vertex_color(start + 1u), g.u);
+    }
     var out: WideEdgeOut;
-    out.clip_pos = clip;
-    out.pos_rel = pos_rel;
-    out.color = select(va.color, vb.color, at_end);
-    out.local = vec3<f32>(select(-reach, len + reach, at_end), corner.y * reach, len);
+    out.clip_pos = g.clip_pos;
+    out.color = object_color(placement, raw_color);
+    out.local = g.local;
+    return out;
+}
+
+fn wide_hidden_vertex(
+    vertex_index: u32,
+    start: u32,
+    placement: ObjectUniforms,
+    width_px: f32,
+    apply_clip_planes: bool,
+) -> WideHiddenOut {
+    let g = wide_quad_geom(vertex_index, start, placement, width_px, apply_clip_planes);
+    if (!g.valid) {
+        return wide_hidden_offscreen();
+    }
+    var out: WideHiddenOut;
+    out.clip_pos = g.clip_pos;
+    out.local = g.local;
     return out;
 }
 
@@ -160,7 +263,8 @@ fn wide_edge_coverage(local: vec3<f32>, width_px: f32) -> f32 {
 // The edge's colour and coverage at the depth of its centre line. The layer's faces are pushed
 // back by their own slope over the edge's reach while edges are wide (`face_bias`), so the faces
 // an edge bounds never cover its sides.
-fn wide_edge_color(in: WideEdgeOut) -> vec4<f32> {
+@fragment
+fn fs_wide_edge(in: WideEdgeOut) -> @location(0) vec4<f32> {
     let coverage = wide_edge_coverage(in.local, wide_params.width_px);
     if (coverage <= 0.0) {
         discard;
@@ -168,21 +272,9 @@ fn wide_edge_color(in: WideEdgeOut) -> vec4<f32> {
     return vec4<f32>(iletki_color_to_target(in.color.rgb), in.color.a * coverage);
 }
 
-@fragment
-fn fs_wide_edge(in: WideEdgeOut) -> @location(0) vec4<f32> {
-    if (iletki_is_clipped(in.pos_rel)) {
-        discard;
-    }
-    return wide_edge_color(in);
-}
-
-@fragment
-fn fs_wide_edge_unclipped(in: WideEdgeOut) -> @location(0) vec4<f32> {
-    return wide_edge_color(in);
-}
-
 // Hidden edges: the style's colour and width, dashed from each segment's start.
-fn wide_hidden_color(in: WideEdgeOut) -> vec4<f32> {
+@fragment
+fn fs_wide_hidden(in: WideHiddenOut) -> @location(0) vec4<f32> {
     var coverage = wide_edge_coverage(in.local, wide_params.hidden_width_px);
     if (wide_params.dash_px > 0.0) {
         let dash = wide_params.dash_px * iletki_camera.dpi_scale;
@@ -195,17 +287,4 @@ fn wide_hidden_color(in: WideEdgeOut) -> vec4<f32> {
     }
     let c = wide_params.hidden_color;
     return vec4<f32>(iletki_color_to_target(c.rgb), c.a * coverage);
-}
-
-@fragment
-fn fs_wide_hidden(in: WideEdgeOut) -> @location(0) vec4<f32> {
-    if (iletki_is_clipped(in.pos_rel)) {
-        discard;
-    }
-    return wide_hidden_color(in);
-}
-
-@fragment
-fn fs_wide_hidden_unclipped(in: WideEdgeOut) -> @location(0) vec4<f32> {
-    return wide_hidden_color(in);
 }

@@ -42,22 +42,22 @@ const FLAG_CLOSED_SOLID: u32 = 1 << 8;
 const CULL_FLAG_BACKFACE: u32 = 1 << 0;
 const CULL_FLAG_PERSPECTIVE: u32 = 1 << 1;
 
-/// Hidden-edge list: one indirect draw per edge item that passes the frustum and section tests
-/// (`vis_state` of Phase 1), whatever the Hi-Z says. Runs after Phase 1, before Phase 2
-/// rewrites `vis_state`. Hidden edges are always quads, so ranges are three times longer.
+/// Hidden-edge list: one indexed indirect draw per edge item that passes the frustum and section
+/// tests (`vis_state` of Phase 1), whatever the Hi-Z says. Runs after Phase 1, before Phase 2
+/// rewrites `vis_state`. Hidden edges are always indexed four-vertex quads (six indices/segment).
 const HIDDEN_SUFFIX: &str = r#"
 struct HiddenEdgeParams {
     repeated_count: u32,
-    vertex_scale: u32,
     _pad0: u32,
     _pad1: u32,
+    _pad2: u32,
 };
 
 @group(0) @binding(8)
 var<uniform> hidden_params: HiddenEdgeParams;
 
 @group(0) @binding(9)
-var<storage, read_write> hidden_args: array<DrawArgs>;
+var<storage, read_write> hidden_args: array<DrawIndexedArgs>;
 
 @group(0) @binding(10)
 var<storage, read_write> hidden_counts: array<atomic<u32>>;
@@ -76,18 +76,26 @@ fn cull_hidden_edges(@builtin(global_invocation_id) gid: vec3<u32>) {
     if ((item.flags & FLAG_HAS_EDGES) == 0u || (item.flags & FLAG_EDGE_INDEXED) != 0u) {
         return;
     }
-    let scale = hidden_params.vertex_scale;
+    let idx_count = (item.edge_count >> 1u) * 6u;
+    if (idx_count == 0u) {
+        return;
+    }
     let slot = atomicAdd(&hidden_counts[item.edge_bucket], 1u);
     if ((item.flags & FLAG_EDGE_REPEATED) != 0u) {
         hidden_instances[item.hidden_edge_instance_base + slot] = item.chunk_index;
         if (slot == 0u) {
             // `first_instance` names the count until `cull_hidden_finalize`.
             hidden_args[item.hidden_edge_base] =
-                DrawArgs(item.edge_count * scale, 0u, 0u, item.edge_bucket);
+                DrawIndexedArgs(idx_count, 0u, 0u, 0, item.edge_bucket);
         }
     } else {
-        hidden_args[item.hidden_edge_base + slot] =
-            DrawArgs(item.edge_count * scale, 1u, item.edge_first * scale, 0u);
+        hidden_args[item.hidden_edge_base + slot] = DrawIndexedArgs(
+            idx_count,
+            1u,
+            0u,
+            i32((item.edge_first >> 1u) * 4u),
+            0u,
+        );
     }
 }
 
@@ -98,7 +106,7 @@ fn cull_hidden_finalize(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let arg = hidden_args[idx];
-    if (arg.vertex_count != 0u) {
+    if (arg.index_count != 0u) {
         hidden_args[idx].instance_count = atomicLoad(&hidden_counts[arg.first_instance]);
         hidden_args[idx].first_instance = 0u;
     }
@@ -109,8 +117,7 @@ fn cull_hidden_finalize(@builtin(global_invocation_id) gid: vec3<u32>) {
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct HiddenEdgeParams {
     repeated_count: u32,
-    vertex_scale: u32,
-    _pad: [u32; 2],
+    _pad: [u32; 3],
 }
 
 const PHASE1_SUFFIX: &str = r#"
@@ -355,6 +362,14 @@ fn cull_phase2_finalize(@builtin(global_invocation_id) gid: vec3<u32>) {
             non_indexed_args[idx].first_instance = 0u;
         }
     }
+    if (idx < u.wide_edge_repeated_count) {
+        let dst = u.wide_edge_indexed_base + idx;
+        let arg = indexed_args[dst];
+        if (arg.index_count != 0u) {
+            indexed_args[dst].instance_count = atomicLoad(&bucket_counts[arg.first_instance]);
+            indexed_args[dst].first_instance = 0u;
+        }
+    }
 }
 "#;
 
@@ -423,26 +438,51 @@ fn cull_phase2(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
     if (has_edges && edge_vis) {
-        let edge_scale = max(u.edge_vertex_scale, 1u);
-        if ((item.flags & FLAG_EDGE_REPEATED) != 0u) {
-            // `edge_first` is the argument index of a repeated bucket, not a vertex.
-            emit_repeated(
-                item.edge_bucket,
-                item.edge_indirect_base,
-                item.edge_first,
-                item.edge_count * edge_scale,
-                item.chunk_index,
-                (item.flags & FLAG_EDGE_INDEXED) != 0u,
-            );
+        if (u.edge_vertex_scale > 1u && (item.flags & FLAG_EDGE_INDEXED) == 0u) {
+            let idx_count = (item.edge_count >> 1u) * 6u;
+            if (idx_count != 0u) {
+                if ((item.flags & FLAG_EDGE_REPEATED) != 0u) {
+                    emit_repeated(
+                        item.edge_bucket,
+                        item.edge_indirect_base,
+                        u.wide_edge_indexed_base + item.hidden_edge_base,
+                        idx_count,
+                        item.chunk_index,
+                        true,
+                    );
+                } else {
+                    emit_draw(
+                        item.edge_bucket,
+                        u.wide_edge_indexed_base + item.hidden_edge_base,
+                        0u,
+                        idx_count,
+                        i32((item.edge_first >> 1u) * 4u),
+                        true,
+                    );
+                }
+            }
         } else {
-            emit_draw(
-                item.edge_bucket,
-                item.edge_indirect_base,
-                item.edge_first * edge_scale,
-                item.edge_count * edge_scale,
-                0,
-                (item.flags & FLAG_EDGE_INDEXED) != 0u,
-            );
+            let edge_scale = max(u.edge_vertex_scale, 1u);
+            if ((item.flags & FLAG_EDGE_REPEATED) != 0u) {
+                // `edge_first` is the argument index of a repeated bucket, not a vertex.
+                emit_repeated(
+                    item.edge_bucket,
+                    item.edge_indirect_base,
+                    item.edge_first,
+                    item.edge_count * edge_scale,
+                    item.chunk_index,
+                    (item.flags & FLAG_EDGE_INDEXED) != 0u,
+                );
+            } else {
+                emit_draw(
+                    item.edge_bucket,
+                    item.edge_indirect_base,
+                    item.edge_first * edge_scale,
+                    item.edge_count * edge_scale,
+                    0,
+                    (item.flags & FLAG_EDGE_INDEXED) != 0u,
+                );
+            }
         }
     }
 }
@@ -467,8 +507,11 @@ pub(crate) struct CullViewUniforms {
     pub(crate) repeated_indexed_count: u32,
     pub(crate) repeated_non_indexed_count: u32,
     pub(crate) cull_flags: u32,
-    /// Vertices drawn per edge vertex: `0` or `1` for hardware lines, three for wide edges.
+    /// Vertices drawn per edge vertex: `0` or `1` for hardware lines, `> 1` for indexed wide quads.
     pub(crate) edge_vertex_scale: u32,
+    pub(crate) wide_edge_indexed_base: u32,
+    pub(crate) wide_edge_repeated_count: u32,
+    pub(crate) _pad_wide: [u32; 2],
 }
 
 impl CullViewUniforms {
@@ -530,6 +573,9 @@ impl CullViewUniforms {
             repeated_non_indexed_count: scene.repeated_non_indexed_count,
             cull_flags,
             edge_vertex_scale: 0,
+            wide_edge_indexed_base: scene.total_indexed,
+            wide_edge_repeated_count: scene.hidden_repeated_count,
+            _pad_wide: [0; 2],
         }
     }
 }
@@ -654,7 +700,7 @@ impl HiddenCullPipelines {
                     wgpu::BufferBindingType::Uniform,
                     size_of::<HiddenEdgeParams>() as u64,
                 ),
-                entry(9, storage(false), DRAW_NON_INDEXED_STRIDE),
+                entry(9, storage(false), DRAW_INDEXED_STRIDE),
                 entry(10, storage(false), 4),
                 entry(11, storage(false), 4),
             ],
@@ -1312,30 +1358,32 @@ impl GpuCullScene {
         }
     }
 
-    /// Replays the GPU-culled edge buckets as wide edges ([`crate::wide_edges`]): the culling
-    /// pass wrote their vertex ranges three times longer, and each page is bound at
-    /// `@group(2)` by `page_group`.
+    /// Replays the GPU-culled edge buckets as indexed wide-edge quads ([`crate::wide_edges`]):
+    /// each draw uses the shared `index_buf` (`[0, 1, 2, 0, 2, 3] + 4k`), and each page is bound
+    /// at `@group(2)` by `page_group`.
     pub(crate) fn paint_wide_edges<'a>(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
         view: &GpuCullView,
         storage_bg: &wgpu::BindGroup,
-        page: &wgpu::RenderPipeline,
-        repeated: &wgpu::RenderPipeline,
+        index_buf: &wgpu::Buffer,
+        pipelines: (&wgpu::RenderPipeline, &wgpu::RenderPipeline),
         page_group: impl Fn(&GeometryPage) -> Option<&'a wgpu::BindGroup>,
     ) {
         if !self.has_edges {
             return;
         }
+        let (page, repeated) = pipelines;
+        pass.set_index_buffer(index_buf.slice(..), wgpu::IndexFormat::Uint32);
         for (bucket_idx, bucket) in self.buckets.iter().enumerate() {
-            if bucket.kind != BucketKind::Edge || bucket.max_draws == 0 {
+            if bucket.kind != BucketKind::Edge || bucket.max_draws == 0 || bucket.indexed {
                 continue;
             }
             let Some(group) = page_group(&bucket.page) else {
                 continue;
             };
-            let indirect_offset =
-                u64::from(bucket.indirect_base).saturating_mul(DRAW_NON_INDEXED_STRIDE);
+            let indirect_offset = u64::from(self.total_indexed.saturating_add(bucket.hidden_base))
+                .saturating_mul(DRAW_INDEXED_STRIDE);
             if bucket.repeated_elements != 0 {
                 pass.set_pipeline(repeated);
                 pass.set_bind_group(1, storage_bg, &[]);
@@ -1344,8 +1392,8 @@ impl GpuCullScene {
                 let byte_end = u64::from(bucket.instance_base.saturating_add(bucket.max_draws))
                     .saturating_mul(4);
                 pass.set_vertex_buffer(0, view.repeated_instances_buf.slice(byte_start..byte_end));
-                pass.multi_draw_indirect_count(
-                    &view.non_indexed_args_buf,
+                pass.multi_draw_indexed_indirect_count(
+                    &view.indexed_args_buf,
                     indirect_offset,
                     &self.one_draw_count_buf,
                     0,
@@ -1355,8 +1403,8 @@ impl GpuCullScene {
                 pass.set_pipeline(page);
                 pass.set_bind_group(1, storage_bg, &[]);
                 pass.set_bind_group(2, group, &[]);
-                pass.multi_draw_indirect_count(
-                    &view.non_indexed_args_buf,
+                pass.multi_draw_indexed_indirect_count(
+                    &view.indexed_args_buf,
                     indirect_offset,
                     &view.bucket_counts_buf,
                     (bucket_idx as u64).saturating_mul(4),
@@ -1374,13 +1422,15 @@ impl GpuCullScene {
         pass: &mut wgpu::RenderPass<'_>,
         view: &GpuCullView,
         storage_bg: &wgpu::BindGroup,
-        page: &wgpu::RenderPipeline,
-        repeated: &wgpu::RenderPipeline,
+        index_buf: &wgpu::Buffer,
+        pipelines: (&wgpu::RenderPipeline, &wgpu::RenderPipeline),
         page_group: impl Fn(&GeometryPage) -> Option<&'a wgpu::BindGroup>,
     ) {
         let Some(hidden) = view.hidden.as_ref() else {
             return;
         };
+        let (page, repeated) = pipelines;
+        pass.set_index_buffer(index_buf.slice(..), wgpu::IndexFormat::Uint32);
         for (bucket_idx, bucket) in self.buckets.iter().enumerate() {
             if bucket.kind != BucketKind::Edge || bucket.max_draws == 0 || bucket.indexed {
                 continue;
@@ -1388,8 +1438,7 @@ impl GpuCullScene {
             let Some(group) = page_group(&bucket.page) else {
                 continue;
             };
-            let indirect_offset =
-                u64::from(bucket.hidden_base).saturating_mul(DRAW_NON_INDEXED_STRIDE);
+            let indirect_offset = u64::from(bucket.hidden_base).saturating_mul(DRAW_INDEXED_STRIDE);
             pass.set_bind_group(1, storage_bg, &[]);
             pass.set_bind_group(2, group, &[]);
             if bucket.repeated_elements != 0 {
@@ -1399,7 +1448,7 @@ impl GpuCullScene {
                     u64::from(bucket.hidden_instance_base.saturating_add(bucket.max_draws))
                         .saturating_mul(4);
                 pass.set_vertex_buffer(0, hidden.instances_buf.slice(byte_start..byte_end));
-                pass.multi_draw_indirect_count(
+                pass.multi_draw_indexed_indirect_count(
                     &hidden.args_buf,
                     indirect_offset,
                     &self.one_draw_count_buf,
@@ -1408,7 +1457,7 @@ impl GpuCullScene {
                 );
             } else {
                 pass.set_pipeline(page);
-                pass.multi_draw_indirect_count(
+                pass.multi_draw_indexed_indirect_count(
                     &hidden.args_buf,
                     indirect_offset,
                     &hidden.counts_buf,
@@ -1612,7 +1661,7 @@ impl HiddenEdgeLists {
             | wgpu::BufferUsages::COPY_DST;
         let args_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("iletki-3d gpu cull hidden edge args"),
-            size: u64::from(scene.hidden_draws.max(1)).saturating_mul(DRAW_NON_INDEXED_STRIDE),
+            size: u64::from(scene.hidden_draws.max(1)).saturating_mul(DRAW_INDEXED_STRIDE),
             usage: indirect,
             mapped_at_creation: false,
         });
@@ -1633,8 +1682,7 @@ impl HiddenEdgeLists {
             label: Some("iletki-3d gpu cull hidden edge params"),
             contents: bytemuck::bytes_of(&HiddenEdgeParams {
                 repeated_count: scene.hidden_repeated_count,
-                vertex_scale: crate::wide_edges::VERTEX_SCALE,
-                _pad: [0; 2],
+                _pad: [0; 3],
             }),
             usage: wgpu::BufferUsages::UNIFORM,
         });
@@ -1711,7 +1759,13 @@ impl GpuCullView {
             });
             let indexed_args_buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("iletki-3d gpu cull indexed args"),
-                size: u64::from(scene.total_indexed.max(1)).saturating_mul(DRAW_INDEXED_STRIDE),
+                size: u64::from(
+                    scene
+                        .total_indexed
+                        .saturating_add(scene.hidden_draws)
+                        .max(1),
+                )
+                .saturating_mul(DRAW_INDEXED_STRIDE),
                 usage: wgpu::BufferUsages::STORAGE
                     | wgpu::BufferUsages::INDIRECT
                     | wgpu::BufferUsages::COPY_DST,
@@ -1840,6 +1894,13 @@ impl GpuCullView {
                 Some(u64::from(scene.repeated_indexed_count).saturating_mul(DRAW_INDEXED_STRIDE)),
             );
         }
+        if scene.hidden_repeated_count != 0 {
+            encoder.clear_buffer(
+                &self.indexed_args_buf,
+                u64::from(scene.total_indexed).saturating_mul(DRAW_INDEXED_STRIDE),
+                Some(u64::from(scene.hidden_repeated_count).saturating_mul(DRAW_INDEXED_STRIDE)),
+            );
+        }
         if scene.repeated_non_indexed_count != 0 {
             encoder.clear_buffer(
                 &self.non_indexed_args_buf,
@@ -1907,7 +1968,7 @@ impl GpuCullView {
                 encoder.clear_buffer(
                     &hidden.args_buf,
                     0,
-                    Some(u64::from(hidden.repeated_count).saturating_mul(DRAW_NON_INDEXED_STRIDE)),
+                    Some(u64::from(hidden.repeated_count).saturating_mul(DRAW_INDEXED_STRIDE)),
                 );
             }
             {
@@ -1980,10 +2041,11 @@ impl GpuCullView {
             pass.set_bind_group(1, hiz_bg, &[]);
             pass.dispatch_workgroups(scene.item_count.div_ceil(64), 1, 1);
         }
-        if scene.has_repeated() {
+        if scene.has_repeated() || scene.hidden_repeated_count != 0 {
             let count = scene
                 .repeated_indexed_count
-                .max(scene.repeated_non_indexed_count);
+                .max(scene.repeated_non_indexed_count)
+                .max(scene.hidden_repeated_count);
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("iletki-3d gpu cull phase2 finalize"),
                 timestamp_writes: None,

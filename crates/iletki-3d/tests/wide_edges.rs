@@ -9,9 +9,9 @@
 
 use iletki_3d::{
     ChunkOptions, ContactShadowConfig, EdgeDash, EdgeStyle, GroundShadowConfig, HiddenEdgeStyle,
-    Mesh3D, Scene3DLayer, SectionCapColors, SectionCapConfig, SilhouetteConfig,
+    Mesh3D, Scene3DLayer, SectionCapColors, SectionCapConfig, SilhouetteConfig, Vertex3D,
 };
-use iletki_core::{Camera, PickId, Plane, Vec3};
+use iletki_core::{Camera, PickId, Plane, Quat, RigidTransform3, Vec3};
 use iletki_wgpu::{RgbaImage, ViewportConfig, ViewportHost, wgpu};
 use std::future::Future;
 use std::pin::Pin;
@@ -1150,7 +1150,7 @@ fn gpu_culled_hidden_edges_match_the_cpu_path() {
                     }
                 }
                 // Move the part before the next view; both paths must follow it.
-                let to = iletki_core::RigidTransform3::from_translation(
+                let to = RigidTransform3::from_translation(
                     ORIGIN + Vec3::new(3.0 * (step as f64 + 1.0), 2.0, 2.5),
                 );
                 gs.set_transform(g_part, to);
@@ -1158,4 +1158,440 @@ fn gpu_culled_hidden_edges_match_the_cpu_path() {
             }
         }
     }
+}
+
+/// Wide and hidden edges crossing the near plane (`da < 0` or `db < 0`) clip cleanly to the
+/// in-front part with and without section planes, while segments fully behind the camera draw
+/// nothing.
+#[test]
+fn wide_and_hidden_edges_clip_against_near_plane() {
+    let Some(adapter) = adapter() else {
+        return;
+    };
+    let Some((device, queue)) = device_with(&adapter, wgpu::Features::empty()) else {
+        return;
+    };
+    if !wide_capable(&adapter) {
+        return;
+    }
+    let px = 128;
+    let mut h = host(&device, &adapter, px, 1);
+    let cam_base = Camera::perspective_3d(
+        ORIGIN,
+        ORIGIN + Vec3::new(0.0, 10.0, 0.0),
+        Vec3::Z,
+        60.0_f64.to_radians(),
+        0.5,
+    );
+    let mut scene = Scene3DLayer::new(1);
+    let mut edges = Mesh3D::at_origin(ORIGIN);
+    // Start behind the camera (`da < 0`), end in front.
+    edges.push_edge_line(
+        Vec3::new(-0.5, -3.0, -0.3),
+        Vec3::new(-0.5, 9.0, -0.3),
+        [255, 0, 0, 255],
+    );
+    // Start in front, end behind the camera (`db < 0`).
+    edges.push_edge_line(
+        Vec3::new(0.5, 9.0, -0.3),
+        Vec3::new(0.5, -3.0, -0.3),
+        [0, 255, 0, 255],
+    );
+    // Entirely behind the camera: must be culled completely.
+    edges.push_edge_line(
+        Vec3::new(-2.0, -5.0, 0.0),
+        Vec3::new(2.0, -2.0, 0.0),
+        [0, 0, 255, 255],
+    );
+    scene.insert(edges);
+    // Wall across y = 3.0..3.2 hides the far half of both crossing segments.
+    let mut wall = Mesh3D::at_origin(ORIGIN);
+    wall.push_box(
+        Vec3::new(-4.0, 3.0, -4.0),
+        Vec3::new(4.0, 3.2, 4.0),
+        [90, 90, 90, 255],
+        PickId::new(1, 1, 0),
+        false,
+    );
+    scene.insert(wall);
+    scene.set_edge_style(
+        EdgeStyle::new(4.0)
+            .antialiased(false)
+            .hidden(Some(HiddenEdgeStyle::new([255, 0, 255, 255]).width(4.0))),
+    );
+    for sectioned in [false, true] {
+        let mut cam = cam_base.clone();
+        if sectioned {
+            cam.set_clip_planes(&[Plane::from_normal_point(
+                Vec3::new(0.0, -1.0, 0.0),
+                ORIGIN + Vec3::new(0.0, 7.0, 0.0),
+            )
+            .unwrap()]);
+        }
+        *h.camera_mut() = cam;
+        let img = render(&device, &queue, &mut h, &mut scene);
+        let chunks = img.pixels.as_chunks::<4>().0;
+        let red_px = chunks
+            .iter()
+            .filter(|p| p[0] > 200 && p[1] < 40 && p[2] < 40)
+            .count();
+        let green_px = chunks
+            .iter()
+            .filter(|p| p[1] > 200 && p[0] < 40 && p[2] < 40)
+            .count();
+        let blue_px = chunks
+            .iter()
+            .filter(|p| p[2] > 200 && p[0] < 40 && p[1] < 40)
+            .count();
+        let mag_px = magenta_pixels(&img).into_iter().filter(|m| *m).count();
+        assert!(
+            red_px > 20,
+            "sectioned={sectioned}: da<0 segment drew {red_px} red px"
+        );
+        assert!(
+            green_px > 20,
+            "sectioned={sectioned}: db<0 segment drew {green_px} green px"
+        );
+        assert!(
+            mag_px > 20,
+            "sectioned={sectioned}: hidden part drew {mag_px} magenta px"
+        );
+        assert_eq!(
+            blue_px, 0,
+            "sectioned={sectioned}: behind-camera segment must draw 0 pixels"
+        );
+    }
+}
+
+/// Vertex-shader section clipping preserves perspective-interpolated endpoint colours on visible
+/// wide edges and screen-space linear dash phase on perspective-foreshortened hidden edges for
+/// both `u_min > 0` and `u_max < 1` cuts, while fully clipped segments draw nothing.
+#[test]
+fn section_clipped_wide_edges_interpolate_color_and_preserve_dash_phase() {
+    let Some(adapter) = adapter() else {
+        return;
+    };
+    let Some((device, queue)) = device_with(&adapter, wgpu::Features::empty()) else {
+        return;
+    };
+    if !wide_capable(&adapter) {
+        return;
+    }
+    let px = 128;
+    let mut h = host(&device, &adapter, px, 1);
+
+    // Part A: visible wide edge with distinct endpoint colours (red -> blue) cut at x = 0.
+    let cam_a = Camera::perspective_3d(
+        ORIGIN + Vec3::new(0.0, -8.0, 6.0),
+        ORIGIN,
+        Vec3::Z,
+        55.0_f64.to_radians(),
+        0.05,
+    );
+    let mut grad_scene = Scene3DLayer::new(1);
+    let mut grad_mesh = Mesh3D::at_origin(ORIGIN);
+    grad_mesh.push_edge_line(
+        Vec3::new(-5.0, 0.0, 0.0),
+        Vec3::new(5.0, 0.0, 0.0),
+        [255, 0, 0, 255],
+    );
+    grad_mesh.edges[1] = Vertex3D::new([5.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0, 0, 255, 255]);
+    grad_scene.insert(grad_mesh);
+    grad_scene.set_edge_style(EdgeStyle::new(6.0).antialiased(false));
+
+    *h.camera_mut() = cam_a.clone();
+    let unclipped = render(&device, &queue, &mut h, &mut grad_scene);
+
+    let mut cam_right = cam_a.clone();
+    cam_right.set_clip_planes(&[Plane::from_normal_point(Vec3::X, ORIGIN).unwrap()]);
+    *h.camera_mut() = cam_right;
+    let keep_right = render(&device, &queue, &mut h, &mut grad_scene);
+
+    let mut cam_left = cam_a.clone();
+    cam_left.set_clip_planes(&[Plane::from_normal_point(-Vec3::X, ORIGIN).unwrap()]);
+    *h.camera_mut() = cam_left;
+    let keep_left = render(&device, &queue, &mut h, &mut grad_scene);
+
+    let mut cam_culled = cam_a;
+    cam_culled.set_clip_planes(&[Plane::from_normal_point(
+        Vec3::X,
+        ORIGIN + Vec3::new(10.0, 0.0, 0.0),
+    )
+    .unwrap()]);
+    *h.camera_mut() = cam_culled;
+    let culled = render(&device, &queue, &mut h, &mut grad_scene);
+
+    let non_black = |img: &RgbaImage, x_range: std::ops::Range<u32>| {
+        let mut n = 0usize;
+        for y in 0..img.height {
+            for x in x_range.clone() {
+                let i = ((y * img.width + x) * 4) as usize;
+                if img.pixels[i] > 0 || img.pixels[i + 1] > 0 || img.pixels[i + 2] > 0 {
+                    n += 1;
+                }
+            }
+        }
+        n
+    };
+    assert_eq!(
+        non_black(&culled, 0..px),
+        0,
+        "fully section-clipped edge must draw nothing"
+    );
+    assert_eq!(non_black(&keep_right, 0..(px / 2 - 4)), 0);
+    assert_eq!(non_black(&keep_left, (px / 2 + 4)..px), 0);
+
+    // Kept side colours must match the unclipped gradient (proving mix(c0, c1, u)).
+    let check_kept_match = |clipped: &RgbaImage, x_range: std::ops::Range<u32>, label: &str| {
+        let mut matched_lit = 0usize;
+        let mut mixed_near_cut = false;
+        for y in 0..px {
+            for x in x_range.clone() {
+                let i = ((y * px + x) * 4) as usize;
+                let u = &unclipped.pixels[i..i + 4];
+                let c = &clipped.pixels[i..i + 4];
+                for ch in 0..3 {
+                    assert!(
+                        u[ch].abs_diff(c[ch]) <= 2,
+                        "{label}: pixel ({x},{y}) ch {ch} mismatch unclipped={u:?} clipped={c:?}"
+                    );
+                }
+                if c[0] > 0 || c[2] > 0 {
+                    matched_lit += 1;
+                    if c[0] > 60 && c[2] > 60 {
+                        mixed_near_cut = true;
+                    }
+                }
+            }
+        }
+        assert!(matched_lit > 40, "{label}: expected >40 lit pixels");
+        assert!(
+            mixed_near_cut,
+            "{label}: expected blended red+blue pixels near section cut"
+        );
+    };
+    check_kept_match(&keep_right, (px / 2 + 4)..px, "u_min > 0 (keep right)");
+    check_kept_match(&keep_left, 0..(px / 2 - 4), "u_max < 1 (keep left)");
+
+    // Part B: strongly foreshortened dashed hidden edge cut at y = 0.0 preserves dash phase.
+    let cam_b = Camera::perspective_3d(
+        ORIGIN + Vec3::new(0.0, -9.0, 6.0),
+        ORIGIN + Vec3::new(0.0, 1.0, 0.0),
+        Vec3::Z,
+        60.0_f64.to_radians(),
+        0.05,
+    );
+    let mut dash_scene = Scene3DLayer::new(1);
+    let mut slab = Mesh3D::at_origin(ORIGIN);
+    slab.push_box(
+        Vec3::new(-12.0, -8.0, 0.5),
+        Vec3::new(12.0, 35.0, 0.8),
+        [50, 50, 50, 255],
+        PickId::new(1, 2, 0),
+        false,
+    );
+    dash_scene.insert(slab);
+    let mut seg = Mesh3D::at_origin(ORIGIN);
+    seg.push_edge_line(
+        Vec3::new(0.0, -6.0, 0.0),
+        Vec3::new(0.0, 30.0, 0.0),
+        [255, 255, 255, 255],
+    );
+    dash_scene.insert(seg);
+    dash_scene.set_edge_style(
+        EdgeStyle::new(2.0).antialiased(false).hidden(Some(
+            HiddenEdgeStyle::new([255, 0, 255, 255])
+                .width(4.0)
+                .dash(Some(EdgeDash::new(6.0, 6.0))),
+        )),
+    );
+
+    *h.camera_mut() = cam_b.clone();
+    let dash_full = render(&device, &queue, &mut h, &mut dash_scene);
+    let full_mag = magenta_pixels(&dash_full);
+
+    let mut cam_far = cam_b.clone();
+    cam_far.set_clip_planes(&[Plane::from_normal_point(Vec3::Y, ORIGIN).unwrap()]);
+    *h.camera_mut() = cam_far;
+    let dash_far = render(&device, &queue, &mut h, &mut dash_scene);
+    let far_mag = magenta_pixels(&dash_far);
+
+    let mut cam_near = cam_b;
+    cam_near.set_clip_planes(&[Plane::from_normal_point(-Vec3::Y, ORIGIN).unwrap()]);
+    *h.camera_mut() = cam_near;
+    let dash_near = render(&device, &queue, &mut h, &mut dash_scene);
+    let near_mag = magenta_pixels(&dash_near);
+
+    // Find the cut row where `far_mag` ends (top half of image = farther y, bottom half = nearer y).
+    let mid_x = px / 2;
+    let full_col: Vec<bool> = (0..px)
+        .map(|y| full_mag[(y * px + mid_x) as usize])
+        .collect();
+    let transitions = full_col.windows(2).filter(|w| w[0] != w[1]).count();
+    assert!(
+        transitions >= 4,
+        "expected dashed hidden edge with >= 4 on/off transitions, got {transitions}"
+    );
+    // In `far_mag`, rows strictly above the cut (y < cut - 4) must match `full_mag` dash phase.
+    let cut_y = (0..px)
+        .filter(|&y| far_mag[(y * px + mid_x) as usize])
+        .max();
+    assert!(cut_y.is_some(), "far half has dashed hidden pixels");
+    let cut_y = cut_y.unwrap();
+    let mut far_diff = 0usize;
+    let mut far_on = 0usize;
+    for y in 0..cut_y.saturating_sub(4) {
+        let i = (y * px + mid_x) as usize;
+        if full_mag[i] {
+            far_on += 1;
+        }
+        if full_mag[i] != far_mag[i] {
+            far_diff += 1;
+        }
+    }
+    assert!(far_on >= 10, "expected >= 10 dashed pixels in far half");
+    assert_eq!(
+        far_diff, 0,
+        "u_min > 0 cut shifted dash phase on {far_diff} rows in far half"
+    );
+
+    let near_start_y = (0..px).find(|&y| near_mag[(y * px + mid_x) as usize]);
+    assert!(near_start_y.is_some(), "near half has dashed hidden pixels");
+    let near_start_y = near_start_y.unwrap();
+    let mut near_diff = 0usize;
+    let mut near_on = 0usize;
+    for y in (near_start_y + 4)..px {
+        let i = (y * px + mid_x) as usize;
+        if full_mag[i] {
+            near_on += 1;
+        }
+        if full_mag[i] != near_mag[i] {
+            near_diff += 1;
+        }
+    }
+    assert!(near_on >= 10, "expected >= 10 dashed pixels in near half");
+    assert_eq!(
+        near_diff, 0,
+        "u_max < 1 cut shifted dash phase on {near_diff} rows in near half"
+    );
+}
+
+/// Wide and hidden edges handle rotated transforms, mirrored (negative-scale) geometry, and
+/// degenerate edge buffers (zero-length segments, odd vertex count, empty edges) consistently
+/// across packed, repeated, and direct paths without crashing or validation errors.
+#[test]
+fn wide_and_hidden_edges_handle_rotated_mirrored_and_degenerate_geometry() {
+    let Some(adapter) = adapter() else {
+        return;
+    };
+    let Some((device, queue)) = device_with(&adapter, wgpu::Features::empty()) else {
+        return;
+    };
+    if !wide_capable(&adapter) {
+        return;
+    }
+    let px = 128;
+    let mut h = host(&device, &adapter, px, 1);
+    *h.camera_mut() = Camera::perspective_3d(
+        ORIGIN + Vec3::new(2.0, -10.0, 6.0),
+        ORIGIN,
+        Vec3::Z,
+        55.0_f64.to_radians(),
+        0.05,
+    );
+
+    let style = EdgeStyle::new(2.5)
+        .antialiased(false)
+        .hidden(Some(HiddenEdgeStyle::new([255, 0, 255, 255]).width(2.0)));
+
+    let build_scene = |options: ChunkOptions, vary_color: bool| {
+        let mut scene = Scene3DLayer::new(1);
+        for i in 0..10u32 {
+            let x = f64::from(i % 5) * 2.0 - 4.0;
+            let y = f64::from(i / 5) * 2.2 - 1.0;
+            let pos = ORIGIN + Vec3::new(x, y, 0.0);
+            let mut m = Mesh3D::at_origin(pos);
+            let c = if vary_color {
+                [60, 110, 180 + i as u8, 255]
+            } else {
+                [60, 110, 180, 255]
+            };
+            // Every odd box has mirrored X coordinates (negative determinant / flipped winding).
+            if i % 2 == 1 {
+                m.push_box_with_edges(
+                    Vec3::new(-0.6, -0.6, -0.6),
+                    Vec3::new(0.6, 0.6, 0.6),
+                    c,
+                    [255, 255, 255, 255],
+                    PickId::new(1, i + 1, 0),
+                    false,
+                );
+                for v in &mut m.vertices {
+                    v.position[0] = -v.position[0];
+                    v.normal[0] = -v.normal[0];
+                }
+                for e in &mut m.edges {
+                    e.position[0] = -e.position[0];
+                }
+            } else {
+                m.push_box_with_edges(
+                    Vec3::new(-0.6, -0.6, -0.6),
+                    Vec3::new(0.6, 0.6, 0.6),
+                    c,
+                    [255, 255, 255, 255],
+                    PickId::new(1, i + 1, 0),
+                    false,
+                );
+            }
+            let id = scene.insert_with_options(m, options);
+            let angle = f64::from(i) * 0.35 + 0.2;
+            let q = Quat::from_axis_angle(Vec3::new(0.3, 0.5, 0.8), angle);
+            scene.set_transform(id, RigidTransform3::new(q, pos));
+        }
+        // Degenerate direct chunk: zero-length segment + dangling odd vertex.
+        let mut degen = Mesh3D::at_origin(ORIGIN);
+        degen.push_edge_line(Vec3::ZERO, Vec3::ZERO, [255, 255, 0, 255]);
+        degen.edges.push(Vertex3D::new(
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0, 255, 255, 255],
+        ));
+        scene.insert_with_options(degen, ChunkOptions::new().clipped(false));
+        // Empty edge chunk (faces only).
+        let mut empty_edges = Mesh3D::at_origin(ORIGIN + Vec3::new(0.0, 4.0, 0.0));
+        empty_edges.push_box(
+            Vec3::new(-0.2, -0.2, -0.2),
+            Vec3::new(0.2, 0.2, 0.2),
+            [80, 80, 80, 255],
+            PickId::new(1, 99, 0),
+            false,
+        );
+        scene.insert(empty_edges);
+        scene.set_edge_style(style);
+        scene
+    };
+
+    let mut repeated = build_scene(ChunkOptions::new(), false);
+    let mut packed = build_scene(ChunkOptions::new(), true);
+    let mut direct = build_scene(ChunkOptions::new().clipped(false), false);
+
+    let a = render(&device, &queue, &mut h, &mut repeated);
+    let b = render(&device, &queue, &mut h, &mut packed);
+    let c = render(&device, &queue, &mut h, &mut direct);
+
+    let mag_count = magenta_pixels(&a).into_iter().filter(|m| *m).count();
+    assert!(
+        mag_count > 100,
+        "rotated/mirrored boxes should draw >100 hidden edge pixels, got {mag_count}"
+    );
+    assert!(
+        bad_fraction(&a, &b) < 0.003,
+        "rotated/mirrored repeated vs packed: {}",
+        bad_fraction(&a, &b)
+    );
+    assert!(
+        bad_fraction(&a, &c) < 0.003,
+        "rotated/mirrored repeated vs direct: {}",
+        bad_fraction(&a, &c)
+    );
 }

@@ -323,10 +323,10 @@ fn gpu_culled_hidden_edges_report_their_list_and_timings() {
         Some(1),
         "hidden edges turned GPU culling off"
     );
-    // 16-byte draws: one per packed edge chunk (600) and one for the repeated page, whose 600
-    // instances take a word each; then a count word per bucket.
+    // 20-byte indexed draws: one per packed edge chunk (600) and one for the repeated page, whose
+    // 600 instances take a word each; then a count word per bucket.
     let bytes = counter(&on, "scene.gpu_cull_hidden_list_bytes").unwrap();
-    let least = 601 * 16 + 600 * 4;
+    let least = 601 * 20 + 600 * 4;
     assert!(
         (least..least + 1024).contains(&bytes),
         "hidden list of {bytes} bytes"

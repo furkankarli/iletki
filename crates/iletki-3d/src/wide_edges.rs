@@ -1,21 +1,32 @@
 //! Wide mesh edges ([`crate::EdgeStyle`]): edge line lists drawn as screen-space quads.
 //!
-//! Each segment is six vertices pulled from the chunk's own edge vertex buffer, bound read-only
-//! at `@group(2)`, so no edge data is copied. Chunks with their own buffers are placed by the
-//! `object` uniform; packed pages read each vertex's chunk slot from the page's slot buffer and
-//! its storage transform; repeated pages take the slot per instance, as their faces do. Draw
-//! ranges and GPU-culled arguments are those of the hardware lines, three times longer.
+//! Each segment is four unique vertices indexed by a shared `[0, 1, 2, 0, 2, 3] + 4k` pattern
+//! buffer and pulled from the chunk's own edge vertex buffer, bound read-only at `@group(2)`, so
+//! no edge data is copied. Chunks with their own buffers are placed by the `object` uniform; packed
+//! pages read each vertex's chunk slot from the page's slot buffer and its storage transform;
+//! repeated pages take the slot per instance, as their faces do. Section planes clip along the 1D
+//! segment in the vertex shader.
 //!
 //! Nothing here is allocated while edges are 1 px wide.
 
 use crate::face_batch::{GeometryPage, VertexBuffers};
 use bytemuck::{Pod, Zeroable};
+use iletki_wgpu::wgpu::util::DeviceExt;
 use iletki_wgpu::{CAMERA_WGSL, PrepareCtx, SELECTION_ID_FORMAT, wgpu};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// Vertices drawn per edge vertex: six per two-vertex segment.
+/// Indices drawn per edge vertex: six per two-vertex segment.
 pub(crate) const VERTEX_SCALE: u32 = 3;
+
+/// Initial segment capacity of the shared quad pattern index buffer (`96 KiB`).
+const INITIAL_PATTERN_SEGMENTS: u32 = 4_096;
+
+/// Upper bound on segments per single indexed quad draw (`24 MiB`); larger direct chunks slice.
+const MAX_PATTERN_SEGMENTS: u32 = 1_048_576;
+
+/// Bytes in the shared `u32` index buffer per edge segment (6 indices × 4 bytes).
+const PATTERN_BYTES_PER_SEGMENT: u64 = 24;
 
 /// Read-only storage buffers bound in the vertex stage (1 transform table + 3 edge buffers).
 const VERTEX_STORAGE_BINDINGS: u32 = 4;
@@ -25,6 +36,37 @@ const VERTEX_STORAGE_BINDINGS: u32 = 4;
 pub(crate) fn supports(device: &wgpu::Device) -> bool {
     iletki_wgpu::cull::supports_vertex_storage(device)
         && device.limits().max_storage_buffers_per_shader_stage >= VERTEX_STORAGE_BINDINGS
+}
+
+/// Draws `segment_count` wide-edge quads starting at `first_segment` using the bound shared
+/// pattern index buffer (`pattern_segments` capacity), slicing cleanly if `segment_count` exceeds
+/// the buffer and skipping safely on zero segments or `i32` base-vertex overflow.
+pub(crate) fn draw_indexed_quads(
+    pass: &mut wgpu::RenderPass<'_>,
+    first_segment: u32,
+    segment_count: u32,
+    pattern_segments: u32,
+    instances: std::ops::Range<u32>,
+) {
+    if segment_count == 0 || pattern_segments == 0 || instances.is_empty() {
+        return;
+    }
+    let mut drawn: u32 = 0;
+    while drawn < segment_count {
+        let batch = (segment_count - drawn).min(pattern_segments);
+        let Some(index_count) = batch.checked_mul(6) else {
+            break;
+        };
+        let Some(base_vertex) = first_segment
+            .checked_add(drawn)
+            .and_then(|seg| seg.checked_mul(4))
+            .and_then(|v| i32::try_from(v).ok())
+        else {
+            break;
+        };
+        pass.draw_indexed(0..index_count, base_vertex, instances.clone());
+        drawn = drawn.saturating_add(batch);
+    }
 }
 
 #[repr(C)]
@@ -48,6 +90,8 @@ pub(crate) struct WideEdgeTargets {
     pub(crate) direct_unclipped: wgpu::RenderPipeline,
     /// Packed pages and repeated pages (storage transforms only).
     pub(crate) page: Option<(wgpu::RenderPipeline, wgpu::RenderPipeline)>,
+    /// Packed pages and repeated pages without section clipping.
+    pub(crate) page_unclipped: Option<(wgpu::RenderPipeline, wgpu::RenderPipeline)>,
 }
 
 pub(crate) struct WideEdgePipelines {
@@ -68,18 +112,49 @@ struct PipelineKey {
     hidden: bool,
 }
 
-/// A layer's wide-edge state: the parameter uniform, the `@group(2)` bind groups of its edge
-/// buffers and the pipelines, all made on first use.
+/// A layer's wide-edge state: the parameter uniform, shared quad pattern index buffer,
+/// `@group(2)` bind groups of its edge buffers and pipelines, all made on first use.
 pub(crate) struct WideEdges {
     layout: wgpu::BindGroupLayout,
     params: wgpu::Buffer,
     params_value: Option<WideEdgeParamsGpu>,
+    pattern_indices: wgpu::Buffer,
+    pattern_segments: u32,
     interleaved: bool,
     pipelines: Option<(PipelineKey, WideEdgePipelines)>,
     /// Bind groups of packed pages, by page address (the page is kept alive with its group).
     pages: HashMap<usize, (Arc<GeometryPage>, wgpu::BindGroup)>,
     /// Bind groups of chunks with their own edge buffers, by chunk index.
     direct: HashMap<usize, wgpu::BindGroup>,
+}
+
+fn max_pattern_segments(device: &wgpu::Device) -> u32 {
+    let by_limit = device.limits().max_buffer_size / PATTERN_BYTES_PER_SEGMENT;
+    u32::try_from(by_limit)
+        .unwrap_or(u32::MAX)
+        .clamp(1, MAX_PATTERN_SEGMENTS)
+}
+
+fn build_pattern_indices(device: &wgpu::Device, segments: u32) -> (wgpu::Buffer, u32) {
+    let count = segments.clamp(1, max_pattern_segments(device));
+    let mut indices = Vec::with_capacity((count as usize).saturating_mul(6));
+    for seg in 0..count {
+        let base = seg.saturating_mul(4);
+        indices.extend_from_slice(&[
+            base,
+            base.saturating_add(1),
+            base.saturating_add(2),
+            base,
+            base.saturating_add(2),
+            base.saturating_add(3),
+        ]);
+    }
+    let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("iletki-3d wide edge pattern indices"),
+        contents: bytemuck::cast_slice(&indices),
+        usage: wgpu::BufferUsages::INDEX,
+    });
+    (buf, count)
 }
 
 impl WideEdges {
@@ -120,15 +195,46 @@ impl WideEdges {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let (pattern_indices, pattern_segments) =
+            build_pattern_indices(device, INITIAL_PATTERN_SEGMENTS);
         Self {
             layout,
             params,
             params_value: None,
+            pattern_indices,
+            pattern_segments,
             interleaved,
             pipelines: None,
             pages: HashMap::new(),
             direct: HashMap::new(),
         }
+    }
+
+    /// Grows the shared quad pattern index buffer to cover at least `segments` per draw,
+    /// capped to device limits (larger draws slice across `pattern_segments()`).
+    pub(crate) fn ensure_pattern_segments(&mut self, device: &wgpu::Device, segments: u32) {
+        let target = segments.min(max_pattern_segments(device));
+        if target <= self.pattern_segments {
+            return;
+        }
+        let next = target
+            .max(INITIAL_PATTERN_SEGMENTS)
+            .checked_next_power_of_two()
+            .unwrap_or(target)
+            .min(max_pattern_segments(device));
+        let (buf, count) = build_pattern_indices(device, next);
+        self.pattern_indices = buf;
+        self.pattern_segments = count;
+    }
+
+    /// Shared `u32` quad pattern index buffer (`[0, 1, 2, 0, 2, 3] + 4k`).
+    pub(crate) fn index_buffer(&self) -> &wgpu::Buffer {
+        &self.pattern_indices
+    }
+
+    /// Maximum segments covered by a single `draw_indexed` against [`Self::index_buffer`].
+    pub(crate) fn pattern_segments(&self) -> u32 {
+        self.pattern_segments
     }
 
     /// Writes the style's widths, coverage mode, hidden-edge colour and dashes.
@@ -242,31 +348,31 @@ impl WideEdges {
             } else {
                 ("edge", wgpu::CompareFunction::GreaterEqual)
             };
-            let build = |shader, layout, vertex: &str, fragment: &str, buffers: &[_]| {
+            let build = |shader, layout, vertex: &str, buffers: &[_]| {
                 pipeline(
                     ctx,
                     shader,
                     layout,
                     &format!("vs_wide_{kind}_{vertex}"),
-                    &format!("fs_wide_{kind}{fragment}"),
+                    &format!("fs_wide_{kind}"),
                     buffers,
                     select,
                     compare,
                 )
             };
             WideEdgeTargets {
-                direct: build(&direct_shader, &direct_layout, "direct", "", &[]),
-                direct_unclipped: build(
-                    &direct_shader,
-                    &direct_layout,
-                    "direct",
-                    "_unclipped",
-                    &[],
-                ),
+                direct: build(&direct_shader, &direct_layout, "direct", &[]),
+                direct_unclipped: build(&direct_shader, &direct_layout, "direct_unclipped", &[]),
                 page: storage_parts.as_ref().map(|(shader, layout)| {
                     (
-                        build(shader, layout, "page", "", &[]),
-                        build(shader, layout, "repeated", "", &slot),
+                        build(shader, layout, "page", &[]),
+                        build(shader, layout, "repeated", &slot),
+                    )
+                }),
+                page_unclipped: storage_parts.as_ref().map(|(shader, layout)| {
+                    (
+                        build(shader, layout, "page_unclipped", &[]),
+                        build(shader, layout, "repeated_unclipped", &slot),
                     )
                 }),
             }

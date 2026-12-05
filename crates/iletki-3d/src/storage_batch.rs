@@ -1134,19 +1134,22 @@ impl StorageDraws {
     }
 
     /// Replays a retained edge list as wide edges ([`crate::wide_edges`]): each packed range
-    /// draws three times as many vertices, pulled from the page bound at `@group(2)` by
-    /// `page_group`. `page` and `repeated` are the wide pipelines for normal and repeated pages;
-    /// `direct` draws a chunk with its own buffer. Pages without a group are skipped.
+    /// draws indexed four-vertex quads using `pattern` `(index_buffer, segment_capacity)`, pulled
+    /// from the page bound at `@group(2)` by `page_group`. `page` and `repeated` are the wide
+    /// pipelines for normal and repeated pages; `direct` draws a chunk with its own buffer. Pages
+    /// without a group are skipped.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn paint_wide_edges<'a>(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
         storage_bg: &wgpu::BindGroup,
+        pattern: (&wgpu::Buffer, u32),
         page: &wgpu::RenderPipeline,
         repeated: &wgpu::RenderPipeline,
         page_group: impl Fn(&GeometryPage) -> Option<&'a wgpu::BindGroup>,
         mut direct: impl FnMut(&mut wgpu::RenderPass<'_>, usize),
     ) {
-        let scale = crate::wide_edges::VERTEX_SCALE;
+        let (index_buf, pattern_segments) = pattern;
         let mut group_bound = false;
         let mut bound_page: Option<(*const GeometryPage, bool)> = None;
         for command in &self.commands {
@@ -1164,6 +1167,7 @@ impl StorageDraws {
                 } => {
                     if !group_bound {
                         pass.set_bind_group(1, storage_bg, &[]);
+                        pass.set_index_buffer(index_buf.slice(..), wgpu::IndexFormat::Uint32);
                         group_bound = true;
                     }
                     let is_repeated = instances.is_some();
@@ -1184,9 +1188,15 @@ impl StorageDraws {
                         pass.set_bind_group(2, group, &[]);
                         bound_page = Some(page_key);
                     }
-                    let vertices =
-                        elements.start.saturating_mul(scale)..elements.end.saturating_mul(scale);
-                    pass.draw(vertices, instances.clone().unwrap_or(0..1));
+                    let first_seg = elements.start / 2;
+                    let segs = elements.end.saturating_sub(elements.start) / 2;
+                    crate::wide_edges::draw_indexed_quads(
+                        pass,
+                        first_seg,
+                        segs,
+                        pattern_segments,
+                        instances.clone().unwrap_or(0..1),
+                    );
                 }
             }
         }

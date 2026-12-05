@@ -2136,15 +2136,24 @@ impl Scene3DLayer {
             return;
         }
         wide.clear_groups();
+        let mut max_segments: u32 = 0;
         for (index, entry) in self.chunks.iter().enumerate() {
-            match entry.as_ref().and_then(|chunk| chunk.edge_buf.as_ref()) {
+            let Some(chunk) = entry.as_ref() else {
+                continue;
+            };
+            match chunk.edge_buf.as_ref() {
                 Some(VertexRange::Direct(buffers)) => {
-                    wide.ensure_direct(ctx.device, index, buffers)
+                    wide.ensure_direct(ctx.device, index, buffers);
+                    max_segments = max_segments.max(chunk.edge_count / 2);
                 }
-                Some(VertexRange::Packed { page, .. }) => wide.ensure_page(ctx.device, page),
+                Some(VertexRange::Packed { page, elements, .. }) => {
+                    wide.ensure_page(ctx.device, page);
+                    max_segments = max_segments.max(elements.end / 2);
+                }
                 _ => {}
             }
         }
+        wide.ensure_pattern_segments(ctx.device, max_segments);
         self.wide_edges_rev = Some(self.geometry_revision);
     }
 
@@ -2203,16 +2212,17 @@ impl Scene3DLayer {
             if !view.bind(pass, index, p.dynamic_uniforms) {
                 return;
             }
-            pass.set_pipeline(if has_clip_planes && chunk.clip_exempt {
+            pass.set_pipeline(if !has_clip_planes || chunk.clip_exempt {
                 &targets.direct_unclipped
             } else {
                 &targets.direct
             });
             pass.set_bind_group(2, group, &[]);
-            let count = chunk
-                .edge_count
-                .saturating_mul(crate::wide_edges::VERTEX_SCALE);
-            pass.draw(0..count, 0..1);
+            let segs = chunk.edge_count / 2;
+            if segs > 0 {
+                pass.set_index_buffer(wide.index_buffer().slice(..), wgpu::IndexFormat::Uint32);
+                crate::wide_edges::draw_indexed_quads(pass, 0, segs, wide.pattern_segments(), 0..1);
+            }
         };
         let label = if hidden {
             "iletki-3d hidden edges"
@@ -2220,13 +2230,18 @@ impl Scene3DLayer {
             "iletki-3d wide edges"
         };
         crate::trace::in_pass(pass, label, |pass| {
+            let page_pair = if has_clip_planes {
+                targets.page.as_ref()
+            } else {
+                targets.page_unclipped.as_ref().or(targets.page.as_ref())
+            };
             if use_storage
-                && let (Some(storage_bg), Some((page, repeated))) =
-                    (storage_bg, targets.page.as_ref())
+                && let (Some(storage_bg), Some((page, repeated))) = (storage_bg, page_pair)
             {
                 view.storage_edges.paint_wide_edges(
                     pass,
                     storage_bg,
+                    (wide.index_buffer(), wide.pattern_segments()),
                     page,
                     repeated,
                     |page| wide.page_group(page),
@@ -2269,13 +2284,23 @@ impl Scene3DLayer {
                     .storage_binding
                     .as_ref()
                     .and_then(StorageViewBinding::bind_group)?;
-                Some((w, targets.page.as_ref()?, plain_bg))
+                let page_pair = if has_clip_planes {
+                    targets.page.as_ref()
+                } else {
+                    targets.page_unclipped.as_ref().or(targets.page.as_ref())
+                };
+                Some((w, page_pair?, plain_bg))
             });
         if let Some((w, (page, repeated), plain_bg)) = hidden {
             crate::trace::in_pass(pass, "iletki-3d hidden edges gpu cull", |pass| {
-                gpu_scene.paint_hidden_edges(pass, gpu_view, plain_bg, page, repeated, |pg| {
-                    w.page_group(pg)
-                });
+                gpu_scene.paint_hidden_edges(
+                    pass,
+                    gpu_view,
+                    plain_bg,
+                    w.index_buffer(),
+                    (page, repeated),
+                    |pg| w.page_group(pg),
+                );
             });
         }
         if view.storage_edges.has_packed() || !view.draws.is_empty() {
@@ -7157,14 +7182,24 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                     .storage_binding
                     .as_ref()
                     .and_then(StorageViewBinding::bind_group)?;
-                Some((w, targets.page.as_ref()?, plain_bg))
+                let page_pair = if has_clip_planes {
+                    targets.page.as_ref()
+                } else {
+                    targets.page_unclipped.as_ref().or(targets.page.as_ref())
+                };
+                Some((w, page_pair?, plain_bg))
             });
         if let Some((w, (page, repeated), plain_bg)) = wide {
             gpu_scene.paint_phase2(pass, gpu_view, storage_bg, &face_pipelines, None);
             crate::trace::in_pass(pass, "iletki-3d wide edges gpu cull", |pass| {
-                gpu_scene.paint_wide_edges(pass, gpu_view, plain_bg, page, repeated, |pg| {
-                    w.page_group(pg)
-                });
+                gpu_scene.paint_wide_edges(
+                    pass,
+                    gpu_view,
+                    plain_bg,
+                    w.index_buffer(),
+                    (page, repeated),
+                    |pg| w.page_group(pg),
+                );
             });
             // Extra direct/repeated edges (hybrid scenes).
             if view.has_edges && (view.storage_edges.has_packed() || !view.draws.is_empty()) {
