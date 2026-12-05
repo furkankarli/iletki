@@ -13,6 +13,8 @@ documentation = "https://docs.rs/iletki-points"
 [features]
 # Builds large point-cloud octrees on scoped worker threads (native only, no new dependencies).
 threaded = []
+# Benchmark captures: GPU pass timings (native only, no new dependencies).
+profiling = ["iletki-wgpu/profiling"]
 
 [dependencies]
 iletki-core.workspace = true

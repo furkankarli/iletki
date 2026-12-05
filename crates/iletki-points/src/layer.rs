@@ -1147,6 +1147,94 @@ fn leaf_lod_weight(leaf: &OctreeLeaf, origin: Vec3, cam_pos: Vec3) -> f64 {
     (r / dist).clamp(1e-4, 100.0)
 }
 
+impl PointCloud3DLayer {
+    /// Draws the points of `phase`; [`ViewportLayer::paint`] adds the profiling span.
+    fn paint_points<W>(
+        &self,
+        phase: DrawPhase,
+        pass: &mut wgpu::RenderPass<'_>,
+        ctx: &PaintCtx<'_, W>,
+    ) {
+        let Some(pipelines) = &self.pipelines else {
+            return;
+        };
+        let picking = phase == DrawPhase::Picking;
+        if phase != DrawPhase::Opaque && !picking {
+            return;
+        }
+        let Some(view) = self
+            .views
+            .iter()
+            .find(|v| v.id == ctx.viewport_id && v.picking == picking)
+        else {
+            return;
+        };
+        let gpu = !picking && view.gpu_active;
+        if view.draws.is_empty() && !gpu {
+            return;
+        }
+        let pipeline = if picking {
+            &pipelines.pick_pipeline
+        } else if ctx.selection_id_attachment() {
+            let Some(sel) = &pipelines.select_pipeline else {
+                return;
+            };
+            sel
+        } else {
+            &pipelines.color_pipeline
+        };
+        pass.set_pipeline(pipeline);
+        if gpu {
+            let Some(vc) = &view.gpu else {
+                return;
+            };
+            for draw in &view.gpu_draws {
+                let (Some(Some(chunk)), Some(slot)) = (
+                    self.chunks.get(draw.chunk_index),
+                    view.uniform_slots.get(draw.uniform_slot),
+                ) else {
+                    continue;
+                };
+                let Some(pt_buf) = &chunk.point_buf else {
+                    continue;
+                };
+                pass.set_bind_group(1, &slot.bg, &[]);
+                pass.set_vertex_buffer(0, pt_buf.slice(..));
+                pass.multi_draw_indirect(
+                    vc.args(),
+                    u64::from(draw.leaf_base) * ARGS_STRIDE,
+                    draw.leaf_count,
+                );
+            }
+            return;
+        }
+        for draw in &view.draws {
+            let Some(Some(chunk)) = self.chunks.get(draw.chunk_index) else {
+                continue;
+            };
+            let Some(pt_buf) = &chunk.point_buf else {
+                continue;
+            };
+            let Some(slot) = view.uniform_slots.get(draw.uniform_slot) else {
+                continue;
+            };
+            pass.set_bind_group(1, &slot.bg, &[]);
+            pass.set_vertex_buffer(0, pt_buf.slice(..));
+            if picking {
+                let Some(pk_buf) = &chunk.pick_buf else {
+                    continue;
+                };
+                pass.set_vertex_buffer(1, pk_buf.slice(..));
+            }
+            for range in &draw.ranges {
+                if range.end > range.start {
+                    pass.draw(0..4, range.clone());
+                }
+            }
+        }
+    }
+}
+
 impl<W> ViewportLayer<W> for PointCloud3DLayer {
     fn id(&self) -> u16 {
         self.layer_id
@@ -1497,82 +1585,12 @@ impl<W> ViewportLayer<W> for PointCloud3DLayer {
     }
 
     fn paint(&self, phase: DrawPhase, pass: &mut wgpu::RenderPass<'_>, ctx: &PaintCtx<'_, W>) {
-        let Some(pipelines) = &self.pipelines else {
-            return;
-        };
-        let picking = phase == DrawPhase::Picking;
-        if phase != DrawPhase::Opaque && !picking {
-            return;
-        }
-        let Some(view) = self
-            .views
-            .iter()
-            .find(|v| v.id == ctx.viewport_id && v.picking == picking)
-        else {
-            return;
-        };
-        let gpu = !picking && view.gpu_active;
-        if view.draws.is_empty() && !gpu {
-            return;
-        }
-        let pipeline = if picking {
-            &pipelines.pick_pipeline
-        } else if ctx.selection_id_attachment() {
-            let Some(sel) = &pipelines.select_pipeline else {
-                return;
-            };
-            sel
+        if phase == DrawPhase::Opaque {
+            crate::trace::in_pass(pass, "iletki-points splats", |pass| {
+                self.paint_points(phase, pass, ctx);
+            });
         } else {
-            &pipelines.color_pipeline
-        };
-        pass.set_pipeline(pipeline);
-        if gpu {
-            let Some(vc) = &view.gpu else {
-                return;
-            };
-            for draw in &view.gpu_draws {
-                let (Some(Some(chunk)), Some(slot)) = (
-                    self.chunks.get(draw.chunk_index),
-                    view.uniform_slots.get(draw.uniform_slot),
-                ) else {
-                    continue;
-                };
-                let Some(pt_buf) = &chunk.point_buf else {
-                    continue;
-                };
-                pass.set_bind_group(1, &slot.bg, &[]);
-                pass.set_vertex_buffer(0, pt_buf.slice(..));
-                pass.multi_draw_indirect(
-                    vc.args(),
-                    u64::from(draw.leaf_base) * ARGS_STRIDE,
-                    draw.leaf_count,
-                );
-            }
-            return;
-        }
-        for draw in &view.draws {
-            let Some(Some(chunk)) = self.chunks.get(draw.chunk_index) else {
-                continue;
-            };
-            let Some(pt_buf) = &chunk.point_buf else {
-                continue;
-            };
-            let Some(slot) = view.uniform_slots.get(draw.uniform_slot) else {
-                continue;
-            };
-            pass.set_bind_group(1, &slot.bg, &[]);
-            pass.set_vertex_buffer(0, pt_buf.slice(..));
-            if picking {
-                let Some(pk_buf) = &chunk.pick_buf else {
-                    continue;
-                };
-                pass.set_vertex_buffer(1, pk_buf.slice(..));
-            }
-            for range in &draw.ranges {
-                if range.end > range.start {
-                    pass.draw(0..4, range.clone());
-                }
-            }
+            self.paint_points(phase, pass, ctx);
         }
     }
 }

@@ -37,6 +37,7 @@ profiling = [
     "iletki-3d?/profiling",
     "iletki-kit?/profiling",
     "iletki-pbr?/profiling",
+    "iletki-points?/profiling",
 ]
 
 [[example]]

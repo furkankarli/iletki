@@ -14,6 +14,7 @@ mod gpu_cull;
 pub mod layer;
 mod octree;
 pub mod point;
+mod trace;
 
 pub use colormap::{ColorMap, ColorMode, ElevationAxis};
 pub use edl::EdlConfig;

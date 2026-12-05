@@ -358,6 +358,7 @@ impl ViewEdlState {
         if aw == 0 || ah == 0 {
             return;
         }
+        let gpu_timer = crate::trace::PassTimer::new("iletki-points edl pass");
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("iletki-points edl pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -370,7 +371,7 @@ impl ViewEdlState {
                 },
             })],
             depth_stencil_attachment: None,
-            timestamp_writes: None,
+            timestamp_writes: gpu_timer.render_writes(),
             occlusion_query_set: None,
             multiview_mask: None,
         });

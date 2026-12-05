@@ -362,3 +362,88 @@ fn eye_dome_lighting_darkens_depth_discontinuities_and_preserves_background() {
         );
     }
 }
+
+#[cfg(feature = "profiling")]
+#[test]
+fn point_and_edl_passes_report_gpu_timings_without_changing_the_image() {
+    use iletki_wgpu::profiling;
+
+    let instance =
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    let Ok(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::LowPower,
+        ..wgpu::RequestAdapterOptions::default()
+    })) else {
+        return;
+    };
+    let timing = wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES;
+    if !adapter.features().contains(timing) || adapter.get_info().backend == wgpu::Backend::Gl {
+        return;
+    }
+    let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("iletki-points profiling test device"),
+        required_features: timing,
+        ..wgpu::DeviceDescriptor::default()
+    })) else {
+        return;
+    };
+
+    let mut cloud = PointCloud::at_origin(Vec3::ZERO);
+    for iy in 0..40 {
+        for ix in 0..60 {
+            let x = (f64::from(ix) / 59.0 - 0.5) * 6.0;
+            let z = (f64::from(iy) / 39.0 - 0.5) * 4.0;
+            let y = if x <= 0.0 { 0.0 } else { 4.0 };
+            cloud.push_point(Vec3::new(x, y, z), [210, 210, 210, 255], PickId::NONE);
+        }
+    }
+    let mut layer = PointCloud3DLayer::new(8);
+    layer.set_config(PointCloudConfig {
+        shape: PointShape::Square,
+        size: PointSizeMode::Pixels(5.0),
+        lod_point_budget: None,
+    });
+    layer.insert(cloud);
+    layer.set_edl(EdlConfig::with_strength(2.5, 2.0));
+    let mut host = ViewportHost::new(
+        &device,
+        ViewportConfig {
+            color_format: wgpu::TextureFormat::Rgba8Unorm,
+            msaa_samples: 4,
+            upload_budget: UploadBudget::UNLIMITED,
+            initial_px: [96, 64],
+            ..ViewportConfig::default()
+        },
+    )
+    .unwrap();
+    *host.camera_mut() = Camera::perspective_3d(
+        Vec3::new(0.0, -5.5, 0.0),
+        Vec3::new(0.0, 2.0, 0.0),
+        Vec3::Z,
+        45.0_f64.to_radians(),
+        0.1,
+    );
+    let frame = |host: &mut ViewportHost, layer: &mut PointCloud3DLayer| {
+        let mut enc = device.create_command_encoder(&Default::default());
+        host.render_to_texture(&device, &queue, &mut enc, &(), &mut [layer]);
+        queue.submit([enc.finish()]);
+    };
+    frame(&mut host, &mut layer);
+    let before = host.readback_rgba_blocking(&device, &queue).unwrap();
+
+    // On-demand hosts reuse the cached frame; touching the camera repaints the same view.
+    let _ = host.camera_mut();
+    profiling::begin(&device);
+    frame(&mut host, &mut layer);
+    let capture = profiling::finish(&device, &queue).unwrap();
+    let after = host.readback_rgba_blocking(&device, &queue).unwrap();
+
+    let labels: Vec<&str> = capture.gpu.iter().map(|(label, _)| *label).collect();
+    for wanted in ["iletki-points splats", "iletki-points edl pass"] {
+        assert!(
+            labels.contains(&wanted),
+            "missing GPU timing {wanted:?} in {labels:?}"
+        );
+    }
+    assert_eq!(before.pixels, after.pixels, "a capture changed the image");
+}

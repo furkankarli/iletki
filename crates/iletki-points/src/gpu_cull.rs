@@ -401,9 +401,10 @@ impl ViewCull {
         if self.leaf_count == 0 {
             return;
         }
+        let gpu_timer = crate::trace::PassTimer::new("iletki-points leaf cull");
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("iletki-points leaf cull"),
-            timestamp_writes: None,
+            timestamp_writes: gpu_timer.compute_writes(),
         });
         pass.set_bind_group(0, &self.bind_group, &[]);
         pass.set_pipeline(&pipelines.cull);
