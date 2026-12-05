@@ -92,9 +92,9 @@ impl Default for EdgeStyle {
 /// A second edge pass after the layer's opaque faces draws the parts of edges that lie behind
 /// them, so every edge pixel is drawn once, visible or hidden. Faces drawn by layers painted
 /// later still cover hidden edges they are in front of. Translucent faces do not hide edges.
-/// Sections cut hidden edges like visible ones. Hidden edges need what wide edges need; while
-/// they are drawn, the layer does not use GPU occlusion culling, which would drop the hidden
-/// edges of occluded chunks.
+/// Sections cut hidden edges like visible ones. Hidden edges need what wide edges need. With GPU
+/// occlusion culling, they are drawn from their own list, culled only by the frustum and
+/// sections, so occluded chunks keep their hidden edges.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct HiddenEdgeStyle {

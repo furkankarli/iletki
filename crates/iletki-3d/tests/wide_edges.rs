@@ -7,7 +7,10 @@
 // Test helpers outside `#[test]` functions may panic on setup failure.
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
-use iletki_3d::{ChunkOptions, EdgeDash, EdgeStyle, HiddenEdgeStyle, Mesh3D, Scene3DLayer};
+use iletki_3d::{
+    ChunkOptions, ContactShadowConfig, EdgeDash, EdgeStyle, GroundShadowConfig, HiddenEdgeStyle,
+    Mesh3D, Scene3DLayer, SectionCapColors, SectionCapConfig, SilhouetteConfig,
+};
 use iletki_core::{Camera, PickId, Plane, Vec3};
 use iletki_wgpu::{RgbaImage, ViewportConfig, ViewportHost, wgpu};
 use std::future::Future;
@@ -829,4 +832,330 @@ fn constrained_vertex_storage_limit_degrades_wide_edges_cleanly() {
         degraded.pixels, baseline.pixels,
         "devices with fewer than 4 vertex storage buffers must stay on 1 px edges without error"
     );
+}
+
+/// Devices with and without GPU culling on one adapter, with the adapter's own limits (the
+/// colour-frame selection preview needs them), or `None` where GPU culling is unsupported.
+fn culling_devices(
+    adapter: &wgpu::Adapter,
+) -> Option<((wgpu::Device, wgpu::Queue), (wgpu::Device, wgpu::Queue))> {
+    if !adapter
+        .features()
+        .contains(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT)
+        || !wide_capable(adapter)
+    {
+        return None;
+    }
+    let _guard = DEVICE_INIT_LOCK
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    let make = |extra: wgpu::Features| {
+        let wanted = wgpu::Features::DEPTH32FLOAT_STENCIL8 | wgpu::Features::CLIP_DISTANCES | extra;
+        block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("iletki-3d hidden edge culling test device"),
+            required_features: adapter.features() & wanted,
+            required_limits: adapter.limits(),
+            ..wgpu::DeviceDescriptor::default()
+        }))
+        .ok()
+    };
+    Some((
+        make(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT)?,
+        make(wgpu::Features::empty())?,
+    ))
+}
+
+/// A CAD-like assembly for GPU culling: a wall in front of 1200 edged boxes (the first 600
+/// identical and uploaded by `upload` before the rest, so they pack into repeated pages), a translucent box, an unclipped box with its own
+/// buffers (an extra, directly drawn chunk), and a part to move. Returns the scene and the part.
+fn culled_assembly(
+    style: EdgeStyle,
+    mut upload: impl FnMut(&mut Scene3DLayer),
+) -> (Scene3DLayer, iletki_3d::Chunk3DId) {
+    let mut scene = Scene3DLayer::new(1);
+    let mut wall = Mesh3D::at_origin(ORIGIN + Vec3::new(0.0, -6.0, 0.0));
+    wall.push_box_with_edges(
+        Vec3::new(-12.0, -0.2, -3.0),
+        Vec3::new(12.0, 0.2, 3.0),
+        [150, 150, 150, 255],
+        [20, 20, 20, 255],
+        PickId::new(1, 9_999, 0),
+        false,
+    );
+    scene.insert(wall);
+    for i in 0..1200u32 {
+        if i == 600 {
+            upload(&mut scene);
+        }
+        let (x, y) = (f64::from(i % 40) * 1.5 - 30.0, f64::from(i / 40) * 1.5);
+        let mut m = Mesh3D::at_origin(ORIGIN + Vec3::new(x, y, 0.0));
+        // Consecutive identical boxes share repeated pages; the others pack into normal ones.
+        let color = if i < 600 {
+            [60, 110, 180, 255]
+        } else {
+            [60, 110, (i % 200) as u8, 255]
+        };
+        let edge = if i < 600 {
+            [255, 255, 255, 255]
+        } else {
+            [255, 255, 200 + (i % 50) as u8, 255]
+        };
+        m.push_box_with_edges(
+            Vec3::new(-0.5, -0.5, -0.5),
+            Vec3::new(0.5, 0.5, 0.5),
+            color,
+            edge,
+            PickId::new(1, i + 1, 0),
+            false,
+        );
+        m.set_closed_solid(true);
+        scene.insert(m);
+    }
+    let mut glass = Mesh3D::at_origin(ORIGIN + Vec3::new(-4.0, -9.0, 0.0));
+    glass.push_box_with_edges(
+        Vec3::new(-1.5, -0.5, -1.5),
+        Vec3::new(1.5, 0.5, 1.5),
+        [40, 200, 90, 110],
+        [0, 90, 30, 255],
+        PickId::new(1, 10_001, 0),
+        false,
+    );
+    scene.insert(glass);
+    let mut unclipped = Mesh3D::at_origin(ORIGIN + Vec3::new(5.0, -9.0, 0.0));
+    unclipped.push_box_with_edges(
+        Vec3::new(-1.0, -1.0, -1.0),
+        Vec3::new(1.0, 1.0, 1.0),
+        [200, 160, 60, 255],
+        [90, 60, 0, 255],
+        PickId::new(1, 10_002, 0),
+        false,
+    );
+    scene.insert_with_options(unclipped, ChunkOptions::new().clipped(false));
+    let mut part = Mesh3D::at_origin(ORIGIN + Vec3::new(0.0, 2.0, 2.5));
+    part.push_box_with_edges(
+        Vec3::new(-2.0, -0.4, -0.4),
+        Vec3::new(2.0, 0.4, 0.4),
+        [180, 70, 70, 255],
+        [0, 0, 0, 255],
+        PickId::new(1, 10_003, 0),
+        false,
+    );
+    let part = scene.insert(part);
+    scene.set_edge_style(style);
+    (scene, part)
+}
+
+fn sorted_pick_ids(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    host: &mut ViewportHost,
+    scene: &mut Scene3DLayer,
+    px: u32,
+) -> Vec<u64> {
+    let mut ids: Vec<u64> = host
+        .pick_rect_blocking(device, queue, &(), &mut [scene], [0, 0, px, px])
+        .unwrap()
+        .into_iter()
+        .map(|hit| hit.id.to_u64())
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+fn preview_slots(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    host: &mut ViewportHost,
+    scene: &mut Scene3DLayer,
+    px: u32,
+) -> Option<Vec<u32>> {
+    if !host.supports_color_frame_selection(device) {
+        return None;
+    }
+    host.set_color_frame_selection_rect(Some([0, 0, px, px]));
+    let mut enc = device.create_command_encoder(&Default::default());
+    host.render_to_texture(device, queue, &mut enc, &(), &mut [scene]);
+    queue.submit([enc.finish()]);
+    let mut pending = host.take_color_frame_selection_preview(device).unwrap();
+    let mut slots = loop {
+        match pending.try_read() {
+            Poll::Ready(slots) => break slots.unwrap(),
+            Poll::Pending => {
+                let _ = device.poll(wgpu::PollType::Poll);
+                std::thread::yield_now();
+            }
+        }
+    };
+    host.set_color_frame_selection_rect(None);
+    slots.sort_unstable();
+    Some(slots)
+}
+
+/// Pixels whose largest channel difference is above `tolerance`.
+fn differing_pixels(a: &RgbaImage, b: &RgbaImage, tolerance: u8) -> usize {
+    a.pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(b.pixels.as_chunks::<4>().0)
+        .filter(|(x, y)| x.iter().zip(*y).any(|(p, q)| p.abs_diff(*q) > tolerance))
+        .count()
+}
+
+/// Pixels drawn in the hidden-edge magenta, which nothing else in the scene uses.
+fn magenta_pixels(img: &RgbaImage) -> Vec<bool> {
+    img.pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|p| p[0] > 200 && p[1] < 60 && p[2] > 200)
+        .collect()
+}
+
+/// GPU culling draws hidden edges from their own frustum- and section-culled list after all
+/// faces: the same hidden edges, selections and picks as the CPU path, with sections, MSAA,
+/// translucent, unclipped, repeated and moving parts, wide or thin visible edges, over an orbit.
+#[test]
+fn gpu_culled_hidden_edges_match_the_cpu_path() {
+    let Some(adapter) = adapter() else {
+        return;
+    };
+    let Some(((gpu_device, gpu_queue), (cpu_device, cpu_queue))) = culling_devices(&adapter) else {
+        return;
+    };
+    let px = 160;
+    let total = (px * px) as usize;
+    let hidden = HiddenEdgeStyle::new([255, 0, 255, 255]).width(1.5);
+    let views = [
+        (Vec3::new(0.0, -30.0, 3.0), Vec3::new(0.0, 20.0, 0.0)),
+        (Vec3::new(-18.0, -26.0, 9.0), Vec3::new(0.0, 15.0, 0.0)),
+        (Vec3::new(14.0, -22.0, 16.0), Vec3::new(-5.0, 18.0, 0.0)),
+    ];
+    let section =
+        Plane::from_normal_point(Vec3::new(-1.0, 0.0, 0.0), ORIGIN + Vec3::new(2.0, 0.0, 0.0))
+            .unwrap();
+    for msaa in [1, 4] {
+        // The last variant adds the rest of a CAD look: silhouettes, ground and contact
+        // shadows and hatched section caps. (Back-face culling is left out: with edges, its
+        // selection previews differ between the two paths even without hidden edges.)
+        for (visible, cad_look) in [
+            (EdgeStyle::new(2.0).antialiased(false), false),
+            (EdgeStyle::new(2.0), false),
+            (EdgeStyle::new(1.0), false),
+            (EdgeStyle::new(2.0), true),
+        ] {
+            let mut gh = host(&gpu_device, &adapter, px, msaa);
+            let mut ch = host(&cpu_device, &adapter, px, msaa);
+            let (mut gs, g_part) = culled_assembly(visible.hidden(Some(hidden)), |scene| {
+                render(&gpu_device, &gpu_queue, &mut gh, scene);
+            });
+            let (mut cs, c_part) = culled_assembly(visible.hidden(Some(hidden)), |scene| {
+                render(&cpu_device, &cpu_queue, &mut ch, scene);
+            });
+            if cad_look {
+                for scene in [&mut gs, &mut cs] {
+                    scene.set_silhouette(Some(
+                        SilhouetteConfig::new([24, 28, 34, 255])
+                            .width(1.5)
+                            .depth_ratio(0.02),
+                    ));
+                    scene.set_ground_shadow(Some(GroundShadowConfig::new(ORIGIN.z - 3.0)));
+                    scene.set_contact_shadows(Some(ContactShadowConfig::default()));
+                    scene.set_section_caps(SectionCapConfig::hatch(
+                        [0.92, 0.90, 0.86, 1.0],
+                        [0.55, 0.54, 0.52, 1.0],
+                        0.35,
+                    ));
+                    scene.set_section_cap_colors(SectionCapColors::FromChunk { weight: 0.65 });
+                }
+            }
+            for (step, (eye, target)) in views.iter().enumerate() {
+                for sectioned in [false, true] {
+                    let label = format!(
+                        "msaa={msaa} width={} aa={} look={cad_look} view={step} section={sectioned}",
+                        visible.width_px, visible.antialiased
+                    );
+                    let camera = || {
+                        let mut camera = Camera::perspective_3d(
+                            ORIGIN + *eye,
+                            ORIGIN + *target,
+                            Vec3::Z,
+                            60.0_f64.to_radians(),
+                            0.05,
+                        );
+                        if sectioned {
+                            camera.set_clip_planes(&[section]);
+                        }
+                        camera
+                    };
+                    *gh.camera_mut() = camera();
+                    *ch.camera_mut() = camera();
+                    let render_both =
+                        |gh: &mut ViewportHost,
+                         ch: &mut ViewportHost,
+                         gs: &mut Scene3DLayer,
+                         cs: &mut Scene3DLayer| {
+                            (
+                                render(&gpu_device, &gpu_queue, gh, gs),
+                                render(&cpu_device, &cpu_queue, ch, cs),
+                            )
+                        };
+                    let (g, c) = render_both(&mut gh, &mut ch, &mut gs, &mut cs);
+                    // Hidden edges: the same pixels (thin lines are 1 px and not blended).
+                    let (gm, cm) = (magenta_pixels(&g), magenta_pixels(&c));
+                    let hidden_px = cm.iter().filter(|m| **m).count();
+                    let moved = gm.iter().zip(&cm).filter(|(a, b)| a != b).count();
+                    assert!(
+                        hidden_px > 100,
+                        "{label}: only {hidden_px} hidden-edge pixels"
+                    );
+                    let allowed = if visible.antialiased || msaa > 1 {
+                        hidden_px / 100
+                    } else {
+                        0
+                    };
+                    assert!(
+                        moved <= allowed,
+                        "{label}: {moved} of {hidden_px} hidden-edge pixels differ"
+                    );
+                    // The whole image differs no more than visible edges alone already do:
+                    // they draw without depth writes, so where wide edges overlap the GPU's
+                    // order (by page, then by atomic slot) can pick another winner.
+                    let bad_on = differing_pixels(&g, &c, 24);
+                    gs.set_edge_style(visible);
+                    cs.set_edge_style(visible);
+                    let (g_off, c_off) = render_both(&mut gh, &mut ch, &mut gs, &mut cs);
+                    let bad_off = differing_pixels(&g_off, &c_off, 24);
+                    gs.set_edge_style(visible.hidden(Some(hidden)));
+                    cs.set_edge_style(visible.hidden(Some(hidden)));
+                    assert!(
+                        bad_on <= bad_off + total / 1000,
+                        "{label}: {bad_on} pixels differ with hidden edges, {bad_off} without"
+                    );
+                    assert_eq!(
+                        preview_slots(&gpu_device, &gpu_queue, &mut gh, &mut gs, px),
+                        preview_slots(&cpu_device, &cpu_queue, &mut ch, &mut cs, px),
+                        "{label}: selection previews differ"
+                    );
+                    assert_eq!(
+                        sorted_pick_ids(&gpu_device, &gpu_queue, &mut gh, &mut gs, px),
+                        sorted_pick_ids(&cpu_device, &cpu_queue, &mut ch, &mut cs, px),
+                        "{label}: picks differ"
+                    );
+                    if std::env::var("ILETKI_SURVEY").is_ok() {
+                        eprintln!(
+                            "{label}: hidden {hidden_px} moved {moved} bad on {bad_on} off {bad_off}"
+                        );
+                    }
+                }
+                // Move the part before the next view; both paths must follow it.
+                let to = iletki_core::RigidTransform3::from_translation(
+                    ORIGIN + Vec3::new(3.0 * (step as f64 + 1.0), 2.0, 2.5),
+                );
+                gs.set_transform(g_part, to);
+                cs.set_transform(c_part, to);
+            }
+        }
+    }
 }

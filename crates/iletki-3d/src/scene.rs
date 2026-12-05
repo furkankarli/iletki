@@ -2241,6 +2241,48 @@ impl Scene3DLayer {
         true
     }
 
+    /// Hidden edges of a GPU-culled view, after every face (Phase 1 and 2) and visible edge, as
+    /// the CPU path draws them: the culled list, then those of extra (hybrid) chunks.
+    fn paint_gpu_cull_hidden_edges(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        view: &ViewObjects,
+        gpu_scene: &GpuCullScene,
+        gpu_view: &GpuCullView,
+        use_select: bool,
+        has_clip_planes: bool,
+    ) {
+        if !self.draws_edges() || !view.has_edges || !self.hidden_edges_active() {
+            return;
+        }
+        let Some(p) = self.pipelines.as_ref() else {
+            return;
+        };
+        let hidden = self
+            .wide_edges
+            .as_ref()
+            .filter(|_| self.wide_edges_ready())
+            .and_then(|w| {
+                let (plain, select) = w.pipelines()?.hidden.as_ref()?;
+                let targets = if use_select { select } else { plain };
+                let plain_bg = view
+                    .storage_binding
+                    .as_ref()
+                    .and_then(StorageViewBinding::bind_group)?;
+                Some((w, targets.page.as_ref()?, plain_bg))
+            });
+        if let Some((w, (page, repeated), plain_bg)) = hidden {
+            crate::trace::in_pass(pass, "iletki-3d hidden edges gpu cull", |pass| {
+                gpu_scene.paint_hidden_edges(pass, gpu_view, plain_bg, page, repeated, |pg| {
+                    w.page_group(pg)
+                });
+            });
+        }
+        if view.storage_edges.has_packed() || !view.draws.is_empty() {
+            self.paint_wide_edges(pass, view, p, use_select, has_clip_planes, true);
+        }
+    }
+
     #[inline]
     fn draws_edges(&self) -> bool {
         !self.diagnostic_view.is_active() && self.visual_style != VisualStyle::Shaded
@@ -2418,6 +2460,8 @@ impl Scene3DLayer {
         }) {
             return;
         }
+        #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+        let _profile = iletki_wgpu::profiling::scope("scene.pipelines");
         self.views.clear();
         self.section_cap_pipelines = None;
         self.style_pipelines = None;
@@ -2528,6 +2572,8 @@ impl Scene3DLayer {
             .as_ref()
             .is_some_and(|cap_pl| cap_pl.matches(ctx, has_storage, has_packed))
         {
+            #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+            let _profile = iletki_wgpu::profiling::scope("scene.section_cap_pipelines");
             let use_either = p.flat_support.is_some_and(|s| s.use_either)
                 || ctx.device.adapter_info().backend == wgpu::Backend::Gl;
             self.section_cap_pipelines = Some(SectionCapPipelines::build(
@@ -2749,6 +2795,8 @@ impl Scene3DLayer {
             .as_ref()
             .is_some_and(|sp| sp.matches(ctx, has_storage, has_packed))
         {
+            #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+            let _profile = iletki_wgpu::profiling::scope("scene.style_pipelines");
             let use_either = p.flat_support.is_some_and(|s| s.use_either)
                 || ctx.device.adapter_info().backend == wgpu::Backend::Gl;
             let _depth = crate::shading::depth_write::scope(p.depth_write);
@@ -5359,7 +5407,8 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
         let picking = ctx.picking_rect_px();
         let oit_active = picking.is_none() && self.oit_active();
         let is_xray = self.is_xray_active();
-        // Hidden edges need every chunk's edges, also of chunks GPU occlusion culling drops.
+        // Hidden edges need every chunk's edges, also of chunks GPU occlusion culling drops: they
+        // get their own list, culled by the frustum and sections only.
         // `Under` and `Over` layers do not use two-phase Hi-Z occlusion culling: `Over` paints in
         // the gizmo pass (where Phase 2 never runs) and `Under` must finish before `Normal` layers
         // write depth so it never overwrites them in Phase 2.
@@ -5368,7 +5417,6 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
             && self.draw_order == DrawOrder::Normal
             && !self.uses_style_pipelines()
             && !is_xray
-            && !self.hidden_edges_active()
             && ctx.supports_gpu_culling()
             && gpu_cull::supports(ctx.device);
         #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
@@ -5376,6 +5424,11 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
         if want_gpu_cull {
             if self.gpu_cull_pipelines.is_none() {
                 self.gpu_cull_pipelines = Some(GpuCullPipelines::new(ctx.device));
+            }
+            if self.hidden_edges_active()
+                && let Some(pipelines) = self.gpu_cull_pipelines.as_mut()
+            {
+                pipelines.ensure_hidden(ctx.device);
             }
             if self.gpu_cull_built_rev != self.geometry_revision {
                 let materials = &self.materials;
@@ -5526,6 +5579,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
             }
         }
         let draws_edges = self.draws_edges();
+        let hidden_edges = self.hidden_edges_active();
         // Wide edges draw after the bundle, which then holds only faces.
         let bundle_edges = draws_edges && !self.wide_visible_ready();
         let edge_vertex_scale = if self.wide_visible_ready() {
@@ -5646,6 +5700,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                         &self.transform_table,
                         &uniforms,
                         cam_pos,
+                        hidden_edges,
                     )
                     .is_some()
                     {
@@ -5735,6 +5790,12 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                             iletki_wgpu::profiling::count(
                                 "scene.gpu_cull_items",
                                 gpu_scene.item_count as usize,
+                            );
+                            iletki_wgpu::profiling::count(
+                                "scene.gpu_cull_hidden_list_bytes",
+                                view.gpu_cull
+                                    .as_ref()
+                                    .map_or(0, |v| v.hidden_list_bytes() as usize),
                             );
                             iletki_wgpu::profiling::count("scene.retained_hit", 1);
                             iletki_wgpu::profiling::count(
@@ -7109,6 +7170,14 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
             if view.has_edges && (view.storage_edges.has_packed() || !view.draws.is_empty()) {
                 self.paint_wide_edges(pass, view, p, use_select, has_clip_planes, false);
             }
+            self.paint_gpu_cull_hidden_edges(
+                pass,
+                view,
+                gpu_scene,
+                gpu_view,
+                use_select,
+                has_clip_planes,
+            );
             return;
         }
         gpu_scene.paint_phase2(
@@ -7188,6 +7257,14 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                 }
             }
         }
+        self.paint_gpu_cull_hidden_edges(
+            pass,
+            view,
+            gpu_scene,
+            gpu_view,
+            use_select,
+            has_clip_planes,
+        );
     }
 
     fn paint(&self, phase: DrawPhase, pass: &mut wgpu::RenderPass<'_>, ctx: &PaintCtx<'_, W>) {

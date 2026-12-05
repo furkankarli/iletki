@@ -193,3 +193,157 @@ fn spans_record_nothing_outside_a_capture() {
     assert!(profiling::span("iletki-3d wide edges").is_none());
     assert!(profiling::pass("iletki-3d silhouettes").is_none());
 }
+
+/// GPU culling keeps hidden edges in their own list, timed apart and allocated only while
+/// hidden edges are drawn.
+#[test]
+fn gpu_culled_hidden_edges_report_their_list_and_timings() {
+    let Some((adapter, _, _)) = timing_device() else {
+        return;
+    };
+    let wanted = wgpu::Features::TIMESTAMP_QUERY
+        | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES
+        | wgpu::Features::MULTI_DRAW_INDIRECT_COUNT
+        | wgpu::Features::DEPTH32FLOAT_STENCIL8;
+    if !adapter
+        .features()
+        .contains(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT)
+    {
+        return;
+    }
+    let (device, queue) = {
+        let _guard = DEVICE_INIT_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("iletki-3d gpu cull profiling test device"),
+            required_features: adapter.features() & wanted,
+            ..wgpu::DeviceDescriptor::default()
+        }))
+        .unwrap()
+    };
+    // Enough chunks for GPU culling, a wall hiding most of them.
+    let mut scene = Scene3DLayer::new(1);
+    let mut wall = Mesh3D::at_origin(ORIGIN + Vec3::new(0.0, -6.0, 0.0));
+    wall.push_box(
+        Vec3::new(-40.0, -0.2, -5.0),
+        Vec3::new(40.0, 0.2, 5.0),
+        [150, 150, 150, 255],
+        PickId::new(1, 9_999, 0),
+        false,
+    );
+    scene.insert(wall);
+    let mut host = host(&device, &adapter);
+    // 600 identical boxes upload first and share repeated pages; 600 different ones upload in
+    // the next frame into normal pages.
+    for (first, identical) in [(0u32, true), (600, false)] {
+        for i in first..first + 600 {
+            let (x, y) = (f64::from(i % 40) * 1.5 - 30.0, f64::from(i / 40) * 1.5);
+            let mut m = Mesh3D::at_origin(ORIGIN + Vec3::new(x, y, 0.0));
+            let (face, edge) = if identical {
+                ([60, 110, 180, 255], [255, 255, 255, 255])
+            } else {
+                (
+                    [60, 110, (i % 200) as u8, 255],
+                    [255, 255, 200 + (i % 50) as u8, 255],
+                )
+            };
+            m.push_box_with_edges(
+                Vec3::new(-0.5, -0.5, -0.5),
+                Vec3::new(0.5, 0.5, 0.5),
+                face,
+                edge,
+                PickId::new(1, i + 1, 0),
+                false,
+            );
+            scene.insert(m);
+        }
+        frame(&device, &queue, &mut host, &mut scene);
+    }
+    let mut step = 0.0;
+    // A new view each time, so the layer prepares (and counts) the frame again.
+    let mut capture = |scene: &mut Scene3DLayer, host: &mut ViewportHost| {
+        step += 0.25;
+        *host.camera_mut() = Camera::perspective_3d(
+            ORIGIN + Vec3::new(step, -30.0, 3.0),
+            ORIGIN + Vec3::new(0.0, 20.0, 0.0),
+            Vec3::Z,
+            60.0_f64.to_radians(),
+            0.05,
+        );
+        settle(&device, &queue, host, scene);
+        *host.camera_mut() = Camera::perspective_3d(
+            ORIGIN + Vec3::new(step + 0.1, -30.0, 3.0),
+            ORIGIN + Vec3::new(0.0, 20.0, 0.0),
+            Vec3::Z,
+            60.0_f64.to_radians(),
+            0.05,
+        );
+        profiling::begin(&device);
+        frame(&device, &queue, host, scene);
+        profiling::finish(&device, &queue).unwrap()
+    };
+    let counter = |capture: &profiling::Capture, name: &str| {
+        capture
+            .counters
+            .iter()
+            .find(|(label, _)| *label == name)
+            .map(|(_, value)| *value)
+    };
+    let gpu_labels = |capture: &profiling::Capture| -> Vec<&'static str> {
+        capture.gpu.iter().map(|(label, _)| *label).collect()
+    };
+
+    scene.set_edge_style(EdgeStyle::new(2.0));
+    let off = capture(&mut scene, &mut host);
+    assert_eq!(
+        counter(&off, "scene.gpu_cull_active"),
+        Some(1),
+        "GPU culling is off"
+    );
+    assert_eq!(
+        counter(&off, "scene.gpu_cull_hidden_list_bytes"),
+        Some(0),
+        "a hidden-edge list exists without hidden edges"
+    );
+    let labels = gpu_labels(&off);
+    assert!(
+        !labels.contains(&"iletki gpu cull hidden edges"),
+        "{labels:?}"
+    );
+    assert!(
+        !labels.contains(&"iletki-3d hidden edges gpu cull"),
+        "{labels:?}"
+    );
+
+    scene.set_edge_style(EdgeStyle::new(2.0).hidden(Some(HiddenEdgeStyle::new([255, 0, 0, 255]))));
+    let on = capture(&mut scene, &mut host);
+    assert_eq!(
+        counter(&on, "scene.gpu_cull_active"),
+        Some(1),
+        "hidden edges turned GPU culling off"
+    );
+    // 16-byte draws: one per packed edge chunk (600) and one for the repeated page, whose 600
+    // instances take a word each; then a count word per bucket.
+    let bytes = counter(&on, "scene.gpu_cull_hidden_list_bytes").unwrap();
+    let least = 601 * 16 + 600 * 4;
+    assert!(
+        (least..least + 1024).contains(&bytes),
+        "hidden list of {bytes} bytes"
+    );
+    let labels = gpu_labels(&on);
+    for wanted in [
+        "iletki gpu cull hidden edges",
+        "iletki-3d hidden edges gpu cull",
+    ] {
+        assert!(
+            labels.contains(&wanted),
+            "missing GPU timing {wanted:?} in {labels:?}"
+        );
+    }
+
+    // Turning hidden edges off frees the list again.
+    scene.set_edge_style(EdgeStyle::new(2.0));
+    let again = capture(&mut scene, &mut host);
+    assert_eq!(counter(&again, "scene.gpu_cull_hidden_list_bytes"), Some(0));
+}

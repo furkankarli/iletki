@@ -3,6 +3,10 @@
 //! Capability-gated to native/WebGPU backends with [`wgpu::Features::MULTI_DRAW_INDIRECT_COUNT`],
 //! compute shaders and vertex-stage storage buffers. Scenes made solely of repeated instanced
 //! pages (or small scenes below [`MIN_GPU_CULL_CHUNKS`]) stay on the retained `StorageDraws` path.
+//!
+//! Hidden edges ([`crate::HiddenEdgeStyle`]) get their own indirect list: every edge item that
+//! passes the frustum and section tests, without Hi-Z occlusion (a hidden edge is exactly the
+//! part an occluder covers). Its buffers exist only while a view draws hidden edges.
 
 use crate::cluster::CONE_DISABLED_CUTOFF;
 use crate::face_batch::{GeometryPage, PageKind, PaintPipelines, VertexRange};
@@ -37,6 +41,77 @@ const FLAG_CLOSED_SOLID: u32 = 1 << 8;
 
 const CULL_FLAG_BACKFACE: u32 = 1 << 0;
 const CULL_FLAG_PERSPECTIVE: u32 = 1 << 1;
+
+/// Hidden-edge list: one indirect draw per edge item that passes the frustum and section tests
+/// (`vis_state` of Phase 1), whatever the Hi-Z says. Runs after Phase 1, before Phase 2
+/// rewrites `vis_state`. Hidden edges are always quads, so ranges are three times longer.
+const HIDDEN_SUFFIX: &str = r#"
+struct HiddenEdgeParams {
+    repeated_count: u32,
+    vertex_scale: u32,
+    _pad0: u32,
+    _pad1: u32,
+};
+
+@group(0) @binding(8)
+var<uniform> hidden_params: HiddenEdgeParams;
+
+@group(0) @binding(9)
+var<storage, read_write> hidden_args: array<DrawArgs>;
+
+@group(0) @binding(10)
+var<storage, read_write> hidden_counts: array<atomic<u32>>;
+
+@group(0) @binding(11)
+var<storage, read_write> hidden_instances: array<u32>;
+
+@compute @workgroup_size(64, 1, 1)
+fn cull_hidden_edges(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx >= u.item_count || (vis_state[idx] & CULL_VIS_PASSED_FS) == 0u) {
+        return;
+    }
+    let item = items[idx];
+    // Edge pages are never indexed; an indexed one would have no wide-edge pipeline.
+    if ((item.flags & FLAG_HAS_EDGES) == 0u || (item.flags & FLAG_EDGE_INDEXED) != 0u) {
+        return;
+    }
+    let scale = hidden_params.vertex_scale;
+    let slot = atomicAdd(&hidden_counts[item.edge_bucket], 1u);
+    if ((item.flags & FLAG_EDGE_REPEATED) != 0u) {
+        hidden_instances[item.hidden_edge_instance_base + slot] = item.chunk_index;
+        if (slot == 0u) {
+            // `first_instance` names the count until `cull_hidden_finalize`.
+            hidden_args[item.hidden_edge_base] =
+                DrawArgs(item.edge_count * scale, 0u, 0u, item.edge_bucket);
+        }
+    } else {
+        hidden_args[item.hidden_edge_base + slot] =
+            DrawArgs(item.edge_count * scale, 1u, item.edge_first * scale, 0u);
+    }
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn cull_hidden_finalize(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx >= hidden_params.repeated_count) {
+        return;
+    }
+    let arg = hidden_args[idx];
+    if (arg.vertex_count != 0u) {
+        hidden_args[idx].instance_count = atomicLoad(&hidden_counts[arg.first_instance]);
+        hidden_args[idx].first_instance = 0u;
+    }
+}
+"#;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct HiddenEdgeParams {
+    repeated_count: u32,
+    vertex_scale: u32,
+    _pad: [u32; 2],
+}
 
 const PHASE1_SUFFIX: &str = r#"
 fn test_visible_phase1(item: ChunkCullItem, t: ChunkTransformGpu, offset_rel: vec3<f32>) -> bool {
@@ -478,8 +553,10 @@ struct ChunkCullItem {
     cone_cutoff: f32,
     cone_radius_cos: f32,
     face_base_vertex: i32,
-    _pad1: u32,
-    _pad2: u32,
+    /// First hidden-edge draw of the edge bucket (its single draw when repeated).
+    hidden_edge_base: u32,
+    /// First hidden-edge instance of a repeated edge bucket.
+    hidden_edge_instance_base: u32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -500,6 +577,9 @@ pub(crate) struct GpuCullBucket {
     pub(crate) instance_base: u32,
     pub(crate) max_draws: u32,
     pub(crate) world_bounds: Bounds3,
+    /// Edge buckets: first hidden-edge draw, and first instance when repeated.
+    pub(crate) hidden_base: u32,
+    pub(crate) hidden_instance_base: u32,
 }
 
 /// Returns whether `vbuf` is handled by GPU culling (as opposed to `extra_chunks`).
@@ -535,6 +615,81 @@ pub(crate) struct GpuCullPipelines {
     phase1_scatter_pipeline: wgpu::ComputePipeline,
     phase2_pipeline: wgpu::ComputePipeline,
     phase2_finalize_pipeline: wgpu::ComputePipeline,
+    /// Made the first time a view draws hidden edges.
+    hidden: Option<HiddenCullPipelines>,
+}
+
+struct HiddenCullPipelines {
+    layout: wgpu::BindGroupLayout,
+    emit: wgpu::ComputePipeline,
+    finalize: wgpu::ComputePipeline,
+}
+
+impl HiddenCullPipelines {
+    fn new(device: &wgpu::Device) -> Self {
+        let entry = |binding, ty, min_bytes: u64| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty,
+                has_dynamic_offset: false,
+                min_binding_size: NonZeroU64::new(min_bytes),
+            },
+            count: None,
+        };
+        let storage = |read_only| wgpu::BufferBindingType::Storage { read_only };
+        // Five storage buffers: within the WebGPU default of eight per stage.
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("iletki-3d gpu cull hidden edges layout"),
+            entries: &[
+                entry(
+                    0,
+                    wgpu::BufferBindingType::Uniform,
+                    size_of::<CullViewUniforms>() as u64,
+                ),
+                entry(2, storage(true), size_of::<ChunkCullItem>() as u64),
+                entry(3, storage(false), 4),
+                entry(
+                    8,
+                    wgpu::BufferBindingType::Uniform,
+                    size_of::<HiddenEdgeParams>() as u64,
+                ),
+                entry(9, storage(false), DRAW_NON_INDEXED_STRIDE),
+                entry(10, storage(false), 4),
+                entry(11, storage(false), 4),
+            ],
+        });
+        let common = include_str!("shaders/gpu_cull.wgsl");
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("iletki-3d gpu cull hidden edges"),
+            source: wgpu::ShaderSource::Wgsl(
+                format!("{Q32_SUB_WGSL}\n{CULL_COMMON_WGSL}\n{common}\n{HIDDEN_SUFFIX}").into(),
+            ),
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("iletki-3d gpu cull hidden edges pipeline layout"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let make = |label, entry| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pipeline_layout),
+                module: &module,
+                entry_point: Some(entry),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                cache: None,
+            })
+        };
+        Self {
+            emit: make("iletki-3d gpu cull hidden edges", "cull_hidden_edges"),
+            finalize: make(
+                "iletki-3d gpu cull hidden edges finalize",
+                "cull_hidden_finalize",
+            ),
+            layout,
+        }
+    }
 }
 
 impl GpuCullPipelines {
@@ -632,6 +787,14 @@ impl GpuCullPipelines {
             phase1_scatter_pipeline,
             phase2_pipeline,
             phase2_finalize_pipeline,
+            hidden: None,
+        }
+    }
+
+    /// Makes the hidden-edge pipelines, once.
+    pub(crate) fn ensure_hidden(&mut self, device: &wgpu::Device) {
+        if self.hidden.is_none() {
+            self.hidden = Some(HiddenCullPipelines::new(device));
         }
     }
 }
@@ -661,6 +824,10 @@ pub(crate) struct GpuCullScene {
     pub(crate) repeated_indexed_count: u32,
     pub(crate) repeated_non_indexed_count: u32,
     pub(crate) total_repeated_instances: u32,
+    /// Hidden-edge draws (repeated edge buckets first, one draw each) and instances.
+    pub(crate) hidden_draws: u32,
+    pub(crate) hidden_repeated_count: u32,
+    pub(crate) hidden_instances: u32,
     pub(crate) has_edges: bool,
     pub(crate) extra_chunks: Vec<usize>,
     items_buf: wgpu::Buffer,
@@ -718,6 +885,8 @@ impl GpuCullScene {
                 instance_base: 0,
                 max_draws: draw_count,
                 world_bounds,
+                hidden_base: 0,
+                hidden_instance_base: 0,
             });
             bucket_map.insert(key, id);
             id
@@ -998,6 +1167,27 @@ impl GpuCullScene {
             }
         }
 
+        // The hidden-edge list mirrors the edge buckets, compacted: repeated buckets first (for
+        // `cull_hidden_finalize`), then one draw per item of every other edge bucket.
+        let mut hidden_draws = 0u32;
+        let mut hidden_repeated_count = 0u32;
+        let mut hidden_instances = 0u32;
+        for bucket in &mut buckets {
+            if bucket.kind == BucketKind::Edge && bucket.repeated_elements != 0 {
+                bucket.hidden_base = hidden_draws;
+                hidden_draws = hidden_draws.saturating_add(1);
+                hidden_repeated_count = hidden_repeated_count.saturating_add(1);
+                bucket.hidden_instance_base = hidden_instances;
+                hidden_instances = hidden_instances.saturating_add(bucket.max_draws);
+            }
+        }
+        for bucket in &mut buckets {
+            if bucket.kind == BucketKind::Edge && bucket.repeated_elements == 0 {
+                bucket.hidden_base = hidden_draws;
+                hidden_draws = hidden_draws.saturating_add(bucket.max_draws);
+            }
+        }
+
         for item in &mut items {
             if (item.flags & FLAG_HAS_FACES) != 0
                 && let Some(bucket) = buckets.get(item.face_bucket as usize)
@@ -1018,6 +1208,8 @@ impl GpuCullScene {
                 } else {
                     item.edge_indirect_base = bucket.indirect_base;
                 }
+                item.hidden_edge_base = bucket.hidden_base;
+                item.hidden_edge_instance_base = bucket.hidden_instance_base;
             }
         }
 
@@ -1045,6 +1237,9 @@ impl GpuCullScene {
             repeated_indexed_count,
             repeated_non_indexed_count,
             total_repeated_instances,
+            hidden_draws,
+            hidden_repeated_count,
+            hidden_instances,
             has_edges,
             extra_chunks,
             items_buf,
@@ -1164,6 +1359,59 @@ impl GpuCullScene {
                     &view.non_indexed_args_buf,
                     indirect_offset,
                     &view.bucket_counts_buf,
+                    (bucket_idx as u64).saturating_mul(4),
+                    bucket.max_draws,
+                );
+            }
+        }
+    }
+
+    /// Replays the hidden-edge list ([`crate::HiddenEdgeStyle`]) with the hidden quad-edge
+    /// pipelines, after every face so they test against the final depth. Draws nothing unless
+    /// `view` has the list.
+    pub(crate) fn paint_hidden_edges<'a>(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        view: &GpuCullView,
+        storage_bg: &wgpu::BindGroup,
+        page: &wgpu::RenderPipeline,
+        repeated: &wgpu::RenderPipeline,
+        page_group: impl Fn(&GeometryPage) -> Option<&'a wgpu::BindGroup>,
+    ) {
+        let Some(hidden) = view.hidden.as_ref() else {
+            return;
+        };
+        for (bucket_idx, bucket) in self.buckets.iter().enumerate() {
+            if bucket.kind != BucketKind::Edge || bucket.max_draws == 0 || bucket.indexed {
+                continue;
+            }
+            let Some(group) = page_group(&bucket.page) else {
+                continue;
+            };
+            let indirect_offset =
+                u64::from(bucket.hidden_base).saturating_mul(DRAW_NON_INDEXED_STRIDE);
+            pass.set_bind_group(1, storage_bg, &[]);
+            pass.set_bind_group(2, group, &[]);
+            if bucket.repeated_elements != 0 {
+                pass.set_pipeline(repeated);
+                let byte_start = u64::from(bucket.hidden_instance_base).saturating_mul(4);
+                let byte_end =
+                    u64::from(bucket.hidden_instance_base.saturating_add(bucket.max_draws))
+                        .saturating_mul(4);
+                pass.set_vertex_buffer(0, hidden.instances_buf.slice(byte_start..byte_end));
+                pass.multi_draw_indirect_count(
+                    &hidden.args_buf,
+                    indirect_offset,
+                    &self.one_draw_count_buf,
+                    0,
+                    1,
+                );
+            } else {
+                pass.set_pipeline(page);
+                pass.multi_draw_indirect_count(
+                    &hidden.args_buf,
+                    indirect_offset,
+                    &hidden.counts_buf,
                     (bucket_idx as u64).saturating_mul(4),
                     bucket.max_draws,
                 );
@@ -1338,6 +1586,91 @@ pub(crate) struct GpuCullView {
     cached_hiz: Option<(u64, wgpu::BindGroup)>,
     opaque_order: Vec<usize>,
     opaque_sort_scratch: Vec<(f64, f64, usize)>,
+    /// The hidden-edge list, only while the view draws hidden edges.
+    hidden: Option<HiddenEdgeLists>,
+}
+
+/// One view's hidden-edge indirect list ([`GpuCullScene::paint_hidden_edges`]).
+struct HiddenEdgeLists {
+    args_buf: wgpu::Buffer,
+    counts_buf: wgpu::Buffer,
+    instances_buf: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+    repeated_count: u32,
+}
+
+impl HiddenEdgeLists {
+    fn new(
+        device: &wgpu::Device,
+        pipelines: &HiddenCullPipelines,
+        scene: &GpuCullScene,
+        uniform_buf: &wgpu::Buffer,
+        vis_state_buf: &wgpu::Buffer,
+    ) -> Self {
+        let indirect = wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::INDIRECT
+            | wgpu::BufferUsages::COPY_DST;
+        let args_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("iletki-3d gpu cull hidden edge args"),
+            size: u64::from(scene.hidden_draws.max(1)).saturating_mul(DRAW_NON_INDEXED_STRIDE),
+            usage: indirect,
+            mapped_at_creation: false,
+        });
+        // Indexed by edge bucket, like the visible counts.
+        let counts_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("iletki-3d gpu cull hidden edge counts"),
+            size: u64::from(scene.bucket_count.max(1)).saturating_mul(4),
+            usage: indirect,
+            mapped_at_creation: false,
+        });
+        let instances_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("iletki-3d gpu cull hidden edge instances"),
+            size: u64::from(scene.hidden_instances.max(1)).saturating_mul(4),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::VERTEX,
+            mapped_at_creation: false,
+        });
+        let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("iletki-3d gpu cull hidden edge params"),
+            contents: bytemuck::bytes_of(&HiddenEdgeParams {
+                repeated_count: scene.hidden_repeated_count,
+                vertex_scale: crate::wide_edges::VERTEX_SCALE,
+                _pad: [0; 2],
+            }),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        fn buffer(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
+            wgpu::BindGroupEntry {
+                binding,
+                resource: buffer.as_entire_binding(),
+            }
+        }
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("iletki-3d gpu cull hidden edges"),
+            layout: &pipelines.layout,
+            entries: &[
+                buffer(0, uniform_buf),
+                buffer(2, &scene.items_buf),
+                buffer(3, vis_state_buf),
+                buffer(8, &params_buf),
+                buffer(9, &args_buf),
+                buffer(10, &counts_buf),
+                buffer(11, &instances_buf),
+            ],
+        });
+        Self {
+            args_buf,
+            counts_buf,
+            instances_buf,
+            bind_group,
+            repeated_count: scene.hidden_repeated_count,
+        }
+    }
+
+    /// Bytes of the list's indirect arguments, counts and instances.
+    #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+    fn bytes(&self) -> u64 {
+        self.args_buf.size() + self.counts_buf.size() + self.instances_buf.size()
+    }
 }
 
 impl GpuCullView {
@@ -1351,8 +1684,14 @@ impl GpuCullView {
         transforms: &ChunkTransformTable,
         uniforms: &CullViewUniforms,
         cam_pos: Vec3,
+        hidden_edges: bool,
     ) -> Option<&'a Self> {
         let transforms_buf = transforms.buffer()?;
+        // A scene without edges has no hidden edges to list.
+        let hidden_pipelines = pipelines
+            .hidden
+            .as_ref()
+            .filter(|_| hidden_edges && scene.has_edges && scene.hidden_draws != 0);
         let rebuild = slot
             .as_ref()
             .is_none_or(|v| v.scene_generation != scene.generation);
@@ -1428,9 +1767,12 @@ impl GpuCullView {
                 &scene.buckets,
                 cam_pos,
             );
+            let hidden = hidden_pipelines
+                .map(|hp| HiddenEdgeLists::new(device, hp, scene, &uniform_buf, &vis_state_buf));
             *slot = Some(Self {
                 scene_generation: scene.generation,
                 transforms_generation: transforms.generation(),
+                hidden,
                 uniform_buf,
                 vis_state_buf,
                 indexed_args_buf,
@@ -1447,6 +1789,19 @@ impl GpuCullView {
 
         let view = slot.as_mut()?;
         queue.write_buffer(&view.uniform_buf, 0, bytemuck::bytes_of(uniforms));
+        match (hidden_pipelines, view.hidden.is_some()) {
+            (Some(hp), false) => {
+                view.hidden = Some(HiddenEdgeLists::new(
+                    device,
+                    hp,
+                    scene,
+                    &view.uniform_buf,
+                    &view.vis_state_buf,
+                ));
+            }
+            (None, true) => view.hidden = None,
+            _ => {}
+        }
         sort_opaque_order(
             &mut view.opaque_order,
             &mut view.opaque_sort_scratch,
@@ -1469,6 +1824,12 @@ impl GpuCullView {
             view.transforms_generation = transforms.generation();
         }
         Some(view)
+    }
+
+    /// Bytes of this view's hidden-edge list (zero without one).
+    #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+    pub(crate) fn hidden_list_bytes(&self) -> u64 {
+        self.hidden.as_ref().map_or(0, HiddenEdgeLists::bytes)
     }
 
     fn clear_repeated_args(&self, encoder: &mut wgpu::CommandEncoder, scene: &GpuCullScene) {
@@ -1539,6 +1900,40 @@ impl GpuCullView {
             pass.set_pipeline(&pipelines.phase1_scatter_pipeline);
             pass.set_bind_group(0, &self.group0_bg, &[]);
             pass.dispatch_workgroups(item_wgs, 1, 1);
+        }
+        if let (Some(hidden), Some(hp)) = (&self.hidden, &pipelines.hidden) {
+            encoder.clear_buffer(&hidden.counts_buf, 0, None);
+            if hidden.repeated_count != 0 {
+                encoder.clear_buffer(
+                    &hidden.args_buf,
+                    0,
+                    Some(u64::from(hidden.repeated_count).saturating_mul(DRAW_NON_INDEXED_STRIDE)),
+                );
+            }
+            {
+                #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+                let gpu_timer = iletki_wgpu::profiling::pass("iletki gpu cull hidden edges");
+                #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+                let timestamp_writes = gpu_timer.as_ref().and_then(|t| t.compute_writes());
+                #[cfg(not(all(feature = "profiling", not(target_arch = "wasm32"))))]
+                let timestamp_writes = None;
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("iletki-3d gpu cull hidden edges"),
+                    timestamp_writes,
+                });
+                pass.set_pipeline(&hp.emit);
+                pass.set_bind_group(0, &hidden.bind_group, &[]);
+                pass.dispatch_workgroups(item_wgs, 1, 1);
+            }
+            if hidden.repeated_count != 0 {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("iletki-3d gpu cull hidden edges finalize"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&hp.finalize);
+                pass.set_bind_group(0, &hidden.bind_group, &[]);
+                pass.dispatch_workgroups(hidden.repeated_count.div_ceil(64), 1, 1);
+            }
         }
     }
 

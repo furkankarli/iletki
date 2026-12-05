@@ -38,8 +38,8 @@
 - Add hidden edges: `EdgeStyle::hidden` takes a `HiddenEdgeStyle { color, width_px, dash }`
   (`EdgeDash` in screen pixels). A second edge pass after the layer's opaque faces draws the
   parts of edges behind them, so every edge pixel is drawn once, visible or hidden; translucent
-  faces do not hide edges, and sections cut hidden edges too. While hidden edges are drawn the
-  layer skips GPU occlusion culling.
+  faces do not hide edges, and sections cut hidden edges too. With GPU occlusion culling, hidden
+  edges are drawn from their own list, culled only by the frustum and sections, after all faces.
 - Add silhouette outlines: `Scene3DLayer::set_silhouette` takes a `SilhouetteConfig { width_px,
   color, depth_ratio }`. A pass after the scene is resolved draws an antialiased band of that
   width on the near side of every depth jump of the viewport, around objects against the

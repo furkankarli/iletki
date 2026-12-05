@@ -60,8 +60,8 @@ struct ChunkCullItem {
     cone_cutoff: f32,
     cone_radius_cos: f32,
     face_base_vertex: i32,
-    _pad1: u32,
-    _pad2: u32,
+    hidden_edge_base: u32,
+    hidden_edge_instance_base: u32,
 };
 
 // Camera-relative world-axis box of `item` (rotated by the chunk's quaternion when set).
