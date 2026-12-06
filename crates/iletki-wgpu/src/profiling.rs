@@ -209,6 +209,12 @@ pub fn finish(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<Capture, Vie
                     "gpu.pick.clipper_out",
                     "gpu.pick.fs_invocations",
                 ),
+                "iletki-pbr csm shadow pass" => (
+                    "gpu.csm.vs_invocations",
+                    "gpu.csm.clipper_in",
+                    "gpu.csm.clipper_out",
+                    "gpu.csm.fs_invocations",
+                ),
                 _ => (
                     "gpu.other.vs_invocations",
                     "gpu.other.clipper_in",
@@ -305,13 +311,15 @@ impl Pass {
             })
     }
 
-    pub(crate) fn begin_stats(&self, pass: &mut wgpu::RenderPass<'_>) {
+    /// Begins the pass pipeline-statistics query when pipeline statistics are active.
+    pub fn begin_stats(&self, pass: &mut wgpu::RenderPass<'_>) {
         if let Some(query_set) = &self.stat_queries {
             pass.begin_pipeline_statistics_query(query_set, self.stat_index);
         }
     }
 
-    pub(crate) fn end_stats(&self, pass: &mut wgpu::RenderPass<'_>) {
+    /// Ends the pass pipeline-statistics query started by [`Self::begin_stats`].
+    pub fn end_stats(&self, pass: &mut wgpu::RenderPass<'_>) {
         if self.stat_queries.is_some() {
             pass.end_pipeline_statistics_query();
         }
@@ -385,6 +393,7 @@ pub fn pass(label: &'static str) -> Option<Pass> {
                 | "iletki static scene phase2"
                 | "iletki continuous scene phase2"
                 | "iletki pick pass"
+                | "iletki-pbr csm shadow pass"
         );
         let (stat_queries, stat_index) = match record.stat_queries.as_ref() {
             Some(q) if want_stats && (record.stat_passes.len() as u32) < MAX_STAT_PASSES => {
