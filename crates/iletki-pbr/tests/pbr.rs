@@ -368,7 +368,9 @@ fn create_headless_device_with_mdi() -> Option<(wgpu::Device, wgpu::Queue)> {
     })
     .ok()?;
     let required_features = adapter.features()
-        & (wgpu::Features::DEPTH32FLOAT_STENCIL8 | wgpu::Features::MULTI_DRAW_INDIRECT_COUNT);
+        & (wgpu::Features::DEPTH32FLOAT_STENCIL8
+            | wgpu::Features::MULTI_DRAW_INDIRECT_COUNT
+            | wgpu::Features::INDIRECT_FIRST_INSTANCE);
     block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("iletki-pbr mdi test device"),
         required_features,
@@ -704,6 +706,7 @@ fn csm_shadow_pass_reports_gpu_timing_without_changing_the_image() {
         0.0,
         0.9,
     ));
+    let mut last_id = None;
     for (i, (min, max)) in [
         (Vec3::new(-6.0, -6.0, -0.2), Vec3::new(6.0, 6.0, 0.0)),
         (Vec3::new(-1.2, -1.2, 2.2), Vec3::new(1.2, 1.2, 2.7)),
@@ -713,7 +716,7 @@ fn csm_shadow_pass_reports_gpu_timing_without_changing_the_image() {
     {
         let mut mesh = PbrMesh::at_origin(utm).with_material(matte);
         mesh.push_box(min, max, PickId::new(10, i as u32 + 1, 0));
-        layer.insert_mesh(mesh);
+        last_id = Some(layer.insert_mesh(mesh));
     }
     layer.set_environment(PbrEnvironment {
         sun: DirectionalLight {
@@ -753,8 +756,27 @@ fn csm_shadow_pass_reports_gpu_timing_without_changing_the_image() {
     frame(&mut host, &mut layer);
     let before = host.readback_rgba_blocking(&device, &queue).unwrap();
 
-    // On-demand hosts reuse the cached frame; touching the camera repaints the same view.
+    // Unchanged camera and casters reuse the cached shadow cascades cleanly.
     let _ = host.camera_mut();
+    profiling::begin(&device);
+    frame(&mut host, &mut layer);
+    let cached_capture = profiling::finish(&device, &queue).unwrap();
+    let cached_after = host.readback_rgba_blocking(&device, &queue).unwrap();
+    assert!(
+        !cached_capture
+            .gpu
+            .iter()
+            .any(|(label, _)| *label == "iletki-pbr csm shadow pass"),
+        "static unchanged view should reuse cached CSM cascades: {:?}",
+        cached_capture.gpu
+    );
+    assert_eq!(
+        before.pixels, cached_after.pixels,
+        "cached CSM frame diverged from initial render"
+    );
+
+    // Invalidating a caster origin forces a shadow pass while keeping the same geometry/pixels.
+    layer.set_origin(last_id.unwrap(), utm);
     profiling::begin(&device);
     frame(&mut host, &mut layer);
     let capture = profiling::finish(&device, &queue).unwrap();
@@ -769,4 +791,198 @@ fn csm_shadow_pass_reports_gpu_timing_without_changing_the_image() {
         capture.gpu
     );
     assert_eq!(before.pixels, after.pixels, "a capture changed the image");
+}
+
+#[test]
+fn pbr_csm_cascade_cache_partial_refresh_invalidation_and_empty_bounds_match_reference() {
+    let Some((device, queue)) = create_headless_device_with_mdi() else {
+        return;
+    };
+
+    let build_scene = |gpu_cull: bool| -> (
+        PbrScene3DLayer,
+        iletki_pbr::PbrMaterialId,
+        iletki_pbr::PbrMeshId,
+    ) {
+        let mut layer = PbrScene3DLayer::new(15);
+        layer.set_gpu_culling_enabled(gpu_cull);
+        let floor_mat = layer.insert_material(PbrMaterial::metallic_roughness(
+            [0.82, 0.82, 0.84, 1.0],
+            0.0,
+            0.88,
+        ));
+        let blocker_mat = layer.insert_material(PbrMaterial::metallic_roughness(
+            [0.75, 0.35, 0.25, 1.0],
+            0.2,
+            0.45,
+        ));
+
+        let mut floor = PbrMesh::at_origin(Vec3::ZERO).with_material(floor_mat);
+        floor.push_box(
+            Vec3::new(-40.0, -40.0, -0.4),
+            Vec3::new(40.0, 40.0, 0.0),
+            PickId::new(15, 1, 0),
+        );
+        layer.insert_mesh(floor);
+
+        // Intentionally clear `local_bounds` on a directly-constructed mesh to verify that
+        // upload populates bounds and never drops cascades falsely.
+        let mut blocker = PbrMesh::at_origin(Vec3::new(0.0, 0.0, 2.5)).with_material(blocker_mat);
+        blocker.push_box(
+            Vec3::new(-1.8, -1.8, 0.0),
+            Vec3::new(1.8, 1.8, 0.6),
+            PickId::new(15, 2, 0),
+        );
+        blocker.local_bounds = iletki_core::Bounds3::EMPTY;
+        let blocker_id = layer.insert_mesh(blocker);
+
+        // Add enough spheres for GPU-cull path (`>= 512` clusters) when `gpu_cull = true`.
+        let mut proto = PbrMesh::at_origin(Vec3::ZERO).with_material(blocker_mat);
+        proto.push_uv_sphere(Vec3::ZERO, 0.65, 32, 32, PickId::NONE);
+        for i in 0..36usize {
+            let mut m = proto.clone();
+            m.origin = Vec3::new(
+                ((i % 6) as f64 - 2.5) * 3.2,
+                ((i / 6) as f64 - 2.5) * 3.4 + 8.0,
+                0.7,
+            );
+            layer.insert_mesh(m);
+        }
+
+        layer.set_environment(PbrEnvironment {
+            sun: DirectionalLight {
+                direction: Vec3::new(-0.2, 0.3, -0.9).normalized().unwrap(),
+                color: [1.0, 1.0, 1.0],
+                intensity: 4.0,
+            },
+            shadows: ShadowConfig {
+                enabled: true,
+                resolution: 512,
+                cascade_splits: [10.0, 26.0, 90.0],
+                depth_bias: 0.002,
+                normal_bias: 1.0,
+            },
+            ..PbrEnvironment::default()
+        });
+        (layer, floor_mat, blocker_id)
+    };
+
+    let cfg = ViewportConfig {
+        color_format: wgpu::TextureFormat::Rgba8Unorm,
+        msaa_samples: 1,
+        clear_color: [0.04, 0.06, 0.09, 1.0],
+        upload_budget: UploadBudget::UNLIMITED,
+        initial_px: [220, 140],
+        ..ViewportConfig::default()
+    };
+    let cam = Camera::perspective_3d(
+        Vec3::new(0.0, -14.0, 5.5),
+        Vec3::new(0.0, 4.0, 0.6),
+        Vec3::Z,
+        48.0_f64.to_radians(),
+        0.1,
+    );
+
+    let render = |host: &mut ViewportHost, layer: &mut PbrScene3DLayer| {
+        let mut enc = device.create_command_encoder(&Default::default());
+        host.render_to_texture(&device, &queue, &mut enc, &(), &mut [layer]);
+        queue.submit([enc.finish()]);
+        host.readback_rgba_blocking(&device, &queue).unwrap()
+    };
+
+    for gpu_cull in [true, false] {
+        let (mut cached_layer, floor_mat, blocker_id) = build_scene(gpu_cull);
+        let mut cached_host = ViewportHost::new(&device, cfg).unwrap();
+        *cached_host.camera_mut() = cam.clone();
+
+        // 1. Cold frame populates all active cascades.
+        let img0 = render(&mut cached_host, &mut cached_layer);
+
+        // 2. Material color edit on static camera reuses cached shadow tiles cleanly and matches
+        //    a fresh uncached layer bit-for-bit.
+        cached_layer.update_material(
+            floor_mat,
+            PbrMaterial::metallic_roughness([0.55, 0.78, 0.65, 1.0], 0.0, 0.85),
+        );
+        let img_mat = render(&mut cached_host, &mut cached_layer);
+        assert_ne!(img0.pixels, img_mat.pixels);
+        {
+            let (mut fresh_layer, fresh_floor_mat, _) = build_scene(false);
+            fresh_layer.update_material(
+                fresh_floor_mat,
+                PbrMaterial::metallic_roughness([0.55, 0.78, 0.65, 1.0], 0.0, 0.85),
+            );
+            let mut fresh_host = ViewportHost::new(&device, cfg).unwrap();
+            *fresh_host.camera_mut() = cam.clone();
+            let img_fresh = render(&mut fresh_host, &mut fresh_layer);
+            assert_eq!(
+                img_mat.pixels, img_fresh.pixels,
+                "gpu_cull={gpu_cull}: material edit with cached CSM diverged from fresh render"
+            );
+        }
+
+        // 3. Partial cascade cache hit: change ONLY cascade 2 split (`90 -> 120`) so cascades 0
+        //    and 1 stay cached while cascade 2 clears via scissored depth-clear and re-renders.
+        let mut env_partial = cached_layer.environment();
+        env_partial.shadows.cascade_splits[2] = 120.0;
+        cached_layer.set_environment(env_partial);
+        let img_partial = render(&mut cached_host, &mut cached_layer);
+        {
+            let (mut fresh_layer, fresh_floor_mat, _) = build_scene(false);
+            fresh_layer.update_material(
+                fresh_floor_mat,
+                PbrMaterial::metallic_roughness([0.55, 0.78, 0.65, 1.0], 0.0, 0.85),
+            );
+            fresh_layer.set_environment(env_partial);
+            let mut fresh_host = ViewportHost::new(&device, cfg).unwrap();
+            *fresh_host.camera_mut() = cam.clone();
+            let img_fresh = render(&mut fresh_host, &mut fresh_layer);
+            assert_eq!(
+                img_partial.pixels, img_fresh.pixels,
+                "gpu_cull={gpu_cull}: partial CSM cache refresh diverged from fresh render"
+            );
+        }
+
+        // 4. Caster mutations (`set_origin`, `set_visible`, `remove_mesh`) invalidate cache and
+        //    match a fresh uncached layer bit-for-bit.
+        cached_layer.set_origin(blocker_id, Vec3::new(3.5, 0.0, 2.5));
+        let img_moved = render(&mut cached_host, &mut cached_layer);
+        assert_ne!(img_partial.pixels, img_moved.pixels);
+        {
+            let (mut fresh_layer, fresh_floor_mat, fresh_blocker_id) = build_scene(false);
+            fresh_layer.update_material(
+                fresh_floor_mat,
+                PbrMaterial::metallic_roughness([0.55, 0.78, 0.65, 1.0], 0.0, 0.85),
+            );
+            fresh_layer.set_environment(env_partial);
+            fresh_layer.set_origin(fresh_blocker_id, Vec3::new(3.5, 0.0, 2.5));
+            let mut fresh_host = ViewportHost::new(&device, cfg).unwrap();
+            *fresh_host.camera_mut() = cam.clone();
+            let img_fresh = render(&mut fresh_host, &mut fresh_layer);
+            assert_eq!(
+                img_moved.pixels, img_fresh.pixels,
+                "gpu_cull={gpu_cull}: set_origin cache invalidation diverged from fresh render"
+            );
+        }
+
+        cached_layer.set_visible(blocker_id, false);
+        let img_hidden = render(&mut cached_host, &mut cached_layer);
+        assert_ne!(img_moved.pixels, img_hidden.pixels);
+        {
+            let (mut fresh_layer, fresh_floor_mat, fresh_blocker_id) = build_scene(false);
+            fresh_layer.update_material(
+                fresh_floor_mat,
+                PbrMaterial::metallic_roughness([0.55, 0.78, 0.65, 1.0], 0.0, 0.85),
+            );
+            fresh_layer.set_environment(env_partial);
+            fresh_layer.set_visible(fresh_blocker_id, false);
+            let mut fresh_host = ViewportHost::new(&device, cfg).unwrap();
+            *fresh_host.camera_mut() = cam.clone();
+            let img_fresh = render(&mut fresh_host, &mut fresh_layer);
+            assert_eq!(
+                img_hidden.pixels, img_fresh.pixels,
+                "gpu_cull={gpu_cull}: set_visible(false) cache invalidation diverged"
+            );
+        }
+    }
 }

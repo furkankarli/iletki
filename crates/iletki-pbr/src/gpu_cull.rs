@@ -384,14 +384,18 @@ struct PbrCsmCullUniforms {
     light_vp_0: mat4x4<f32>,
     light_vp_1: mat4x4<f32>,
     light_vp_2: mat4x4<f32>,
+    cull_xy_0: vec4<f32>,
+    cull_xy_1: vec4<f32>,
+    cull_xy_2: vec4<f32>,
+    cull_zmax: vec4<f32>,
     cam_whole: vec3<i32>,
     item_count: u32,
     cam_frac: vec3<u32>,
     shadow_bucket_count: u32,
     total_shadow_draws: u32,
     dispatch_x_threads: u32,
-    _pad0: u32,
-    _pad1: u32,
+    active_mask: u32,
+    use_first_instance: u32,
 };
 
 @group(0) @binding(0)
@@ -409,24 +413,66 @@ var<storage, read_write> shadow_args: array<DrawIndexedArgs>;
 @group(0) @binding(4)
 var<storage, read_write> shadow_counts: array<atomic<u32>>;
 
-fn test_csm_aabb(m: mat4x4<f32>, bmin: vec3<f32>, bmax: vec3<f32>) -> bool {
+fn test_csm_aabb(
+    m: mat4x4<f32>,
+    cull_xy: vec4<f32>,
+    cull_zmax: f32,
+    bmin: vec3<f32>,
+    bmax: vec3<f32>,
+) -> bool {
     let center = (bmin + bmax) * 0.5;
     let ext = abs(bmax - bmin) * 0.5;
     let lc = (m * vec4<f32>(center, 1.0)).xyz;
     let le = abs(m[0].xyz) * ext.x + abs(m[1].xyz) * ext.y + abs(m[2].xyz) * ext.z;
     let eps = le * 1e-4 + vec3<f32>(1e-4);
-    return (lc.x + le.x + eps.x) >= -1.0
-        && (lc.x - le.x - eps.x) <= 1.0
-        && (lc.y + le.y + eps.y) >= -1.0
-        && (lc.y - le.y - eps.y) <= 1.0
+    return (lc.x + le.x + eps.x) >= cull_xy.x
+        && (lc.x - le.x - eps.x) <= cull_xy.y
+        && (lc.y + le.y + eps.y) >= cull_xy.z
+        && (lc.y - le.y - eps.y) <= cull_xy.w
         && (lc.z + le.z + eps.z) >= 0.0
-        && (lc.z - le.z - eps.z) <= 1.0;
+        && (lc.z - le.z - eps.z) <= cull_zmax;
 }
 
 var<workgroup> wg_sb: atomic<u32>;
 var<workgroup> wg_sb_uniform: atomic<u32>;
 var<workgroup> wg_csm_counts: array<atomic<u32>, 3>;
 var<workgroup> wg_csm_bases: array<u32, 3>;
+var<workgroup> wg_merge_bits: array<atomic<u32>, 6>;
+var<workgroup> wg_sb_arr: array<u32, 64>;
+var<workgroup> wg_first: array<u32, 64>;
+var<workgroup> wg_end: array<u32, 64>;
+var<workgroup> wg_base_v: array<i32, 64>;
+var<workgroup> wg_obj: array<u32, 64>;
+var<workgroup> wg_vis: array<u32, 64>;
+
+fn find_run_end(h: u32, merge_lo: u32, merge_hi: u32) -> u32 {
+    let not_lo = ~merge_lo;
+    let not_hi = ~merge_hi;
+    if (h < 31u) {
+        let m_lo = not_lo & (0xffffffffu << (h + 1u));
+        if (m_lo != 0u) {
+            return countTrailingZeros(m_lo) - 1u;
+        }
+        if (not_hi != 0u) {
+            return 32u + countTrailingZeros(not_hi) - 1u;
+        }
+        return 63u;
+    }
+    if (h == 31u) {
+        if (not_hi != 0u) {
+            return 32u + countTrailingZeros(not_hi) - 1u;
+        }
+        return 63u;
+    }
+    if (h < 63u) {
+        let m_hi = not_hi & (0xffffffffu << (h - 31u));
+        if (m_hi != 0u) {
+            return 32u + countTrailingZeros(m_hi) - 1u;
+        }
+        return 63u;
+    }
+    return 63u;
+}
 
 @compute @workgroup_size(64, 1, 1)
 fn cull_pbr_csm(
@@ -434,49 +480,97 @@ fn cull_pbr_csm(
     @builtin(local_invocation_id) lid: vec3<u32>,
 ) {
     let idx = gid.y * cu.dispatch_x_threads + gid.x;
+    let tid = lid.x;
     var vis_mask: u32 = 0u;
     var my_sb: u32 = 0xffffffffu;
-    var item: PbrCullItem;
+    var my_first: u32 = 0u;
+    var my_end: u32 = 0u;
+    var my_base_v: i32 = 0;
+    var my_obj: u32 = 0xffffffffu;
+    var my_indirect_base: u32 = 0u;
     if (idx < cu.item_count) {
-        item = items[idx];
+        let item = items[idx];
         let obj = objects[item.object_index];
+        my_sb = item.shadow_bucket;
+        my_first = item.first_index;
+        my_end = item.first_index + item.index_count;
+        my_base_v = item.base_vertex;
+        my_obj = item.object_index;
+        my_indirect_base = item.shadow_indirect_base;
         if ((obj.flags & 1u) != 0u) {
-            my_sb = item.shadow_bucket;
             let bounds = item_world_rel_bounds(item, obj, cu.cam_whole, cu.cam_frac);
             let bmin = bounds[0];
             let bmax = bounds[1];
             if ((item.flags & ITEM_FLAG_TRUSTED) == 0u || !cull_bounds_finite(bmin, bmax)) {
-                vis_mask = 7u;
+                vis_mask = cu.active_mask;
             } else {
-                if (test_csm_aabb(cu.light_vp_0, bmin, bmax)) {
+                if ((cu.active_mask & 1u) != 0u
+                    && test_csm_aabb(cu.light_vp_0, cu.cull_xy_0, cu.cull_zmax.x, bmin, bmax))
+                {
                     vis_mask = vis_mask | 1u;
                 }
-                if (test_csm_aabb(cu.light_vp_1, bmin, bmax)) {
+                if ((cu.active_mask & 2u) != 0u
+                    && test_csm_aabb(cu.light_vp_1, cu.cull_xy_1, cu.cull_zmax.y, bmin, bmax))
+                {
                     vis_mask = vis_mask | 2u;
                 }
-                if (test_csm_aabb(cu.light_vp_2, bmin, bmax)) {
+                if ((cu.active_mask & 4u) != 0u
+                    && test_csm_aabb(cu.light_vp_2, cu.cull_xy_2, cu.cull_zmax.z, bmin, bmax))
+                {
                     vis_mask = vis_mask | 4u;
                 }
             }
         }
     }
 
-    if (lid.x == 0u) {
+    wg_sb_arr[tid] = my_sb;
+    wg_first[tid] = my_first;
+    wg_end[tid] = my_end;
+    wg_base_v[tid] = my_base_v;
+    wg_obj[tid] = my_obj;
+    wg_vis[tid] = vis_mask;
+    if (tid == 0u) {
         atomicStore(&wg_sb, 0xffffffffu);
         atomicStore(&wg_sb_uniform, 1u);
     }
-    if (lid.x < 3u) {
-        atomicStore(&wg_csm_counts[lid.x], 0u);
+    if (tid < 3u) {
+        atomicStore(&wg_csm_counts[tid], 0u);
+    }
+    if (tid < 6u) {
+        atomicStore(&wg_merge_bits[tid], 0u);
     }
     workgroupBarrier();
 
-    if (vis_mask != 0u) {
+    var merge_mask: u32 = 0u;
+    if (tid > 0u && vis_mask != 0u) {
+        let p = tid - 1u;
+        if (wg_sb_arr[p] == my_sb
+            && wg_base_v[p] == my_base_v
+            && wg_obj[p] == my_obj
+            && wg_end[p] == my_first)
+        {
+            merge_mask = vis_mask & wg_vis[p];
+        }
+    }
+    let head_mask = vis_mask & (~merge_mask);
+    let word_off = tid >> 5u;
+    let bit_val = 1u << (tid & 31u);
+    if ((merge_mask & 1u) != 0u) {
+        atomicOr(&wg_merge_bits[word_off], bit_val);
+    }
+    if ((merge_mask & 2u) != 0u) {
+        atomicOr(&wg_merge_bits[2u + word_off], bit_val);
+    }
+    if ((merge_mask & 4u) != 0u) {
+        atomicOr(&wg_merge_bits[4u + word_off], bit_val);
+    }
+    if (head_mask != 0u) {
         atomicMin(&wg_sb, my_sb);
     }
     workgroupBarrier();
 
     let shared_sb = atomicLoad(&wg_sb);
-    if (vis_mask != 0u && my_sb != shared_sb) {
+    if (head_mask != 0u && my_sb != shared_sb) {
         atomicStore(&wg_sb_uniform, 0u);
     }
     workgroupBarrier();
@@ -486,54 +580,72 @@ fn cull_pbr_csm(
     var l1: u32 = 0u;
     var l2: u32 = 0u;
     if (is_uniform) {
-        if ((vis_mask & 1u) != 0u) {
+        if ((head_mask & 1u) != 0u) {
             l0 = atomicAdd(&wg_csm_counts[0u], 1u);
         }
-        if ((vis_mask & 2u) != 0u) {
+        if ((head_mask & 2u) != 0u) {
             l1 = atomicAdd(&wg_csm_counts[1u], 1u);
         }
-        if ((vis_mask & 4u) != 0u) {
+        if ((head_mask & 4u) != 0u) {
             l2 = atomicAdd(&wg_csm_counts[2u], 1u);
         }
     }
     workgroupBarrier();
 
-    if (is_uniform && lid.x < 3u) {
-        let c = atomicLoad(&wg_csm_counts[lid.x]);
+    if (is_uniform && tid < 3u) {
+        let c = atomicLoad(&wg_csm_counts[tid]);
         if (c > 0u) {
-            wg_csm_bases[lid.x] =
-                atomicAdd(&shadow_counts[lid.x * cu.shadow_bucket_count + shared_sb], c);
+            wg_csm_bases[tid] =
+                atomicAdd(&shadow_counts[tid * cu.shadow_bucket_count + shared_sb], c);
         } else {
-            wg_csm_bases[lid.x] = 0u;
+            wg_csm_bases[tid] = 0u;
         }
     }
     workgroupBarrier();
 
-    if (vis_mask != 0u) {
-        let arg = DrawIndexedArgs(item.index_count, 1u, item.first_index, item.base_vertex, 0u);
-        // WGSL `select` evaluates both operands, so the per-item global atomic fallback must
-        // live in an explicit branch: evaluating it on the workgroup-uniform path would claim
-        // a second slot that collides with the workgroup's reserved range.
-        if ((vis_mask & 1u) != 0u) {
+    if (head_mask != 0u) {
+        let first_inst = select(0u, my_obj, cu.use_first_instance != 0u);
+        if ((head_mask & 1u) != 0u) {
+            let end_tid = find_run_end(
+                tid,
+                atomicLoad(&wg_merge_bits[0u]),
+                atomicLoad(&wg_merge_bits[1u]),
+            );
+            let run_count = wg_end[end_tid] - my_first;
             var slot = wg_csm_bases[0u] + l0;
             if (!is_uniform) {
                 slot = atomicAdd(&shadow_counts[my_sb], 1u);
             }
-            shadow_args[item.shadow_indirect_base + slot] = arg;
+            shadow_args[my_indirect_base + slot] =
+                DrawIndexedArgs(run_count, 1u, my_first, my_base_v, first_inst);
         }
-        if ((vis_mask & 2u) != 0u) {
+        if ((head_mask & 2u) != 0u) {
+            let end_tid = find_run_end(
+                tid,
+                atomicLoad(&wg_merge_bits[2u]),
+                atomicLoad(&wg_merge_bits[3u]),
+            );
+            let run_count = wg_end[end_tid] - my_first;
             var slot = wg_csm_bases[1u] + l1;
             if (!is_uniform) {
                 slot = atomicAdd(&shadow_counts[cu.shadow_bucket_count + my_sb], 1u);
             }
-            shadow_args[cu.total_shadow_draws + item.shadow_indirect_base + slot] = arg;
+            shadow_args[cu.total_shadow_draws + my_indirect_base + slot] =
+                DrawIndexedArgs(run_count, 1u, my_first, my_base_v, first_inst);
         }
-        if ((vis_mask & 4u) != 0u) {
+        if ((head_mask & 4u) != 0u) {
+            let end_tid = find_run_end(
+                tid,
+                atomicLoad(&wg_merge_bits[4u]),
+                atomicLoad(&wg_merge_bits[5u]),
+            );
+            let run_count = wg_end[end_tid] - my_first;
             var slot = wg_csm_bases[2u] + l2;
             if (!is_uniform) {
                 slot = atomicAdd(&shadow_counts[2u * cu.shadow_bucket_count + my_sb], 1u);
             }
-            shadow_args[2u * cu.total_shadow_draws + item.shadow_indirect_base + slot] = arg;
+            shadow_args[2u * cu.total_shadow_draws + my_indirect_base + slot] =
+                DrawIndexedArgs(run_count, 1u, my_first, my_base_v, first_inst);
         }
     }
 }
@@ -630,19 +742,28 @@ pub(crate) struct PbrCsmCullUniforms {
     light_vp_0: [[f32; 4]; 4],
     light_vp_1: [[f32; 4]; 4],
     light_vp_2: [[f32; 4]; 4],
+    cull_xy_0: [f32; 4],
+    cull_xy_1: [f32; 4],
+    cull_xy_2: [f32; 4],
+    cull_zmax: [f32; 4],
     cam_whole: [i32; 3],
     item_count: u32,
     cam_frac: [u32; 3],
     shadow_bucket_count: u32,
     total_shadow_draws: u32,
     dispatch_x_threads: u32,
-    _pad0: u32,
-    _pad1: u32,
+    active_mask: u32,
+    use_first_instance: u32,
 }
 
 impl PbrCsmCullUniforms {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn build(
         light_vp: &[[[f32; 4]; 4]; 3],
+        cull_xy: &[[f32; 4]; 3],
+        cull_zmax: &[f32; 3],
+        active_mask: u8,
+        use_first_instance: bool,
         cam_pos: Vec3,
         anchor: Vec3,
         scene: &PbrCullScene,
@@ -655,14 +776,18 @@ impl PbrCsmCullUniforms {
             light_vp_0: light_vp[0],
             light_vp_1: light_vp[1],
             light_vp_2: light_vp[2],
+            cull_xy_0: cull_xy[0],
+            cull_xy_1: cull_xy[1],
+            cull_xy_2: cull_xy[2],
+            cull_zmax: [cull_zmax[0], cull_zmax[1], cull_zmax[2], 1.0],
             cam_whole: origin.cam_whole,
             item_count: scene.item_count,
             cam_frac: origin.cam_frac,
             shadow_bucket_count: scene.shadow_bucket_count,
             total_shadow_draws: scene.total_shadow_draws,
             dispatch_x_threads,
-            _pad0: 0,
-            _pad1: 0,
+            active_mask: u32::from(active_mask & 0b111),
+            use_first_instance: u32::from(use_first_instance),
         }
     }
 }

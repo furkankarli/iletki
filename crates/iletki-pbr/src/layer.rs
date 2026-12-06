@@ -223,6 +223,29 @@ fn vs_shadow(@location(0) position: vec3<f32>, @location(5) slot: u32) -> @built
     let pos_rel = position * obj.scale + offset_rel;
     return cascade.light_vp * vec4<f32>(pos_rel, 1.0);
 }
+
+@vertex
+fn vs_shadow_instanced(
+    @location(0) position: vec3<f32>,
+    @builtin(instance_index) slot: u32,
+) -> @builtin(position) vec4<f32> {
+    let obj = objects[slot];
+    if ((obj.flags & 1u) == 0u) {
+        return vec4<f32>(2.0, 2.0, 2.0, 1.0);
+    }
+    let offset_rel = sub_q32_32(obj.whole, obj.frac, view_origin.cam_whole, view_origin.cam_frac);
+    let pos_rel = position * obj.scale + offset_rel;
+    return cascade.light_vp * vec4<f32>(pos_rel, 1.0);
+}
+"#;
+
+const SHADOW_CLEAR_WGSL: &str = r#"
+@vertex
+fn vs_shadow_clear(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+    let x = select(-1.0, 3.0, vid == 1u);
+    let y = select(-1.0, 3.0, vid == 2u);
+    return vec4<f32>(x, y, 1.0, 1.0);
+}
 "#;
 
 fn make_flat_pbr_wgsl(wgsl: &str, use_either: bool) -> String {
@@ -380,6 +403,7 @@ struct ModePipelines {
     pick_varying_unclipped: wgpu::RenderPipeline,
     pick_varying_clipped: wgpu::RenderPipeline,
     shadow: wgpu::RenderPipeline,
+    shadow_instanced: Option<wgpu::RenderPipeline>,
     is_storage: bool,
 }
 
@@ -494,7 +518,13 @@ impl ModePipelines {
             bind_group_layouts: &[Some(shadow_cascade_layout), Some(obj_layout)],
             immediate_size: 0,
         });
-        let shadow = build_shadow_pipeline(device, &shadow_pl_layout, &shadow_shader, is_storage);
+        let shadow =
+            build_shadow_pipeline(device, &shadow_pl_layout, &shadow_shader, is_storage, false);
+        let shadow_instanced = (is_storage
+            && device
+                .features()
+                .contains(wgpu::Features::INDIRECT_FIRST_INSTANCE))
+        .then(|| build_shadow_pipeline(device, &shadow_pl_layout, &shadow_shader, true, true));
 
         Self {
             layout,
@@ -509,6 +539,7 @@ impl ModePipelines {
             pick_varying_unclipped,
             pick_varying_clipped,
             shadow,
+            shadow_instanced,
             is_storage,
         }
     }
@@ -803,6 +834,7 @@ fn build_shadow_pipeline(
     layout: &wgpu::PipelineLayout,
     module: &wgpu::ShaderModule,
     is_storage: bool,
+    instanced_slot: bool,
 ) -> wgpu::RenderPipeline {
     const POS_ATTR: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![0 => Float32x3];
     const SLOT_ATTR: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![5 => Uint32];
@@ -818,10 +850,15 @@ fn build_shadow_pipeline(
     };
     let uniform_bufs = [Some(pos_buf.clone())];
     let storage_bufs = [Some(pos_buf), Some(slot_buf)];
-    let buffers: &[Option<wgpu::VertexBufferLayout<'_>>] = if is_storage {
+    let buffers: &[Option<wgpu::VertexBufferLayout<'_>>] = if is_storage && !instanced_slot {
         &storage_bufs
     } else {
         &uniform_bufs
+    };
+    let entry = if instanced_slot {
+        "vs_shadow_instanced"
+    } else {
+        "vs_shadow"
     };
 
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -829,7 +866,7 @@ fn build_shadow_pipeline(
         layout: Some(layout),
         vertex: wgpu::VertexState {
             module,
-            entry_point: Some("vs_shadow"),
+            entry_point: Some(entry),
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             buffers,
         },
@@ -857,6 +894,45 @@ fn build_shadow_pipeline(
     })
 }
 
+fn build_shadow_clear_pipeline(device: &wgpu::Device) -> wgpu::RenderPipeline {
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("iletki-pbr shadow clear shader"),
+        source: wgpu::ShaderSource::Wgsl(SHADOW_CLEAR_WGSL.into()),
+    });
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("iletki-pbr shadow clear layout"),
+        bind_group_layouts: &[],
+        immediate_size: 0,
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("iletki-pbr shadow clear pipeline"),
+        layout: Some(&layout),
+        vertex: wgpu::VertexState {
+            module: &module,
+            entry_point: Some("vs_shadow_clear"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[],
+        },
+        fragment: None,
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: None,
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::Always),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
 struct Pipelines {
     color_format: wgpu::TextureFormat,
     depth_format: wgpu::TextureFormat,
@@ -870,6 +946,7 @@ struct Pipelines {
     shadow_cascade_layout: wgpu::BindGroupLayout,
     uniform_mode: ModePipelines,
     storage_mode: Option<ModePipelines>,
+    shadow_clear: wgpu::RenderPipeline,
     gpu_cull: Option<PbrCullPipelines>,
     white_srgb_view: wgpu::TextureView,
     white_lin_view: wgpu::TextureView,
@@ -1054,6 +1131,7 @@ impl Pipelines {
                 true,
             )
         });
+        let shadow_clear = build_shadow_clear_pipeline(device);
         let gpu_cull = (use_storage && crate::gpu_cull::supports(device))
             .then(|| PbrCullPipelines::new(device));
 
@@ -1116,6 +1194,7 @@ impl Pipelines {
             shadow_cascade_layout,
             uniform_mode,
             storage_mode,
+            shadow_clear,
             gpu_cull,
             white_srgb_view,
             white_lin_view,
@@ -1179,6 +1258,63 @@ struct BundleKey {
     draws_hash: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CascadeCacheKey {
+    caster_rev: u64,
+    atlas_gen: u64,
+    resolution: u32,
+    use_storage: bool,
+    gpu_csm_active: bool,
+    cam_pos_bits: [u64; 3],
+    light_vp_bits: [[u32; 4]; 4],
+    cull_xy_bits: [u32; 4],
+    cull_zmax_bits: u32,
+}
+
+impl CascadeCacheKey {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        caster_rev: u64,
+        atlas_gen: u64,
+        resolution: u32,
+        use_storage: bool,
+        gpu_csm_active: bool,
+        cam_pos: Vec3,
+        light_vp: &[[f32; 4]; 4],
+        cull_xy: [f32; 4],
+        cull_zmax: f32,
+    ) -> Self {
+        let vp_col = |c: [f32; 4]| {
+            [
+                c[0].to_bits(),
+                c[1].to_bits(),
+                c[2].to_bits(),
+                c[3].to_bits(),
+            ]
+        };
+        Self {
+            caster_rev,
+            atlas_gen,
+            resolution,
+            use_storage,
+            gpu_csm_active,
+            cam_pos_bits: [
+                cam_pos.x.to_bits(),
+                cam_pos.y.to_bits(),
+                cam_pos.z.to_bits(),
+            ],
+            light_vp_bits: [
+                vp_col(light_vp[0]),
+                vp_col(light_vp[1]),
+                vp_col(light_vp[2]),
+                vp_col(light_vp[3]),
+            ],
+            cull_xy_bits: vp_col(cull_xy),
+            cull_zmax_bits: cull_zmax.to_bits(),
+        }
+    }
+}
+
 struct ViewState {
     id: ViewportId,
     picking: bool,
@@ -1194,6 +1330,11 @@ struct ViewState {
     has_clips: bool,
     gpu_cull_active: bool,
     gpu_csm_active: bool,
+    csm_active_mask: u8,
+    csm_dirty_mask: u8,
+    csm_preserve_cached: bool,
+    cached_cascades: [Option<CascadeCacheKey>; 3],
+    csm_pending_keys: [Option<CascadeCacheKey>; 3],
     gpu_cull_view: Option<PbrCullView>,
     draws: Vec<PreparedDraw>,
     shadow_draws: [Vec<PreparedShadowDraw>; 3],
@@ -1223,6 +1364,11 @@ impl ViewState {
             has_clips: false,
             gpu_cull_active: false,
             gpu_csm_active: false,
+            csm_active_mask: 0,
+            csm_dirty_mask: 0,
+            csm_preserve_cached: false,
+            cached_cascades: [None; 3],
+            csm_pending_keys: [None; 3],
             gpu_cull_view: None,
             draws: Vec::new(),
             shadow_draws: [Vec::new(), Vec::new(), Vec::new()],
@@ -1245,9 +1391,11 @@ pub struct PbrScene3DLayer {
     backface_culling: bool,
     gpu_culling_enabled: bool,
     shadow_gen_counter: u64,
+    shadow_caster_rev: u64,
     cull_scene_gen: u64,
     cull_scene_dirty: bool,
     world_bounds_cache: Bounds3,
+    world_bounds_unbounded: bool,
     world_bounds_dirty: bool,
     pipelines: Option<Pipelines>,
     textures: Vec<TextureEntry>,
@@ -1290,9 +1438,11 @@ impl PbrScene3DLayer {
             backface_culling: false,
             gpu_culling_enabled: true,
             shadow_gen_counter: 1,
+            shadow_caster_rev: 1,
             cull_scene_gen: 0,
             cull_scene_dirty: true,
             world_bounds_cache: Bounds3::EMPTY,
+            world_bounds_unbounded: false,
             world_bounds_dirty: false,
             pipelines: None,
             textures: Vec::new(),
@@ -1328,6 +1478,7 @@ impl PbrScene3DLayer {
     pub fn set_gpu_culling_enabled(&mut self, enabled: bool) {
         if self.gpu_culling_enabled != enabled {
             self.gpu_culling_enabled = enabled;
+            self.shadow_caster_rev = self.shadow_caster_rev.wrapping_add(1);
             self.revision.mark_static();
         }
     }
@@ -1390,6 +1541,7 @@ impl PbrScene3DLayer {
         self.pending_meshes = self.pending_meshes.saturating_add(1);
         self.cull_scene_dirty = true;
         self.world_bounds_dirty = true;
+        self.shadow_caster_rev = self.shadow_caster_rev.wrapping_add(1);
         let generation = NEXT_MESH_ID.fetch_add(1, Ordering::Relaxed);
         let origin = if mesh.origin.is_finite() {
             mesh.origin
@@ -1447,6 +1599,7 @@ impl PbrScene3DLayer {
             self.free_meshes.push(Reverse(id.index));
             self.cull_scene_dirty = true;
             self.world_bounds_dirty = true;
+            self.shadow_caster_rev = self.shadow_caster_rev.wrapping_add(1);
             self.revision.mark_static();
             return true;
         }
@@ -1471,6 +1624,7 @@ impl PbrScene3DLayer {
                 uniform_pick_id,
             );
             self.world_bounds_dirty = true;
+            self.shadow_caster_rev = self.shadow_caster_rev.wrapping_add(1);
             self.revision.mark_static();
         }
     }
@@ -1490,6 +1644,7 @@ impl PbrScene3DLayer {
             .mark_object(id.index, origin, scale, visible, has_picks, uniform_pick_id);
         self.world_bounds_dirty = true;
         self.cull_scene_dirty = true;
+        self.shadow_caster_rev = self.shadow_caster_rev.wrapping_add(1);
         self.revision.mark_static();
     }
 
@@ -1510,12 +1665,23 @@ impl PbrScene3DLayer {
         if self.environment == clean {
             return;
         }
+        if self.environment.sun.direction != clean.sun.direction
+            || self.environment.shadows.enabled != clean.shadows.enabled
+            || self.environment.shadows.resolution != clean.shadows.resolution
+        {
+            self.shadow_caster_rev = self.shadow_caster_rev.wrapping_add(1);
+        }
         if !clean.shadows.enabled {
             for v in &mut self.views {
                 if v.shadow_atlas.is_some() {
                     v.shadow_atlas = None;
                     v.shadow_cascade_bufs = None;
                     v.shadow_cascade_bgs = None;
+                    v.cached_cascades = [None; 3];
+                    v.csm_pending_keys = [None; 3];
+                    v.csm_active_mask = 0;
+                    v.csm_dirty_mask = 0;
+                    v.csm_preserve_cached = false;
                     v.env_bg = None;
                     v.static_bundle = None;
                     if let Some(gcv) = &mut v.gpu_cull_view {
@@ -1540,29 +1706,39 @@ impl PbrScene3DLayer {
         if !self.world_bounds_dirty {
             return self.world_bounds_cache;
         }
-        self.compute_world_bounds()
+        self.compute_world_bounds().0
     }
 
-    fn compute_world_bounds(&self) -> Bounds3 {
+    fn compute_world_bounds(&self) -> (Bounds3, bool) {
         let mut bounds = Bounds3::EMPTY;
+        let mut unbounded = false;
         for m in self.meshes.iter().flatten() {
             if m.visible {
                 let wb = m.world_bounds();
-                if !wb.is_empty() {
+                if wb.is_empty() {
+                    if !m.blocks.is_empty() || m.pending.is_some() {
+                        unbounded = true;
+                    }
+                } else {
+                    if m.blocks.iter().any(|b| b.bounds.is_empty()) {
+                        unbounded = true;
+                    }
                     bounds.include(wb.min);
                     bounds.include(wb.max);
                 }
             }
         }
-        bounds
+        (bounds, unbounded)
     }
 
-    fn cached_world_bounds(&mut self) -> Bounds3 {
+    fn cached_world_bounds(&mut self) -> (Bounds3, bool) {
         if self.world_bounds_dirty {
-            self.world_bounds_cache = self.compute_world_bounds();
+            let (bounds, unbounded) = self.compute_world_bounds();
+            self.world_bounds_cache = bounds;
+            self.world_bounds_unbounded = unbounded;
             self.world_bounds_dirty = false;
         }
-        self.world_bounds_cache
+        (self.world_bounds_cache, self.world_bounds_unbounded)
     }
 
     fn mesh_mut(&mut self, id: PbrMeshId) -> Option<&mut MeshEntry> {
@@ -1789,9 +1965,15 @@ impl PbrScene3DLayer {
             let placements = batcher.finish(ctx.device);
             for (mesh_index, _block_slot, block_ref) in placements {
                 if let Some(Some(entry)) = self.meshes.get_mut(mesh_index) {
+                    if !block_ref.bounds.is_empty() {
+                        entry.local_bounds.include(block_ref.bounds.min);
+                        entry.local_bounds.include(block_ref.bounds.max);
+                    }
                     entry.blocks.push(block_ref);
                 }
             }
+            self.world_bounds_dirty = true;
+            self.shadow_caster_rev = self.shadow_caster_rev.wrapping_add(1);
         }
         pending
     }
@@ -2025,7 +2207,7 @@ impl<W> ViewportLayer<W> for PbrScene3DLayer {
                 v.id == viewport_id
                     && !v.picking
                     && v.shadow_atlas.is_some()
-                    && (v.gpu_csm_active || v.shadow_draws.iter().any(|c| !c.is_empty()))
+                    && v.csm_active_mask != 0
             })
         {
             PassHookMask::PRE_SCENE
@@ -2044,7 +2226,7 @@ impl<W> ViewportLayer<W> for PbrScene3DLayer {
         }
         self.ensure_gpu_cull_scene(ctx.device);
 
-        let scene_bounds = self.cached_world_bounds();
+        let (scene_bounds, scene_unbounded) = self.cached_world_bounds();
         let cam_pos = ctx.camera.position_3d();
         let cam_fwd = ctx.camera.forward_3d().normalized().unwrap_or(-Vec3::Z);
         let has_clips = !ctx.camera.clip_planes().is_empty();
@@ -2081,11 +2263,83 @@ impl<W> ViewportLayer<W> for PbrScene3DLayer {
                 ctx.logical_size,
                 env_cfg.sun.direction,
                 scene_bounds,
+                scene_unbounded,
                 env_cfg.shadows,
             )
         } else {
-            CascadeMatrices::default()
+            CascadeMatrices {
+                active_mask: 0,
+                ..CascadeMatrices::default()
+            }
         };
+        let csm_active_mask = if shadows_active {
+            cascades.active_mask
+        } else {
+            0
+        };
+
+        // Ensure shadow atlas before shadow culling so per-cascade cache keys know the live atlas
+        // generation and static/cached cascades can skip both CPU and GPU shadow work completely.
+        let mut csm_pending_keys: [Option<CascadeCacheKey>; 3] = [None; 3];
+        let mut csm_dirty_mask = 0u8;
+        let mut csm_preserve_cached = false;
+        if let Some(view) = self.views.get_mut(view_idx) {
+            if shadows_active {
+                let need_atlas = view
+                    .shadow_atlas
+                    .as_ref()
+                    .is_none_or(|a| a.resolution != env_cfg.shadows.resolution);
+                if need_atlas {
+                    self.shadow_gen_counter = self.shadow_gen_counter.wrapping_add(1);
+                    view.shadow_atlas = Some(ShadowAtlas::new(
+                        ctx.device,
+                        env_cfg.shadows.resolution,
+                        self.shadow_gen_counter,
+                    ));
+                    view.cached_cascades = [None; 3];
+                    view.env_bg = None;
+                }
+                let atlas_gen = view.shadow_atlas.as_ref().map_or(0, |a| a.generation);
+                for (ci, (((vp, &cxy), &cz), (dst_key, cached_key))) in cascades
+                    .light_vp
+                    .iter()
+                    .zip(cascades.cull_xy.iter())
+                    .zip(cascades.cull_zmax.iter())
+                    .zip(csm_pending_keys.iter_mut().zip(view.cached_cascades.iter()))
+                    .enumerate()
+                {
+                    let bit = 1u8 << ci;
+                    if (csm_active_mask & bit) != 0 {
+                        let key = CascadeCacheKey::new(
+                            self.shadow_caster_rev,
+                            atlas_gen,
+                            env_cfg.shadows.resolution,
+                            use_storage,
+                            gpu_csm_active,
+                            cam_pos,
+                            vp,
+                            cxy,
+                            cz,
+                        );
+                        *dst_key = Some(key);
+                        if *cached_key != Some(key) {
+                            csm_dirty_mask |= bit;
+                        }
+                    }
+                }
+                csm_preserve_cached =
+                    csm_dirty_mask != 0 && (csm_active_mask & !csm_dirty_mask) != 0;
+            } else if view.shadow_atlas.is_some() {
+                view.shadow_atlas = None;
+                view.shadow_cascade_bufs = None;
+                view.shadow_cascade_bgs = None;
+                view.cached_cascades = [None; 3];
+                view.env_bg = None;
+                if let Some(gcv) = &mut view.gpu_cull_view {
+                    gcv.clear_csm_buffers();
+                }
+            }
+        }
 
         let to_sun = (-env_cfg.sun.direction)
             .normalized()
@@ -2149,7 +2403,7 @@ impl<W> ViewportLayer<W> for PbrScene3DLayer {
         let mut shadow_draws: [Vec<PreparedShadowDraw>; 3] = [Vec::new(), Vec::new(), Vec::new()];
 
         let need_cpu_main = !gpu_cull_active;
-        let need_cpu_shadow = shadows_active && !gpu_csm_active;
+        let need_cpu_shadow = shadows_active && csm_dirty_mask != 0 && !gpu_csm_active;
         if need_cpu_main || need_cpu_shadow {
             let vp = ctx.camera.view_proj_relative(ctx.logical_size);
             let frustum = Frustum::from_view_proj_reverse_z(vp);
@@ -2169,12 +2423,20 @@ impl<W> ViewportLayer<W> for PbrScene3DLayer {
                 let mut shadow_mask = 0u8;
                 if need_cpu_shadow {
                     if wb.is_empty() {
-                        shadow_mask = 7;
+                        shadow_mask = csm_dirty_mask;
                     } else {
                         let rmin = (wb.min - cam_pos).to_f32();
                         let rmax = (wb.max - cam_pos).to_f32();
-                        for (ci, lvp) in cascades.light_vp.iter().enumerate() {
-                            if aabb_intersects_cascade(lvp, rmin, rmax) {
+                        for (ci, ((lvp, &cxy), &cz)) in cascades
+                            .light_vp
+                            .iter()
+                            .zip(cascades.cull_xy.iter())
+                            .zip(cascades.cull_zmax.iter())
+                            .enumerate()
+                        {
+                            if (csm_dirty_mask & (1u8 << ci)) != 0
+                                && aabb_intersects_cascade(lvp, cxy, cz, rmin, rmax)
+                            {
                                 shadow_mask |= 1u8 << ci;
                             }
                         }
@@ -2243,9 +2505,15 @@ impl<W> ViewportLayer<W> for PbrScene3DLayer {
                                         [a[0].max(b[0]), a[1].max(b[1]), a[2].max(b[2])],
                                     )
                                 };
-                                for (ci, lvp) in cascades.light_vp.iter().enumerate() {
+                                for (ci, ((lvp, &cxy), &cz)) in cascades
+                                    .light_vp
+                                    .iter()
+                                    .zip(cascades.cull_xy.iter())
+                                    .zip(cascades.cull_zmax.iter())
+                                    .enumerate()
+                                {
                                     if (shadow_mask & (1u8 << ci)) != 0
-                                        && aabb_intersects_cascade(lvp, cmin, cmax)
+                                        && aabb_intersects_cascade(lvp, cxy, cz, cmin, cmax)
                                         && let Some(dst) = shadow_draws.get_mut(ci)
                                     {
                                         dst.push(PreparedShadowDraw {
@@ -2304,6 +2572,10 @@ impl<W> ViewportLayer<W> for PbrScene3DLayer {
             view.has_clips = has_clips;
             view.gpu_cull_active = gpu_cull_active;
             view.gpu_csm_active = gpu_csm_active;
+            view.csm_active_mask = csm_active_mask;
+            view.csm_dirty_mask = csm_dirty_mask;
+            view.csm_preserve_cached = csm_preserve_cached;
+            view.csm_pending_keys = csm_pending_keys;
 
             ctx.queue
                 .write_buffer(&view.env_buf, 0, bytemuck::bytes_of(&env_uniform));
@@ -2321,19 +2593,6 @@ impl<W> ViewportLayer<W> for PbrScene3DLayer {
             }
 
             if shadows_active {
-                let need_atlas = view
-                    .shadow_atlas
-                    .as_ref()
-                    .is_none_or(|a| a.resolution != env_cfg.shadows.resolution);
-                if need_atlas {
-                    self.shadow_gen_counter = self.shadow_gen_counter.wrapping_add(1);
-                    view.shadow_atlas = Some(ShadowAtlas::new(
-                        ctx.device,
-                        env_cfg.shadows.resolution,
-                        self.shadow_gen_counter,
-                    ));
-                    view.env_bg = None;
-                }
                 if view.shadow_cascade_bufs.is_none() {
                     let make_buf = || {
                         ctx.device.create_buffer(&wgpu::BufferDescriptor {
@@ -2359,17 +2618,11 @@ impl<W> ViewportLayer<W> for PbrScene3DLayer {
                     view.shadow_cascade_bgs = Some(bgs);
                 }
                 if let Some(bufs) = &view.shadow_cascade_bufs {
-                    for (buf, mat) in bufs.iter().zip(&cascades.light_vp) {
-                        ctx.queue.write_buffer(buf, 0, bytemuck::bytes_of(mat));
+                    for (ci, (buf, mat)) in bufs.iter().zip(&cascades.light_vp).enumerate() {
+                        if (csm_dirty_mask & (1u8 << ci)) != 0 {
+                            ctx.queue.write_buffer(buf, 0, bytemuck::bytes_of(mat));
+                        }
                     }
-                }
-            } else if view.shadow_atlas.is_some() {
-                view.shadow_atlas = None;
-                view.shadow_cascade_bufs = None;
-                view.shadow_cascade_bgs = None;
-                view.env_bg = None;
-                if let Some(gcv) = &mut view.gpu_cull_view {
-                    gcv.clear_csm_buffers();
                 }
             }
 
@@ -2428,9 +2681,18 @@ impl<W> ViewportLayer<W> for PbrScene3DLayer {
                     &cull_uniforms,
                     cam_pos,
                 ) && gpu_csm_active
+                    && csm_dirty_mask != 0
                 {
+                    let use_first_instance = p
+                        .storage_mode
+                        .as_ref()
+                        .is_some_and(|m| m.shadow_instanced.is_some());
                     let csm_u = PbrCsmCullUniforms::build(
                         &cascades.light_vp,
+                        &cascades.cull_xy,
+                        &cascades.cull_zmax,
+                        csm_dirty_mask,
+                        use_first_instance,
                         cam_pos,
                         self.object_table.anchor(),
                         scene,
@@ -2506,13 +2768,21 @@ impl<W> ViewportLayer<W> for PbrScene3DLayer {
         let Some(p) = &self.pipelines else {
             return;
         };
-        let Some(view) = self
+        let Some(view_idx) = self
             .views
             .iter()
-            .find(|v| v.id == ctx.viewport_id && !v.picking)
+            .position(|v| v.id == ctx.viewport_id && !v.picking)
         else {
             return;
         };
+        let Some(view) = self.views.get(view_idx) else {
+            return;
+        };
+        let dirty_mask = view.csm_dirty_mask;
+        if dirty_mask == 0 {
+            return;
+        }
+        let preserve_cached = view.csm_preserve_cached;
         let (Some(atlas), Some(cascade_bgs)) = (&view.shadow_atlas, &view.shadow_cascade_bgs)
         else {
             return;
@@ -2531,170 +2801,222 @@ impl<W> ViewportLayer<W> for PbrScene3DLayer {
                 gcv.encode_csm_cull(encoder, cull_pl, scene)
             });
 
-        if !use_gpu_csm && view.shadow_draws.iter().all(Vec::is_empty) {
-            return;
-        }
-
         let res = atlas.resolution;
-        let gpu_timer = crate::trace::PassTimer::new("iletki-pbr csm shadow pass");
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("iletki-pbr csm shadow pass"),
-            color_attachments: &[],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &atlas.view,
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(1.0),
-                    store: wgpu::StoreOp::Store,
+        let load = if preserve_cached {
+            wgpu::LoadOp::Load
+        } else {
+            wgpu::LoadOp::Clear(1.0)
+        };
+        let rendered = {
+            let gpu_timer = crate::trace::PassTimer::new("iletki-pbr csm shadow pass");
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("iletki-pbr csm shadow pass"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &atlas.view,
+                    depth_ops: Some(wgpu::Operations {
+                        load,
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
                 }),
-                stencil_ops: None,
-            }),
-            timestamp_writes: gpu_timer.render_writes(),
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
+                timestamp_writes: gpu_timer.render_writes(),
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
 
-        if use_gpu_csm {
-            let (Some(mode), Some(scene), Some(gcv), Some(storage_bg)) = (
-                p.storage_mode.as_ref(),
-                self.gpu_cull_scene.as_ref(),
-                view.gpu_cull_view.as_ref(),
-                view.storage_binding.bind_group(),
-            ) else {
-                return;
-            };
-            let (Some(shadow_args), Some(shadow_counts)) =
-                (&gcv.shadow_args_buf, &gcv.shadow_counts_buf)
-            else {
-                return;
-            };
-            pass.set_pipeline(&mode.shadow);
-            pass.set_bind_group(1, storage_bg, &[]);
+            if preserve_cached {
+                pass.set_pipeline(&p.shadow_clear);
+                for ci in 0..3u32 {
+                    if (dirty_mask & (1u8 << ci)) == 0 {
+                        continue;
+                    }
+                    let x0 = ci.saturating_mul(res);
+                    pass.set_viewport(x0 as f32, 0.0, res as f32, res as f32, 0.0, 1.0);
+                    pass.set_scissor_rect(x0, 0, res, res);
+                    pass.draw(0..3, 0..1);
+                }
+            }
 
-            for (ci, cascade_bg) in cascade_bgs.iter().enumerate() {
-                let x0 = (ci as u32).saturating_mul(res);
-                pass.set_viewport(x0 as f32, 0.0, res as f32, res as f32, 0.0, 1.0);
-                pass.set_scissor_rect(x0, 0, res, res);
-                pass.set_bind_group(0, cascade_bg, &[]);
+            gpu_timer.in_stats(&mut pass, |pass| -> bool {
+                if use_gpu_csm {
+                    let (Some(mode), Some(scene), Some(gcv), Some(storage_bg)) = (
+                        p.storage_mode.as_ref(),
+                        self.gpu_cull_scene.as_ref(),
+                        view.gpu_cull_view.as_ref(),
+                        view.storage_binding.bind_group(),
+                    ) else {
+                        return false;
+                    };
+                    let (Some(shadow_args), Some(shadow_counts)) =
+                        (&gcv.shadow_args_buf, &gcv.shadow_counts_buf)
+                    else {
+                        return false;
+                    };
+                    crate::trace::count("csm.items", scene.item_count as usize);
+                    crate::trace::count("csm.shadow_buckets", scene.shadow_buckets.len());
+                    crate::trace::count("csm.active_mask", view.csm_active_mask as usize);
+                    crate::trace::count("csm.dirty_mask", dirty_mask as usize);
+                    let use_instanced = mode.shadow_instanced.is_some();
+                    pass.set_pipeline(mode.shadow_instanced.as_ref().unwrap_or(&mode.shadow));
+                    pass.set_bind_group(1, storage_bg, &[]);
 
-                let cascade_arg_base =
-                    (ci as u64).saturating_mul(u64::from(scene.total_shadow_draws));
-                let cascade_cnt_base =
-                    (ci as u64).saturating_mul(u64::from(scene.shadow_bucket_count));
-                let label = CSM_CASCADE_SPANS
-                    .get(ci)
-                    .copied()
-                    .unwrap_or("iletki-pbr csm cascade");
-                crate::trace::in_pass(&mut pass, label, |pass| {
-                    for (sb_idx, sb) in scene.shadow_buckets.iter().enumerate() {
-                        if sb.max_draws == 0 {
+                    for (ci, cascade_bg) in cascade_bgs.iter().enumerate() {
+                        if (dirty_mask & (1u8 << ci)) == 0 {
                             continue;
                         }
-                        let Some(slots) = sb.page.slots() else {
-                            continue;
-                        };
-                        pass.set_vertex_buffer(0, sb.page.positions().slice(..));
-                        pass.set_vertex_buffer(1, slots.slice(..));
-                        pass.set_index_buffer(
-                            sb.page.indices().slice(..),
-                            wgpu::IndexFormat::Uint16,
-                        );
-                        let indirect_off = cascade_arg_base
-                            .saturating_add(u64::from(sb.indirect_base))
-                            .saturating_mul(DRAW_INDEXED_INDIRECT_STRIDE);
-                        let count_off = cascade_cnt_base
-                            .saturating_add(sb_idx as u64)
-                            .saturating_mul(4);
-                        pass.multi_draw_indexed_indirect_count(
-                            shadow_args,
-                            indirect_off,
-                            shadow_counts,
-                            count_off,
-                            sb.max_draws,
-                        );
-                    }
-                });
-            }
-            return;
-        }
+                        let x0 = (ci as u32).saturating_mul(res);
+                        pass.set_viewport(x0 as f32, 0.0, res as f32, res as f32, 0.0, 1.0);
+                        pass.set_scissor_rect(x0, 0, res, res);
+                        pass.set_bind_group(0, cascade_bg, &[]);
 
-        // 2. CPU per-cascade culled fallback (small scenes or OpenGL / WebGL2).
-        if view.use_storage {
-            let (Some(mode), Some(storage_bg)) =
-                (p.storage_mode.as_ref(), view.storage_binding.bind_group())
-            else {
-                return;
-            };
-            pass.set_pipeline(&mode.shadow);
-            pass.set_bind_group(1, storage_bg, &[]);
-            for (ci, (cascade_bg, list)) in
-                cascade_bgs.iter().zip(view.shadow_draws.iter()).enumerate()
-            {
-                if list.is_empty() {
-                    continue;
+                        let cascade_arg_base =
+                            (ci as u64).saturating_mul(u64::from(scene.total_shadow_draws));
+                        let cascade_cnt_base =
+                            (ci as u64).saturating_mul(u64::from(scene.shadow_bucket_count));
+                        let label = CSM_CASCADE_SPANS
+                            .get(ci)
+                            .copied()
+                            .unwrap_or("iletki-pbr csm cascade");
+                        crate::trace::in_pass(pass, label, |pass| {
+                            for (sb_idx, sb) in scene.shadow_buckets.iter().enumerate() {
+                                if sb.max_draws == 0 {
+                                    continue;
+                                }
+                                pass.set_vertex_buffer(0, sb.page.positions().slice(..));
+                                if !use_instanced {
+                                    let Some(slots) = sb.page.slots() else {
+                                        continue;
+                                    };
+                                    pass.set_vertex_buffer(1, slots.slice(..));
+                                }
+                                pass.set_index_buffer(
+                                    sb.page.indices().slice(..),
+                                    wgpu::IndexFormat::Uint16,
+                                );
+                                let indirect_off = cascade_arg_base
+                                    .saturating_add(u64::from(sb.indirect_base))
+                                    .saturating_mul(DRAW_INDEXED_INDIRECT_STRIDE);
+                                let count_off = cascade_cnt_base
+                                    .saturating_add(sb_idx as u64)
+                                    .saturating_mul(4);
+                                pass.multi_draw_indexed_indirect_count(
+                                    shadow_args,
+                                    indirect_off,
+                                    shadow_counts,
+                                    count_off,
+                                    sb.max_draws,
+                                );
+                            }
+                        });
+                    }
+                    return true;
                 }
-                let x0 = (ci as u32).saturating_mul(res);
-                pass.set_viewport(x0 as f32, 0.0, res as f32, res as f32, 0.0, 1.0);
-                pass.set_scissor_rect(x0, 0, res, res);
-                pass.set_bind_group(0, cascade_bg, &[]);
-                let mut active_page: Option<usize> = None;
-                for d in list {
-                    if active_page != Some(d.page_ptr) {
-                        let Some(slots) = d.page.slots() else {
+
+                // 2. CPU per-cascade culled fallback (small scenes or OpenGL / WebGL2).
+                if view.use_storage {
+                    let (Some(mode), Some(storage_bg)) =
+                        (p.storage_mode.as_ref(), view.storage_binding.bind_group())
+                    else {
+                        return false;
+                    };
+                    pass.set_pipeline(&mode.shadow);
+                    pass.set_bind_group(1, storage_bg, &[]);
+                    for (ci, (cascade_bg, list)) in
+                        cascade_bgs.iter().zip(view.shadow_draws.iter()).enumerate()
+                    {
+                        if (dirty_mask & (1u8 << ci)) == 0 || list.is_empty() {
                             continue;
-                        };
-                        pass.set_vertex_buffer(0, d.page.positions().slice(..));
-                        pass.set_vertex_buffer(1, slots.slice(..));
-                        pass.set_index_buffer(
-                            d.page.indices().slice(..),
-                            wgpu::IndexFormat::Uint16,
-                        );
-                        active_page = Some(d.page_ptr);
+                        }
+                        let x0 = (ci as u32).saturating_mul(res);
+                        pass.set_viewport(x0 as f32, 0.0, res as f32, res as f32, 0.0, 1.0);
+                        pass.set_scissor_rect(x0, 0, res, res);
+                        pass.set_bind_group(0, cascade_bg, &[]);
+                        let mut active_page: Option<usize> = None;
+                        for d in list {
+                            if active_page != Some(d.page_ptr) {
+                                let Some(slots) = d.page.slots() else {
+                                    continue;
+                                };
+                                pass.set_vertex_buffer(0, d.page.positions().slice(..));
+                                pass.set_vertex_buffer(1, slots.slice(..));
+                                pass.set_index_buffer(
+                                    d.page.indices().slice(..),
+                                    wgpu::IndexFormat::Uint16,
+                                );
+                                active_page = Some(d.page_ptr);
+                            }
+                            pass.draw_indexed(
+                                d.first_index..d.first_index.saturating_add(d.index_count),
+                                d.base_vertex,
+                                0..1,
+                            );
+                        }
                     }
-                    pass.draw_indexed(
-                        d.first_index..d.first_index.saturating_add(d.index_count),
-                        d.base_vertex,
-                        0..1,
-                    );
+                    true
+                } else {
+                    let Some(dyn_bg) = view.dyn_uniforms.bind_group() else {
+                        return view.shadow_draws.iter().all(Vec::is_empty);
+                    };
+                    let stride = view.dyn_uniforms.stride();
+                    pass.set_pipeline(&p.uniform_mode.shadow);
+                    for (ci, (cascade_bg, list)) in
+                        cascade_bgs.iter().zip(view.shadow_draws.iter()).enumerate()
+                    {
+                        if (dirty_mask & (1u8 << ci)) == 0 || list.is_empty() {
+                            continue;
+                        }
+                        let x0 = (ci as u32).saturating_mul(res);
+                        pass.set_viewport(x0 as f32, 0.0, res as f32, res as f32, 0.0, 1.0);
+                        pass.set_scissor_rect(x0, 0, res, res);
+                        pass.set_bind_group(0, cascade_bg, &[]);
+                        let mut active_page: Option<usize> = None;
+                        let mut active_slot: Option<u32> = None;
+                        for d in list {
+                            if active_slot != Some(d.dyn_slot) {
+                                pass.set_bind_group(
+                                    1,
+                                    dyn_bg,
+                                    &[d.dyn_slot.saturating_mul(stride)],
+                                );
+                                active_slot = Some(d.dyn_slot);
+                            }
+                            if active_page != Some(d.page_ptr) {
+                                pass.set_vertex_buffer(0, d.page.positions().slice(..));
+                                pass.set_index_buffer(
+                                    d.page.indices().slice(..),
+                                    wgpu::IndexFormat::Uint16,
+                                );
+                                active_page = Some(d.page_ptr);
+                            }
+                            pass.draw_indexed(
+                                d.first_index..d.first_index.saturating_add(d.index_count),
+                                d.base_vertex,
+                                0..1,
+                            );
+                        }
+                    }
+                    true
                 }
+            })
+        };
+
+        if rendered && let Some(view_mut) = self.views.get_mut(view_idx) {
+            if !preserve_cached {
+                view_mut.cached_cascades = [None; 3];
             }
-        } else {
-            let Some(dyn_bg) = view.dyn_uniforms.bind_group() else {
-                return;
-            };
-            let stride = view.dyn_uniforms.stride();
-            pass.set_pipeline(&p.uniform_mode.shadow);
-            for (ci, (cascade_bg, list)) in
-                cascade_bgs.iter().zip(view.shadow_draws.iter()).enumerate()
+            for (ci, (dst, &pending)) in view_mut
+                .cached_cascades
+                .iter_mut()
+                .zip(view_mut.csm_pending_keys.iter())
+                .enumerate()
             {
-                if list.is_empty() {
-                    continue;
-                }
-                let x0 = (ci as u32).saturating_mul(res);
-                pass.set_viewport(x0 as f32, 0.0, res as f32, res as f32, 0.0, 1.0);
-                pass.set_scissor_rect(x0, 0, res, res);
-                pass.set_bind_group(0, cascade_bg, &[]);
-                let mut active_page: Option<usize> = None;
-                let mut active_slot: Option<u32> = None;
-                for d in list {
-                    if active_slot != Some(d.dyn_slot) {
-                        pass.set_bind_group(1, dyn_bg, &[d.dyn_slot.saturating_mul(stride)]);
-                        active_slot = Some(d.dyn_slot);
-                    }
-                    if active_page != Some(d.page_ptr) {
-                        pass.set_vertex_buffer(0, d.page.positions().slice(..));
-                        pass.set_index_buffer(
-                            d.page.indices().slice(..),
-                            wgpu::IndexFormat::Uint16,
-                        );
-                        active_page = Some(d.page_ptr);
-                    }
-                    pass.draw_indexed(
-                        d.first_index..d.first_index.saturating_add(d.index_count),
-                        d.base_vertex,
-                        0..1,
-                    );
+                if (dirty_mask & (1u8 << ci)) != 0 {
+                    *dst = pending;
                 }
             }
+            view_mut.csm_dirty_mask = 0;
+            view_mut.csm_preserve_cached = false;
         }
     }
 

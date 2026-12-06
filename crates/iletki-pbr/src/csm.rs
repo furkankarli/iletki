@@ -14,6 +14,15 @@ pub(crate) struct CascadeMatrices {
     pub(crate) light_vp: [[[f32; 4]; 4]; 3],
     pub(crate) splits: [f32; 3],
     pub(crate) texel_world_sizes: [f32; 3],
+    /// Conservative receiver-projected light-NDC XY bounds `[min_x, max_x, min_y, max_y]` per
+    /// cascade, padded for normal-offset bias and 3x3 PCF filtering.
+    pub(crate) cull_xy: [[f32; 4]; 3],
+    /// Conservative maximum receiver light-NDC Z per cascade (`[0.0, cull_zmax]`). Casters
+    /// strictly farther from the light than every receiver in the cascade cannot cast onto it.
+    pub(crate) cull_zmax: [f32; 3],
+    /// Bitmask (`0..=7`) of cascades whose camera view-depth interval can be sampled by at least
+    /// one visible receiver inside the scene bounds.
+    pub(crate) active_mask: u8,
 }
 
 impl Default for CascadeMatrices {
@@ -28,8 +37,68 @@ impl Default for CascadeMatrices {
             light_vp: [id, id, id],
             splits: [12.0, 45.0, 160.0],
             texel_world_sizes: [0.02, 0.08, 0.30],
+            cull_xy: [[-1.0, 1.0, -1.0, 1.0]; 3],
+            cull_zmax: [1.0; 3],
+            active_mask: 0b111,
         }
     }
+}
+
+/// Computes the exact conservative bitmask of cascades reachable by `eval_shadow` for any receiver
+/// inside `scene_bounds`.
+pub(crate) fn compute_active_cascade_mask(
+    camera: &Camera,
+    scene_bounds: Bounds3,
+    has_unbounded_receivers: bool,
+    splits: [f32; 3],
+) -> u8 {
+    let cam_pos = camera.position_3d();
+    let fwd = camera.forward_3d().normalized().unwrap_or(-Vec3::Z);
+    if has_unbounded_receivers
+        || scene_bounds.is_empty()
+        || !cam_pos.is_finite()
+        || !fwd.is_finite()
+    {
+        return 0b111;
+    }
+    let is_persp = matches!(camera.projection, Projection::Perspective3D { .. });
+    let mut vd_lo = f64::INFINITY;
+    let mut vd_hi = f64::NEG_INFINITY;
+    for x in [scene_bounds.min.x, scene_bounds.max.x] {
+        for y in [scene_bounds.min.y, scene_bounds.max.y] {
+            for z in [scene_bounds.min.z, scene_bounds.max.z] {
+                let d = (Vec3::new(x, y, z) - cam_pos).dot(fwd);
+                if !d.is_finite() {
+                    return 0b111;
+                }
+                vd_lo = vd_lo.min(d);
+                vd_hi = vd_hi.max(d);
+            }
+        }
+    }
+    let eps = vd_lo.abs().max(vd_hi.abs()) * 1e-4 + 1e-3;
+    // Perspective geometry strictly behind the camera eye is clipped before shading.
+    if is_persp && vd_hi + eps < 0.0 {
+        return 0;
+    }
+    // `eval_shadow` clamps `view_depth = max(dot(pos_rel, cam_fwd), 0.0)` before cascade dispatch.
+    let min_vd = (vd_lo.max(0.0) - eps).max(0.0);
+    let max_vd = vd_hi.max(0.0) + eps;
+    let s0 = f64::from(splits[0]);
+    let s1 = f64::from(splits[1]);
+    let s2 = f64::from(splits[2]);
+
+    let mut mask = 0u8;
+    if min_vd <= s0 {
+        mask |= 1 << 0;
+    }
+    if min_vd <= s1 && max_vd >= s0 {
+        mask |= 1 << 1;
+    }
+    if min_vd <= s2 && max_vd >= s1 {
+        mask |= 1 << 2;
+    }
+    mask
 }
 
 /// Builds texel-snapped camera-relative orthographic light matrices for 3 cascades covering
@@ -39,6 +108,7 @@ pub(crate) fn compute_cascades(
     logical_size: Vec2,
     light_dir: Vec3,
     scene_bounds: Bounds3,
+    has_unbounded_receivers: bool,
     config: ShadowConfig,
 ) -> CascadeMatrices {
     let cfg = config.sanitized();
@@ -93,18 +163,77 @@ pub(crate) fn compute_cascades(
         }
     }
 
+    let mut active_mask = compute_active_cascade_mask(
+        camera,
+        scene_bounds,
+        has_unbounded_receivers,
+        cfg.cascade_splits,
+    );
     let mut out = CascadeMatrices {
         splits: cfg.cascade_splits,
+        active_mask,
         ..CascadeMatrices::default()
     };
+
+    // Precompute camera-relative AABB corners and view depths for exact per-cascade receiver
+    // light-space projection (used only to tighten caster culling without changing `light_vp`).
+    const BOX_EDGES: [(usize, usize); 12] = [
+        (0, 1),
+        (2, 3),
+        (4, 5),
+        (6, 7),
+        (0, 2),
+        (1, 3),
+        (4, 6),
+        (5, 7),
+        (0, 4),
+        (1, 5),
+        (2, 6),
+        (3, 7),
+    ];
+    let can_project_receivers = !has_unbounded_receivers
+        && !scene_bounds.is_empty()
+        && cam_pos.is_finite()
+        && fwd.is_finite();
+    let mut rel_corners = [Vec3::ZERO; 8];
+    let mut corner_vd = [0.0_f64; 8];
+    let mut vd_eps = 1e-3_f64;
+    let mut corners_finite = can_project_receivers;
+    if corners_finite {
+        let xs = [scene_bounds.min.x, scene_bounds.max.x];
+        let ys = [scene_bounds.min.y, scene_bounds.max.y];
+        let zs = [scene_bounds.min.z, scene_bounds.max.z];
+        let mut max_abs_vd = 0.0_f64;
+        for (idx, (dst_rel, dst_vd)) in rel_corners.iter_mut().zip(corner_vd.iter_mut()).enumerate()
+        {
+            let x = if (idx & 1) == 0 { xs[0] } else { xs[1] };
+            let y = if ((idx >> 1) & 1) == 0 { ys[0] } else { ys[1] };
+            let z = if ((idx >> 2) & 1) == 0 { zs[0] } else { zs[1] };
+            let p = Vec3::new(x, y, z);
+            let rel = p - cam_pos;
+            let vd = rel.dot(fwd);
+            if !rel.is_finite() || !vd.is_finite() {
+                corners_finite = false;
+                break;
+            }
+            *dst_rel = rel;
+            *dst_vd = vd;
+            max_abs_vd = max_abs_vd.max(vd.abs());
+        }
+        vd_eps = max_abs_vd * 1e-4 + 1e-3;
+    }
+
     let mut prev_split = 0.05_f64;
     let res_f = f64::from(cfg.resolution);
 
-    for ((split, dst_vp), dst_texel) in cfg
+    for (ci, ((((split, dst_vp), dst_texel), dst_cull_xy), dst_cull_zmax)) in cfg
         .cascade_splits
         .iter()
         .zip(out.light_vp.iter_mut())
         .zip(out.texel_world_sizes.iter_mut())
+        .zip(out.cull_xy.iter_mut())
+        .zip(out.cull_zmax.iter_mut())
+        .enumerate()
     {
         let far_split = f64::from(*split).max(prev_split + 0.25);
         let mid_dist = (prev_split + far_split) * 0.5;
@@ -165,19 +294,100 @@ pub(crate) fn compute_cascades(
             ],
         ];
         *dst_texel = texel_size as f32;
+
+        if (active_mask & (1u8 << ci)) != 0 && corners_finite {
+            let slab_lo = match ci {
+                0 => {
+                    if is_persp {
+                        -vd_eps
+                    } else {
+                        f64::NEG_INFINITY
+                    }
+                }
+                1 => f64::from(cfg.cascade_splits[0]) - vd_eps,
+                _ => f64::from(cfg.cascade_splits[1]) - vd_eps,
+            };
+            let slab_hi = f64::from(*split) + vd_eps;
+
+            let mut min_lx = f64::INFINITY;
+            let mut max_lx = f64::NEG_INFINITY;
+            let mut min_ly = f64::INFINITY;
+            let mut max_ly = f64::NEG_INFINITY;
+            let mut max_lz = f64::NEG_INFINITY;
+            let mut include_pt = |rel: Vec3| {
+                let lx = (rel.dot(light_right) - rel_cx) * inv_r;
+                let ly = (rel.dot(light_up) - rel_cy) * inv_r;
+                let lz = (rel.dot(light_fwd) - z_min) * inv_z;
+                if lx.is_finite() && ly.is_finite() && lz.is_finite() {
+                    min_lx = min_lx.min(lx);
+                    max_lx = max_lx.max(lx);
+                    min_ly = min_ly.min(ly);
+                    max_ly = max_ly.max(ly);
+                    max_lz = max_lz.max(lz);
+                }
+            };
+
+            for (&rel, &vd) in rel_corners.iter().zip(corner_vd.iter()) {
+                if vd >= slab_lo && vd <= slab_hi {
+                    include_pt(rel);
+                }
+            }
+            for (a, b) in BOX_EDGES {
+                let (Some(&da), Some(&db), Some(&ra), Some(&rb)) = (
+                    corner_vd.get(a),
+                    corner_vd.get(b),
+                    rel_corners.get(a),
+                    rel_corners.get(b),
+                ) else {
+                    continue;
+                };
+                for plane_d in [slab_lo, slab_hi] {
+                    if !plane_d.is_finite() {
+                        continue;
+                    }
+                    if (da < plane_d && db > plane_d) || (db < plane_d && da > plane_d) {
+                        let t = (plane_d - da) / (db - da);
+                        include_pt(ra + (rb - ra) * t);
+                    }
+                }
+            }
+
+            if min_lx.is_finite() && max_lx.is_finite() && max_lz.is_finite() {
+                let margin_xy = (f64::from(cfg.normal_bias) + 2.5) * (2.0 / res_f) + 2e-3;
+                let margin_z = f64::from(cfg.normal_bias) * texel_size * inv_z
+                    + f64::from(cfg.depth_bias)
+                    + 5e-3;
+                let cx0 = (min_lx - margin_xy).max(-1.0) as f32;
+                let cx1 = (max_lx + margin_xy).min(1.0) as f32;
+                let cy0 = (min_ly - margin_xy).max(-1.0) as f32;
+                let cy1 = (max_ly + margin_xy).min(1.0) as f32;
+                let cz1 = (max_lz + margin_z).min(1.0) as f32;
+                if cx0 > cx1 || cy0 > cy1 || cz1 < 0.0 {
+                    active_mask &= !(1u8 << ci);
+                } else {
+                    *dst_cull_xy = [cx0, cx1, cy0, cy1];
+                    *dst_cull_zmax = cz1;
+                }
+            } else {
+                active_mask &= !(1u8 << ci);
+            }
+        }
         prev_split = far_split;
     }
+    out.active_mask = active_mask;
     out
 }
 
 /// Conservative orthographic light-frustum AABB intersection test matching `pbr_cull.wgsl`.
 ///
 /// `light_vp` is a column-major camera-relative orthographic projection mapping camera-relative
-/// positions into `[-1, 1] x [-1, 1] x [0, 1]`. Because [`compute_cascades`] spans the full scene
-/// depth along the light direction, no shadow caster between light and receiver is ever culled.
+/// positions into `[-1, 1] x [-1, 1] x [0, 1]`. `cull_xy` (`[min_x, max_x, min_y, max_y]`) and
+/// `cull_zmax` restrict culling to casters that can project onto visible receivers in this cascade.
 #[inline]
 pub(crate) fn aabb_intersects_cascade(
     light_vp: &[[f32; 4]; 4],
+    cull_xy: [f32; 4],
+    cull_zmax: f32,
     bmin: [f32; 3],
     bmax: [f32; 3],
 ) -> bool {
@@ -208,12 +418,12 @@ pub(crate) fn aabb_intersects_cascade(
     let eps_y = ley * 1e-4 + 1e-4;
     let eps_z = lez * 1e-4 + 1e-4;
 
-    (lcx + lex + eps_x) >= -1.0
-        && (lcx - lex - eps_x) <= 1.0
-        && (lcy + ley + eps_y) >= -1.0
-        && (lcy - ley - eps_y) <= 1.0
+    (lcx + lex + eps_x) >= cull_xy[0]
+        && (lcx - lex - eps_x) <= cull_xy[1]
+        && (lcy + ley + eps_y) >= cull_xy[2]
+        && (lcy - ley - eps_y) <= cull_xy[3]
         && (lcz + lez + eps_z) >= 0.0
-        && (lcz - lez - eps_z) <= 1.0
+        && (lcz - lez - eps_z) <= cull_zmax
 }
 
 /// Per-viewport 3-tile horizontal 2D shadow atlas (`3 * resolution × resolution`, `Depth32Float`).
@@ -272,6 +482,7 @@ mod tests {
             Vec2::new(800.0, 600.0),
             Vec3::new(-0.5, 0.5, -0.7),
             bounds,
+            false,
             ShadowConfig::enabled(),
         );
         assert!(c.splits[0] < c.splits[1] && c.splits[1] < c.splits[2]);
@@ -283,5 +494,135 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn active_cascade_mask_skips_unreachable_splits_and_handles_ortho_and_hostile_bounds() {
+        let splits = [10.0_f32, 40.0, 150.0];
+        let bounds = Bounds3::from_corners(Vec3::new(-5.0, -5.0, 0.0), Vec3::new(5.0, 5.0, 5.0));
+
+        // Far perspective camera: closest corner is > 40m -> only cascade 2 is reachable.
+        let far_cam = Camera::perspective_3d(
+            Vec3::new(0.0, -80.0, 20.0),
+            Vec3::ZERO,
+            Vec3::Z,
+            45.0_f64.to_radians(),
+            0.1,
+        );
+        assert_eq!(
+            compute_active_cascade_mask(&far_cam, bounds, false, splits),
+            0b100
+        );
+
+        // Close perspective camera: farthest corner is < 40m -> only cascades 0 and 1 are reachable.
+        let close_cam = Camera::perspective_3d(
+            Vec3::new(0.0, -12.0, 3.0),
+            Vec3::ZERO,
+            Vec3::Z,
+            45.0_f64.to_radians(),
+            0.1,
+        );
+        assert_eq!(
+            compute_active_cascade_mask(&close_cam, bounds, false, splits),
+            0b011
+        );
+
+        // Perspective camera looking completely away -> no visible receivers.
+        let away_cam = Camera::perspective_3d(
+            Vec3::new(0.0, -80.0, 20.0),
+            Vec3::new(0.0, -100.0, 20.0),
+            Vec3::Z,
+            45.0_f64.to_radians(),
+            0.1,
+        );
+        assert_eq!(
+            compute_active_cascade_mask(&away_cam, bounds, false, splits),
+            0
+        );
+
+        // Orthographic camera with geometry behind eye: `eval_shadow` clamps view_depth to 0.0,
+        // so cascade 0 must remain active!
+        let ortho_behind = Camera::ortho_3d(
+            Vec3::new(0.0, 30.0, 2.0),
+            Vec3::new(0.0, 50.0, 2.0),
+            Vec3::Z,
+            20.0,
+            -100.0,
+            100.0,
+        );
+        assert_eq!(
+            compute_active_cascade_mask(&ortho_behind, bounds, false, splits),
+            0b001
+        );
+
+        // Unbounded or empty scene bounds conservatively enable all cascades.
+        assert_eq!(
+            compute_active_cascade_mask(&far_cam, bounds, true, splits),
+            0b111
+        );
+        assert_eq!(
+            compute_active_cascade_mask(&far_cam, Bounds3::EMPTY, false, splits),
+            0b111
+        );
+    }
+
+    #[test]
+    fn receiver_projected_cull_bounds_reject_behind_receiver_casters_without_dropping_occluders() {
+        let cam = Camera::perspective_3d(
+            Vec3::new(0.0, -30.0, 12.0),
+            Vec3::ZERO,
+            Vec3::Z,
+            50.0_f64.to_radians(),
+            0.1,
+        );
+        let bounds =
+            Bounds3::from_corners(Vec3::new(-25.0, -25.0, 0.0), Vec3::new(25.0, 25.0, 2.0));
+        let cfg = ShadowConfig {
+            enabled: true,
+            resolution: 1024,
+            cascade_splits: [5.0, 15.0, 120.0],
+            depth_bias: 0.0015,
+            normal_bias: 1.5,
+        };
+        let c = compute_cascades(
+            &cam,
+            Vec2::new(1920.0, 1080.0),
+            Vec3::new(0.0, 0.0, -1.0),
+            bounds,
+            false,
+            cfg,
+        );
+        // Cascade 0 (< 5m) is unreachable; cascades 1 and 2 are active.
+        assert_eq!(c.active_mask, 0b110);
+        // Cascade 1 only receives geometry near the front edge of `bounds`, so its light-space
+        // cull rect must be strictly tighter than the full [-1, 1] x [-1, 1] tile.
+        let r1 = c.cull_xy[1];
+        assert!(r1[0] >= -1.0 && r1[1] <= 1.0 && r1[0] < r1[1]);
+        assert!(r1[2] >= -1.0 && r1[3] <= 1.0 && r1[2] < r1[3]);
+        assert!(
+            (r1[1] - r1[0]) < 1.95 || (r1[3] - r1[2]) < 1.95,
+            "expected tightened cascade 1 cull rect, got {r1:?}"
+        );
+        // An overhead occluder directly above the front edge must pass cascade 1 culling.
+        let cam_pos = cam.position_3d();
+        let occluder_min = (Vec3::new(-1.0, -23.0, 5.0) - cam_pos).to_f32();
+        let occluder_max = (Vec3::new(1.0, -21.0, 6.0) - cam_pos).to_f32();
+        assert!(aabb_intersects_cascade(
+            &c.light_vp[1],
+            c.cull_xy[1],
+            c.cull_zmax[1],
+            occluder_min,
+            occluder_max,
+        ));
+        // Geometry far beneath the floor along light_fwd (-Z) cannot cast upward onto receivers.
+        let below_min = (Vec3::new(-1.0, -23.0, -80.0) - cam_pos).to_f32();
+        let below_max = (Vec3::new(1.0, -21.0, -70.0) - cam_pos).to_f32();
+        assert!(!aabb_intersects_cascade(
+            &c.light_vp[1],
+            c.cull_xy[1],
+            c.cull_zmax[1],
+            below_min,
+            below_max,
+        ));
     }
 }

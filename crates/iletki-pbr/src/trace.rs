@@ -65,4 +65,30 @@ impl PassTimer {
         let writes = None;
         writes
     }
+
+    /// Runs `body` inside the pass's pipeline-statistics query when profiling is active.
+    #[inline]
+    pub(crate) fn in_stats<'p, R>(
+        &self,
+        pass: &mut wgpu::RenderPass<'p>,
+        body: impl FnOnce(&mut wgpu::RenderPass<'p>) -> R,
+    ) -> R {
+        #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+        if let Some(timer) = &self.timer {
+            timer.begin_stats(pass);
+            let out = body(pass);
+            timer.end_stats(pass);
+            return out;
+        }
+        body(pass)
+    }
+}
+
+/// Records a counter value during an active profiling capture.
+#[inline]
+pub(crate) fn count(label: &'static str, value: usize) {
+    #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+    iletki_wgpu::profiling::count(label, value);
+    #[cfg(not(all(feature = "profiling", not(target_arch = "wasm32"))))]
+    let _ = (label, value);
 }
