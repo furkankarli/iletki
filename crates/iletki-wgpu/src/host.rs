@@ -630,6 +630,7 @@ impl ViewportHost {
             DEPTH_FORMAT
         };
         if self.targets.set_depth_format(device, desired_depth_format) {
+            let _depth_upgrade = crate::trace::scope("host.depth_upgrade");
             self.blit.ensure_pipeline(
                 device,
                 self.targets.format(),
@@ -707,6 +708,7 @@ impl ViewportHost {
                 || (preview_rect.is_some() && !self.selection_id_valid)
                 || self.dirty.needs_static_rebuild());
         if want_hiz {
+            let _hiz = crate::trace::scope("host.hiz_ensure");
             HiZPyramid::ensure(
                 &mut self.hiz_pyramid,
                 device,

@@ -514,6 +514,109 @@ fn quantize_10(val: f64, min: f64, inv_span: f64) -> u32 {
     ((u * 1023.0 + 0.5) as u32).min(1023)
 }
 
+/// Stably sorts `(morton30_key, payload)` pairs by ascending 30-bit key in `O(N)` time using a
+/// 3-pass 10-bit LSD radix sort.
+///
+/// For small slices or keys using the upper two bits (`>= 1 << 30`), falls back to a stable
+/// comparison sort so output order always matches stable ascending key order.
+pub fn sort_morton30_stable(pairs: &mut [(u32, u32)]) {
+    const RADIX_LEN: usize = 1024;
+    const RADIX_MASK: u32 = 0x3ff;
+    const RADIX_THRESHOLD: usize = 512;
+
+    if pairs.len() < RADIX_THRESHOLD {
+        pairs.sort_by_key(|&(code, _)| code);
+        return;
+    }
+
+    let mut c0 = [0u32; RADIX_LEN];
+    let mut c1 = [0u32; RADIX_LEN];
+    let mut c2 = [0u32; RADIX_LEN];
+    let mut overflow = false;
+    for &(code, _) in pairs.iter() {
+        if (code >> 30) != 0 {
+            overflow = true;
+            break;
+        }
+        if let Some(slot) = c0.get_mut((code & RADIX_MASK) as usize) {
+            *slot = slot.wrapping_add(1);
+        }
+        if let Some(slot) = c1.get_mut(((code >> 10) & RADIX_MASK) as usize) {
+            *slot = slot.wrapping_add(1);
+        }
+        if let Some(slot) = c2.get_mut(((code >> 20) & RADIX_MASK) as usize) {
+            *slot = slot.wrapping_add(1);
+        }
+    }
+    if overflow || u32::try_from(pairs.len()).is_err() {
+        pairs.sort_by_key(|&(code, _)| code);
+        return;
+    }
+
+    let prefix_sum = |counts: &mut [u32; RADIX_LEN]| -> bool {
+        let mut sum = 0u32;
+        let mut non_zero_bins = 0u32;
+        for c in counts.iter_mut() {
+            let n = *c;
+            if n != 0 {
+                non_zero_bins += 1;
+            }
+            *c = sum;
+            sum = sum.wrapping_add(n);
+        }
+        non_zero_bins > 1
+    };
+    let run0 = prefix_sum(&mut c0);
+    let run1 = prefix_sum(&mut c1);
+    let run2 = prefix_sum(&mut c2);
+    if !run0 && !run1 && !run2 {
+        return;
+    }
+
+    let mut scratch = vec![(0u32, 0u32); pairs.len()];
+    let mut in_scratch = false;
+
+    let scatter =
+        |src: &[(u32, u32)], dst: &mut [(u32, u32)], offsets: &mut [u32; RADIX_LEN], shift: u32| {
+            for &pair in src {
+                let bin = ((pair.0 >> shift) & RADIX_MASK) as usize;
+                if let Some(pos) = offsets.get_mut(bin) {
+                    let idx = *pos as usize;
+                    *pos = pos.wrapping_add(1);
+                    if let Some(out) = dst.get_mut(idx) {
+                        *out = pair;
+                    }
+                }
+            }
+        };
+
+    if run0 {
+        scatter(pairs, &mut scratch, &mut c0, 0);
+        in_scratch = true;
+    }
+    if run1 {
+        if in_scratch {
+            scatter(&scratch, pairs, &mut c1, 10);
+            in_scratch = false;
+        } else {
+            scatter(pairs, &mut scratch, &mut c1, 10);
+            in_scratch = true;
+        }
+    }
+    if run2 {
+        if in_scratch {
+            scatter(&scratch, pairs, &mut c2, 20);
+            in_scratch = false;
+        } else {
+            scatter(pairs, &mut scratch, &mut c2, 20);
+            in_scratch = true;
+        }
+    }
+    if in_scratch {
+        pairs.copy_from_slice(&scratch);
+    }
+}
+
 /// Computes tight bounds and a mathematically conservative outward normal cone for a slice of
 /// triangle vertices (`3 * k` vertices) using caller-provided position extraction `pos`.
 #[must_use]
@@ -526,8 +629,10 @@ pub fn compute_cluster_info_by<V>(
     let mut bounds = Bounds3::EMPTY;
     let mut sum_n = Vec3::ZERO;
     let mut non_degenerate = 0usize;
-
     let (tris, _) = vertices.as_chunks::<3>();
+    let cache_normals = tris.len() <= CLUSTER_TRIS;
+    let mut cached_normals = [Vec3::ZERO; CLUSTER_TRIS];
+
     for [v0, v1, v2] in tris {
         let a = pos(v0);
         let b = pos(v1);
@@ -554,6 +659,9 @@ pub fn compute_cluster_info_by<V>(
         if len_sq > 1e-24 && len_sq.is_finite() {
             let n = g / len_sq.sqrt();
             sum_n += n;
+            if cache_normals && let Some(dst) = cached_normals.get_mut(non_degenerate) {
+                *dst = n;
+            }
             non_degenerate += 1;
         }
     }
@@ -581,19 +689,24 @@ pub fn compute_cluster_info_by<V>(
     };
 
     let mut min_dot = 1.0_f64;
-    let (tris, _) = vertices.as_chunks::<3>();
-    for [v0, v1, v2] in tris {
-        let a = pos(v0);
-        let b = pos(v1);
-        let c = pos(v2);
-        let p0 = Vec3::new(f64::from(a[0]), f64::from(a[1]), f64::from(a[2]));
-        let p1 = Vec3::new(f64::from(b[0]), f64::from(b[1]), f64::from(b[2]));
-        let p2 = Vec3::new(f64::from(c[0]), f64::from(c[1]), f64::from(c[2]));
-        let g = (p1 - p0).cross(p2 - p0);
-        let len_sq = g.length_squared();
-        if len_sq > 1e-24 && len_sq.is_finite() {
-            let n = g / len_sq.sqrt();
+    if cache_normals {
+        for n in cached_normals.iter().take(non_degenerate) {
             min_dot = min_dot.min(n.dot(axis));
+        }
+    } else {
+        for [v0, v1, v2] in tris {
+            let a = pos(v0);
+            let b = pos(v1);
+            let c = pos(v2);
+            let p0 = Vec3::new(f64::from(a[0]), f64::from(a[1]), f64::from(a[2]));
+            let p1 = Vec3::new(f64::from(b[0]), f64::from(b[1]), f64::from(b[2]));
+            let p2 = Vec3::new(f64::from(c[0]), f64::from(c[1]), f64::from(c[2]));
+            let g = (p1 - p0).cross(p2 - p0);
+            let len_sq = g.length_squared();
+            if len_sq > 1e-24 && len_sq.is_finite() {
+                let n = g / len_sq.sqrt();
+                min_dot = min_dot.min(n.dot(axis));
+            }
         }
     }
 
@@ -683,15 +796,32 @@ pub fn cluster_triangles_by<V: Copy>(
         return None;
     }
 
-    let mut bounds = Bounds3::EMPTY;
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut min_z = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    let mut max_z = f32::NEG_INFINITY;
     for v in vertices.iter() {
         let a = pos(v);
-        let p = Vec3::new(f64::from(a[0]), f64::from(a[1]), f64::from(a[2]));
-        if !p.is_finite() {
+        if !a[0].is_finite() || !a[1].is_finite() || !a[2].is_finite() {
             return None;
         }
-        bounds.include(p);
+        min_x = min_x.min(a[0]);
+        min_y = min_y.min(a[1]);
+        min_z = min_z.min(a[2]);
+        max_x = max_x.max(a[0]);
+        max_y = max_y.max(a[1]);
+        max_z = max_z.max(a[2]);
     }
+    let mut bounds = if min_x <= max_x {
+        Bounds3::from_corners(
+            Vec3::new(f64::from(min_x), f64::from(min_y), f64::from(min_z)),
+            Vec3::new(f64::from(max_x), f64::from(max_y), f64::from(max_z)),
+        )
+    } else {
+        Bounds3::EMPTY
+    };
     if bounds.is_empty() {
         bounds = hint_bounds;
     }
@@ -732,7 +862,7 @@ pub fn cluster_triangles_by<V: Copy>(
     }
 
     // Deterministic tie-breaking on original triangle index preserves repeatable layouts.
-    order.sort_unstable_by_key(|&(code, idx)| (code, idx));
+    sort_morton30_stable(&mut order);
 
     let mut sorted_verts: Vec<V> = Vec::with_capacity(vertices.len());
     let has_picks = pick_ids.len() == vertices.len();
@@ -843,5 +973,39 @@ mod tests {
         assert_eq!(dispatch_grid_2d(0, 64, 65_535), (1, 1, 64));
         assert_eq!(dispatch_grid_2d(100, 64, 65_535), (2, 1, 128));
         assert_eq!(dispatch_grid_2d(100_000, 64, 1024), (1024, 2, 65_536));
+    }
+
+    #[test]
+    fn sort_morton30_stable_matches_reference_including_ties_and_overflow_keys() {
+        // Large mixed-key slice exercising all 3 radix passes and tie preservation.
+        let mut rng = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut pairs: Vec<(u32, u32)> = (0..4096u32)
+            .map(|i| {
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let code = if i % 7 == 0 {
+                    // Force heavy ties across all radix bands.
+                    ((rng >> 32) as u32) & 0x3ff
+                } else {
+                    ((rng >> 34) as u32) & 0x3fff_ffff
+                };
+                (code, i)
+            })
+            .collect();
+        let mut expected = pairs.clone();
+        expected.sort_unstable_by_key(|&(code, idx)| (code, idx));
+        sort_morton30_stable(&mut pairs);
+        assert_eq!(pairs, expected);
+
+        // Single-band constant keys (early-out path) and hostile >= 2^30 keys (fallback path).
+        let mut const_keys: Vec<(u32, u32)> = (0..1024u32).map(|i| (42, i)).collect();
+        let const_expected = const_keys.clone();
+        sort_morton30_stable(&mut const_keys);
+        assert_eq!(const_keys, const_expected);
+
+        let mut hostile: Vec<(u32, u32)> = (0..1024u32).map(|i| (u32::MAX - (i % 19), i)).collect();
+        let mut hostile_expected = hostile.clone();
+        hostile_expected.sort_by_key(|&(code, _)| code);
+        sort_morton30_stable(&mut hostile);
+        assert_eq!(hostile, hostile_expected);
     }
 }
