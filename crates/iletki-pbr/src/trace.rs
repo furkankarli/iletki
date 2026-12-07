@@ -92,3 +92,20 @@ pub(crate) fn count(label: &'static str, value: usize) {
     #[cfg(not(all(feature = "profiling", not(target_arch = "wasm32"))))]
     let _ = (label, value);
 }
+
+/// CPU timing scope active only during profiling captures on native targets.
+pub(crate) struct Scope {
+    #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+    _inner: iletki_wgpu::profiling::Scope,
+}
+
+/// Starts a CPU timing scope named `label`.
+#[inline]
+pub(crate) fn scope(label: &'static str) -> Scope {
+    #[cfg(not(all(feature = "profiling", not(target_arch = "wasm32"))))]
+    let _ = label;
+    Scope {
+        #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+        _inner: iletki_wgpu::profiling::scope(label),
+    }
+}

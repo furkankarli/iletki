@@ -28,6 +28,7 @@ full = ["wgpu", "cad2d", "cad3d", "kit", "points", "pbr", "io"]
 threaded = [
     "iletki-core/threaded",
     "iletki-3d?/threaded",
+    "iletki-pbr?/threaded",
     "iletki-points?/threaded",
     "iletki-io?/threaded",
 ]

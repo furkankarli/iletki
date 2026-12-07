@@ -6,6 +6,7 @@ use bytemuck::{Pod, Zeroable};
 use iletki_core::{Bounds3, Vec3};
 use iletki_wgpu::cull::{
     CLUSTER_TRIS, ClusterInfo, MIN_CLUSTER_TRIS, compute_cluster_info_by, morton30,
+    sort_morton30_stable,
 };
 use iletki_wgpu::provoking::{FlatSupport, ProvokingCorner};
 
@@ -800,6 +801,29 @@ pub(crate) fn pack_pbr_mesh(
     flat_support: Option<FlatSupport>,
     scratch: &mut PbrPackScratch,
 ) -> PbrPackedMesh {
+    pack_pbr_mesh_inner(mesh, flat_support, scratch, true)
+}
+
+/// Serial variant of [`pack_pbr_mesh`] used when callers already parallelize across meshes.
+#[cfg(all(feature = "threaded", not(target_arch = "wasm32")))]
+pub(crate) fn pack_pbr_mesh_serial(
+    mesh: &PbrMesh,
+    flat_support: Option<FlatSupport>,
+    scratch: &mut PbrPackScratch,
+) -> PbrPackedMesh {
+    pack_pbr_mesh_inner(mesh, flat_support, scratch, false)
+}
+
+fn pack_pbr_mesh_inner(
+    mesh: &PbrMesh,
+    flat_support: Option<FlatSupport>,
+    scratch: &mut PbrPackScratch,
+    #[cfg_attr(
+        not(all(feature = "threaded", not(target_arch = "wasm32"))),
+        allow(unused_variables)
+    )]
+    allow_parallel: bool,
+) -> PbrPackedMesh {
     let raw_tris = if !mesh.indices.is_empty() {
         mesh.indices.len() / 3
     } else {
@@ -829,20 +853,34 @@ pub(crate) fn pack_pbr_mesh(
     // Build deterministic triangle order: 30-bit Morton Z-order when large enough to cluster.
     let mut tri_order: Vec<u32> = Vec::with_capacity(raw_tris);
     if raw_tris >= MIN_CLUSTER_TRIS {
-        let mut bounds = Bounds3::EMPTY;
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut min_z = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        let mut max_z = f32::NEG_INFINITY;
         let mut all_finite = true;
         for v in &mesh.vertices {
-            let p = Vec3::new(
-                f64::from(v.position[0]),
-                f64::from(v.position[1]),
-                f64::from(v.position[2]),
-            );
-            if !p.is_finite() {
+            let p = v.position;
+            if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
                 all_finite = false;
                 break;
             }
-            bounds.include(p);
+            min_x = min_x.min(p[0]);
+            min_y = min_y.min(p[1]);
+            min_z = min_z.min(p[2]);
+            max_x = max_x.max(p[0]);
+            max_y = max_y.max(p[1]);
+            max_z = max_z.max(p[2]);
         }
+        let bounds = if all_finite && min_x <= max_x {
+            Bounds3::from_corners(
+                Vec3::new(f64::from(min_x), f64::from(min_y), f64::from(min_z)),
+                Vec3::new(f64::from(max_x), f64::from(max_y), f64::from(max_z)),
+            )
+        } else {
+            Bounds3::EMPTY
+        };
         if all_finite && !bounds.is_empty() {
             let extent = bounds.max - bounds.min;
             let inv_x = if extent.x > 1e-12 {
@@ -891,7 +929,7 @@ pub(crate) fn pack_pbr_mesh(
                 );
                 keyed.push((code, t as u32));
             }
-            keyed.sort_unstable_by_key(|&(code, idx)| (code, idx));
+            sort_morton30_stable(&mut keyed);
             tri_order.extend(keyed.into_iter().map(|(_, idx)| idx));
         }
     }
@@ -903,27 +941,98 @@ pub(crate) fn pack_pbr_mesh(
         }
     }
 
-    let mut blocks = Vec::with_capacity(tri_order.len().div_ceil(BLOCK_MAX_TRIS));
+    let block_count = tri_order.len().div_ceil(BLOCK_MAX_TRIS);
+    let mut blocks = Vec::with_capacity(block_count);
     let mut total_triangles = 0usize;
     let mut flat_triangles = 0usize;
     let mut gpu_vertices = 0usize;
 
-    for chunk in tri_order.chunks(BLOCK_MAX_TRIS) {
-        let block = if let Some(support) = flat_support
+    let pack_one_block = |chunk: &[u32], local_scratch: &mut PbrPackScratch| -> PbrPackedBlock {
+        if let Some(support) = flat_support
             && block_is_flat_eligible(mesh, chunk, has_varying_picks)
         {
-            pack_block_provoking(mesh, chunk, has_varying_picks, support.corner, scratch)
+            pack_block_provoking(
+                mesh,
+                chunk,
+                has_varying_picks,
+                support.corner,
+                local_scratch,
+            )
         } else {
-            pack_block_smooth(mesh, chunk, has_varying_picks, scratch)
-        };
-        let tris = block.indices.len() / 3;
-        total_triangles = total_triangles.saturating_add(tris);
-        if block.flat {
-            flat_triangles = flat_triangles.saturating_add(tris);
+            pack_block_smooth(mesh, chunk, has_varying_picks, local_scratch)
         }
-        gpu_vertices = gpu_vertices.saturating_add(block.positions.len());
-        if tris > 0 {
-            blocks.push(block);
+    };
+
+    #[cfg(all(feature = "threaded", not(target_arch = "wasm32")))]
+    let packed_blocks: Option<Vec<PbrPackedBlock>> = {
+        let workers = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(block_count);
+        if allow_parallel && block_count >= 2 && workers > 1 {
+            let chunks: Vec<&[u32]> = tri_order.chunks(BLOCK_MAX_TRIS).collect();
+            let slots: Vec<std::sync::Mutex<Option<PbrPackedBlock>>> = (0..chunks.len())
+                .map(|_| std::sync::Mutex::new(None))
+                .collect();
+            let next_idx = std::sync::atomic::AtomicUsize::new(0);
+            let run_worker = || {
+                let mut local_scratch = PbrPackScratch::default();
+                loop {
+                    let bi = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(&chunk) = chunks.get(bi) else {
+                        break;
+                    };
+                    let block = pack_one_block(chunk, &mut local_scratch);
+                    if let Some(slot) = slots.get(bi)
+                        && let Ok(mut guard) = slot.lock()
+                    {
+                        *guard = Some(block);
+                    }
+                }
+            };
+            std::thread::scope(|scope| {
+                // Spawn `workers - 1` helpers and participate on the calling thread too.
+                for _ in 1..workers {
+                    let _ = std::thread::Builder::new().spawn_scoped(scope, run_worker);
+                }
+                run_worker();
+            });
+            Some(
+                slots
+                    .into_iter()
+                    .filter_map(|m| m.into_inner().ok().flatten())
+                    .collect(),
+            )
+        } else {
+            None
+        }
+    };
+    #[cfg(not(all(feature = "threaded", not(target_arch = "wasm32"))))]
+    let packed_blocks: Option<Vec<PbrPackedBlock>> = None;
+
+    if let Some(done_blocks) = packed_blocks {
+        for block in done_blocks {
+            let tris = block.indices.len() / 3;
+            total_triangles = total_triangles.saturating_add(tris);
+            if block.flat {
+                flat_triangles = flat_triangles.saturating_add(tris);
+            }
+            gpu_vertices = gpu_vertices.saturating_add(block.positions.len());
+            if tris > 0 {
+                blocks.push(block);
+            }
+        }
+    } else {
+        for chunk in tri_order.chunks(BLOCK_MAX_TRIS) {
+            let block = pack_one_block(chunk, scratch);
+            let tris = block.indices.len() / 3;
+            total_triangles = total_triangles.saturating_add(tris);
+            if block.flat {
+                flat_triangles = flat_triangles.saturating_add(tris);
+            }
+            gpu_vertices = gpu_vertices.saturating_add(block.positions.len());
+            if tris > 0 {
+                blocks.push(block);
+            }
         }
     }
 

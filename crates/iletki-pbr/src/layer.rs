@@ -362,11 +362,12 @@ impl MeshEntry {
     }
 }
 
+#[derive(Default)]
 struct ColorVariantGroup {
-    unclipped: wgpu::RenderPipeline,
-    clipped: wgpu::RenderPipeline,
-    cull_back: wgpu::RenderPipeline,
-    cull_front: wgpu::RenderPipeline,
+    unclipped: Option<wgpu::RenderPipeline>,
+    clipped: Option<wgpu::RenderPipeline>,
+    cull_back: Option<wgpu::RenderPipeline>,
+    cull_front: Option<wgpu::RenderPipeline>,
 }
 
 impl ColorVariantGroup {
@@ -375,50 +376,103 @@ impl ColorVariantGroup {
         has_clips: bool,
         backface_culling: bool,
         cull_face: PbrCullFace,
-    ) -> &wgpu::RenderPipeline {
+    ) -> Option<&wgpu::RenderPipeline> {
         if has_clips {
-            &self.clipped
+            self.clipped.as_ref()
         } else if backface_culling {
             match cull_face {
-                PbrCullFace::Back => &self.cull_back,
-                PbrCullFace::Front => &self.cull_front,
-                PbrCullFace::None => &self.unclipped,
+                PbrCullFace::Back => self.cull_back.as_ref(),
+                PbrCullFace::Front => self.cull_front.as_ref(),
+                PbrCullFace::None => self.unclipped.as_ref(),
             }
         } else {
-            &self.unclipped
+            self.unclipped.as_ref()
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ensure(
+        &mut self,
+        device: &wgpu::Device,
+        layout: &wgpu::PipelineLayout,
+        module: &wgpu::ShaderModule,
+        color_format: wgpu::TextureFormat,
+        depth_format: wgpu::TextureFormat,
+        msaa_samples: u32,
+        with_select_mrt: bool,
+        is_storage: bool,
+        has_clips: bool,
+        backface_culling: bool,
+        cull_face: PbrCullFace,
+    ) {
+        let (slot, fs_entry, cull_mode) = if has_clips {
+            (&mut self.clipped, "fs_main_clipped", None)
+        } else if backface_culling {
+            match cull_face {
+                PbrCullFace::Back => (
+                    &mut self.cull_back,
+                    "fs_main_unclipped",
+                    Some(wgpu::Face::Back),
+                ),
+                PbrCullFace::Front => (
+                    &mut self.cull_front,
+                    "fs_main_unclipped",
+                    Some(wgpu::Face::Front),
+                ),
+                PbrCullFace::None => (&mut self.unclipped, "fs_main_unclipped", None),
+            }
+        } else {
+            (&mut self.unclipped, "fs_main_unclipped", None)
+        };
+        if slot.is_none() {
+            *slot = Some(create_color_pipeline(
+                device,
+                layout,
+                module,
+                fs_entry,
+                cull_mode,
+                color_format,
+                depth_format,
+                msaa_samples,
+                with_select_mrt,
+                is_storage,
+            ));
         }
     }
 }
 
 struct ModePipelines {
     layout: wgpu::PipelineLayout,
-    smooth_shader: wgpu::ShaderModule,
+    shadow_pl_layout: wgpu::PipelineLayout,
+    flat_support: Option<FlatSupport>,
+    use_either: bool,
+    supports_shadow_instanced: bool,
+    base_src: Option<String>,
+    smooth_shader: Option<wgpu::ShaderModule>,
     flat_shader: Option<wgpu::ShaderModule>,
+    shadow_shader: Option<wgpu::ShaderModule>,
     smooth: ColorVariantGroup,
-    flat: Option<ColorVariantGroup>,
-    select_smooth: Option<ColorVariantGroup>,
-    select_flat: Option<ColorVariantGroup>,
-    pick_uniform_unclipped: wgpu::RenderPipeline,
-    pick_uniform_clipped: wgpu::RenderPipeline,
-    pick_varying_unclipped: wgpu::RenderPipeline,
-    pick_varying_clipped: wgpu::RenderPipeline,
-    shadow: wgpu::RenderPipeline,
+    flat: ColorVariantGroup,
+    select_smooth: ColorVariantGroup,
+    select_flat: ColorVariantGroup,
+    pick_uniform_unclipped: Option<wgpu::RenderPipeline>,
+    pick_uniform_clipped: Option<wgpu::RenderPipeline>,
+    pick_varying_unclipped: Option<wgpu::RenderPipeline>,
+    pick_varying_clipped: Option<wgpu::RenderPipeline>,
+    shadow: Option<wgpu::RenderPipeline>,
     shadow_instanced: Option<wgpu::RenderPipeline>,
     is_storage: bool,
 }
 
 impl ModePipelines {
     #[allow(clippy::too_many_arguments)]
-    fn build(
+    fn new_lazy(
         device: &wgpu::Device,
         camera_layout: &wgpu::BindGroupLayout,
         env_layout: &wgpu::BindGroupLayout,
         mat_layout: &wgpu::BindGroupLayout,
         obj_layout: &wgpu::BindGroupLayout,
         shadow_cascade_layout: &wgpu::BindGroupLayout,
-        color_format: wgpu::TextureFormat,
-        depth_format: wgpu::TextureFormat,
-        msaa_samples: u32,
         flat_support: Option<FlatSupport>,
         is_storage: bool,
     ) -> Self {
@@ -426,33 +480,6 @@ impl ModePipelines {
             .map_or(device.adapter_info().backend == wgpu::Backend::Gl, |fs| {
                 fs.use_either
             });
-        let raw_pbr = include_str!("shaders/pbr3d.wgsl");
-        let base_src = if is_storage {
-            format!("{CAMERA_WGSL}\n{Q32_SUB_WGSL}\n{raw_pbr}\n{STORAGE_VS_SUFFIX}")
-        } else {
-            format!("{CAMERA_WGSL}\n{raw_pbr}\n{UNIFORM_VS_SUFFIX}")
-        };
-        let smooth_src = adapt_flat_sampling(&base_src, use_either);
-        let smooth_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some(if is_storage {
-                "iletki-pbr storage smooth shader"
-            } else {
-                "iletki-pbr uniform smooth shader"
-            }),
-            source: wgpu::ShaderSource::Wgsl(smooth_src.into()),
-        });
-        let flat_shader = flat_support.map(|fs| {
-            let flat_src = make_flat_pbr_wgsl(&base_src, fs.use_either);
-            device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(if is_storage {
-                    "iletki-pbr storage flat shader"
-                } else {
-                    "iletki-pbr uniform flat shader"
-                }),
-                source: wgpu::ShaderSource::Wgsl(flat_src.into()),
-            })
-        });
-
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some(if is_storage {
                 "iletki-pbr storage pipeline layout"
@@ -467,115 +494,224 @@ impl ModePipelines {
             ],
             immediate_size: 0,
         });
-
-        let smooth = build_color_group(
-            device,
-            &layout,
-            &smooth_shader,
-            color_format,
-            depth_format,
-            msaa_samples,
-            false,
-            is_storage,
-        );
-        let flat = flat_shader.as_ref().map(|fs| {
-            build_color_group(
-                device,
-                &layout,
-                fs,
-                color_format,
-                depth_format,
-                msaa_samples,
-                false,
-                is_storage,
-            )
-        });
-
-        let pick_uniform_unclipped =
-            build_pick_pipeline(device, &layout, &smooth_shader, false, false, is_storage);
-        let pick_uniform_clipped =
-            build_pick_pipeline(device, &layout, &smooth_shader, false, true, is_storage);
-        let pick_varying_unclipped =
-            build_pick_pipeline(device, &layout, &smooth_shader, true, false, is_storage);
-        let pick_varying_clipped =
-            build_pick_pipeline(device, &layout, &smooth_shader, true, true, is_storage);
-
-        let shadow_src = if is_storage {
-            format!("{Q32_SUB_WGSL}\n{SHADOW_STORAGE_WGSL}")
-        } else {
-            SHADOW_UNIFORM_WGSL.to_owned()
-        };
-        let shadow_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some(if is_storage {
-                "iletki-pbr storage shadow shader"
-            } else {
-                "iletki-pbr uniform shadow shader"
-            }),
-            source: wgpu::ShaderSource::Wgsl(shadow_src.into()),
-        });
         let shadow_pl_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("iletki-pbr shadow pipeline layout"),
             bind_group_layouts: &[Some(shadow_cascade_layout), Some(obj_layout)],
             immediate_size: 0,
         });
-        let shadow =
-            build_shadow_pipeline(device, &shadow_pl_layout, &shadow_shader, is_storage, false);
-        let shadow_instanced = (is_storage
+        let supports_shadow_instanced = is_storage
             && device
                 .features()
-                .contains(wgpu::Features::INDIRECT_FIRST_INSTANCE))
-        .then(|| build_shadow_pipeline(device, &shadow_pl_layout, &shadow_shader, true, true));
+                .contains(wgpu::Features::INDIRECT_FIRST_INSTANCE);
 
         Self {
             layout,
-            smooth_shader,
-            flat_shader,
-            smooth,
-            flat,
-            select_smooth: None,
-            select_flat: None,
-            pick_uniform_unclipped,
-            pick_uniform_clipped,
-            pick_varying_unclipped,
-            pick_varying_clipped,
-            shadow,
-            shadow_instanced,
+            shadow_pl_layout,
+            flat_support,
+            use_either,
+            supports_shadow_instanced,
+            base_src: None,
+            smooth_shader: None,
+            flat_shader: None,
+            shadow_shader: None,
+            smooth: ColorVariantGroup::default(),
+            flat: ColorVariantGroup::default(),
+            select_smooth: ColorVariantGroup::default(),
+            select_flat: ColorVariantGroup::default(),
+            pick_uniform_unclipped: None,
+            pick_uniform_clipped: None,
+            pick_varying_unclipped: None,
+            pick_varying_clipped: None,
+            shadow: None,
+            shadow_instanced: None,
             is_storage,
         }
     }
 
-    fn ensure_select(
+    fn ensure_base_src(&mut self) {
+        if self.base_src.is_none() {
+            let raw_pbr = include_str!("shaders/pbr3d.wgsl");
+            self.base_src = Some(if self.is_storage {
+                format!("{CAMERA_WGSL}\n{Q32_SUB_WGSL}\n{raw_pbr}\n{STORAGE_VS_SUFFIX}")
+            } else {
+                format!("{CAMERA_WGSL}\n{raw_pbr}\n{UNIFORM_VS_SUFFIX}")
+            });
+        }
+    }
+
+    fn ensure_smooth_shader(&mut self, device: &wgpu::Device) {
+        if self.smooth_shader.is_none() {
+            self.ensure_base_src();
+            if let Some(base_src) = self.base_src.as_deref() {
+                let smooth_src = adapt_flat_sampling(base_src, self.use_either);
+                self.smooth_shader =
+                    Some(device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some(if self.is_storage {
+                            "iletki-pbr storage smooth shader"
+                        } else {
+                            "iletki-pbr uniform smooth shader"
+                        }),
+                        source: wgpu::ShaderSource::Wgsl(smooth_src.into()),
+                    }));
+            }
+        }
+    }
+
+    fn ensure_flat_shader(&mut self, device: &wgpu::Device) {
+        if self.flat_shader.is_some() {
+            return;
+        }
+        let Some(fs) = self.flat_support else {
+            return;
+        };
+        self.ensure_base_src();
+        if let Some(base_src) = self.base_src.as_deref() {
+            let flat_src = make_flat_pbr_wgsl(base_src, fs.use_either);
+            self.flat_shader = Some(device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(if self.is_storage {
+                    "iletki-pbr storage flat shader"
+                } else {
+                    "iletki-pbr uniform flat shader"
+                }),
+                source: wgpu::ShaderSource::Wgsl(flat_src.into()),
+            }));
+        }
+    }
+
+    fn ensure_shadow_shader(&mut self, device: &wgpu::Device) {
+        if self.shadow_shader.is_none() {
+            let shadow_src = if self.is_storage {
+                format!("{Q32_SUB_WGSL}\n{SHADOW_STORAGE_WGSL}")
+            } else {
+                SHADOW_UNIFORM_WGSL.to_owned()
+            };
+            self.shadow_shader = Some(device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(if self.is_storage {
+                    "iletki-pbr storage shadow shader"
+                } else {
+                    "iletki-pbr uniform shadow shader"
+                }),
+                source: wgpu::ShaderSource::Wgsl(shadow_src.into()),
+            }));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_color(
         &mut self,
         device: &wgpu::Device,
         color_format: wgpu::TextureFormat,
         depth_format: wgpu::TextureFormat,
         msaa_samples: u32,
+        flat: bool,
+        has_clips: bool,
+        select_mrt: bool,
+        backface_culling: bool,
+        cull_face: PbrCullFace,
     ) {
-        if self.select_smooth.is_none() {
-            self.select_smooth = Some(build_color_group(
-                device,
-                &self.layout,
-                &self.smooth_shader,
-                color_format,
-                depth_format,
-                msaa_samples,
-                true,
-                self.is_storage,
-            ));
+        let use_flat = flat && self.flat_support.is_some();
+        if use_flat {
+            self.ensure_flat_shader(device);
+            let group = if select_mrt {
+                &mut self.select_flat
+            } else {
+                &mut self.flat
+            };
+            if let Some(sh) = self.flat_shader.as_ref() {
+                group.ensure(
+                    device,
+                    &self.layout,
+                    sh,
+                    color_format,
+                    depth_format,
+                    msaa_samples,
+                    select_mrt,
+                    self.is_storage,
+                    has_clips,
+                    backface_culling,
+                    cull_face,
+                );
+            }
+        } else {
+            self.ensure_smooth_shader(device);
+            let group = if select_mrt {
+                &mut self.select_smooth
+            } else {
+                &mut self.smooth
+            };
+            if let Some(sh) = self.smooth_shader.as_ref() {
+                group.ensure(
+                    device,
+                    &self.layout,
+                    sh,
+                    color_format,
+                    depth_format,
+                    msaa_samples,
+                    select_mrt,
+                    self.is_storage,
+                    has_clips,
+                    backface_culling,
+                    cull_face,
+                );
+            }
         }
-        if self.select_flat.is_none()
-            && let Some(fs) = &self.flat_shader
-        {
-            self.select_flat = Some(build_color_group(
-                device,
-                &self.layout,
-                fs,
-                color_format,
-                depth_format,
-                msaa_samples,
-                true,
-                self.is_storage,
-            ));
+    }
+
+    fn ensure_pick(&mut self, device: &wgpu::Device, varying_picks: bool, has_clips: bool) {
+        let already = match (varying_picks, has_clips) {
+            (false, false) => self.pick_uniform_unclipped.is_some(),
+            (false, true) => self.pick_uniform_clipped.is_some(),
+            (true, false) => self.pick_varying_unclipped.is_some(),
+            (true, true) => self.pick_varying_clipped.is_some(),
+        };
+        if already {
+            return;
+        }
+        self.ensure_smooth_shader(device);
+        let Some(sh) = self.smooth_shader.as_ref() else {
+            return;
+        };
+        let pl = build_pick_pipeline(
+            device,
+            &self.layout,
+            sh,
+            varying_picks,
+            has_clips,
+            self.is_storage,
+        );
+        match (varying_picks, has_clips) {
+            (false, false) => self.pick_uniform_unclipped = Some(pl),
+            (false, true) => self.pick_uniform_clipped = Some(pl),
+            (true, false) => self.pick_varying_unclipped = Some(pl),
+            (true, true) => self.pick_varying_clipped = Some(pl),
+        }
+    }
+
+    fn ensure_shadow(&mut self, device: &wgpu::Device, want_instanced: bool) {
+        let instanced = want_instanced && self.supports_shadow_instanced;
+        let already = if instanced {
+            self.shadow_instanced.is_some()
+        } else {
+            self.shadow.is_some()
+        };
+        if already {
+            return;
+        }
+        self.ensure_shadow_shader(device);
+        let Some(sh) = self.shadow_shader.as_ref() else {
+            return;
+        };
+        let pl = build_shadow_pipeline(
+            device,
+            &self.shadow_pl_layout,
+            sh,
+            self.is_storage,
+            instanced,
+        );
+        if instanced {
+            self.shadow_instanced = Some(pl);
+        } else {
+            self.shadow = Some(pl);
         }
     }
 
@@ -587,60 +723,28 @@ impl ModePipelines {
         backface_culling: bool,
         cull_face: PbrCullFace,
     ) -> Option<&wgpu::RenderPipeline> {
+        let use_flat = flat && self.flat_support.is_some();
         let group = if select_mrt {
-            if flat {
-                self.select_flat.as_ref().or(self.select_smooth.as_ref())?
+            if use_flat {
+                &self.select_flat
             } else {
-                self.select_smooth.as_ref()?
+                &self.select_smooth
             }
-        } else if flat {
-            self.flat.as_ref().unwrap_or(&self.smooth)
+        } else if use_flat {
+            &self.flat
         } else {
             &self.smooth
         };
-        Some(group.pick(has_clips, backface_culling, cull_face))
+        group.pick(has_clips, backface_culling, cull_face)
     }
 
-    fn pick_pipeline(&self, varying_picks: bool, has_clips: bool) -> &wgpu::RenderPipeline {
+    fn pick_pipeline(&self, varying_picks: bool, has_clips: bool) -> Option<&wgpu::RenderPipeline> {
         match (varying_picks, has_clips) {
-            (false, false) => &self.pick_uniform_unclipped,
-            (false, true) => &self.pick_uniform_clipped,
-            (true, false) => &self.pick_varying_unclipped,
-            (true, true) => &self.pick_varying_clipped,
+            (false, false) => self.pick_uniform_unclipped.as_ref(),
+            (false, true) => self.pick_uniform_clipped.as_ref(),
+            (true, false) => self.pick_varying_unclipped.as_ref(),
+            (true, true) => self.pick_varying_clipped.as_ref(),
         }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_color_group(
-    device: &wgpu::Device,
-    layout: &wgpu::PipelineLayout,
-    module: &wgpu::ShaderModule,
-    color_format: wgpu::TextureFormat,
-    depth_format: wgpu::TextureFormat,
-    msaa_samples: u32,
-    with_select_mrt: bool,
-    is_storage: bool,
-) -> ColorVariantGroup {
-    let make = |fs_entry: &str, cull_mode: Option<wgpu::Face>| {
-        create_color_pipeline(
-            device,
-            layout,
-            module,
-            fs_entry,
-            cull_mode,
-            color_format,
-            depth_format,
-            msaa_samples,
-            with_select_mrt,
-            is_storage,
-        )
-    };
-    ColorVariantGroup {
-        unclipped: make("fs_main_unclipped", None),
-        clipped: make("fs_main_clipped", None),
-        cull_back: make("fs_main_unclipped", Some(wgpu::Face::Back)),
-        cull_front: make("fs_main_unclipped", Some(wgpu::Face::Front)),
     }
 }
 
@@ -939,14 +1043,15 @@ struct Pipelines {
     msaa_samples: u32,
     flat_support: Option<FlatSupport>,
     use_storage: bool,
+    gpu_cull_supported: bool,
     env_layout: wgpu::BindGroupLayout,
     mat_layout: wgpu::BindGroupLayout,
     uniform_obj_layout: wgpu::BindGroupLayout,
     storage_obj_layout: Option<wgpu::BindGroupLayout>,
     shadow_cascade_layout: wgpu::BindGroupLayout,
-    uniform_mode: ModePipelines,
+    uniform_mode: Option<ModePipelines>,
     storage_mode: Option<ModePipelines>,
-    shadow_clear: wgpu::RenderPipeline,
+    shadow_clear: Option<wgpu::RenderPipeline>,
     gpu_cull: Option<PbrCullPipelines>,
     white_srgb_view: wgpu::TextureView,
     white_lin_view: wgpu::TextureView,
@@ -1103,37 +1208,19 @@ impl Pipelines {
                 }],
             });
 
-        let uniform_mode = ModePipelines::build(
-            device,
-            ctx.camera_bind_group_layout,
-            &env_layout,
-            &mat_layout,
-            &uniform_obj_layout,
-            &shadow_cascade_layout,
-            ctx.color_format,
-            ctx.depth_format,
-            ctx.msaa_samples,
-            flat_support,
-            false,
-        );
         let storage_mode = storage_obj_layout.as_ref().map(|sl| {
-            ModePipelines::build(
+            ModePipelines::new_lazy(
                 device,
                 ctx.camera_bind_group_layout,
                 &env_layout,
                 &mat_layout,
                 sl,
                 &shadow_cascade_layout,
-                ctx.color_format,
-                ctx.depth_format,
-                ctx.msaa_samples,
                 flat_support,
                 true,
             )
         });
-        let shadow_clear = build_shadow_clear_pipeline(device);
-        let gpu_cull = (use_storage && crate::gpu_cull::supports(device))
-            .then(|| PbrCullPipelines::new(device));
+        let gpu_cull_supported = use_storage && crate::gpu_cull::supports(device);
 
         let white_srgb_view =
             create_solid_texture_view(device, queue, "iletki-pbr white srgb", [255; 4], true);
@@ -1187,15 +1274,16 @@ impl Pipelines {
             msaa_samples: ctx.msaa_samples,
             flat_support,
             use_storage,
+            gpu_cull_supported,
             env_layout,
             mat_layout,
             uniform_obj_layout,
             storage_obj_layout,
             shadow_cascade_layout,
-            uniform_mode,
+            uniform_mode: None,
             storage_mode,
-            shadow_clear,
-            gpu_cull,
+            shadow_clear: None,
+            gpu_cull: None,
             white_srgb_view,
             white_lin_view,
             flat_normal_view,
@@ -1205,21 +1293,35 @@ impl Pipelines {
         }
     }
 
-    fn ensure_select<W>(&mut self, ctx: &PrepareCtx<'_, W>) {
-        self.uniform_mode.ensure_select(
-            ctx.device,
-            ctx.color_format,
-            ctx.depth_format,
-            ctx.msaa_samples,
-        );
-        if let Some(sm) = &mut self.storage_mode {
-            sm.ensure_select(
-                ctx.device,
-                ctx.color_format,
-                ctx.depth_format,
-                ctx.msaa_samples,
-            );
+    fn ensure_gpu_cull(&mut self, device: &wgpu::Device) {
+        if self.gpu_cull_supported && self.gpu_cull.is_none() {
+            self.gpu_cull = Some(PbrCullPipelines::new(device));
         }
+    }
+
+    fn ensure_shadow_clear(&mut self, device: &wgpu::Device) {
+        if self.shadow_clear.is_none() {
+            self.shadow_clear = Some(build_shadow_clear_pipeline(device));
+        }
+    }
+
+    fn ensure_uniform_mode(
+        &mut self,
+        device: &wgpu::Device,
+        camera_layout: &wgpu::BindGroupLayout,
+    ) -> &mut ModePipelines {
+        self.uniform_mode.get_or_insert_with(|| {
+            ModePipelines::new_lazy(
+                device,
+                camera_layout,
+                &self.env_layout,
+                &self.mat_layout,
+                &self.uniform_obj_layout,
+                &self.shadow_cascade_layout,
+                self.flat_support,
+                false,
+            )
+        })
     }
 }
 
@@ -1754,23 +1856,15 @@ impl PbrScene3DLayer {
 
     fn ensure_pipelines<W>(&mut self, ctx: &PrepareCtx<'_, W>) {
         if self.pipelines.as_ref().is_some_and(|p| p.matches(ctx)) {
-            if ctx.selection_id_attachment()
-                && let Some(p) = self.pipelines.as_mut()
-            {
-                p.ensure_select(ctx);
-            }
             return;
         }
+        let _profile = crate::trace::scope("pbr.pipelines");
         self.views.clear();
         for mat in &mut self.materials {
             mat.bind_group = None;
             mat.dirty = true;
         }
-        let mut built = Pipelines::build(ctx);
-        if ctx.selection_id_attachment() {
-            built.ensure_select(ctx);
-        }
-        self.pipelines = Some(built);
+        self.pipelines = Some(Pipelines::build(ctx));
     }
 
     fn upload_textures_and_materials(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
@@ -1903,6 +1997,7 @@ impl PbrScene3DLayer {
         if self.pending_meshes == 0 {
             return false;
         }
+        let _profile = crate::trace::scope("pbr.upload");
         let Some(p) = self.pipelines.as_ref() else {
             return true;
         };
@@ -1911,6 +2006,11 @@ impl PbrScene3DLayer {
         let mut batcher = PbrPageBatcher::new(ctx.device, use_storage);
         let mut pending = false;
         let mut uploaded_any = false;
+
+        #[cfg(all(feature = "threaded", not(target_arch = "wasm32")))]
+        let mut jobs: Vec<(usize, Box<PbrMesh>, usize)> = Vec::new();
+        #[cfg(all(feature = "threaded", not(target_arch = "wasm32")))]
+        let mut total_tris = 0usize;
 
         for (mesh_index, slot) in self.meshes.iter_mut().enumerate() {
             let Some(mesh_entry) = slot.as_mut() else {
@@ -1937,28 +2037,135 @@ impl PbrScene3DLayer {
             self.revision.mark_static();
             self.cull_scene_dirty = true;
 
-            let packed = pack_pbr_mesh(&mesh, flat_support, &mut self.pack_scratch);
-            mesh_entry.uniform_pick_id = packed.uniform_pick_id;
-            mesh_entry.has_picks = packed.has_picks;
-            mesh_entry.has_varying_picks = packed.has_varying_picks;
-            mesh_entry.total_triangles = packed.total_triangles;
-            mesh_entry.flat_triangles = packed.flat_triangles;
-            mesh_entry.gpu_vertices = packed.gpu_vertices;
-            mesh_entry.blocks.clear();
-
-            self.object_table.mark_object(
-                mesh_index,
-                mesh_entry.origin,
-                mesh_entry.scale,
-                mesh_entry.visible,
-                mesh_entry.has_picks,
-                mesh_entry.uniform_pick_id,
-            );
-
-            for (block_slot, block) in packed.blocks.into_iter().enumerate() {
-                batcher.push_block(ctx.device, mesh_index, block_slot, block);
+            #[cfg(all(feature = "threaded", not(target_arch = "wasm32")))]
+            {
+                total_tris = total_tris.saturating_add(est_tris);
+                jobs.push((mesh_index, mesh, est_tris));
             }
-            ctx.uploads.finish_upload();
+            #[cfg(not(all(feature = "threaded", not(target_arch = "wasm32"))))]
+            {
+                let packed = pack_pbr_mesh(&mesh, flat_support, &mut self.pack_scratch);
+                mesh_entry.uniform_pick_id = packed.uniform_pick_id;
+                mesh_entry.has_picks = packed.has_picks;
+                mesh_entry.has_varying_picks = packed.has_varying_picks;
+                mesh_entry.total_triangles = packed.total_triangles;
+                mesh_entry.flat_triangles = packed.flat_triangles;
+                mesh_entry.gpu_vertices = packed.gpu_vertices;
+                mesh_entry.blocks.clear();
+
+                self.object_table.mark_object(
+                    mesh_index,
+                    mesh_entry.origin,
+                    mesh_entry.scale,
+                    mesh_entry.visible,
+                    mesh_entry.has_picks,
+                    mesh_entry.uniform_pick_id,
+                );
+
+                for (block_slot, block) in packed.blocks.into_iter().enumerate() {
+                    batcher.push_block(ctx.device, mesh_index, block_slot, block);
+                }
+                ctx.uploads.finish_upload();
+            }
+        }
+
+        #[cfg(all(feature = "threaded", not(target_arch = "wasm32")))]
+        if !jobs.is_empty() {
+            let workers = std::thread::available_parallelism()
+                .map_or(1, std::num::NonZeroUsize::get)
+                .min(jobs.len());
+            let results: Vec<(usize, crate::packing::PbrPackedMesh)> =
+                if jobs.len() >= 2 && total_tris >= 2048 && workers > 1 {
+                    let mut order: Vec<usize> = (0..jobs.len()).collect();
+                    if order.len() >= 8 {
+                        order.sort_unstable_by(|&a, &b| {
+                            let wa = jobs.get(a).map_or(0, |j| j.2);
+                            let wb = jobs.get(b).map_or(0, |j| j.2);
+                            wb.cmp(&wa).then_with(|| a.cmp(&b))
+                        });
+                    }
+                    type PendingMeshSlot = std::sync::Mutex<Option<(usize, Box<PbrMesh>)>>;
+                    type PackedMeshSlot =
+                        std::sync::Mutex<Option<(usize, crate::packing::PbrPackedMesh)>>;
+                    let job_slots: Vec<PendingMeshSlot> = jobs
+                        .into_iter()
+                        .map(|(idx, m, _)| std::sync::Mutex::new(Some((idx, m))))
+                        .collect();
+                    let out_slots: Vec<PackedMeshSlot> = (0..job_slots.len())
+                        .map(|_| std::sync::Mutex::new(None))
+                        .collect();
+                    let cursor = std::sync::atomic::AtomicUsize::new(0);
+                    let run_worker = || {
+                        let mut scratch = PbrPackScratch::default();
+                        loop {
+                            let pos = cursor.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(&job_idx) = order.get(pos) else {
+                                break;
+                            };
+                            let taken = job_slots
+                                .get(job_idx)
+                                .and_then(|m| m.lock().ok())
+                                .and_then(|mut g| g.take());
+                            if let Some((mesh_index, mesh)) = taken {
+                                let packed = crate::packing::pack_pbr_mesh_serial(
+                                    &mesh,
+                                    flat_support,
+                                    &mut scratch,
+                                );
+                                drop(mesh);
+                                if let Some(out) = out_slots.get(job_idx)
+                                    && let Ok(mut g) = out.lock()
+                                {
+                                    *g = Some((mesh_index, packed));
+                                }
+                            }
+                        }
+                    };
+                    std::thread::scope(|scope| {
+                        for _ in 1..workers {
+                            let _ = std::thread::Builder::new().spawn_scoped(scope, run_worker);
+                        }
+                        run_worker();
+                    });
+                    out_slots
+                        .into_iter()
+                        .filter_map(|m| m.into_inner().ok().flatten())
+                        .collect()
+                } else {
+                    jobs.into_iter()
+                        .map(|(mesh_index, mesh, _)| {
+                            let packed = pack_pbr_mesh(&mesh, flat_support, &mut self.pack_scratch);
+                            (mesh_index, packed)
+                        })
+                        .collect()
+                };
+
+            for (mesh_index, packed) in results {
+                let Some(Some(mesh_entry)) = self.meshes.get_mut(mesh_index) else {
+                    continue;
+                };
+                mesh_entry.uniform_pick_id = packed.uniform_pick_id;
+                mesh_entry.has_picks = packed.has_picks;
+                mesh_entry.has_varying_picks = packed.has_varying_picks;
+                mesh_entry.total_triangles = packed.total_triangles;
+                mesh_entry.flat_triangles = packed.flat_triangles;
+                mesh_entry.gpu_vertices = packed.gpu_vertices;
+                mesh_entry.blocks.clear();
+
+                self.object_table.mark_object(
+                    mesh_index,
+                    mesh_entry.origin,
+                    mesh_entry.scale,
+                    mesh_entry.visible,
+                    mesh_entry.has_picks,
+                    mesh_entry.uniform_pick_id,
+                );
+
+                for (block_slot, block) in packed.blocks.into_iter().enumerate() {
+                    batcher.push_block(ctx.device, mesh_index, block_slot, block);
+                }
+                ctx.uploads.finish_upload();
+            }
         }
 
         if uploaded_any {
@@ -2224,15 +2431,22 @@ impl<W> ViewportLayer<W> for PbrScene3DLayer {
         if self.pipelines.as_ref().is_some_and(|p| p.use_storage) {
             self.object_table.sync(ctx.device, ctx.queue);
         }
+        let picking = ctx.picking_rect_px().is_some();
+        let env_cfg = self.environment;
+        let shadows_active = !picking && env_cfg.shadows.enabled;
+        if self.gpu_culling_enabled
+            && (!picking || shadows_active)
+            && let Some(p) = self.pipelines.as_mut()
+        {
+            let _profile = crate::trace::scope("pbr.pipelines");
+            p.ensure_gpu_cull(ctx.device);
+        }
         self.ensure_gpu_cull_scene(ctx.device);
 
         let (scene_bounds, scene_unbounded) = self.cached_world_bounds();
         let cam_pos = ctx.camera.position_3d();
         let cam_fwd = ctx.camera.forward_3d().normalized().unwrap_or(-Vec3::Z);
         let has_clips = !ctx.camera.clip_planes().is_empty();
-        let picking = ctx.picking_rect_px().is_some();
-        let env_cfg = self.environment;
-        let shadows_active = !picking && env_cfg.shadows.enabled;
         let select_mrt = !picking && ctx.selection_id_attachment();
 
         let (use_storage_base, has_gpu_cull_pl) = match self.pipelines.as_ref() {
@@ -2686,7 +2900,7 @@ impl<W> ViewportLayer<W> for PbrScene3DLayer {
                     let use_first_instance = p
                         .storage_mode
                         .as_ref()
-                        .is_some_and(|m| m.shadow_instanced.is_some());
+                        .is_some_and(|m| m.supports_shadow_instanced);
                     let csm_u = PbrCsmCullUniforms::build(
                         &cascades.light_vp,
                         &cascades.cull_xy,
@@ -2739,6 +2953,81 @@ impl<W> ViewportLayer<W> for PbrScene3DLayer {
                 }
             } else {
                 view.static_bundle = None;
+            }
+        }
+
+        // Lazily compile only the exact PBR pipelines demanded by this frame.
+        if let (Some(p), Some(view)) = (self.pipelines.as_mut(), self.views.get(view_idx)) {
+            let _profile = crate::trace::scope("pbr.pipelines");
+            if shadows_active && csm_dirty_mask != 0 && csm_preserve_cached {
+                p.ensure_shadow_clear(ctx.device);
+            }
+            let mode = if use_storage {
+                p.storage_mode.as_mut()
+            } else {
+                Some(p.ensure_uniform_mode(ctx.device, ctx.camera_bind_group_layout))
+            };
+            if let Some(mode) = mode {
+                if picking {
+                    let mut need_uniform = false;
+                    let mut need_varying = false;
+                    for d in &view.draws {
+                        if d.varying_picks {
+                            need_varying = true;
+                        } else {
+                            need_uniform = true;
+                        }
+                        if need_uniform && need_varying {
+                            break;
+                        }
+                    }
+                    if need_uniform {
+                        mode.ensure_pick(ctx.device, false, has_clips);
+                    }
+                    if need_varying {
+                        mode.ensure_pick(ctx.device, true, has_clips);
+                    }
+                } else if gpu_cull_active {
+                    if let Some(scene) = self.gpu_cull_scene.as_ref() {
+                        for bk in &scene.buckets {
+                            if bk.max_draws == 0 {
+                                continue;
+                            }
+                            mode.ensure_color(
+                                ctx.device,
+                                ctx.color_format,
+                                ctx.depth_format,
+                                ctx.msaa_samples,
+                                bk.flat,
+                                has_clips,
+                                select_mrt,
+                                self.backface_culling,
+                                bk.cull_face,
+                            );
+                        }
+                    }
+                } else {
+                    for d in &view.draws {
+                        mode.ensure_color(
+                            ctx.device,
+                            ctx.color_format,
+                            ctx.depth_format,
+                            ctx.msaa_samples,
+                            d.flat,
+                            has_clips,
+                            select_mrt,
+                            self.backface_culling,
+                            d.cull_face,
+                        );
+                    }
+                }
+                if shadows_active && csm_dirty_mask != 0 {
+                    if gpu_csm_active {
+                        mode.ensure_shadow(ctx.device, mode.supports_shadow_instanced);
+                    } else if view.shadow_draws.iter().any(|l| !l.is_empty()) {
+                        mode.ensure_shadow(ctx.device, false);
+                    }
+                }
             }
         }
 
@@ -2825,8 +3114,8 @@ impl<W> ViewportLayer<W> for PbrScene3DLayer {
                 multiview_mask: None,
             });
 
-            if preserve_cached {
-                pass.set_pipeline(&p.shadow_clear);
+            if preserve_cached && let Some(clear_pl) = p.shadow_clear.as_ref() {
+                pass.set_pipeline(clear_pl);
                 for ci in 0..3u32 {
                     if (dirty_mask & (1u8 << ci)) == 0 {
                         continue;
@@ -2858,7 +3147,11 @@ impl<W> ViewportLayer<W> for PbrScene3DLayer {
                     crate::trace::count("csm.active_mask", view.csm_active_mask as usize);
                     crate::trace::count("csm.dirty_mask", dirty_mask as usize);
                     let use_instanced = mode.shadow_instanced.is_some();
-                    pass.set_pipeline(mode.shadow_instanced.as_ref().unwrap_or(&mode.shadow));
+                    let Some(shadow_pl) = mode.shadow_instanced.as_ref().or(mode.shadow.as_ref())
+                    else {
+                        return false;
+                    };
+                    pass.set_pipeline(shadow_pl);
                     pass.set_bind_group(1, storage_bg, &[]);
 
                     for (ci, cascade_bg) in cascade_bgs.iter().enumerate() {
@@ -2920,7 +3213,10 @@ impl<W> ViewportLayer<W> for PbrScene3DLayer {
                     else {
                         return false;
                     };
-                    pass.set_pipeline(&mode.shadow);
+                    let Some(shadow_pl) = mode.shadow.as_ref() else {
+                        return view.shadow_draws.iter().all(Vec::is_empty);
+                    };
+                    pass.set_pipeline(shadow_pl);
                     pass.set_bind_group(1, storage_bg, &[]);
                     for (ci, (cascade_bg, list)) in
                         cascade_bgs.iter().zip(view.shadow_draws.iter()).enumerate()
@@ -2958,8 +3254,12 @@ impl<W> ViewportLayer<W> for PbrScene3DLayer {
                     let Some(dyn_bg) = view.dyn_uniforms.bind_group() else {
                         return view.shadow_draws.iter().all(Vec::is_empty);
                     };
+                    let Some(shadow_pl) = p.uniform_mode.as_ref().and_then(|m| m.shadow.as_ref())
+                    else {
+                        return view.shadow_draws.iter().all(Vec::is_empty);
+                    };
                     let stride = view.dyn_uniforms.stride();
-                    pass.set_pipeline(&p.uniform_mode.shadow);
+                    pass.set_pipeline(shadow_pl);
                     for (ci, (cascade_bg, list)) in
                         cascade_bgs.iter().zip(view.shadow_draws.iter()).enumerate()
                     {
@@ -3134,7 +3434,10 @@ impl<W> ViewportLayer<W> for PbrScene3DLayer {
                 let mut active_page: Option<usize> = None;
                 for d in &view.draws {
                     if active_varying != Some(d.varying_picks) {
-                        pass.set_pipeline(mode.pick_pipeline(d.varying_picks, view.has_clips));
+                        let Some(pl) = mode.pick_pipeline(d.varying_picks, view.has_clips) else {
+                            continue;
+                        };
+                        pass.set_pipeline(pl);
                         active_varying = Some(d.varying_picks);
                         active_page = None;
                     }
@@ -3216,18 +3519,21 @@ impl<W> ViewportLayer<W> for PbrScene3DLayer {
         }
 
         // OpenGL / WebGL2 single dynamic-uniform fallback.
-        let Some(dyn_bg) = view.dyn_uniforms.bind_group() else {
+        let (Some(dyn_bg), Some(mode)) = (view.dyn_uniforms.bind_group(), p.uniform_mode.as_ref())
+        else {
             return;
         };
         let stride = view.dyn_uniforms.stride();
-        let mode = &p.uniform_mode;
         if picking {
             let mut active_varying: Option<bool> = None;
             let mut active_page: Option<usize> = None;
             let mut active_slot: Option<u32> = None;
             for d in &view.draws {
                 if active_varying != Some(d.varying_picks) {
-                    pass.set_pipeline(mode.pick_pipeline(d.varying_picks, view.has_clips));
+                    let Some(pl) = mode.pick_pipeline(d.varying_picks, view.has_clips) else {
+                        continue;
+                    };
+                    pass.set_pipeline(pl);
                     active_varying = Some(d.varying_picks);
                     active_page = None;
                 }

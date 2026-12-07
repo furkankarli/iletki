@@ -986,3 +986,178 @@ fn pbr_csm_cascade_cache_partial_refresh_invalidation_and_empty_bounds_match_ref
         }
     }
 }
+
+#[test]
+fn pbr_lazy_pipeline_transitions_match_fresh_layer() {
+    let Some((device, queue)) = create_headless_device() else {
+        return;
+    };
+
+    let build_scene = |gpu_cull: bool| {
+        let mut layer = PbrScene3DLayer::new(17);
+        layer.set_gpu_culling_enabled(gpu_cull);
+
+        let solid_mat = layer.insert_material(PbrMaterial::metallic_roughness(
+            [0.85, 0.32, 0.22, 1.0],
+            0.1,
+            0.5,
+        ));
+        let glass_mat = layer.insert_material(PbrMaterial {
+            base_color: [0.25, 0.65, 0.95, 0.45],
+            metallic: 0.0,
+            roughness: 0.2,
+            ..PbrMaterial::default()
+        });
+
+        // Uniform-pick opaque box at center.
+        let mut center = PbrMesh::at_origin(Vec3::ZERO).with_material(solid_mat);
+        center.push_box(
+            Vec3::new(-1.3, -1.3, 0.0),
+            Vec3::new(1.3, 1.3, 2.0),
+            PickId::new(17, 1, 0),
+        );
+        layer.insert_mesh(center);
+
+        // Varying-pick opaque mesh (two boxes with distinct PickIds in one mesh).
+        let mut varying = PbrMesh::at_origin(Vec3::new(2.3, 0.0, 0.0)).with_material(solid_mat);
+        varying.push_box(
+            Vec3::new(-0.5, -0.5, 0.0),
+            Vec3::new(0.5, 0.5, 1.0),
+            PickId::new(17, 2, 0),
+        );
+        varying.push_box(
+            Vec3::new(-0.5, -0.5, 1.0),
+            Vec3::new(0.5, 0.5, 2.0),
+            PickId::new(17, 3, 0),
+        );
+        layer.insert_mesh(varying);
+
+        // Alpha-blend pane in front of the center box.
+        let mut pane = PbrMesh::at_origin(Vec3::new(0.0, -2.0, 0.2)).with_material(glass_mat);
+        pane.push_box(
+            Vec3::new(-0.8, -0.05, 0.0),
+            Vec3::new(0.8, 0.05, 1.4),
+            PickId::new(17, 4, 0),
+        );
+        layer.insert_mesh(pane);
+
+        // Shadows OFF initially so Frame 0 stays minimal.
+        layer.set_environment(PbrEnvironment {
+            shadows: ShadowConfig {
+                enabled: false,
+                ..ShadowConfig::default()
+            },
+            ..PbrEnvironment::default()
+        });
+        layer
+    };
+
+    let cfg = ViewportConfig {
+        color_format: wgpu::TextureFormat::Rgba8Unorm,
+        msaa_samples: 4,
+        clear_color: [0.05, 0.07, 0.11, 1.0],
+        upload_budget: UploadBudget::UNLIMITED,
+        initial_px: [160, 160],
+        ..ViewportConfig::default()
+    };
+    let cam = Camera::perspective_3d(
+        Vec3::new(0.0, -9.5, 4.0),
+        Vec3::new(0.4, 0.0, 1.0),
+        Vec3::Z,
+        45.0_f64.to_radians(),
+        0.1,
+    );
+    let plane = Plane::from_normal_point(Vec3::new(0.0, 1.0, 0.0), Vec3::ZERO).unwrap();
+
+    let render = |host: &mut ViewportHost, layer: &mut PbrScene3DLayer| {
+        let mut enc = device.create_command_encoder(&Default::default());
+        host.render_to_texture(&device, &queue, &mut enc, &(), &mut [layer]);
+        queue.submit([enc.finish()]);
+        host.readback_rgba_blocking(&device, &queue).unwrap()
+    };
+
+    for gpu_cull in [false, true] {
+        let mut layer = build_scene(gpu_cull);
+        let mut host = ViewportHost::new(&device, cfg).unwrap();
+        *host.camera_mut() = cam.clone();
+
+        // Stage 0: Minimal cold Frame 0 (unclipped, shadows off, backface culling off, no pick).
+        let img0 = render(&mut host, &mut layer);
+        assert!(
+            img0.pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|px| px[0] > 30 || px[1] > 30 || px[2] > 40)
+                .count()
+                > 200
+        );
+
+        // Stage 1: Enable directional CSM shadows lazily.
+        let mut env_shadows = layer.environment();
+        env_shadows.shadows.enabled = true;
+        env_shadows.shadows.resolution = 512;
+        layer.set_environment(env_shadows);
+        let img1 = render(&mut host, &mut layer);
+        {
+            let mut fresh = build_scene(gpu_cull);
+            fresh.set_environment(env_shadows);
+            let mut fresh_host = ViewportHost::new(&device, cfg).unwrap();
+            *fresh_host.camera_mut() = cam.clone();
+            assert_eq!(img1.pixels, render(&mut fresh_host, &mut fresh).pixels);
+        }
+
+        // Stage 2: Enable backface culling + clip plane lazily.
+        layer.set_backface_culling(true);
+        host.camera_mut().set_clip_planes(&[plane]);
+        let img2 = render(&mut host, &mut layer);
+        assert_ne!(img1.pixels, img2.pixels);
+        {
+            let mut fresh = build_scene(gpu_cull);
+            fresh.set_environment(env_shadows);
+            fresh.set_backface_culling(true);
+            let mut fresh_host = ViewportHost::new(&device, cfg).unwrap();
+            *fresh_host.camera_mut() = cam.clone();
+            fresh_host.camera_mut().set_clip_planes(&[plane]);
+            assert_eq!(img2.pixels, render(&mut fresh_host, &mut fresh).pixels);
+        }
+
+        // Stage 3: Clipped GPU picking lazily compiles clipped pick pipelines (uniform + varying).
+        let clipped_hits = host
+            .pick_rect_blocking(&device, &queue, &(), &mut [&mut layer], [0, 0, 160, 160])
+            .unwrap();
+        let clipped_objs: std::collections::HashSet<u32> =
+            clipped_hits.iter().map(|h| h.id.object).collect();
+        assert!(
+            clipped_objs.contains(&1)
+                && clipped_objs.contains(&2)
+                && clipped_objs.contains(&3)
+                && !clipped_objs.contains(&4),
+            "gpu_cull={gpu_cull}: clipped PBR pick mismatch: got {clipped_objs:?}"
+        );
+
+        // Stage 4: Disable clip planes and verify unclipped uniform & varying GPU picking.
+        host.camera_mut().set_clip_planes(&[]);
+        let img4 = render(&mut host, &mut layer);
+        {
+            let mut fresh = build_scene(gpu_cull);
+            fresh.set_environment(env_shadows);
+            fresh.set_backface_culling(true);
+            let mut fresh_host = ViewportHost::new(&device, cfg).unwrap();
+            *fresh_host.camera_mut() = cam.clone();
+            assert_eq!(img4.pixels, render(&mut fresh_host, &mut fresh).pixels);
+        }
+        let unclipped_hits = host
+            .pick_rect_blocking(&device, &queue, &(), &mut [&mut layer], [0, 0, 160, 160])
+            .unwrap();
+        let unclipped_objs: std::collections::HashSet<u32> =
+            unclipped_hits.iter().map(|h| h.id.object).collect();
+        assert!(
+            unclipped_objs.contains(&1)
+                && unclipped_objs.contains(&2)
+                && unclipped_objs.contains(&3)
+                && unclipped_objs.contains(&4),
+            "gpu_cull={gpu_cull}: unclipped PBR pick mismatch: got {unclipped_objs:?}"
+        );
+    }
+}
