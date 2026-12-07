@@ -17,9 +17,51 @@ use iletki_wgpu::{
     CAMERA_WGSL, DEPTH_FORMAT, OUTLINE_MASK_FORMAT, PICK_ID_FORMAT, PrepareCtx, SELECTION_ID_FORMAT,
 };
 
+#[derive(Default)]
 pub(crate) struct ColorPipelines {
-    pub(crate) faces: wgpu::RenderPipeline,
-    pub(crate) edges: wgpu::RenderPipeline,
+    pub(crate) faces: Option<wgpu::RenderPipeline>,
+    pub(crate) edges: Option<wgpu::RenderPipeline>,
+}
+
+impl ColorPipelines {
+    fn both(faces: wgpu::RenderPipeline, edges: wgpu::RenderPipeline) -> Self {
+        Self {
+            faces: Some(faces),
+            edges: Some(edges),
+        }
+    }
+}
+
+/// Per-frame set of shading pipeline variants demanded by [`crate::Scene3DLayer`].
+///
+/// Only the shader modules and render pipelines flagged here are compiled; already-compiled
+/// variants stay cached across viewports until the pipeline key changes.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PipelineDemand {
+    pub(crate) has_clip_planes: bool,
+    pub(crate) antialiased_section: bool,
+    pub(crate) picking: bool,
+    pub(crate) use_select: bool,
+    pub(crate) has_selection: bool,
+    pub(crate) has_clip_exempt: bool,
+    pub(crate) need_color_faces: bool,
+    pub(crate) need_color_edges: bool,
+    pub(crate) need_non_cull_faces: bool,
+    pub(crate) need_cull_faces: bool,
+    pub(crate) has_smooth_faces: bool,
+    pub(crate) has_flat_faces: bool,
+    pub(crate) need_direct_faces: bool,
+    pub(crate) need_direct_edges: bool,
+    pub(crate) need_direct_pick: bool,
+    pub(crate) need_packed_faces: bool,
+    pub(crate) need_packed_edges: bool,
+    pub(crate) need_packed_pick: bool,
+    pub(crate) need_storage_faces: bool,
+    pub(crate) need_storage_edges: bool,
+    pub(crate) need_storage_pick: bool,
+    pub(crate) need_repeated_faces: bool,
+    pub(crate) need_repeated_edges: bool,
+    pub(crate) need_repeated_mask: bool,
 }
 
 pub(crate) struct FaceShadingSet {
@@ -62,23 +104,25 @@ impl FaceShadingSet {
     }
 }
 
+#[derive(Default)]
 pub(crate) struct SectionPipelines {
-    pub(crate) lit: wgpu::RenderPipeline,
+    pub(crate) lit: Option<wgpu::RenderPipeline>,
     pub(crate) lit_flat: Option<wgpu::RenderPipeline>,
-    pub(crate) edge: wgpu::RenderPipeline,
-    pub(crate) multisampled_mask: wgpu::RenderPipeline,
+    pub(crate) edge: Option<wgpu::RenderPipeline>,
+    pub(crate) multisampled_mask: Option<wgpu::RenderPipeline>,
 }
 
+#[derive(Default)]
 pub(crate) struct SectionSelectPipelines {
-    pub(crate) lit: wgpu::RenderPipeline,
+    pub(crate) lit: Option<wgpu::RenderPipeline>,
     pub(crate) lit_flat: Option<wgpu::RenderPipeline>,
-    pub(crate) edge: wgpu::RenderPipeline,
+    pub(crate) edge: Option<wgpu::RenderPipeline>,
 }
 
 pub(crate) struct RepeatedPipelines {
     pub(crate) base: ColorPipelines,
     pub(crate) unclipped: ColorPipelines,
-    pub(crate) unclipped_cull: wgpu::RenderPipeline,
+    pub(crate) unclipped_cull: Option<wgpu::RenderPipeline>,
     pub(crate) flat_base: Option<wgpu::RenderPipeline>,
     pub(crate) flat_unclipped: Option<wgpu::RenderPipeline>,
     pub(crate) flat_unclipped_cull: Option<wgpu::RenderPipeline>,
@@ -90,10 +134,11 @@ pub(crate) struct RepeatedPipelines {
     pub(crate) section_mask: Option<wgpu::RenderPipeline>,
 }
 
+#[derive(Default)]
 pub(crate) struct RepeatedSelectPipelines {
     pub(crate) base: ColorPipelines,
     pub(crate) unclipped: ColorPipelines,
-    pub(crate) unclipped_cull: wgpu::RenderPipeline,
+    pub(crate) unclipped_cull: Option<wgpu::RenderPipeline>,
     pub(crate) flat_base: Option<wgpu::RenderPipeline>,
     pub(crate) flat_unclipped: Option<wgpu::RenderPipeline>,
     pub(crate) flat_unclipped_cull: Option<wgpu::RenderPipeline>,
@@ -104,52 +149,65 @@ pub(crate) struct RepeatedSelectPipelines {
 pub(crate) struct PackedPipelines {
     pub(crate) layout: wgpu::BindGroupLayout,
     pub(crate) storage: bool,
+    pub(crate) pick_supported: bool,
+    pub(crate) section_aa: Option<SectionAa>,
     pub(crate) base: ColorPipelines,
     pub(crate) unclipped: ColorPipelines,
-    pub(crate) unclipped_cull: wgpu::RenderPipeline,
+    pub(crate) unclipped_cull: Option<wgpu::RenderPipeline>,
     pub(crate) flat_base: Option<wgpu::RenderPipeline>,
     pub(crate) flat_unclipped: Option<wgpu::RenderPipeline>,
     pub(crate) flat_unclipped_cull: Option<wgpu::RenderPipeline>,
     pub(crate) section: Option<ColorPipelines>,
     pub(crate) flat_section: Option<wgpu::RenderPipeline>,
     pub(crate) pipeline_layout: wgpu::PipelineLayout,
-    pub(crate) shader: wgpu::ShaderModule,
+    source_wgsl: Option<String>,
+    flat_source_wgsl: Option<String>,
+    pub(crate) shader: Option<wgpu::ShaderModule>,
     pub(crate) flat_shader: Option<wgpu::ShaderModule>,
-    pub(crate) section_shader: Option<(SectionAa, wgpu::ShaderModule)>,
-    pub(crate) flat_section_shader: Option<(SectionAa, wgpu::ShaderModule)>,
+    pub(crate) section_shader: Option<wgpu::ShaderModule>,
+    pub(crate) flat_section_shader: Option<wgpu::ShaderModule>,
     pub(crate) repeated: Option<RepeatedPipelines>,
     pub(crate) pick: Option<wgpu::RenderPipeline>,
     pub(crate) pick_unclipped: Option<wgpu::RenderPipeline>,
-    pub(crate) mask: wgpu::RenderPipeline,
+    pub(crate) mask: Option<wgpu::RenderPipeline>,
     pub(crate) multisampled_mask: Option<wgpu::RenderPipeline>,
     pub(crate) section_mask: Option<wgpu::RenderPipeline>,
 }
 
 pub(crate) struct StorageSelectPipelines {
+    pub(crate) section_aa: Option<SectionAa>,
     pub(crate) base: ColorPipelines,
     pub(crate) unclipped: ColorPipelines,
-    pub(crate) unclipped_cull: wgpu::RenderPipeline,
+    pub(crate) unclipped_cull: Option<wgpu::RenderPipeline>,
     pub(crate) flat_base: Option<wgpu::RenderPipeline>,
     pub(crate) flat_unclipped: Option<wgpu::RenderPipeline>,
     pub(crate) flat_unclipped_cull: Option<wgpu::RenderPipeline>,
     pub(crate) section: Option<ColorPipelines>,
     pub(crate) flat_section: Option<wgpu::RenderPipeline>,
-    pub(crate) shader: wgpu::ShaderModule,
+    source_wgsl: Option<String>,
+    flat_source_wgsl: Option<String>,
+    pub(crate) shader: Option<wgpu::ShaderModule>,
     pub(crate) flat_shader: Option<wgpu::ShaderModule>,
-    pub(crate) section_shader: Option<(SectionAa, wgpu::ShaderModule)>,
-    pub(crate) flat_section_shader: Option<(SectionAa, wgpu::ShaderModule)>,
+    pub(crate) section_shader: Option<wgpu::ShaderModule>,
+    pub(crate) flat_section_shader: Option<wgpu::ShaderModule>,
     pub(crate) repeated: Option<RepeatedSelectPipelines>,
 }
 
 pub(crate) struct SelectPipelines {
-    pub(crate) lit: wgpu::RenderPipeline,
-    pub(crate) lit_unclipped: wgpu::RenderPipeline,
-    pub(crate) lit_unclipped_cull: wgpu::RenderPipeline,
+    base_wgsl: Option<String>,
+    flat_wgsl: Option<String>,
+    direct_shader: Option<wgpu::ShaderModule>,
+    direct_flat_shader: Option<wgpu::ShaderModule>,
+    direct_section_shader: Option<wgpu::ShaderModule>,
+    direct_flat_section_shader: Option<wgpu::ShaderModule>,
+    pub(crate) lit: Option<wgpu::RenderPipeline>,
+    pub(crate) lit_unclipped: Option<wgpu::RenderPipeline>,
+    pub(crate) lit_unclipped_cull: Option<wgpu::RenderPipeline>,
     pub(crate) lit_flat: Option<wgpu::RenderPipeline>,
     pub(crate) lit_flat_unclipped: Option<wgpu::RenderPipeline>,
     pub(crate) lit_flat_unclipped_cull: Option<wgpu::RenderPipeline>,
-    pub(crate) edge: wgpu::RenderPipeline,
-    pub(crate) edge_unclipped: wgpu::RenderPipeline,
+    pub(crate) edge: Option<wgpu::RenderPipeline>,
+    pub(crate) edge_unclipped: Option<wgpu::RenderPipeline>,
     pub(crate) section: Option<SectionSelectPipelines>,
     pub(crate) storage: Option<StorageSelectPipelines>,
 }
@@ -202,12 +260,17 @@ pub(crate) struct MaterialPipelines {
 }
 
 /// Complete shading pipeline set cached for a `(color_format, depth_format, msaa, storage)` tuple.
+///
+/// Shader modules and render pipelines inside this set are compiled lazily per variant on first
+/// demand via [`Self::ensure_for_demand`].
 pub(crate) struct ScenePipelines {
     pub(crate) format: wgpu::TextureFormat,
     pub(crate) depth_format: wgpu::TextureFormat,
     pub(crate) msaa: u32,
     pub(crate) vertex_layout: VertexLayout,
     pub(crate) flat_support: Option<FlatSupport>,
+    pub(crate) use_either: bool,
+    pub(crate) section_aa: Option<SectionAa>,
     pub(crate) object_layout: wgpu::BindGroupLayout,
     /// `@group(3)` scene globals layout shared by every colour pipeline.
     pub(crate) globals_layout: wgpu::BindGroupLayout,
@@ -224,9 +287,15 @@ pub(crate) struct ScenePipelines {
     /// by [`Self::ensure_unclipped_mask`] only while such chunks exist with clip planes active.
     pub(crate) unclipped_mask: Option<(wgpu::RenderPipeline, Option<wgpu::RenderPipeline>)>,
     pub(crate) dynamic_uniforms: bool,
-    pub(crate) lit: wgpu::RenderPipeline,
-    pub(crate) lit_unclipped: wgpu::RenderPipeline,
-    pub(crate) lit_unclipped_cull: wgpu::RenderPipeline,
+    base_wgsl: Option<String>,
+    flat_wgsl: Option<String>,
+    direct_shader: Option<wgpu::ShaderModule>,
+    direct_flat_shader: Option<wgpu::ShaderModule>,
+    direct_section_shader: Option<wgpu::ShaderModule>,
+    direct_flat_section_shader: Option<wgpu::ShaderModule>,
+    pub(crate) lit: Option<wgpu::RenderPipeline>,
+    pub(crate) lit_unclipped: Option<wgpu::RenderPipeline>,
+    pub(crate) lit_unclipped_cull: Option<wgpu::RenderPipeline>,
     pub(crate) lit_flat: Option<wgpu::RenderPipeline>,
     pub(crate) lit_flat_unclipped: Option<wgpu::RenderPipeline>,
     pub(crate) lit_flat_unclipped_cull: Option<wgpu::RenderPipeline>,
@@ -235,12 +304,12 @@ pub(crate) struct ScenePipelines {
     pub(crate) select: Option<SelectPipelines>,
     pub(crate) materials: Option<MaterialPipelines>,
     pub(crate) section: Option<SectionPipelines>,
-    pub(crate) edge: wgpu::RenderPipeline,
-    pub(crate) edge_unclipped: wgpu::RenderPipeline,
-    pub(crate) mask: wgpu::RenderPipeline,
+    pub(crate) edge: Option<wgpu::RenderPipeline>,
+    pub(crate) edge_unclipped: Option<wgpu::RenderPipeline>,
+    pub(crate) mask: Option<wgpu::RenderPipeline>,
     pub(crate) multisampled_mask: Option<wgpu::RenderPipeline>,
-    pub(crate) pick: wgpu::RenderPipeline,
-    pub(crate) pick_unclipped: wgpu::RenderPipeline,
+    pub(crate) pick: Option<wgpu::RenderPipeline>,
+    pub(crate) pick_unclipped: Option<wgpu::RenderPipeline>,
 }
 
 fn color_select_pipeline<W>(
@@ -497,43 +566,44 @@ fn pick_pipeline(
 }
 
 impl StorageSelectPipelines {
-    fn color<W>(
-        ctx: &PrepareCtx<'_, W>,
-        shader: &wgpu::ShaderModule,
-        layout: &wgpu::PipelineLayout,
-        buffers: &[Option<wgpu::VertexBufferLayout<'_>>],
-        section: Option<SectionAa>,
-        unclipped: bool,
-    ) -> ColorPipelines {
-        let (face, face_fragment, edge, edge_fragment) = match section {
-            None if unclipped => (
-                "vs_mesh_storage_select",
-                "fs_lit_select_unclipped",
-                "vs_edge_storage_select",
-                "fs_unlit_select",
-            ),
-            None => (
-                "vs_mesh_storage_select",
-                "fs_lit_select",
-                "vs_edge_storage_select",
-                "fs_edge_select",
-            ),
-            Some(SectionAa::Sampled) => (
-                "vs_mesh_storage_select_sampled",
-                "fs_lit_select_sampled",
-                "vs_edge_storage_select_sampled",
-                "fs_edge_select_sampled",
-            ),
-            Some(SectionAa::Raster) => (
-                "vs_mesh_storage_select_raster",
-                "fs_lit_select_raster",
-                "vs_edge_storage_select_raster",
-                "fs_unlit_select_raster",
-            ),
-        };
-        ColorPipelines {
-            faces: color_select_pipeline(ctx, shader, face, face_fragment, layout, buffers, false),
-            edges: color_select_pipeline(ctx, shader, edge, edge_fragment, layout, buffers, true),
+    fn empty(section_aa: Option<SectionAa>) -> Self {
+        Self {
+            section_aa,
+            base: ColorPipelines::default(),
+            unclipped: ColorPipelines::default(),
+            unclipped_cull: None,
+            flat_base: None,
+            flat_unclipped: None,
+            flat_unclipped_cull: None,
+            section: None,
+            flat_section: None,
+            source_wgsl: None,
+            flat_source_wgsl: None,
+            shader: None,
+            flat_shader: None,
+            section_shader: None,
+            flat_section_shader: None,
+            repeated: None,
+        }
+    }
+
+    fn face_entry(section: Option<SectionAa>, unclipped: bool) -> (&'static str, &'static str) {
+        match section {
+            None if unclipped => ("vs_mesh_storage_select", "fs_lit_select_unclipped"),
+            None => ("vs_mesh_storage_select", "fs_lit_select"),
+            Some(SectionAa::Sampled) => ("vs_mesh_storage_select_sampled", "fs_lit_select_sampled"),
+            Some(SectionAa::Raster) => ("vs_mesh_storage_select_raster", "fs_lit_select_raster"),
+        }
+    }
+
+    fn edge_entry(section: Option<SectionAa>, unclipped: bool) -> (&'static str, &'static str) {
+        match section {
+            None if unclipped => ("vs_edge_storage_select", "fs_unlit_select"),
+            None => ("vs_edge_storage_select", "fs_edge_select"),
+            Some(SectionAa::Sampled) => {
+                ("vs_edge_storage_select_sampled", "fs_edge_select_sampled")
+            }
+            Some(SectionAa::Raster) => ("vs_edge_storage_select_raster", "fs_unlit_select_raster"),
         }
     }
 
@@ -545,13 +615,20 @@ impl StorageSelectPipelines {
         section: Option<SectionAa>,
         unclipped: bool,
     ) -> wgpu::RenderPipeline {
-        let (face, face_fragment) = match section {
-            None if unclipped => ("vs_mesh_storage_select", "fs_lit_select_unclipped"),
-            None => ("vs_mesh_storage_select", "fs_lit_select"),
-            Some(SectionAa::Sampled) => ("vs_mesh_storage_select_sampled", "fs_lit_select_sampled"),
-            Some(SectionAa::Raster) => ("vs_mesh_storage_select_raster", "fs_lit_select_raster"),
-        };
+        let (face, face_fragment) = Self::face_entry(section, unclipped);
         color_select_pipeline(ctx, shader, face, face_fragment, layout, buffers, false)
+    }
+
+    fn edge_only<W>(
+        ctx: &PrepareCtx<'_, W>,
+        shader: &wgpu::ShaderModule,
+        layout: &wgpu::PipelineLayout,
+        buffers: &[Option<wgpu::VertexBufferLayout<'_>>],
+        section: Option<SectionAa>,
+        unclipped: bool,
+    ) -> wgpu::RenderPipeline {
+        let (edge, edge_fragment) = Self::edge_entry(section, unclipped);
+        color_select_pipeline(ctx, shader, edge, edge_fragment, layout, buffers, true)
     }
 
     fn face_only_cull<W>(
@@ -572,52 +649,467 @@ impl StorageSelectPipelines {
         )
     }
 
-    pub(crate) fn ensure_repeated<W>(
+    fn ensure_source(&mut self, select_base_wgsl: &str) -> &str {
+        self.source_wgsl.get_or_insert_with(|| {
+            let storage_base = crate::storage_batch::storage_wgsl();
+            format!(
+                "{select_base_wgsl}\n{storage_base}\n{}",
+                include_str!("shaders/mesh3d_storage_select.wgsl")
+            )
+        })
+    }
+
+    fn ensure_flat_source(&mut self, select_flat_wgsl: &str) -> &str {
+        self.flat_source_wgsl.get_or_insert_with(|| {
+            let storage_base = crate::storage_batch::storage_wgsl();
+            format!(
+                "{select_flat_wgsl}\n{storage_base}\n{}",
+                include_str!("shaders/mesh3d_storage_select.wgsl")
+            )
+        })
+    }
+
+    fn ensure_shader(&mut self, device: &wgpu::Device, select_base_wgsl: &str) {
+        if self.shader.is_none() {
+            let src = self.ensure_source(select_base_wgsl).to_owned();
+            self.shader = Some(device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("iletki-3d storage selection MRT shader"),
+                source: wgpu::ShaderSource::Wgsl(src.into()),
+            }));
+        }
+    }
+
+    fn ensure_flat_shader(&mut self, device: &wgpu::Device, select_flat_wgsl: &str) {
+        if self.flat_shader.is_none() {
+            let src = self.ensure_flat_source(select_flat_wgsl).to_owned();
+            self.flat_shader = Some(device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("iletki-3d storage flat selection MRT shader"),
+                source: wgpu::ShaderSource::Wgsl(src.into()),
+            }));
+        }
+    }
+
+    fn ensure_section_shader(&mut self, device: &wgpu::Device, select_base_wgsl: &str) {
+        let Some(aa) = self.section_aa else {
+            return;
+        };
+        if self.section_shader.is_none() {
+            let sampled_extra = concat!(
+                include_str!("shaders/mesh3d_sampled.wgsl"),
+                "\n",
+                include_str!("shaders/mesh3d_select_sampled.wgsl"),
+                "\n",
+                include_str!("shaders/mesh3d_storage_select_sampled.wgsl")
+            );
+            let raster_extra = concat!(
+                include_str!("shaders/mesh3d_raster.wgsl"),
+                "\n",
+                include_str!("shaders/mesh3d_select_raster.wgsl"),
+                "\n",
+                include_str!("shaders/mesh3d_storage_select_raster.wgsl")
+            );
+            let src = self.ensure_source(select_base_wgsl).to_owned();
+            self.section_shader = Some(aa.shader(device, &src, sampled_extra, raster_extra));
+        }
+    }
+
+    fn ensure_flat_section_shader(
+        &mut self,
+        device: &wgpu::Device,
+        select_flat_wgsl: &str,
+        use_either: bool,
+    ) {
+        let Some(aa) = self.section_aa else {
+            return;
+        };
+        if self.flat_section_shader.is_none() {
+            let sampled_extra = concat!(
+                include_str!("shaders/mesh3d_sampled.wgsl"),
+                "\n",
+                include_str!("shaders/mesh3d_select_sampled.wgsl"),
+                "\n",
+                include_str!("shaders/mesh3d_storage_select_sampled.wgsl")
+            );
+            let raster_extra = concat!(
+                include_str!("shaders/mesh3d_raster.wgsl"),
+                "\n",
+                include_str!("shaders/mesh3d_select_raster.wgsl"),
+                "\n",
+                include_str!("shaders/mesh3d_storage_select_raster.wgsl")
+            );
+            let base = self.ensure_flat_source(select_flat_wgsl).to_owned();
+            let raw = aa.shader_source(&base, sampled_extra, raster_extra);
+            let flat_src = provoking::make_flat_color_wgsl(&raw, use_either);
+            self.flat_section_shader =
+                Some(device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("iletki-3d storage flat section selection MRT shader"),
+                    source: wgpu::ShaderSource::Wgsl(flat_src.into()),
+                }));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_for_demand<W>(
         &mut self,
         ctx: &PrepareCtx<'_, W>,
         vertex_layout: VertexLayout,
         pipeline_layout: &wgpu::PipelineLayout,
+        select_base_wgsl: &str,
+        select_flat_wgsl: Option<&str>,
+        use_either: bool,
+        demand: PipelineDemand,
     ) {
-        if self.repeated.is_some() {
+        let need_smooth =
+            demand.has_smooth_faces || (demand.has_flat_faces && select_flat_wgsl.is_none());
+        let need_flat = demand.has_flat_faces && select_flat_wgsl.is_some();
+        let use_section_aa =
+            demand.has_clip_planes && demand.antialiased_section && self.section_aa.is_some();
+
+        let need_normal_faces = demand.need_color_faces && demand.need_storage_faces;
+        let need_normal_edges = demand.need_color_edges && demand.need_storage_edges;
+        let need_rep_faces = demand.need_color_faces && demand.need_repeated_faces;
+        let need_rep_edges = demand.need_color_edges && demand.need_repeated_edges;
+
+        let any_faces = need_normal_faces || need_rep_faces;
+        let any_edges = need_normal_edges || need_rep_edges;
+        if !any_faces && !any_edges {
             return;
         }
-        let mut buffers = vertex_layout.buffers();
-        buffers.push(Some(wgpu::VertexBufferLayout {
-            array_stride: size_of::<u32>() as u64,
-            step_mode: wgpu::VertexStepMode::Instance,
-            attributes: &wgpu::vertex_attr_array![3 => Uint32],
-        }));
-        let color = |shader, section, unclipped| {
-            Self::color(ctx, shader, pipeline_layout, &buffers, section, unclipped)
-        };
-        let face_only = |shader, section, unclipped| {
-            Self::face_only(ctx, shader, pipeline_layout, &buffers, section, unclipped)
-        };
-        self.repeated = Some(RepeatedSelectPipelines {
-            base: color(&self.shader, None, false),
-            unclipped: color(&self.shader, None, true),
-            unclipped_cull: Self::face_only_cull(ctx, &self.shader, pipeline_layout, &buffers),
-            flat_base: self
-                .flat_shader
-                .as_ref()
-                .map(|shader| face_only(shader, None, false)),
-            flat_unclipped: self
-                .flat_shader
-                .as_ref()
-                .map(|shader| face_only(shader, None, true)),
-            flat_unclipped_cull: self
-                .flat_shader
-                .as_ref()
-                .map(|shader| Self::face_only_cull(ctx, shader, pipeline_layout, &buffers)),
-            section: self
-                .section_shader
-                .as_ref()
-                .map(|(aa, shader)| color(shader, Some(*aa), false)),
-            flat_section: self
-                .flat_section_shader
-                .as_ref()
-                .map(|(aa, shader)| face_only(shader, Some(*aa), false)),
-        });
+
+        if use_section_aa {
+            if any_edges || (any_faces && need_smooth) {
+                self.ensure_section_shader(ctx.device, select_base_wgsl);
+            }
+            if any_faces
+                && need_flat
+                && let Some(fw) = select_flat_wgsl
+            {
+                self.ensure_flat_section_shader(ctx.device, fw, use_either);
+            }
+        } else {
+            if any_edges || (any_faces && need_smooth) {
+                self.ensure_shader(ctx.device, select_base_wgsl);
+            }
+            if any_faces
+                && need_flat
+                && let Some(fw) = select_flat_wgsl
+            {
+                self.ensure_flat_shader(ctx.device, fw);
+            }
+        }
+
+        if need_normal_faces || need_normal_edges {
+            let mut buffers = vertex_layout.buffers();
+            buffers.push(Some(wgpu::VertexBufferLayout {
+                array_stride: size_of::<u32>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &wgpu::vertex_attr_array![3 => Uint32],
+            }));
+            if !demand.has_clip_planes {
+                if need_normal_faces && demand.need_non_cull_faces {
+                    if need_smooth
+                        && self.unclipped.faces.is_none()
+                        && let Some(sh) = self.shader.as_ref()
+                    {
+                        self.unclipped.faces = Some(Self::face_only(
+                            ctx,
+                            sh,
+                            pipeline_layout,
+                            &buffers,
+                            None,
+                            true,
+                        ));
+                    }
+                    if need_flat
+                        && self.flat_unclipped.is_none()
+                        && let Some(sh) = self.flat_shader.as_ref()
+                    {
+                        self.flat_unclipped = Some(Self::face_only(
+                            ctx,
+                            sh,
+                            pipeline_layout,
+                            &buffers,
+                            None,
+                            true,
+                        ));
+                    }
+                }
+                if need_normal_faces && demand.need_cull_faces {
+                    if need_smooth
+                        && self.unclipped_cull.is_none()
+                        && let Some(sh) = self.shader.as_ref()
+                    {
+                        self.unclipped_cull =
+                            Some(Self::face_only_cull(ctx, sh, pipeline_layout, &buffers));
+                    }
+                    if need_flat
+                        && self.flat_unclipped_cull.is_none()
+                        && let Some(sh) = self.flat_shader.as_ref()
+                    {
+                        self.flat_unclipped_cull =
+                            Some(Self::face_only_cull(ctx, sh, pipeline_layout, &buffers));
+                    }
+                }
+                if need_normal_edges
+                    && self.unclipped.edges.is_none()
+                    && let Some(sh) = self.shader.as_ref()
+                {
+                    self.unclipped.edges = Some(Self::edge_only(
+                        ctx,
+                        sh,
+                        pipeline_layout,
+                        &buffers,
+                        None,
+                        true,
+                    ));
+                }
+            } else if let Some(aa) = self.section_aa.filter(|_| use_section_aa) {
+                if (need_normal_faces && need_smooth) || need_normal_edges {
+                    let sec = self.section.get_or_insert_with(ColorPipelines::default);
+                    if need_normal_faces
+                        && need_smooth
+                        && sec.faces.is_none()
+                        && let Some(sh) = self.section_shader.as_ref()
+                    {
+                        sec.faces = Some(Self::face_only(
+                            ctx,
+                            sh,
+                            pipeline_layout,
+                            &buffers,
+                            Some(aa),
+                            false,
+                        ));
+                    }
+                    if need_normal_edges
+                        && sec.edges.is_none()
+                        && let Some(sh) = self.section_shader.as_ref()
+                    {
+                        sec.edges = Some(Self::edge_only(
+                            ctx,
+                            sh,
+                            pipeline_layout,
+                            &buffers,
+                            Some(aa),
+                            false,
+                        ));
+                    }
+                }
+                if need_normal_faces
+                    && need_flat
+                    && self.flat_section.is_none()
+                    && let Some(sh) = self.flat_section_shader.as_ref()
+                {
+                    self.flat_section = Some(Self::face_only(
+                        ctx,
+                        sh,
+                        pipeline_layout,
+                        &buffers,
+                        Some(aa),
+                        false,
+                    ));
+                }
+            } else {
+                if need_normal_faces
+                    && need_smooth
+                    && self.base.faces.is_none()
+                    && let Some(sh) = self.shader.as_ref()
+                {
+                    self.base.faces = Some(Self::face_only(
+                        ctx,
+                        sh,
+                        pipeline_layout,
+                        &buffers,
+                        None,
+                        false,
+                    ));
+                }
+                if need_normal_faces
+                    && need_flat
+                    && self.flat_base.is_none()
+                    && let Some(sh) = self.flat_shader.as_ref()
+                {
+                    self.flat_base = Some(Self::face_only(
+                        ctx,
+                        sh,
+                        pipeline_layout,
+                        &buffers,
+                        None,
+                        false,
+                    ));
+                }
+                if need_normal_edges
+                    && self.base.edges.is_none()
+                    && let Some(sh) = self.shader.as_ref()
+                {
+                    self.base.edges = Some(Self::edge_only(
+                        ctx,
+                        sh,
+                        pipeline_layout,
+                        &buffers,
+                        None,
+                        false,
+                    ));
+                }
+            }
+        }
+
+        if need_rep_faces || need_rep_edges {
+            let mut buffers = vertex_layout.buffers();
+            buffers.push(Some(wgpu::VertexBufferLayout {
+                array_stride: size_of::<u32>() as u64,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &wgpu::vertex_attr_array![3 => Uint32],
+            }));
+            let rep = self
+                .repeated
+                .get_or_insert_with(RepeatedSelectPipelines::default);
+            if !demand.has_clip_planes {
+                if need_rep_faces && demand.need_non_cull_faces {
+                    if need_smooth
+                        && rep.unclipped.faces.is_none()
+                        && let Some(sh) = self.shader.as_ref()
+                    {
+                        rep.unclipped.faces = Some(Self::face_only(
+                            ctx,
+                            sh,
+                            pipeline_layout,
+                            &buffers,
+                            None,
+                            true,
+                        ));
+                    }
+                    if need_flat
+                        && rep.flat_unclipped.is_none()
+                        && let Some(sh) = self.flat_shader.as_ref()
+                    {
+                        rep.flat_unclipped = Some(Self::face_only(
+                            ctx,
+                            sh,
+                            pipeline_layout,
+                            &buffers,
+                            None,
+                            true,
+                        ));
+                    }
+                }
+                if need_rep_faces && demand.need_cull_faces {
+                    if need_smooth
+                        && rep.unclipped_cull.is_none()
+                        && let Some(sh) = self.shader.as_ref()
+                    {
+                        rep.unclipped_cull =
+                            Some(Self::face_only_cull(ctx, sh, pipeline_layout, &buffers));
+                    }
+                    if need_flat
+                        && rep.flat_unclipped_cull.is_none()
+                        && let Some(sh) = self.flat_shader.as_ref()
+                    {
+                        rep.flat_unclipped_cull =
+                            Some(Self::face_only_cull(ctx, sh, pipeline_layout, &buffers));
+                    }
+                }
+                if need_rep_edges
+                    && rep.unclipped.edges.is_none()
+                    && let Some(sh) = self.shader.as_ref()
+                {
+                    rep.unclipped.edges = Some(Self::edge_only(
+                        ctx,
+                        sh,
+                        pipeline_layout,
+                        &buffers,
+                        None,
+                        true,
+                    ));
+                }
+            } else if let Some(aa) = self.section_aa.filter(|_| use_section_aa) {
+                if (need_rep_faces && need_smooth) || need_rep_edges {
+                    let sec = rep.section.get_or_insert_with(ColorPipelines::default);
+                    if need_rep_faces
+                        && need_smooth
+                        && sec.faces.is_none()
+                        && let Some(sh) = self.section_shader.as_ref()
+                    {
+                        sec.faces = Some(Self::face_only(
+                            ctx,
+                            sh,
+                            pipeline_layout,
+                            &buffers,
+                            Some(aa),
+                            false,
+                        ));
+                    }
+                    if need_rep_edges
+                        && sec.edges.is_none()
+                        && let Some(sh) = self.section_shader.as_ref()
+                    {
+                        sec.edges = Some(Self::edge_only(
+                            ctx,
+                            sh,
+                            pipeline_layout,
+                            &buffers,
+                            Some(aa),
+                            false,
+                        ));
+                    }
+                }
+                if need_rep_faces
+                    && need_flat
+                    && rep.flat_section.is_none()
+                    && let Some(sh) = self.flat_section_shader.as_ref()
+                {
+                    rep.flat_section = Some(Self::face_only(
+                        ctx,
+                        sh,
+                        pipeline_layout,
+                        &buffers,
+                        Some(aa),
+                        false,
+                    ));
+                }
+            } else {
+                if need_rep_faces
+                    && need_smooth
+                    && rep.base.faces.is_none()
+                    && let Some(sh) = self.shader.as_ref()
+                {
+                    rep.base.faces = Some(Self::face_only(
+                        ctx,
+                        sh,
+                        pipeline_layout,
+                        &buffers,
+                        None,
+                        false,
+                    ));
+                }
+                if need_rep_faces
+                    && need_flat
+                    && rep.flat_base.is_none()
+                    && let Some(sh) = self.flat_shader.as_ref()
+                {
+                    rep.flat_base = Some(Self::face_only(
+                        ctx,
+                        sh,
+                        pipeline_layout,
+                        &buffers,
+                        None,
+                        false,
+                    ));
+                }
+                if need_rep_edges
+                    && rep.base.edges.is_none()
+                    && let Some(sh) = self.shader.as_ref()
+                {
+                    rep.base.edges = Some(Self::edge_only(
+                        ctx,
+                        sh,
+                        pipeline_layout,
+                        &buffers,
+                        None,
+                        false,
+                    ));
+                }
+            }
+        }
     }
 
     pub(crate) fn select_cull_faces(
@@ -625,36 +1117,39 @@ impl StorageSelectPipelines {
         has_clip_planes: bool,
         backface_culling: bool,
     ) -> Option<CullFacePipelines<'_>> {
-        (!has_clip_planes && backface_culling).then(|| CullFacePipelines {
-            smooth: &self.unclipped_cull,
-            flat: self.flat_unclipped_cull.as_ref(),
-            repeated_smooth: self.repeated.as_ref().map(|r| &r.unclipped_cull),
-            repeated_flat: self
-                .repeated
-                .as_ref()
-                .and_then(|r| r.flat_unclipped_cull.as_ref()),
-        })
+        if has_clip_planes || !backface_culling {
+            return None;
+        }
+        let smooth = self.unclipped_cull.as_ref();
+        let flat = self.flat_unclipped_cull.as_ref();
+        let repeated_smooth = self
+            .repeated
+            .as_ref()
+            .and_then(|r| r.unclipped_cull.as_ref());
+        let repeated_flat = self
+            .repeated
+            .as_ref()
+            .and_then(|r| r.flat_unclipped_cull.as_ref());
+        (smooth.is_some() || flat.is_some() || repeated_smooth.is_some() || repeated_flat.is_some())
+            .then_some(CullFacePipelines {
+                smooth,
+                flat,
+                repeated_smooth,
+                repeated_flat,
+            })
     }
 
     pub(crate) fn select_color(
         &self,
         has_clip_planes: bool,
         antialiased_section: bool,
-    ) -> (&ColorPipelines, Option<&wgpu::RenderPipeline>) {
+    ) -> (Option<&ColorPipelines>, Option<&wgpu::RenderPipeline>) {
         if !has_clip_planes {
-            (&self.unclipped, self.flat_unclipped.as_ref())
+            (Some(&self.unclipped), self.flat_unclipped.as_ref())
+        } else if antialiased_section && self.section_aa.is_some() {
+            (self.section.as_ref(), self.flat_section.as_ref())
         } else {
-            let color = self
-                .section
-                .as_ref()
-                .filter(|_| antialiased_section)
-                .unwrap_or(&self.base);
-            let flat = self
-                .flat_section
-                .as_ref()
-                .filter(|_| antialiased_section)
-                .or(self.flat_base.as_ref());
-            (color, flat)
+            (Some(&self.base), self.flat_base.as_ref())
         }
     }
 
@@ -662,22 +1157,14 @@ impl StorageSelectPipelines {
         &self,
         has_clip_planes: bool,
         antialiased_section: bool,
-    ) -> Option<(&ColorPipelines, Option<&wgpu::RenderPipeline>)> {
+    ) -> Option<(Option<&ColorPipelines>, Option<&wgpu::RenderPipeline>)> {
         let repeated = self.repeated.as_ref()?;
         if !has_clip_planes {
-            Some((&repeated.unclipped, repeated.flat_unclipped.as_ref()))
+            Some((Some(&repeated.unclipped), repeated.flat_unclipped.as_ref()))
+        } else if antialiased_section && self.section_aa.is_some() {
+            Some((repeated.section.as_ref(), repeated.flat_section.as_ref()))
         } else {
-            let color = repeated
-                .section
-                .as_ref()
-                .filter(|_| antialiased_section)
-                .unwrap_or(&repeated.base);
-            let flat = repeated
-                .flat_section
-                .as_ref()
-                .filter(|_| antialiased_section)
-                .or(repeated.flat_base.as_ref());
-            Some((color, flat))
+            Some((Some(&repeated.base), repeated.flat_base.as_ref()))
         }
     }
 }
@@ -717,10 +1204,10 @@ impl StorageMaterialPipelines {
                 "fs_unlit",
             ),
         };
-        ColorPipelines {
-            faces: color_pipeline(ctx, shader, face, face_fragment, layout, buffers, false),
-            edges: color_pipeline(ctx, shader, edge, edge_fragment, layout, buffers, true),
-        }
+        ColorPipelines::both(
+            color_pipeline(ctx, shader, face, face_fragment, layout, buffers, false),
+            color_pipeline(ctx, shader, edge, edge_fragment, layout, buffers, true),
+        )
     }
 
     fn face_only<W>(
@@ -797,12 +1284,12 @@ impl StorageMaterialPipelines {
             self.repeated = Some(RepeatedSelectPipelines {
                 base: color(&self.shader, None, false),
                 unclipped: color(&self.shader, None, true),
-                unclipped_cull: Self::face_only_cull(
+                unclipped_cull: Some(Self::face_only_cull(
                     ctx,
                     &self.shader,
                     &self.pipeline_layout,
                     &buffers,
-                ),
+                )),
                 flat_base: self
                     .flat_shader
                     .as_ref()
@@ -836,9 +1323,12 @@ impl StorageMaterialPipelines {
         backface_culling: bool,
     ) -> Option<CullFacePipelines<'_>> {
         (!has_clip_planes && backface_culling).then(|| CullFacePipelines {
-            smooth: &self.unclipped_cull,
+            smooth: Some(&self.unclipped_cull),
             flat: self.flat_unclipped_cull.as_ref(),
-            repeated_smooth: self.repeated.as_ref().map(|r| &r.unclipped_cull),
+            repeated_smooth: self
+                .repeated
+                .as_ref()
+                .and_then(|r| r.unclipped_cull.as_ref()),
             repeated_flat: self
                 .repeated
                 .as_ref()
@@ -850,9 +1340,9 @@ impl StorageMaterialPipelines {
         &self,
         has_clip_planes: bool,
         antialiased_section: bool,
-    ) -> (&ColorPipelines, Option<&wgpu::RenderPipeline>) {
+    ) -> (Option<&ColorPipelines>, Option<&wgpu::RenderPipeline>) {
         if !has_clip_planes {
-            (&self.unclipped, self.flat_unclipped.as_ref())
+            (Some(&self.unclipped), self.flat_unclipped.as_ref())
         } else {
             let color = self
                 .section
@@ -864,7 +1354,7 @@ impl StorageMaterialPipelines {
                 .as_ref()
                 .filter(|_| antialiased_section)
                 .or(self.flat_base.as_ref());
-            (color, flat)
+            (Some(color), flat)
         }
     }
 
@@ -872,10 +1362,10 @@ impl StorageMaterialPipelines {
         &self,
         has_clip_planes: bool,
         antialiased_section: bool,
-    ) -> Option<(&ColorPipelines, Option<&wgpu::RenderPipeline>)> {
+    ) -> Option<(Option<&ColorPipelines>, Option<&wgpu::RenderPipeline>)> {
         let repeated = self.repeated.as_ref()?;
         if !has_clip_planes {
-            Some((&repeated.unclipped, repeated.flat_unclipped.as_ref()))
+            Some((Some(&repeated.unclipped), repeated.flat_unclipped.as_ref()))
         } else {
             let color = repeated
                 .section
@@ -887,7 +1377,7 @@ impl StorageMaterialPipelines {
                 .as_ref()
                 .filter(|_| antialiased_section)
                 .or(repeated.flat_base.as_ref());
-            Some((color, flat))
+            Some((Some(color), flat))
         }
     }
 }
@@ -927,10 +1417,10 @@ impl StorageMaterialSelectPipelines {
                 "fs_unlit_select_raster",
             ),
         };
-        ColorPipelines {
-            faces: color_select_pipeline(ctx, shader, face, face_fragment, layout, buffers, false),
-            edges: color_select_pipeline(ctx, shader, edge, edge_fragment, layout, buffers, true),
-        }
+        ColorPipelines::both(
+            color_select_pipeline(ctx, shader, face, face_fragment, layout, buffers, false),
+            color_select_pipeline(ctx, shader, edge, edge_fragment, layout, buffers, true),
+        )
     }
 
     fn face_only<W>(
@@ -1001,7 +1491,12 @@ impl StorageMaterialSelectPipelines {
         self.repeated = Some(RepeatedSelectPipelines {
             base: color(&self.shader, None, false),
             unclipped: color(&self.shader, None, true),
-            unclipped_cull: Self::face_only_cull(ctx, &self.shader, pipeline_layout, &buffers),
+            unclipped_cull: Some(Self::face_only_cull(
+                ctx,
+                &self.shader,
+                pipeline_layout,
+                &buffers,
+            )),
             flat_base: self
                 .flat_shader
                 .as_ref()
@@ -1031,9 +1526,12 @@ impl StorageMaterialSelectPipelines {
         backface_culling: bool,
     ) -> Option<CullFacePipelines<'_>> {
         (!has_clip_planes && backface_culling).then(|| CullFacePipelines {
-            smooth: &self.unclipped_cull,
+            smooth: Some(&self.unclipped_cull),
             flat: self.flat_unclipped_cull.as_ref(),
-            repeated_smooth: self.repeated.as_ref().map(|r| &r.unclipped_cull),
+            repeated_smooth: self
+                .repeated
+                .as_ref()
+                .and_then(|r| r.unclipped_cull.as_ref()),
             repeated_flat: self
                 .repeated
                 .as_ref()
@@ -1045,9 +1543,9 @@ impl StorageMaterialSelectPipelines {
         &self,
         has_clip_planes: bool,
         antialiased_section: bool,
-    ) -> (&ColorPipelines, Option<&wgpu::RenderPipeline>) {
+    ) -> (Option<&ColorPipelines>, Option<&wgpu::RenderPipeline>) {
         if !has_clip_planes {
-            (&self.unclipped, self.flat_unclipped.as_ref())
+            (Some(&self.unclipped), self.flat_unclipped.as_ref())
         } else {
             let color = self
                 .section
@@ -1059,7 +1557,7 @@ impl StorageMaterialSelectPipelines {
                 .as_ref()
                 .filter(|_| antialiased_section)
                 .or(self.flat_base.as_ref());
-            (color, flat)
+            (Some(color), flat)
         }
     }
 
@@ -1067,10 +1565,10 @@ impl StorageMaterialSelectPipelines {
         &self,
         has_clip_planes: bool,
         antialiased_section: bool,
-    ) -> Option<(&ColorPipelines, Option<&wgpu::RenderPipeline>)> {
+    ) -> Option<(Option<&ColorPipelines>, Option<&wgpu::RenderPipeline>)> {
         let repeated = self.repeated.as_ref()?;
         if !has_clip_planes {
-            Some((&repeated.unclipped, repeated.flat_unclipped.as_ref()))
+            Some((Some(&repeated.unclipped), repeated.flat_unclipped.as_ref()))
         } else {
             let color = repeated
                 .section
@@ -1082,64 +1580,101 @@ impl StorageMaterialSelectPipelines {
                 .as_ref()
                 .filter(|_| antialiased_section)
                 .or(repeated.flat_base.as_ref());
-            Some((color, flat))
+            Some((Some(color), flat))
         }
     }
 }
 
 impl PackedPipelines {
-    fn color<W>(
+    fn new_lazy<W>(
         ctx: &PrepareCtx<'_, W>,
-        shader: &wgpu::ShaderModule,
-        layout: &wgpu::PipelineLayout,
-        buffers: &[Option<wgpu::VertexBufferLayout<'_>>],
+        is_storage: bool,
+        globals_layout: &wgpu::BindGroupLayout,
+        section_aa: Option<SectionAa>,
+    ) -> Self {
+        let layout = if is_storage {
+            storage_batch::bind_layout(ctx.device)
+        } else {
+            face_batch::bind_layout(ctx.device)
+        };
+        let pipeline_layout = ctx
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(if is_storage {
+                    "iletki-3d storage geometry layout"
+                } else {
+                    "iletki-3d packed geometry layout"
+                }),
+                bind_group_layouts: &[
+                    Some(ctx.camera_bind_group_layout),
+                    Some(&layout),
+                    None,
+                    Some(globals_layout),
+                ],
+                immediate_size: 0,
+            });
+        let limits = ctx.device.limits();
+        let pick_supported = limits.max_vertex_buffers >= 3 && limits.max_vertex_attributes >= 5;
+        Self {
+            layout,
+            storage: is_storage,
+            pick_supported,
+            section_aa,
+            base: ColorPipelines::default(),
+            unclipped: ColorPipelines::default(),
+            unclipped_cull: None,
+            flat_base: None,
+            flat_unclipped: None,
+            flat_unclipped_cull: None,
+            section: None,
+            flat_section: None,
+            pipeline_layout,
+            source_wgsl: None,
+            flat_source_wgsl: None,
+            shader: None,
+            flat_shader: None,
+            section_shader: None,
+            flat_section_shader: None,
+            repeated: None,
+            pick: None,
+            pick_unclipped: None,
+            mask: None,
+            multisampled_mask: None,
+            section_mask: None,
+        }
+    }
+
+    fn face_entry(
+        storage: bool,
         section: Option<SectionAa>,
         unclipped: bool,
+    ) -> (&'static str, &'static str) {
+        match (storage, section) {
+            (false, None) if unclipped => ("vs_mesh_batched", "fs_lit_unclipped"),
+            (false, None) => ("vs_mesh_batched", "fs_lit"),
+            (false, Some(SectionAa::Sampled)) => ("vs_mesh_batched_sampled", "fs_lit_sampled"),
+            (false, Some(SectionAa::Raster)) => ("vs_mesh_batched_raster", "fs_lit_raster"),
+            (true, None) if unclipped => ("vs_mesh_storage", "fs_lit_unclipped"),
+            (true, None) => ("vs_mesh_storage", "fs_lit"),
+            (true, Some(SectionAa::Sampled)) => ("vs_mesh_storage_sampled", "fs_lit_sampled"),
+            (true, Some(SectionAa::Raster)) => ("vs_mesh_storage_raster", "fs_lit_raster"),
+        }
+    }
+
+    fn edge_entry(
         storage: bool,
-    ) -> ColorPipelines {
-        let (face, face_fragment, edge, edge_fragment) = match (storage, section) {
-            (false, None) if unclipped => (
-                "vs_mesh_batched",
-                "fs_lit_unclipped",
-                "vs_edge_batched",
-                "fs_unlit",
-            ),
-            (false, None) => ("vs_mesh_batched", "fs_lit", "vs_edge_batched", "fs_edge"),
-            (false, Some(SectionAa::Sampled)) => (
-                "vs_mesh_batched_sampled",
-                "fs_lit_sampled",
-                "vs_edge_batched_sampled",
-                "fs_edge_sampled",
-            ),
-            (false, Some(SectionAa::Raster)) => (
-                "vs_mesh_batched_raster",
-                "fs_lit_raster",
-                "vs_edge_batched_raster",
-                "fs_unlit",
-            ),
-            (true, None) if unclipped => (
-                "vs_mesh_storage",
-                "fs_lit_unclipped",
-                "vs_edge_storage",
-                "fs_unlit",
-            ),
-            (true, None) => ("vs_mesh_storage", "fs_lit", "vs_edge_storage", "fs_edge"),
-            (true, Some(SectionAa::Sampled)) => (
-                "vs_mesh_storage_sampled",
-                "fs_lit_sampled",
-                "vs_edge_storage_sampled",
-                "fs_edge_sampled",
-            ),
-            (true, Some(SectionAa::Raster)) => (
-                "vs_mesh_storage_raster",
-                "fs_lit_raster",
-                "vs_edge_storage_raster",
-                "fs_unlit",
-            ),
-        };
-        ColorPipelines {
-            faces: color_pipeline(ctx, shader, face, face_fragment, layout, buffers, false),
-            edges: color_pipeline(ctx, shader, edge, edge_fragment, layout, buffers, true),
+        section: Option<SectionAa>,
+        unclipped: bool,
+    ) -> (&'static str, &'static str) {
+        match (storage, section) {
+            (false, None) if unclipped => ("vs_edge_batched", "fs_unlit"),
+            (false, None) => ("vs_edge_batched", "fs_edge"),
+            (false, Some(SectionAa::Sampled)) => ("vs_edge_batched_sampled", "fs_edge_sampled"),
+            (false, Some(SectionAa::Raster)) => ("vs_edge_batched_raster", "fs_unlit"),
+            (true, None) if unclipped => ("vs_edge_storage", "fs_unlit"),
+            (true, None) => ("vs_edge_storage", "fs_edge"),
+            (true, Some(SectionAa::Sampled)) => ("vs_edge_storage_sampled", "fs_edge_sampled"),
+            (true, Some(SectionAa::Raster)) => ("vs_edge_storage_raster", "fs_unlit"),
         }
     }
 
@@ -1152,17 +1687,21 @@ impl PackedPipelines {
         unclipped: bool,
         storage: bool,
     ) -> wgpu::RenderPipeline {
-        let (face, face_fragment) = match (storage, section) {
-            (false, None) if unclipped => ("vs_mesh_batched", "fs_lit_unclipped"),
-            (false, None) => ("vs_mesh_batched", "fs_lit"),
-            (false, Some(SectionAa::Sampled)) => ("vs_mesh_batched_sampled", "fs_lit_sampled"),
-            (false, Some(SectionAa::Raster)) => ("vs_mesh_batched_raster", "fs_lit_raster"),
-            (true, None) if unclipped => ("vs_mesh_storage", "fs_lit_unclipped"),
-            (true, None) => ("vs_mesh_storage", "fs_lit"),
-            (true, Some(SectionAa::Sampled)) => ("vs_mesh_storage_sampled", "fs_lit_sampled"),
-            (true, Some(SectionAa::Raster)) => ("vs_mesh_storage_raster", "fs_lit_raster"),
-        };
+        let (face, face_fragment) = Self::face_entry(storage, section, unclipped);
         color_pipeline(ctx, shader, face, face_fragment, layout, buffers, false)
+    }
+
+    fn edge_only<W>(
+        ctx: &PrepareCtx<'_, W>,
+        shader: &wgpu::ShaderModule,
+        layout: &wgpu::PipelineLayout,
+        buffers: &[Option<wgpu::VertexBufferLayout<'_>>],
+        section: Option<SectionAa>,
+        unclipped: bool,
+        storage: bool,
+    ) -> wgpu::RenderPipeline {
+        let (edge, edge_fragment) = Self::edge_entry(storage, section, unclipped);
+        color_pipeline(ctx, shader, edge, edge_fragment, layout, buffers, true)
     }
 
     fn face_only_cull<W>(
@@ -1189,132 +1728,810 @@ impl PackedPipelines {
         )
     }
 
-    pub(crate) fn ensure_repeated<W>(
+    fn ensure_source(&mut self, base_wgsl: &str) -> &str {
+        let storage = self.storage;
+        self.source_wgsl.get_or_insert_with(|| {
+            if storage {
+                let extra = crate::storage_batch::storage_wgsl();
+                format!("{base_wgsl}\n{extra}")
+            } else {
+                format!(
+                    "{base_wgsl}\n{}",
+                    include_str!("shaders/mesh3d_batched.wgsl")
+                )
+            }
+        })
+    }
+
+    fn ensure_flat_source(&mut self, flat_wgsl: &str) -> &str {
+        let storage = self.storage;
+        self.flat_source_wgsl.get_or_insert_with(|| {
+            if storage {
+                let extra = crate::storage_batch::storage_wgsl();
+                format!("{flat_wgsl}\n{extra}")
+            } else {
+                format!(
+                    "{flat_wgsl}\n{}",
+                    include_str!("shaders/mesh3d_batched.wgsl")
+                )
+            }
+        })
+    }
+
+    fn ensure_shader(&mut self, device: &wgpu::Device, base_wgsl: &str) {
+        if self.shader.is_none() {
+            #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+            let _profile = iletki_wgpu::profiling::scope("pipelines.storage_shaders");
+            let src = self.ensure_source(base_wgsl).to_owned();
+            let storage = self.storage;
+            self.shader = Some(device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(if storage {
+                    "iletki-3d storage geometry shader"
+                } else {
+                    "iletki-3d packed geometry shader"
+                }),
+                source: wgpu::ShaderSource::Wgsl(src.into()),
+            }));
+        }
+    }
+
+    fn ensure_flat_shader(&mut self, device: &wgpu::Device, flat_wgsl: &str) {
+        if self.flat_shader.is_none() {
+            #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+            let _profile = iletki_wgpu::profiling::scope("pipelines.storage_shaders");
+            let src = self.ensure_flat_source(flat_wgsl).to_owned();
+            let storage = self.storage;
+            self.flat_shader = Some(device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(if storage {
+                    "iletki-3d storage flat geometry shader"
+                } else {
+                    "iletki-3d packed flat geometry shader"
+                }),
+                source: wgpu::ShaderSource::Wgsl(src.into()),
+            }));
+        }
+    }
+
+    fn section_extras(storage: bool) -> (&'static str, &'static str) {
+        if storage {
+            (
+                concat!(
+                    include_str!("shaders/mesh3d_sampled.wgsl"),
+                    "\n",
+                    include_str!("shaders/mesh3d_storage_sampled.wgsl")
+                ),
+                concat!(
+                    include_str!("shaders/mesh3d_raster.wgsl"),
+                    "\n",
+                    include_str!("shaders/mesh3d_storage_raster.wgsl")
+                ),
+            )
+        } else {
+            (
+                concat!(
+                    include_str!("shaders/mesh3d_sampled.wgsl"),
+                    "\n",
+                    include_str!("shaders/mesh3d_batched_sampled.wgsl")
+                ),
+                concat!(
+                    include_str!("shaders/mesh3d_raster.wgsl"),
+                    "\n",
+                    include_str!("shaders/mesh3d_batched_raster.wgsl")
+                ),
+            )
+        }
+    }
+
+    fn ensure_section_shader(&mut self, device: &wgpu::Device, base_wgsl: &str) {
+        let Some(aa) = self.section_aa else {
+            return;
+        };
+        if self.section_shader.is_none() {
+            #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+            let _profile = iletki_wgpu::profiling::scope("pipelines.storage_section");
+            let (sampled_extra, raster_extra) = Self::section_extras(self.storage);
+            let src = self.ensure_source(base_wgsl).to_owned();
+            self.section_shader = Some(aa.shader(device, &src, sampled_extra, raster_extra));
+        }
+    }
+
+    fn ensure_flat_section_shader(
+        &mut self,
+        device: &wgpu::Device,
+        flat_wgsl: &str,
+        use_either: bool,
+    ) {
+        let Some(aa) = self.section_aa else {
+            return;
+        };
+        if self.flat_section_shader.is_none() {
+            #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+            let _profile = iletki_wgpu::profiling::scope("pipelines.storage_section");
+            let (sampled_extra, raster_extra) = Self::section_extras(self.storage);
+            let base = self.ensure_flat_source(flat_wgsl).to_owned();
+            let raw = aa.shader_source(&base, sampled_extra, raster_extra);
+            let flat_src = provoking::make_flat_color_wgsl(&raw, use_either);
+            let storage = self.storage;
+            self.flat_section_shader =
+                Some(device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some(if storage {
+                        "iletki-3d storage flat section shader"
+                    } else {
+                        "iletki-3d packed flat section shader"
+                    }),
+                    source: wgpu::ShaderSource::Wgsl(flat_src.into()),
+                }));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_for_demand<W>(
         &mut self,
         ctx: &PrepareCtx<'_, W>,
         vertex_layout: VertexLayout,
+        base_wgsl: &str,
+        flat_wgsl: Option<&str>,
+        use_either: bool,
+        need_faces: bool,
+        need_edges: bool,
+        need_pick: bool,
+        need_mask: bool,
+        need_rep_faces: bool,
+        need_rep_edges: bool,
+        need_rep_mask: bool,
+        demand: PipelineDemand,
     ) {
-        if self.repeated.is_some() {
+        if !need_faces
+            && !need_edges
+            && !need_pick
+            && !need_mask
+            && !need_rep_faces
+            && !need_rep_edges
+            && !need_rep_mask
+        {
             return;
         }
-        let mut buffers = vertex_layout.buffers();
-        buffers.push(Some(wgpu::VertexBufferLayout {
+        let storage = self.storage;
+        let need_smooth = demand.has_smooth_faces || (demand.has_flat_faces && flat_wgsl.is_none());
+        let need_flat = demand.has_flat_faces && flat_wgsl.is_some();
+        let use_section_aa =
+            demand.has_clip_planes && demand.antialiased_section && self.section_aa.is_some();
+
+        let slot_layout = wgpu::VertexBufferLayout {
+            array_stride: size_of::<u32>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![3 => Uint32],
+        };
+        let rep_slot_layout = wgpu::VertexBufferLayout {
             array_stride: size_of::<u32>() as u64,
             step_mode: wgpu::VertexStepMode::Instance,
             attributes: &wgpu::vertex_attr_array![3 => Uint32],
-        }));
-        let storage = self.storage;
-        let color = |shader, section, unclipped| {
-            Self::color(
-                ctx,
-                shader,
-                &self.pipeline_layout,
-                &buffers,
-                section,
-                unclipped,
-                storage,
-            )
         };
-        let face_only = |shader, section, unclipped| {
-            Self::face_only(
-                ctx,
-                shader,
-                &self.pipeline_layout,
-                &buffers,
-                section,
-                unclipped,
-                storage,
-            )
-        };
-        let slots = (0..face_batch::OBJECTS as u32).collect::<Vec<_>>();
-        let (mask, multisampled_mask, section_mask) = if storage {
-            let mask_buffers = [
-                Some(vertex_layout.position()),
-                Some(wgpu::VertexBufferLayout {
-                    array_stride: size_of::<u32>() as u64,
-                    step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &wgpu::vertex_attr_array![3 => Uint32],
-                }),
-            ];
-            let m1 = mask_pipeline(
-                ctx.device,
-                &self.shader,
-                "vs_mask_storage",
-                "fs_mask",
-                1,
-                &self.pipeline_layout,
-                &mask_buffers,
-            );
-            let m4 = (ctx.msaa_samples == 4).then(|| {
-                mask_pipeline(
-                    ctx.device,
-                    &self.shader,
-                    "vs_mask_storage",
-                    "fs_mask",
-                    4,
-                    &self.pipeline_layout,
-                    &mask_buffers,
-                )
-            });
-            let ms = self.section_shader.as_ref().map(|(aa, shader)| {
-                let (vertex, fragment) = match aa {
-                    SectionAa::Sampled => ("vs_mask_storage_sampled", "fs_mask_sampled_pos"),
-                    SectionAa::Raster => ("vs_mask_storage_raster", "fs_mask_unclipped"),
+
+        // 1. Normal packed / storage color pipelines.
+        if need_faces || need_edges {
+            let mut buffers = vertex_layout.buffers();
+            buffers.push(Some(slot_layout.clone()));
+            if !demand.has_clip_planes {
+                let want_unclipped_faces = need_faces
+                    && demand.need_non_cull_faces
+                    && need_smooth
+                    && self.unclipped.faces.is_none();
+                let want_unclipped_cull = need_faces
+                    && demand.need_cull_faces
+                    && need_smooth
+                    && self.unclipped_cull.is_none();
+                let want_unclipped_edges = need_edges && self.unclipped.edges.is_none();
+                let want_flat_unclipped = need_faces
+                    && demand.need_non_cull_faces
+                    && need_flat
+                    && self.flat_unclipped.is_none();
+                let want_flat_cull = need_faces
+                    && demand.need_cull_faces
+                    && need_flat
+                    && self.flat_unclipped_cull.is_none();
+                if want_unclipped_faces || want_unclipped_cull || want_unclipped_edges {
+                    self.ensure_shader(ctx.device, base_wgsl);
+                }
+                if (want_flat_unclipped || want_flat_cull)
+                    && let Some(fw) = flat_wgsl
+                {
+                    self.ensure_flat_shader(ctx.device, fw);
+                }
+                if want_unclipped_faces
+                    || want_unclipped_cull
+                    || want_unclipped_edges
+                    || want_flat_unclipped
+                    || want_flat_cull
+                {
+                    #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+                    let _profile = iletki_wgpu::profiling::scope("pipelines.storage_color");
+                    if want_unclipped_faces && let Some(sh) = self.shader.as_ref() {
+                        self.unclipped.faces = Some(Self::face_only(
+                            ctx,
+                            sh,
+                            &self.pipeline_layout,
+                            &buffers,
+                            None,
+                            true,
+                            storage,
+                        ));
+                    }
+                    if want_unclipped_cull && let Some(sh) = self.shader.as_ref() {
+                        self.unclipped_cull = Some(Self::face_only_cull(
+                            ctx,
+                            sh,
+                            &self.pipeline_layout,
+                            &buffers,
+                            storage,
+                        ));
+                    }
+                    if want_unclipped_edges && let Some(sh) = self.shader.as_ref() {
+                        self.unclipped.edges = Some(Self::edge_only(
+                            ctx,
+                            sh,
+                            &self.pipeline_layout,
+                            &buffers,
+                            None,
+                            true,
+                            storage,
+                        ));
+                    }
+                    if want_flat_unclipped && let Some(sh) = self.flat_shader.as_ref() {
+                        self.flat_unclipped = Some(Self::face_only(
+                            ctx,
+                            sh,
+                            &self.pipeline_layout,
+                            &buffers,
+                            None,
+                            true,
+                            storage,
+                        ));
+                    }
+                    if want_flat_cull && let Some(sh) = self.flat_shader.as_ref() {
+                        self.flat_unclipped_cull = Some(Self::face_only_cull(
+                            ctx,
+                            sh,
+                            &self.pipeline_layout,
+                            &buffers,
+                            storage,
+                        ));
+                    }
+                }
+            } else if let Some(aa) = self.section_aa.filter(|_| use_section_aa) {
+                let want_sec_faces = need_faces
+                    && need_smooth
+                    && self.section.as_ref().is_none_or(|s| s.faces.is_none());
+                let want_sec_edges =
+                    need_edges && self.section.as_ref().is_none_or(|s| s.edges.is_none());
+                let want_flat_sec = need_faces && need_flat && self.flat_section.is_none();
+                if want_sec_faces || want_sec_edges {
+                    self.ensure_section_shader(ctx.device, base_wgsl);
+                }
+                if want_flat_sec && let Some(fw) = flat_wgsl {
+                    self.ensure_flat_section_shader(ctx.device, fw, use_either);
+                }
+                if want_sec_faces || want_sec_edges || want_flat_sec {
+                    #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+                    let _profile = iletki_wgpu::profiling::scope("pipelines.storage_section");
+                    if want_sec_faces || want_sec_edges {
+                        let sec = self.section.get_or_insert_with(ColorPipelines::default);
+                        if want_sec_faces && let Some(sh) = self.section_shader.as_ref() {
+                            sec.faces = Some(Self::face_only(
+                                ctx,
+                                sh,
+                                &self.pipeline_layout,
+                                &buffers,
+                                Some(aa),
+                                false,
+                                storage,
+                            ));
+                        }
+                        if want_sec_edges && let Some(sh) = self.section_shader.as_ref() {
+                            sec.edges = Some(Self::edge_only(
+                                ctx,
+                                sh,
+                                &self.pipeline_layout,
+                                &buffers,
+                                Some(aa),
+                                false,
+                                storage,
+                            ));
+                        }
+                    }
+                    if want_flat_sec && let Some(sh) = self.flat_section_shader.as_ref() {
+                        self.flat_section = Some(Self::face_only(
+                            ctx,
+                            sh,
+                            &self.pipeline_layout,
+                            &buffers,
+                            Some(aa),
+                            false,
+                            storage,
+                        ));
+                    }
+                }
+            } else {
+                let want_base_faces = need_faces && need_smooth && self.base.faces.is_none();
+                let want_base_edges = need_edges && self.base.edges.is_none();
+                let want_flat_base = need_faces && need_flat && self.flat_base.is_none();
+                if want_base_faces || want_base_edges {
+                    self.ensure_shader(ctx.device, base_wgsl);
+                }
+                if want_flat_base && let Some(fw) = flat_wgsl {
+                    self.ensure_flat_shader(ctx.device, fw);
+                }
+                if want_base_faces || want_base_edges || want_flat_base {
+                    #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+                    let _profile = iletki_wgpu::profiling::scope("pipelines.storage_color");
+                    if want_base_faces && let Some(sh) = self.shader.as_ref() {
+                        self.base.faces = Some(Self::face_only(
+                            ctx,
+                            sh,
+                            &self.pipeline_layout,
+                            &buffers,
+                            None,
+                            false,
+                            storage,
+                        ));
+                    }
+                    if want_base_edges && let Some(sh) = self.shader.as_ref() {
+                        self.base.edges = Some(Self::edge_only(
+                            ctx,
+                            sh,
+                            &self.pipeline_layout,
+                            &buffers,
+                            None,
+                            false,
+                            storage,
+                        ));
+                    }
+                    if want_flat_base && let Some(sh) = self.flat_shader.as_ref() {
+                        self.flat_base = Some(Self::face_only(
+                            ctx,
+                            sh,
+                            &self.pipeline_layout,
+                            &buffers,
+                            None,
+                            false,
+                            storage,
+                        ));
+                    }
+                }
+            }
+        }
+
+        // 2. Repeated packed / storage color + mask pipelines.
+        if need_rep_faces || need_rep_edges || (need_rep_mask && storage) {
+            if self.repeated.is_none() {
+                let slots = (0..face_batch::OBJECTS as u32).collect::<Vec<_>>();
+                self.repeated = Some(RepeatedPipelines {
+                    base: ColorPipelines::default(),
+                    unclipped: ColorPipelines::default(),
+                    unclipped_cull: None,
+                    flat_base: None,
+                    flat_unclipped: None,
+                    flat_unclipped_cull: None,
+                    section: None,
+                    flat_section: None,
+                    slots: ctx
+                        .device
+                        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: Some("iletki-3d repeated geometry slots"),
+                            contents: bytemuck::cast_slice(&slots),
+                            usage: wgpu::BufferUsages::VERTEX,
+                        }),
+                    mask: None,
+                    multisampled_mask: None,
+                    section_mask: None,
+                });
+            }
+            if need_rep_faces || need_rep_edges {
+                let mut buffers = vertex_layout.buffers();
+                buffers.push(Some(rep_slot_layout.clone()));
+                if !demand.has_clip_planes {
+                    let (want_uf, want_uc, want_ue, want_fu, want_fc) =
+                        if let Some(r) = self.repeated.as_ref() {
+                            (
+                                need_rep_faces
+                                    && demand.need_non_cull_faces
+                                    && need_smooth
+                                    && r.unclipped.faces.is_none(),
+                                need_rep_faces
+                                    && demand.need_cull_faces
+                                    && need_smooth
+                                    && r.unclipped_cull.is_none(),
+                                need_rep_edges && r.unclipped.edges.is_none(),
+                                need_rep_faces
+                                    && demand.need_non_cull_faces
+                                    && need_flat
+                                    && r.flat_unclipped.is_none(),
+                                need_rep_faces
+                                    && demand.need_cull_faces
+                                    && need_flat
+                                    && r.flat_unclipped_cull.is_none(),
+                            )
+                        } else {
+                            (false, false, false, false, false)
+                        };
+                    if want_uf || want_uc || want_ue {
+                        self.ensure_shader(ctx.device, base_wgsl);
+                    }
+                    if (want_fu || want_fc)
+                        && let Some(fw) = flat_wgsl
+                    {
+                        self.ensure_flat_shader(ctx.device, fw);
+                    }
+                    if (want_uf || want_uc || want_ue || want_fu || want_fc)
+                        && let Some(rep) = self.repeated.as_mut()
+                    {
+                        #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+                        let _profile = iletki_wgpu::profiling::scope("pipelines.storage_color");
+                        if want_uf && let Some(sh) = self.shader.as_ref() {
+                            rep.unclipped.faces = Some(Self::face_only(
+                                ctx,
+                                sh,
+                                &self.pipeline_layout,
+                                &buffers,
+                                None,
+                                true,
+                                storage,
+                            ));
+                        }
+                        if want_uc && let Some(sh) = self.shader.as_ref() {
+                            rep.unclipped_cull = Some(Self::face_only_cull(
+                                ctx,
+                                sh,
+                                &self.pipeline_layout,
+                                &buffers,
+                                storage,
+                            ));
+                        }
+                        if want_ue && let Some(sh) = self.shader.as_ref() {
+                            rep.unclipped.edges = Some(Self::edge_only(
+                                ctx,
+                                sh,
+                                &self.pipeline_layout,
+                                &buffers,
+                                None,
+                                true,
+                                storage,
+                            ));
+                        }
+                        if want_fu && let Some(sh) = self.flat_shader.as_ref() {
+                            rep.flat_unclipped = Some(Self::face_only(
+                                ctx,
+                                sh,
+                                &self.pipeline_layout,
+                                &buffers,
+                                None,
+                                true,
+                                storage,
+                            ));
+                        }
+                        if want_fc && let Some(sh) = self.flat_shader.as_ref() {
+                            rep.flat_unclipped_cull = Some(Self::face_only_cull(
+                                ctx,
+                                sh,
+                                &self.pipeline_layout,
+                                &buffers,
+                                storage,
+                            ));
+                        }
+                    }
+                } else if let Some(aa) = self.section_aa.filter(|_| use_section_aa) {
+                    let (want_sf, want_se, want_fs) = if let Some(r) = self.repeated.as_ref() {
+                        (
+                            need_rep_faces
+                                && need_smooth
+                                && r.section.as_ref().is_none_or(|s| s.faces.is_none()),
+                            need_rep_edges && r.section.as_ref().is_none_or(|s| s.edges.is_none()),
+                            need_rep_faces && need_flat && r.flat_section.is_none(),
+                        )
+                    } else {
+                        (false, false, false)
+                    };
+                    if want_sf || want_se {
+                        self.ensure_section_shader(ctx.device, base_wgsl);
+                    }
+                    if want_fs && let Some(fw) = flat_wgsl {
+                        self.ensure_flat_section_shader(ctx.device, fw, use_either);
+                    }
+                    if (want_sf || want_se || want_fs)
+                        && let Some(rep) = self.repeated.as_mut()
+                    {
+                        #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+                        let _profile = iletki_wgpu::profiling::scope("pipelines.storage_section");
+                        if want_sf || want_se {
+                            let sec = rep.section.get_or_insert_with(ColorPipelines::default);
+                            if want_sf && let Some(sh) = self.section_shader.as_ref() {
+                                sec.faces = Some(Self::face_only(
+                                    ctx,
+                                    sh,
+                                    &self.pipeline_layout,
+                                    &buffers,
+                                    Some(aa),
+                                    false,
+                                    storage,
+                                ));
+                            }
+                            if want_se && let Some(sh) = self.section_shader.as_ref() {
+                                sec.edges = Some(Self::edge_only(
+                                    ctx,
+                                    sh,
+                                    &self.pipeline_layout,
+                                    &buffers,
+                                    Some(aa),
+                                    false,
+                                    storage,
+                                ));
+                            }
+                        }
+                        if want_fs && let Some(sh) = self.flat_section_shader.as_ref() {
+                            rep.flat_section = Some(Self::face_only(
+                                ctx,
+                                sh,
+                                &self.pipeline_layout,
+                                &buffers,
+                                Some(aa),
+                                false,
+                                storage,
+                            ));
+                        }
+                    }
+                } else {
+                    let (want_bf, want_be, want_fb) = if let Some(r) = self.repeated.as_ref() {
+                        (
+                            need_rep_faces && need_smooth && r.base.faces.is_none(),
+                            need_rep_edges && r.base.edges.is_none(),
+                            need_rep_faces && need_flat && r.flat_base.is_none(),
+                        )
+                    } else {
+                        (false, false, false)
+                    };
+                    if want_bf || want_be {
+                        self.ensure_shader(ctx.device, base_wgsl);
+                    }
+                    if want_fb && let Some(fw) = flat_wgsl {
+                        self.ensure_flat_shader(ctx.device, fw);
+                    }
+                    if (want_bf || want_be || want_fb)
+                        && let Some(rep) = self.repeated.as_mut()
+                    {
+                        #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+                        let _profile = iletki_wgpu::profiling::scope("pipelines.storage_color");
+                        if want_bf && let Some(sh) = self.shader.as_ref() {
+                            rep.base.faces = Some(Self::face_only(
+                                ctx,
+                                sh,
+                                &self.pipeline_layout,
+                                &buffers,
+                                None,
+                                false,
+                                storage,
+                            ));
+                        }
+                        if want_be && let Some(sh) = self.shader.as_ref() {
+                            rep.base.edges = Some(Self::edge_only(
+                                ctx,
+                                sh,
+                                &self.pipeline_layout,
+                                &buffers,
+                                None,
+                                false,
+                                storage,
+                            ));
+                        }
+                        if want_fb && let Some(sh) = self.flat_shader.as_ref() {
+                            rep.flat_base = Some(Self::face_only(
+                                ctx,
+                                sh,
+                                &self.pipeline_layout,
+                                &buffers,
+                                None,
+                                false,
+                                storage,
+                            ));
+                        }
+                    }
+                }
+            }
+            if need_rep_mask && storage {
+                let want_m1 = self.repeated.as_ref().is_some_and(|r| r.mask.is_none());
+                let want_m4 = ctx.msaa_samples == 4
+                    && !use_section_aa
+                    && self
+                        .repeated
+                        .as_ref()
+                        .is_some_and(|r| r.multisampled_mask.is_none());
+                let want_ms = ctx.msaa_samples == 4
+                    && use_section_aa
+                    && self
+                        .repeated
+                        .as_ref()
+                        .is_some_and(|r| r.section_mask.is_none());
+                if want_m1 || want_m4 {
+                    self.ensure_shader(ctx.device, base_wgsl);
+                }
+                if want_ms {
+                    self.ensure_section_shader(ctx.device, base_wgsl);
+                }
+                if (want_m1 || want_m4 || want_ms)
+                    && let Some(rep) = self.repeated.as_mut()
+                {
+                    #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+                    let _profile = iletki_wgpu::profiling::scope("pipelines.storage_pick_mask");
+                    let mask_buffers = [Some(vertex_layout.position()), Some(rep_slot_layout)];
+                    if want_m1 && let Some(sh) = self.shader.as_ref() {
+                        rep.mask = Some(mask_pipeline(
+                            ctx.device,
+                            sh,
+                            "vs_mask_storage",
+                            "fs_mask",
+                            1,
+                            &self.pipeline_layout,
+                            &mask_buffers,
+                        ));
+                    }
+                    if want_m4 && let Some(sh) = self.shader.as_ref() {
+                        rep.multisampled_mask = Some(mask_pipeline(
+                            ctx.device,
+                            sh,
+                            "vs_mask_storage",
+                            "fs_mask",
+                            4,
+                            &self.pipeline_layout,
+                            &mask_buffers,
+                        ));
+                    }
+                    if want_ms
+                        && let (Some(aa), Some(sh)) =
+                            (self.section_aa, self.section_shader.as_ref())
+                    {
+                        let (vertex, fragment) = match aa {
+                            SectionAa::Sampled => {
+                                ("vs_mask_storage_sampled", "fs_mask_sampled_pos")
+                            }
+                            SectionAa::Raster => ("vs_mask_storage_raster", "fs_mask_unclipped"),
+                        };
+                        rep.section_mask = Some(mask_pipeline(
+                            ctx.device,
+                            sh,
+                            vertex,
+                            fragment,
+                            4,
+                            &self.pipeline_layout,
+                            &mask_buffers,
+                        ));
+                    }
+                }
+            }
+        }
+
+        // 3. Outline mask pipelines for normal packed / storage pages.
+        if need_mask {
+            let want_m1 = self.mask.is_none();
+            let want_m4 =
+                ctx.msaa_samples == 4 && !use_section_aa && self.multisampled_mask.is_none();
+            let want_ms = ctx.msaa_samples == 4 && use_section_aa && self.section_mask.is_none();
+            if want_m1 || want_m4 {
+                self.ensure_shader(ctx.device, base_wgsl);
+            }
+            if want_ms {
+                self.ensure_section_shader(ctx.device, base_wgsl);
+            }
+            if want_m1 || want_m4 || want_ms {
+                #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+                let _profile = iletki_wgpu::profiling::scope("pipelines.storage_pick_mask");
+                let mask_vs = if storage {
+                    "vs_mask_storage"
+                } else {
+                    "vs_mask_batched"
                 };
-                mask_pipeline(
-                    ctx.device,
-                    shader,
-                    vertex,
-                    fragment,
-                    4,
-                    &self.pipeline_layout,
-                    &mask_buffers,
-                )
-            });
-            (Some(m1), m4, ms)
-        } else {
-            (None, None, None)
-        };
-        self.repeated = Some(RepeatedPipelines {
-            base: color(&self.shader, None, false),
-            unclipped: color(&self.shader, None, true),
-            unclipped_cull: Self::face_only_cull(
-                ctx,
-                &self.shader,
-                &self.pipeline_layout,
-                &buffers,
-                storage,
-            ),
-            flat_base: self
-                .flat_shader
-                .as_ref()
-                .map(|shader| face_only(shader, None, false)),
-            flat_unclipped: self
-                .flat_shader
-                .as_ref()
-                .map(|shader| face_only(shader, None, true)),
-            flat_unclipped_cull: self.flat_shader.as_ref().map(|shader| {
-                Self::face_only_cull(ctx, shader, &self.pipeline_layout, &buffers, storage)
-            }),
-            section: self
-                .section_shader
-                .as_ref()
-                .map(|(aa, shader)| color(shader, Some(*aa), false)),
-            flat_section: self
-                .flat_section_shader
-                .as_ref()
-                .map(|(aa, shader)| face_only(shader, Some(*aa), false)),
-            slots: ctx
-                .device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("iletki-3d repeated geometry slots"),
-                    contents: bytemuck::cast_slice(&slots),
-                    usage: wgpu::BufferUsages::VERTEX,
-                }),
-            mask,
-            multisampled_mask,
-            section_mask,
-        });
+                let mask_buffers = if storage {
+                    vec![Some(vertex_layout.position()), Some(slot_layout.clone())]
+                } else {
+                    let mut b = vertex_layout.buffers();
+                    b.push(Some(slot_layout.clone()));
+                    b
+                };
+                if want_m1 && let Some(sh) = self.shader.as_ref() {
+                    self.mask = Some(mask_pipeline(
+                        ctx.device,
+                        sh,
+                        mask_vs,
+                        "fs_mask",
+                        1,
+                        &self.pipeline_layout,
+                        &mask_buffers,
+                    ));
+                }
+                if want_m4 && let Some(sh) = self.shader.as_ref() {
+                    self.multisampled_mask = Some(mask_pipeline(
+                        ctx.device,
+                        sh,
+                        mask_vs,
+                        "fs_mask",
+                        4,
+                        &self.pipeline_layout,
+                        &mask_buffers,
+                    ));
+                }
+                if want_ms
+                    && let (Some(aa), Some(sh)) = (self.section_aa, self.section_shader.as_ref())
+                {
+                    let (vertex, fragment) = match (storage, aa) {
+                        (false, SectionAa::Sampled) => {
+                            ("vs_mesh_batched_sampled", "fs_mask_sampled")
+                        }
+                        (false, SectionAa::Raster) => {
+                            ("vs_mesh_batched_raster", "fs_mask_unclipped")
+                        }
+                        (true, SectionAa::Sampled) => {
+                            ("vs_mask_storage_sampled", "fs_mask_sampled_pos")
+                        }
+                        (true, SectionAa::Raster) => {
+                            ("vs_mask_storage_raster", "fs_mask_unclipped")
+                        }
+                    };
+                    self.section_mask = Some(mask_pipeline(
+                        ctx.device,
+                        sh,
+                        vertex,
+                        fragment,
+                        4,
+                        &self.pipeline_layout,
+                        &mask_buffers,
+                    ));
+                }
+            }
+        }
+
+        // 4. Pick pipelines.
+        if need_pick && self.pick_supported {
+            let want_clipped = demand.has_clip_planes && self.pick.is_none();
+            let want_unclipped = !demand.has_clip_planes && self.pick_unclipped.is_none();
+            if want_clipped || want_unclipped {
+                self.ensure_shader(ctx.device, base_wgsl);
+                #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+                let _profile = iletki_wgpu::profiling::scope("pipelines.storage_pick_mask");
+                let pick_vs = if storage {
+                    "vs_pick_storage"
+                } else {
+                    "vs_pick_batched"
+                };
+                let id_layout = wgpu::VertexBufferLayout {
+                    array_stride: size_of::<[u32; 2]>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![4 => Uint32x2],
+                };
+                let pick_buffers = [
+                    Some(vertex_layout.position()),
+                    Some(slot_layout),
+                    Some(id_layout),
+                ];
+                if want_clipped && let Some(sh) = self.shader.as_ref() {
+                    self.pick = Some(pick_pipeline(
+                        ctx.device,
+                        sh,
+                        pick_vs,
+                        "fs_pick",
+                        &self.pipeline_layout,
+                        &pick_buffers,
+                    ));
+                }
+                if want_unclipped && let Some(sh) = self.shader.as_ref() {
+                    self.pick_unclipped = Some(pick_pipeline(
+                        ctx.device,
+                        sh,
+                        pick_vs,
+                        "fs_pick_unclipped",
+                        &self.pipeline_layout,
+                        &pick_buffers,
+                    ));
+                }
+            }
+        }
     }
 
     pub(crate) fn select_cull_faces(
@@ -1322,36 +2539,39 @@ impl PackedPipelines {
         has_clip_planes: bool,
         backface_culling: bool,
     ) -> Option<CullFacePipelines<'_>> {
-        (!has_clip_planes && backface_culling).then(|| CullFacePipelines {
-            smooth: &self.unclipped_cull,
-            flat: self.flat_unclipped_cull.as_ref(),
-            repeated_smooth: self.repeated.as_ref().map(|r| &r.unclipped_cull),
-            repeated_flat: self
-                .repeated
-                .as_ref()
-                .and_then(|r| r.flat_unclipped_cull.as_ref()),
-        })
+        if has_clip_planes || !backface_culling {
+            return None;
+        }
+        let smooth = self.unclipped_cull.as_ref();
+        let flat = self.flat_unclipped_cull.as_ref();
+        let repeated_smooth = self
+            .repeated
+            .as_ref()
+            .and_then(|r| r.unclipped_cull.as_ref());
+        let repeated_flat = self
+            .repeated
+            .as_ref()
+            .and_then(|r| r.flat_unclipped_cull.as_ref());
+        (smooth.is_some() || flat.is_some() || repeated_smooth.is_some() || repeated_flat.is_some())
+            .then_some(CullFacePipelines {
+                smooth,
+                flat,
+                repeated_smooth,
+                repeated_flat,
+            })
     }
 
     pub(crate) fn select_color(
         &self,
         has_clip_planes: bool,
         antialiased_section: bool,
-    ) -> (&ColorPipelines, Option<&wgpu::RenderPipeline>) {
+    ) -> (Option<&ColorPipelines>, Option<&wgpu::RenderPipeline>) {
         if !has_clip_planes {
-            (&self.unclipped, self.flat_unclipped.as_ref())
+            (Some(&self.unclipped), self.flat_unclipped.as_ref())
+        } else if antialiased_section && self.section_aa.is_some() {
+            (self.section.as_ref(), self.flat_section.as_ref())
         } else {
-            let color = self
-                .section
-                .as_ref()
-                .filter(|_| antialiased_section)
-                .unwrap_or(&self.base);
-            let flat = self
-                .flat_section
-                .as_ref()
-                .filter(|_| antialiased_section)
-                .or(self.flat_base.as_ref());
-            (color, flat)
+            (Some(&self.base), self.flat_base.as_ref())
         }
     }
 
@@ -1360,29 +2580,29 @@ impl PackedPipelines {
         has_clip_planes: bool,
         antialiased_section: bool,
     ) -> Option<(
-        &ColorPipelines,
+        Option<&ColorPipelines>,
         Option<&wgpu::RenderPipeline>,
         &wgpu::Buffer,
     )> {
         let repeated = self.repeated.as_ref()?;
         if !has_clip_planes {
             Some((
-                &repeated.unclipped,
+                Some(&repeated.unclipped),
                 repeated.flat_unclipped.as_ref(),
                 &repeated.slots,
             ))
+        } else if antialiased_section && self.section_aa.is_some() {
+            Some((
+                repeated.section.as_ref(),
+                repeated.flat_section.as_ref(),
+                &repeated.slots,
+            ))
         } else {
-            let color = repeated
-                .section
-                .as_ref()
-                .filter(|_| antialiased_section)
-                .unwrap_or(&repeated.base);
-            let flat = repeated
-                .flat_section
-                .as_ref()
-                .filter(|_| antialiased_section)
-                .or(repeated.flat_base.as_ref());
-            Some((color, flat, &repeated.slots))
+            Some((
+                Some(&repeated.base),
+                repeated.flat_base.as_ref(),
+                &repeated.slots,
+            ))
         }
     }
 }
@@ -1391,7 +2611,6 @@ impl ScenePipelines {
     pub(crate) fn matches<W>(
         &self,
         ctx: &PrepareCtx<'_, W>,
-        section_aa: Option<SectionAa>,
         want_storage: bool,
         custom_lighting: bool,
     ) -> bool {
@@ -1399,8 +2618,11 @@ impl ScenePipelines {
             && self.format == ctx.color_format
             && self.depth_format == ctx.depth_format
             && self.msaa == ctx.msaa_samples
-            && (section_aa.is_none() || self.section.is_some())
             && self.storage.is_some() == want_storage
+    }
+
+    pub(crate) const fn supports_multisampled_mask(&self) -> bool {
+        self.msaa == 4
     }
 
     pub(crate) fn build<W>(
@@ -1411,35 +2633,10 @@ impl ScenePipelines {
         depth_write: bool,
         face_bias: u32,
     ) -> Self {
-        let _depth = depth_write::scope(depth_write);
-        let _bias = face_bias::scope(face_bias);
         let section_aa = SectionAa::for_viewport(ctx);
         let flat_support = provoking::detect_flat_support(ctx.device, ctx.queue);
         let use_either = flat_support.is_some_and(|s| s.use_either)
             || ctx.device.adapter_info().backend == wgpu::Backend::Gl;
-        let wgsl = provoking::adapt_flat_sampling(
-            &format!(
-                "{CAMERA_WGSL}\n{}",
-                crate::globals::mesh3d_with_globals(custom_lighting)
-            ),
-            use_either,
-        );
-        let shader = ctx
-            .device
-            .create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("iletki-3d mesh shader"),
-                source: wgpu::ShaderSource::Wgsl(wgsl.as_str().into()),
-            });
-        let flat_wgsl = flat_support
-            .as_ref()
-            .map(|_| provoking::make_flat_color_wgsl(&wgsl, use_either));
-        let flat_shader = flat_wgsl.as_ref().map(|source| {
-            ctx.device
-                .create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("iletki-3d flat mesh shader"),
-                    source: wgpu::ShaderSource::Wgsl(source.as_str().into()),
-                })
-        });
         let dynamic_uniforms = ctx
             .device
             .limits()
@@ -1476,533 +2673,10 @@ impl ScenePipelines {
                 immediate_size: 0,
             });
         let vertex_layout = VertexLayout::for_device(ctx.device);
-        let pick_layout = wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<[u32; 2]>() as wgpu::BufferAddress,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &wgpu::vertex_attr_array![3 => Uint32x2],
-        };
-
-        let face_layout = vertex_layout.buffers();
-        let lit = color_pipeline(
-            ctx,
-            &shader,
-            "vs_mesh",
-            "fs_lit",
-            &pipeline_layout,
-            &face_layout,
-            false,
-        );
-        let lit_unclipped = color_pipeline(
-            ctx,
-            &shader,
-            "vs_mesh",
-            "fs_lit_unclipped",
-            &pipeline_layout,
-            &face_layout,
-            false,
-        );
-        let lit_unclipped_cull = color_pipeline_with_cull(
-            ctx,
-            &shader,
-            "vs_mesh",
-            "fs_lit_unclipped",
-            &pipeline_layout,
-            &face_layout,
-            false,
-            Some(wgpu::Face::Back),
-        );
-        let lit_flat = flat_shader.as_ref().map(|shader| {
-            color_pipeline(
-                ctx,
-                shader,
-                "vs_mesh",
-                "fs_lit",
-                &pipeline_layout,
-                &face_layout,
-                false,
-            )
-        });
-        let lit_flat_unclipped = flat_shader.as_ref().map(|shader| {
-            color_pipeline(
-                ctx,
-                shader,
-                "vs_mesh",
-                "fs_lit_unclipped",
-                &pipeline_layout,
-                &face_layout,
-                false,
-            )
-        });
-        let lit_flat_unclipped_cull = flat_shader.as_ref().map(|shader| {
-            color_pipeline_with_cull(
-                ctx,
-                shader,
-                "vs_mesh",
-                "fs_lit_unclipped",
-                &pipeline_layout,
-                &face_layout,
-                false,
-                Some(wgpu::Face::Back),
-            )
-        });
-        let edge = color_pipeline(
-            ctx,
-            &shader,
-            "vs_edge",
-            "fs_edge",
-            &pipeline_layout,
-            &face_layout,
-            true,
-        );
-        let edge_unclipped = color_pipeline(
-            ctx,
-            &shader,
-            "vs_edge",
-            "fs_unlit",
-            &pipeline_layout,
-            &face_layout,
-            true,
-        );
-        let pick_buffers = [Some(vertex_layout.position()), Some(pick_layout)];
-        let pick = pick_pipeline(
-            ctx.device,
-            &shader,
-            "vs_mesh_pick",
-            "fs_pick",
-            &pipeline_layout,
-            &pick_buffers,
-        );
-        let pick_unclipped = pick_pipeline(
-            ctx.device,
-            &shader,
-            "vs_mesh_pick",
-            "fs_pick_unclipped",
-            &pipeline_layout,
-            &pick_buffers,
-        );
-
-        let build_packed = |is_storage: bool| -> PackedPipelines {
-            let layout = if is_storage {
-                storage_batch::bind_layout(ctx.device)
-            } else {
-                face_batch::bind_layout(ctx.device)
-            };
-            let pipeline_layout =
-                ctx.device
-                    .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                        label: Some(if is_storage {
-                            "iletki-3d storage geometry layout"
-                        } else {
-                            "iletki-3d packed geometry layout"
-                        }),
-                        bind_group_layouts: &[
-                            Some(ctx.camera_bind_group_layout),
-                            Some(&layout),
-                            None,
-                            Some(globals_layout),
-                        ],
-                        immediate_size: 0,
-                    });
-            let storage_wgsl = if is_storage {
-                crate::storage_batch::storage_wgsl()
-            } else {
-                String::new()
-            };
-            let extra_wgsl = if is_storage {
-                storage_wgsl.as_str()
-            } else {
-                include_str!("shaders/mesh3d_batched.wgsl")
-            };
-            let source = format!("{wgsl}\n{extra_wgsl}");
-            let shader = ctx
-                .device
-                .create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some(if is_storage {
-                        "iletki-3d storage geometry shader"
-                    } else {
-                        "iletki-3d packed geometry shader"
-                    }),
-                    source: wgpu::ShaderSource::Wgsl(source.as_str().into()),
-                });
-            let packed_flat_source = flat_wgsl.as_ref().map(|fw| format!("{fw}\n{extra_wgsl}"));
-            let packed_flat_shader = packed_flat_source.as_ref().map(|src| {
-                ctx.device
-                    .create_shader_module(wgpu::ShaderModuleDescriptor {
-                        label: Some(if is_storage {
-                            "iletki-3d storage flat geometry shader"
-                        } else {
-                            "iletki-3d packed flat geometry shader"
-                        }),
-                        source: wgpu::ShaderSource::Wgsl(src.as_str().into()),
-                    })
-            });
-            let slot_layout = wgpu::VertexBufferLayout {
-                array_stride: size_of::<u32>() as u64,
-                step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &wgpu::vertex_attr_array![3 => Uint32],
-            };
-            let mut buffers = face_layout.clone();
-            buffers.push(Some(slot_layout.clone()));
-            let base = PackedPipelines::color(
-                ctx,
-                &shader,
-                &pipeline_layout,
-                &buffers,
-                None,
-                false,
-                is_storage,
-            );
-            let unclipped = PackedPipelines::color(
-                ctx,
-                &shader,
-                &pipeline_layout,
-                &buffers,
-                None,
-                true,
-                is_storage,
-            );
-            let unclipped_cull = PackedPipelines::face_only_cull(
-                ctx,
-                &shader,
-                &pipeline_layout,
-                &buffers,
-                is_storage,
-            );
-            let flat_base = packed_flat_shader.as_ref().map(|sh| {
-                PackedPipelines::face_only(
-                    ctx,
-                    sh,
-                    &pipeline_layout,
-                    &buffers,
-                    None,
-                    false,
-                    is_storage,
-                )
-            });
-            let flat_unclipped = packed_flat_shader.as_ref().map(|sh| {
-                PackedPipelines::face_only(
-                    ctx,
-                    sh,
-                    &pipeline_layout,
-                    &buffers,
-                    None,
-                    true,
-                    is_storage,
-                )
-            });
-            let flat_unclipped_cull = packed_flat_shader.as_ref().map(|sh| {
-                PackedPipelines::face_only_cull(ctx, sh, &pipeline_layout, &buffers, is_storage)
-            });
-            let mask_vs = if is_storage {
-                "vs_mask_storage"
-            } else {
-                "vs_mask_batched"
-            };
-            let mask_buffers = if is_storage {
-                vec![Some(vertex_layout.position()), Some(slot_layout.clone())]
-            } else {
-                buffers.clone()
-            };
-            let mask = mask_pipeline(
-                ctx.device,
-                &shader,
-                mask_vs,
-                "fs_mask",
-                1,
-                &pipeline_layout,
-                &mask_buffers,
-            );
-            let multisampled_mask = (ctx.msaa_samples == 4).then(|| {
-                mask_pipeline(
-                    ctx.device,
-                    &shader,
-                    mask_vs,
-                    "fs_mask",
-                    4,
-                    &pipeline_layout,
-                    &mask_buffers,
-                )
-            });
-            let sampled_extra = if is_storage {
-                concat!(
-                    include_str!("shaders/mesh3d_sampled.wgsl"),
-                    "\n",
-                    include_str!("shaders/mesh3d_storage_sampled.wgsl")
-                )
-            } else {
-                concat!(
-                    include_str!("shaders/mesh3d_sampled.wgsl"),
-                    "\n",
-                    include_str!("shaders/mesh3d_batched_sampled.wgsl")
-                )
-            };
-            let raster_extra = if is_storage {
-                concat!(
-                    include_str!("shaders/mesh3d_raster.wgsl"),
-                    "\n",
-                    include_str!("shaders/mesh3d_storage_raster.wgsl")
-                )
-            } else {
-                concat!(
-                    include_str!("shaders/mesh3d_raster.wgsl"),
-                    "\n",
-                    include_str!("shaders/mesh3d_batched_raster.wgsl")
-                )
-            };
-            let section_shader = section_aa.map(|aa| {
-                (
-                    aa,
-                    aa.shader(ctx.device, &source, sampled_extra, raster_extra),
-                )
-            });
-            let flat_section_shader = section_aa.and_then(|aa| {
-                let base_src = packed_flat_source.as_ref()?;
-                let raw = aa.shader_source(base_src, sampled_extra, raster_extra);
-                let flat_src = provoking::make_flat_color_wgsl(&raw, use_either);
-                let module = ctx
-                    .device
-                    .create_shader_module(wgpu::ShaderModuleDescriptor {
-                        label: Some(if is_storage {
-                            "iletki-3d storage flat section shader"
-                        } else {
-                            "iletki-3d packed flat section shader"
-                        }),
-                        source: wgpu::ShaderSource::Wgsl(flat_src.into()),
-                    });
-                Some((aa, module))
-            });
-            let section = section_shader.as_ref().map(|(aa, shader)| {
-                PackedPipelines::color(
-                    ctx,
-                    shader,
-                    &pipeline_layout,
-                    &buffers,
-                    Some(*aa),
-                    false,
-                    is_storage,
-                )
-            });
-            let flat_section = flat_section_shader.as_ref().map(|(aa, shader)| {
-                PackedPipelines::face_only(
-                    ctx,
-                    shader,
-                    &pipeline_layout,
-                    &buffers,
-                    Some(*aa),
-                    false,
-                    is_storage,
-                )
-            });
-            let section_mask = section_shader.as_ref().map(|(aa, shader)| {
-                let (vertex, fragment) = match (is_storage, aa) {
-                    (false, SectionAa::Sampled) => ("vs_mesh_batched_sampled", "fs_mask_sampled"),
-                    (false, SectionAa::Raster) => ("vs_mesh_batched_raster", "fs_mask_unclipped"),
-                    (true, SectionAa::Sampled) => {
-                        ("vs_mask_storage_sampled", "fs_mask_sampled_pos")
-                    }
-                    (true, SectionAa::Raster) => ("vs_mask_storage_raster", "fs_mask_unclipped"),
-                };
-                mask_pipeline(
-                    ctx.device,
-                    shader,
-                    vertex,
-                    fragment,
-                    4,
-                    &pipeline_layout,
-                    &mask_buffers,
-                )
-            });
-            let limits = ctx.device.limits();
-            let pick_vs = if is_storage {
-                "vs_pick_storage"
-            } else {
-                "vs_pick_batched"
-            };
-            let (pick, pick_unclipped) =
-                if limits.max_vertex_buffers >= 3 && limits.max_vertex_attributes >= 5 {
-                    let id_layout = wgpu::VertexBufferLayout {
-                        array_stride: size_of::<[u32; 2]>() as u64,
-                        step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &wgpu::vertex_attr_array![4 => Uint32x2],
-                    };
-                    let pick_buffers = [
-                        Some(vertex_layout.position()),
-                        Some(slot_layout),
-                        Some(id_layout),
-                    ];
-                    (
-                        Some(pick_pipeline(
-                            ctx.device,
-                            &shader,
-                            pick_vs,
-                            "fs_pick",
-                            &pipeline_layout,
-                            &pick_buffers,
-                        )),
-                        Some(pick_pipeline(
-                            ctx.device,
-                            &shader,
-                            pick_vs,
-                            "fs_pick_unclipped",
-                            &pipeline_layout,
-                            &pick_buffers,
-                        )),
-                    )
-                } else {
-                    (None, None)
-                };
-            PackedPipelines {
-                pick,
-                pick_unclipped,
-                layout,
-                storage: is_storage,
-                base,
-                unclipped,
-                unclipped_cull,
-                flat_base,
-                flat_unclipped,
-                flat_unclipped_cull,
-                section,
-                flat_section,
-                pipeline_layout,
-                shader,
-                flat_shader: packed_flat_shader,
-                section_shader,
-                flat_section_shader,
-                repeated: None,
-                mask,
-                multisampled_mask,
-                section_mask,
-            }
-        };
-        let storage = want_storage.then(|| build_packed(true));
-        let packed =
-            (!want_storage && PageBuilder::supports(ctx.device)).then(|| build_packed(false));
-
-        let mask = mask_pipeline(
-            ctx.device,
-            &shader,
-            "vs_mask",
-            "fs_mask",
-            1,
-            &pipeline_layout,
-            &face_layout,
-        );
-        let multisampled_mask = (ctx.msaa_samples == 4).then(|| {
-            mask_pipeline(
-                ctx.device,
-                &shader,
-                "vs_mask",
-                "fs_mask",
-                4,
-                &pipeline_layout,
-                &face_layout,
-            )
-        });
-
-        let section = section_aa.map(|aa| {
-            let shader = aa.shader(
-                ctx.device,
-                &wgsl,
-                include_str!("shaders/mesh3d_sampled.wgsl"),
-                include_str!("shaders/mesh3d_raster.wgsl"),
-            );
-            let flat_sec_shader = flat_wgsl.as_ref().map(|fw| {
-                let raw = aa.shader_source(
-                    fw,
-                    include_str!("shaders/mesh3d_sampled.wgsl"),
-                    include_str!("shaders/mesh3d_raster.wgsl"),
-                );
-                let flat_src = provoking::make_flat_color_wgsl(&raw, use_either);
-                ctx.device
-                    .create_shader_module(wgpu::ShaderModuleDescriptor {
-                        label: Some("iletki-3d flat section shader"),
-                        source: wgpu::ShaderSource::Wgsl(flat_src.into()),
-                    })
-            });
-            match aa {
-                SectionAa::Sampled => SectionPipelines {
-                    lit: color_pipeline(
-                        ctx,
-                        &shader,
-                        "vs_mesh_sampled",
-                        "fs_lit_sampled",
-                        &pipeline_layout,
-                        &face_layout,
-                        false,
-                    ),
-                    lit_flat: flat_sec_shader.as_ref().map(|sh| {
-                        color_pipeline(
-                            ctx,
-                            sh,
-                            "vs_mesh_sampled",
-                            "fs_lit_sampled",
-                            &pipeline_layout,
-                            &face_layout,
-                            false,
-                        )
-                    }),
-                    edge: color_pipeline(
-                        ctx,
-                        &shader,
-                        "vs_edge_sampled",
-                        "fs_edge_sampled",
-                        &pipeline_layout,
-                        &face_layout,
-                        true,
-                    ),
-                    multisampled_mask: mask_pipeline(
-                        ctx.device,
-                        &shader,
-                        "vs_mesh_sampled",
-                        "fs_mask_sampled",
-                        4,
-                        &pipeline_layout,
-                        &face_layout,
-                    ),
-                },
-                SectionAa::Raster => SectionPipelines {
-                    lit: color_pipeline(
-                        ctx,
-                        &shader,
-                        "vs_mesh_raster",
-                        "fs_lit_raster",
-                        &pipeline_layout,
-                        &face_layout,
-                        false,
-                    ),
-                    lit_flat: flat_sec_shader.as_ref().map(|sh| {
-                        color_pipeline(
-                            ctx,
-                            sh,
-                            "vs_mesh_raster",
-                            "fs_lit_raster",
-                            &pipeline_layout,
-                            &face_layout,
-                            false,
-                        )
-                    }),
-                    edge: color_pipeline(
-                        ctx,
-                        &shader,
-                        "vs_edge_raster",
-                        "fs_unlit",
-                        &pipeline_layout,
-                        &face_layout,
-                        true,
-                    ),
-                    multisampled_mask: mask_pipeline(
-                        ctx.device,
-                        &shader,
-                        "vs_mesh_raster",
-                        "fs_mask_unclipped",
-                        4,
-                        &pipeline_layout,
-                        &face_layout,
-                    ),
-                },
-            }
-        });
+        let storage =
+            want_storage.then(|| PackedPipelines::new_lazy(ctx, true, globals_layout, section_aa));
+        let packed = (!want_storage && PageBuilder::supports(ctx.device))
+            .then(|| PackedPipelines::new_lazy(ctx, false, globals_layout, section_aa));
 
         Self {
             format: ctx.color_format,
@@ -2010,6 +2684,8 @@ impl ScenePipelines {
             msaa: ctx.msaa_samples,
             vertex_layout,
             flat_support,
+            use_either,
+            section_aa,
             object_layout,
             globals_layout: globals_layout.clone(),
             custom_lighting,
@@ -2019,23 +2695,559 @@ impl ScenePipelines {
             pipeline_layout,
             unclipped_mask: None,
             dynamic_uniforms,
-            lit,
-            lit_unclipped,
-            lit_unclipped_cull,
-            lit_flat,
-            lit_flat_unclipped,
-            lit_flat_unclipped_cull,
+            base_wgsl: None,
+            flat_wgsl: None,
+            direct_shader: None,
+            direct_flat_shader: None,
+            direct_section_shader: None,
+            direct_flat_section_shader: None,
+            lit: None,
+            lit_unclipped: None,
+            lit_unclipped_cull: None,
+            lit_flat: None,
+            lit_flat_unclipped: None,
+            lit_flat_unclipped_cull: None,
             packed,
             storage,
             select: None,
             materials: None,
-            section,
-            edge,
-            edge_unclipped,
-            mask,
-            multisampled_mask,
-            pick,
-            pick_unclipped,
+            section: None,
+            edge: None,
+            edge_unclipped: None,
+            mask: None,
+            multisampled_mask: None,
+            pick: None,
+            pick_unclipped: None,
+        }
+    }
+
+    fn ensure_base_wgsl(&mut self) {
+        if self.base_wgsl.is_none() {
+            let custom_lighting = self.custom_lighting;
+            let use_either = self.use_either;
+            self.base_wgsl = Some(provoking::adapt_flat_sampling(
+                &format!(
+                    "{CAMERA_WGSL}\n{}",
+                    crate::globals::mesh3d_with_globals(custom_lighting)
+                ),
+                use_either,
+            ));
+        }
+    }
+
+    fn ensure_flat_wgsl(&mut self) {
+        if self.flat_support.is_none() || self.flat_wgsl.is_some() {
+            return;
+        }
+        self.ensure_base_wgsl();
+        if let Some(base) = self.base_wgsl.as_deref() {
+            self.flat_wgsl = Some(provoking::make_flat_color_wgsl(base, self.use_either));
+        }
+    }
+
+    fn ensure_direct_shader(&mut self, device: &wgpu::Device) {
+        if self.direct_shader.is_none() {
+            self.ensure_base_wgsl();
+            if let Some(wgsl) = self.base_wgsl.as_deref() {
+                #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+                let _profile = iletki_wgpu::profiling::scope("pipelines.direct_shaders");
+                self.direct_shader =
+                    Some(device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some("iletki-3d mesh shader"),
+                        source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+                    }));
+            }
+        }
+    }
+
+    fn ensure_direct_flat_shader(&mut self, device: &wgpu::Device) {
+        if self.flat_support.is_none() || self.direct_flat_shader.is_some() {
+            return;
+        }
+        self.ensure_flat_wgsl();
+        if let Some(source) = self.flat_wgsl.as_deref() {
+            #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+            let _profile = iletki_wgpu::profiling::scope("pipelines.direct_shaders");
+            self.direct_flat_shader =
+                Some(device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("iletki-3d flat mesh shader"),
+                    source: wgpu::ShaderSource::Wgsl(source.into()),
+                }));
+        }
+    }
+
+    fn ensure_direct_section_shader(&mut self, device: &wgpu::Device) {
+        let Some(aa) = self.section_aa else {
+            return;
+        };
+        if self.direct_section_shader.is_none() {
+            self.ensure_base_wgsl();
+            if let Some(wgsl) = self.base_wgsl.as_deref() {
+                #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+                let _profile = iletki_wgpu::profiling::scope("pipelines.direct_section");
+                self.direct_section_shader = Some(aa.shader(
+                    device,
+                    wgsl,
+                    include_str!("shaders/mesh3d_sampled.wgsl"),
+                    include_str!("shaders/mesh3d_raster.wgsl"),
+                ));
+            }
+        }
+    }
+
+    fn ensure_direct_flat_section_shader(&mut self, device: &wgpu::Device) {
+        let Some(aa) = self.section_aa else {
+            return;
+        };
+        if self.flat_support.is_none() || self.direct_flat_section_shader.is_some() {
+            return;
+        }
+        self.ensure_flat_wgsl();
+        if let Some(fw) = self.flat_wgsl.as_deref() {
+            #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+            let _profile = iletki_wgpu::profiling::scope("pipelines.direct_section");
+            let raw = aa.shader_source(
+                fw,
+                include_str!("shaders/mesh3d_sampled.wgsl"),
+                include_str!("shaders/mesh3d_raster.wgsl"),
+            );
+            let flat_src = provoking::make_flat_color_wgsl(&raw, self.use_either);
+            self.direct_flat_section_shader =
+                Some(device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("iletki-3d flat section shader"),
+                    source: wgpu::ShaderSource::Wgsl(flat_src.into()),
+                }));
+        }
+    }
+
+    /// Compiles only the shader modules and render pipelines missing for `demand`.
+    pub(crate) fn ensure_for_demand<W>(&mut self, ctx: &PrepareCtx<'_, W>, demand: PipelineDemand) {
+        let _depth = depth_write::scope(self.depth_write);
+        let _bias = face_bias::scope(self.face_bias);
+        let need_smooth =
+            demand.has_smooth_faces || (demand.has_flat_faces && self.flat_support.is_none());
+        let need_flat = demand.has_flat_faces && self.flat_support.is_some();
+        let use_section_aa =
+            demand.has_clip_planes && demand.antialiased_section && self.section_aa.is_some();
+        let face_layout = self.vertex_layout.buffers();
+
+        // 1. Direct color / pick / mask pipelines.
+        let need_direct_color_faces = !demand.use_select
+            && !demand.picking
+            && demand.need_color_faces
+            && demand.need_direct_faces;
+        let need_direct_color_edges = !demand.use_select
+            && !demand.picking
+            && demand.need_color_edges
+            && demand.need_direct_edges;
+        let need_direct_mask = demand.has_selection && demand.need_direct_faces;
+
+        if need_direct_color_faces || need_direct_color_edges {
+            if !demand.has_clip_planes || demand.has_clip_exempt {
+                let want_unclipped_non_cull = need_direct_color_faces
+                    && (demand.need_non_cull_faces
+                        || (demand.has_clip_planes && demand.has_clip_exempt));
+                let want_lu =
+                    want_unclipped_non_cull && need_smooth && self.lit_unclipped.is_none();
+                let want_lc = need_direct_color_faces
+                    && !demand.has_clip_planes
+                    && demand.need_cull_faces
+                    && need_smooth
+                    && self.lit_unclipped_cull.is_none();
+                let want_eu = need_direct_color_edges && self.edge_unclipped.is_none();
+                let want_lfu =
+                    want_unclipped_non_cull && need_flat && self.lit_flat_unclipped.is_none();
+                let want_lfc = need_direct_color_faces
+                    && !demand.has_clip_planes
+                    && demand.need_cull_faces
+                    && need_flat
+                    && self.lit_flat_unclipped_cull.is_none();
+                if want_lu || want_lc || want_eu {
+                    self.ensure_direct_shader(ctx.device);
+                }
+                if want_lfu || want_lfc {
+                    self.ensure_direct_flat_shader(ctx.device);
+                }
+                if want_lu || want_lc || want_eu || want_lfu || want_lfc {
+                    #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+                    let _profile = iletki_wgpu::profiling::scope("pipelines.direct_color");
+                    if want_lu && let Some(sh) = self.direct_shader.as_ref() {
+                        self.lit_unclipped = Some(color_pipeline(
+                            ctx,
+                            sh,
+                            "vs_mesh",
+                            "fs_lit_unclipped",
+                            &self.pipeline_layout,
+                            &face_layout,
+                            false,
+                        ));
+                    }
+                    if want_lc && let Some(sh) = self.direct_shader.as_ref() {
+                        self.lit_unclipped_cull = Some(color_pipeline_with_cull(
+                            ctx,
+                            sh,
+                            "vs_mesh",
+                            "fs_lit_unclipped",
+                            &self.pipeline_layout,
+                            &face_layout,
+                            false,
+                            Some(wgpu::Face::Back),
+                        ));
+                    }
+                    if want_eu && let Some(sh) = self.direct_shader.as_ref() {
+                        self.edge_unclipped = Some(color_pipeline(
+                            ctx,
+                            sh,
+                            "vs_edge",
+                            "fs_unlit",
+                            &self.pipeline_layout,
+                            &face_layout,
+                            true,
+                        ));
+                    }
+                    if want_lfu && let Some(sh) = self.direct_flat_shader.as_ref() {
+                        self.lit_flat_unclipped = Some(color_pipeline(
+                            ctx,
+                            sh,
+                            "vs_mesh",
+                            "fs_lit_unclipped",
+                            &self.pipeline_layout,
+                            &face_layout,
+                            false,
+                        ));
+                    }
+                    if want_lfc && let Some(sh) = self.direct_flat_shader.as_ref() {
+                        self.lit_flat_unclipped_cull = Some(color_pipeline_with_cull(
+                            ctx,
+                            sh,
+                            "vs_mesh",
+                            "fs_lit_unclipped",
+                            &self.pipeline_layout,
+                            &face_layout,
+                            false,
+                            Some(wgpu::Face::Back),
+                        ));
+                    }
+                }
+            }
+            if demand.has_clip_planes {
+                if let Some(aa) = self.section_aa.filter(|_| use_section_aa) {
+                    let want_sl = need_direct_color_faces
+                        && need_smooth
+                        && self.section.as_ref().is_none_or(|s| s.lit.is_none());
+                    let want_slf = need_direct_color_faces
+                        && need_flat
+                        && self.section.as_ref().is_none_or(|s| s.lit_flat.is_none());
+                    let want_se = need_direct_color_edges
+                        && self.section.as_ref().is_none_or(|s| s.edge.is_none());
+                    if want_sl || want_se {
+                        self.ensure_direct_section_shader(ctx.device);
+                    }
+                    if want_slf {
+                        self.ensure_direct_flat_section_shader(ctx.device);
+                    }
+                    if want_sl || want_slf || want_se {
+                        #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+                        let _profile = iletki_wgpu::profiling::scope("pipelines.direct_section");
+                        let (face_vs, face_fs, edge_vs, edge_fs) = match aa {
+                            SectionAa::Sampled => (
+                                "vs_mesh_sampled",
+                                "fs_lit_sampled",
+                                "vs_edge_sampled",
+                                "fs_edge_sampled",
+                            ),
+                            SectionAa::Raster => (
+                                "vs_mesh_raster",
+                                "fs_lit_raster",
+                                "vs_edge_raster",
+                                "fs_unlit",
+                            ),
+                        };
+                        let sec = self.section.get_or_insert_with(SectionPipelines::default);
+                        if want_sl && let Some(sh) = self.direct_section_shader.as_ref() {
+                            sec.lit = Some(color_pipeline(
+                                ctx,
+                                sh,
+                                face_vs,
+                                face_fs,
+                                &self.pipeline_layout,
+                                &face_layout,
+                                false,
+                            ));
+                        }
+                        if want_slf && let Some(sh) = self.direct_flat_section_shader.as_ref() {
+                            sec.lit_flat = Some(color_pipeline(
+                                ctx,
+                                sh,
+                                face_vs,
+                                face_fs,
+                                &self.pipeline_layout,
+                                &face_layout,
+                                false,
+                            ));
+                        }
+                        if want_se && let Some(sh) = self.direct_section_shader.as_ref() {
+                            sec.edge = Some(color_pipeline(
+                                ctx,
+                                sh,
+                                edge_vs,
+                                edge_fs,
+                                &self.pipeline_layout,
+                                &face_layout,
+                                true,
+                            ));
+                        }
+                    }
+                } else {
+                    let want_l = need_direct_color_faces && need_smooth && self.lit.is_none();
+                    let want_lf = need_direct_color_faces && need_flat && self.lit_flat.is_none();
+                    let want_e = need_direct_color_edges && self.edge.is_none();
+                    if want_l || want_e {
+                        self.ensure_direct_shader(ctx.device);
+                    }
+                    if want_lf {
+                        self.ensure_direct_flat_shader(ctx.device);
+                    }
+                    if want_l || want_lf || want_e {
+                        #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+                        let _profile = iletki_wgpu::profiling::scope("pipelines.direct_color");
+                        if want_l && let Some(sh) = self.direct_shader.as_ref() {
+                            self.lit = Some(color_pipeline(
+                                ctx,
+                                sh,
+                                "vs_mesh",
+                                "fs_lit",
+                                &self.pipeline_layout,
+                                &face_layout,
+                                false,
+                            ));
+                        }
+                        if want_lf && let Some(sh) = self.direct_flat_shader.as_ref() {
+                            self.lit_flat = Some(color_pipeline(
+                                ctx,
+                                sh,
+                                "vs_mesh",
+                                "fs_lit",
+                                &self.pipeline_layout,
+                                &face_layout,
+                                false,
+                            ));
+                        }
+                        if want_e && let Some(sh) = self.direct_shader.as_ref() {
+                            self.edge = Some(color_pipeline(
+                                ctx,
+                                sh,
+                                "vs_edge",
+                                "fs_edge",
+                                &self.pipeline_layout,
+                                &face_layout,
+                                true,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        if demand.need_direct_pick {
+            let want_p = demand.has_clip_planes && self.pick.is_none();
+            let want_pu = (!demand.has_clip_planes || demand.has_clip_exempt)
+                && self.pick_unclipped.is_none();
+            if want_p || want_pu {
+                self.ensure_direct_shader(ctx.device);
+                if let Some(sh) = self.direct_shader.as_ref() {
+                    #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+                    let _profile = iletki_wgpu::profiling::scope("pipelines.direct_pick_mask");
+                    let pick_layout = wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<[u32; 2]>() as wgpu::BufferAddress,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &wgpu::vertex_attr_array![3 => Uint32x2],
+                    };
+                    let pick_buffers = [Some(self.vertex_layout.position()), Some(pick_layout)];
+                    if want_p {
+                        self.pick = Some(pick_pipeline(
+                            ctx.device,
+                            sh,
+                            "vs_mesh_pick",
+                            "fs_pick",
+                            &self.pipeline_layout,
+                            &pick_buffers,
+                        ));
+                    }
+                    if want_pu {
+                        self.pick_unclipped = Some(pick_pipeline(
+                            ctx.device,
+                            sh,
+                            "vs_mesh_pick",
+                            "fs_pick_unclipped",
+                            &self.pipeline_layout,
+                            &pick_buffers,
+                        ));
+                    }
+                }
+            }
+        }
+
+        if need_direct_mask {
+            let want_m1 = self.mask.is_none();
+            let want_m4 = self.msaa == 4 && !use_section_aa && self.multisampled_mask.is_none();
+            let want_ms = self.msaa == 4
+                && use_section_aa
+                && self
+                    .section
+                    .as_ref()
+                    .is_none_or(|s| s.multisampled_mask.is_none());
+            if want_m1 || want_m4 {
+                self.ensure_direct_shader(ctx.device);
+            }
+            if want_ms {
+                self.ensure_direct_section_shader(ctx.device);
+            }
+            if want_m1 || want_m4 || want_ms {
+                #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+                let _profile = iletki_wgpu::profiling::scope("pipelines.direct_pick_mask");
+                if want_m1 && let Some(sh) = self.direct_shader.as_ref() {
+                    self.mask = Some(mask_pipeline(
+                        ctx.device,
+                        sh,
+                        "vs_mask",
+                        "fs_mask",
+                        1,
+                        &self.pipeline_layout,
+                        &face_layout,
+                    ));
+                }
+                if want_m4 && let Some(sh) = self.direct_shader.as_ref() {
+                    self.multisampled_mask = Some(mask_pipeline(
+                        ctx.device,
+                        sh,
+                        "vs_mask",
+                        "fs_mask",
+                        4,
+                        &self.pipeline_layout,
+                        &face_layout,
+                    ));
+                }
+                if want_ms
+                    && let (Some(aa), Some(sh)) =
+                        (self.section_aa, self.direct_section_shader.as_ref())
+                {
+                    let (vs, fs) = match aa {
+                        SectionAa::Sampled => ("vs_mesh_sampled", "fs_mask_sampled"),
+                        SectionAa::Raster => ("vs_mesh_raster", "fs_mask_unclipped"),
+                    };
+                    let sec = self.section.get_or_insert_with(SectionPipelines::default);
+                    sec.multisampled_mask = Some(mask_pipeline(
+                        ctx.device,
+                        sh,
+                        vs,
+                        fs,
+                        4,
+                        &self.pipeline_layout,
+                        &face_layout,
+                    ));
+                }
+            }
+        }
+
+        // 2. Storage / packed pipelines.
+        let need_storage_color_faces = !demand.use_select
+            && !demand.picking
+            && demand.need_color_faces
+            && demand.need_storage_faces;
+        let need_storage_color_edges = !demand.use_select
+            && !demand.picking
+            && demand.need_color_edges
+            && demand.need_storage_edges;
+        let need_storage_rep_faces = !demand.use_select
+            && !demand.picking
+            && demand.need_color_faces
+            && demand.need_repeated_faces;
+        let need_storage_rep_edges = !demand.use_select
+            && !demand.picking
+            && demand.need_color_edges
+            && demand.need_repeated_edges;
+        let need_storage_mask = demand.has_selection && demand.need_storage_faces;
+        let need_storage_rep_mask = demand.has_selection && demand.need_repeated_mask;
+
+        let need_packed_color_faces = !demand.use_select
+            && !demand.picking
+            && demand.need_color_faces
+            && demand.need_packed_faces;
+        let need_packed_color_edges = !demand.use_select
+            && !demand.picking
+            && demand.need_color_edges
+            && demand.need_packed_edges;
+        let need_packed_mask = demand.has_selection && demand.need_packed_faces;
+
+        let any_storage_work = self.storage.is_some()
+            && (need_storage_color_faces
+                || need_storage_color_edges
+                || demand.need_storage_pick
+                || need_storage_mask
+                || need_storage_rep_faces
+                || need_storage_rep_edges
+                || need_storage_rep_mask);
+        let any_packed_work = self.packed.is_some()
+            && (need_packed_color_faces
+                || need_packed_color_edges
+                || demand.need_packed_pick
+                || need_packed_mask
+                || need_storage_rep_faces
+                || need_storage_rep_edges);
+
+        if any_storage_work || any_packed_work {
+            self.ensure_base_wgsl();
+            if need_flat {
+                self.ensure_flat_wgsl();
+            }
+            let vertex_layout = self.vertex_layout;
+            let use_either = self.use_either;
+            if any_storage_work
+                && let (Some(storage), Some(base_wgsl)) =
+                    (self.storage.as_mut(), self.base_wgsl.as_deref())
+            {
+                storage.ensure_for_demand(
+                    ctx,
+                    vertex_layout,
+                    base_wgsl,
+                    self.flat_wgsl.as_deref(),
+                    use_either,
+                    need_storage_color_faces,
+                    need_storage_color_edges,
+                    demand.need_storage_pick,
+                    need_storage_mask,
+                    need_storage_rep_faces,
+                    need_storage_rep_edges,
+                    need_storage_rep_mask,
+                    demand,
+                );
+            }
+            if any_packed_work
+                && let (Some(packed), Some(base_wgsl)) =
+                    (self.packed.as_mut(), self.base_wgsl.as_deref())
+            {
+                packed.ensure_for_demand(
+                    ctx,
+                    vertex_layout,
+                    base_wgsl,
+                    self.flat_wgsl.as_deref(),
+                    use_either,
+                    need_packed_color_faces,
+                    need_packed_color_edges,
+                    demand.need_packed_pick,
+                    need_packed_mask,
+                    need_storage_rep_faces,
+                    need_storage_rep_edges,
+                    false,
+                    demand,
+                );
+            }
+        }
+
+        // 3. Color-frame selection MRT pipelines (only when selection attachment is active).
+        if demand.use_select && !demand.picking {
+            self.ensure_select_for_demand(ctx, demand);
         }
     }
 
@@ -2080,375 +3292,337 @@ impl ScenePipelines {
         self.unclipped_mask = Some((single, multisampled));
     }
 
-    pub(crate) fn ensure_select<W>(&mut self, ctx: &PrepareCtx<'_, W>) {
-        let _depth = depth_write::scope(self.depth_write);
-        let _bias = face_bias::scope(self.face_bias);
-        let section_aa = SectionAa::for_viewport(ctx);
-        if self
-            .select
-            .as_ref()
-            .is_some_and(|sel| section_aa.is_none() || sel.section.is_some())
-        {
+    fn ensure_select_for_demand<W>(&mut self, ctx: &PrepareCtx<'_, W>, demand: PipelineDemand) {
+        let section_aa = self.section_aa;
+        let has_storage = self.storage.is_some();
+        let custom_lighting = self.custom_lighting;
+        let use_either = self.use_either;
+        let flat_supported = self.flat_support.is_some();
+        let need_smooth = demand.has_smooth_faces || (demand.has_flat_faces && !flat_supported);
+        let need_flat = demand.has_flat_faces && flat_supported;
+        let use_section_aa =
+            demand.has_clip_planes && demand.antialiased_section && section_aa.is_some();
+
+        let sel = self.select.get_or_insert_with(|| SelectPipelines {
+            base_wgsl: None,
+            flat_wgsl: None,
+            direct_shader: None,
+            direct_flat_shader: None,
+            direct_section_shader: None,
+            direct_flat_section_shader: None,
+            lit: None,
+            lit_unclipped: None,
+            lit_unclipped_cull: None,
+            lit_flat: None,
+            lit_flat_unclipped: None,
+            lit_flat_unclipped_cull: None,
+            edge: None,
+            edge_unclipped: None,
+            section: None,
+            storage: has_storage.then(|| StorageSelectPipelines::empty(section_aa)),
+        });
+
+        let need_direct_faces = demand.need_color_faces && demand.need_direct_faces;
+        let need_direct_edges = demand.need_color_edges && demand.need_direct_edges;
+        let need_storage_any = sel.storage.is_some()
+            && ((demand.need_color_faces
+                && (demand.need_storage_faces || demand.need_repeated_faces))
+                || (demand.need_color_edges
+                    && (demand.need_storage_edges || demand.need_repeated_edges)));
+
+        if !need_direct_faces && !need_direct_edges && !need_storage_any {
             return;
         }
-        let use_either = self.flat_support.is_some_and(|s| s.use_either)
-            || ctx.device.adapter_info().backend == wgpu::Backend::Gl;
-        let base_wgsl = provoking::adapt_flat_sampling(
-            &format!(
-                "{CAMERA_WGSL}\n{}\n{}",
-                crate::globals::mesh3d_with_globals(self.custom_lighting),
-                include_str!("shaders/mesh3d_select.wgsl")
-            ),
-            use_either,
-        );
-        let shader = ctx
-            .device
-            .create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("iletki-3d selection MRT shader"),
-                source: wgpu::ShaderSource::Wgsl(base_wgsl.as_str().into()),
-            });
-        let flat_wgsl = self
-            .flat_support
-            .as_ref()
-            .map(|_| provoking::make_flat_color_wgsl(&base_wgsl, use_either));
-        let flat_shader = flat_wgsl.as_ref().map(|source| {
-            ctx.device
-                .create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("iletki-3d flat selection MRT shader"),
-                    source: wgpu::ShaderSource::Wgsl(source.as_str().into()),
-                })
-        });
+
+        if sel.base_wgsl.is_none() {
+            sel.base_wgsl = Some(provoking::adapt_flat_sampling(
+                &format!(
+                    "{CAMERA_WGSL}\n{}\n{}",
+                    crate::globals::mesh3d_with_globals(custom_lighting),
+                    include_str!("shaders/mesh3d_select.wgsl")
+                ),
+                use_either,
+            ));
+        }
+        if need_flat
+            && sel.flat_wgsl.is_none()
+            && let Some(base) = sel.base_wgsl.as_deref()
+        {
+            sel.flat_wgsl = Some(provoking::make_flat_color_wgsl(base, use_either));
+        }
+
         let face_layout = self.vertex_layout.buffers();
-        let lit = color_select_pipeline(
-            ctx,
-            &shader,
-            "vs_mesh_select",
-            "fs_lit_select",
-            &self.pipeline_layout,
-            &face_layout,
-            false,
-        );
-        let lit_unclipped = color_select_pipeline(
-            ctx,
-            &shader,
-            "vs_mesh_select",
-            "fs_lit_select_unclipped",
-            &self.pipeline_layout,
-            &face_layout,
-            false,
-        );
-        let lit_unclipped_cull = color_select_pipeline_with_cull(
-            ctx,
-            &shader,
-            "vs_mesh_select",
-            "fs_lit_select_unclipped",
-            &self.pipeline_layout,
-            &face_layout,
-            false,
-            Some(wgpu::Face::Back),
-        );
-        let lit_flat = flat_shader.as_ref().map(|sh| {
-            color_select_pipeline(
-                ctx,
-                sh,
-                "vs_mesh_select",
-                "fs_lit_select",
-                &self.pipeline_layout,
-                &face_layout,
-                false,
-            )
-        });
-        let lit_flat_unclipped = flat_shader.as_ref().map(|sh| {
-            color_select_pipeline(
-                ctx,
-                sh,
-                "vs_mesh_select",
-                "fs_lit_select_unclipped",
-                &self.pipeline_layout,
-                &face_layout,
-                false,
-            )
-        });
-        let lit_flat_unclipped_cull = flat_shader.as_ref().map(|sh| {
-            color_select_pipeline_with_cull(
-                ctx,
-                sh,
-                "vs_mesh_select",
-                "fs_lit_select_unclipped",
-                &self.pipeline_layout,
-                &face_layout,
-                false,
-                Some(wgpu::Face::Back),
-            )
-        });
-        let edge = color_select_pipeline(
-            ctx,
-            &shader,
-            "vs_edge_select",
-            "fs_edge_select",
-            &self.pipeline_layout,
-            &face_layout,
-            true,
-        );
-        let edge_unclipped = color_select_pipeline(
-            ctx,
-            &shader,
-            "vs_edge_select",
-            "fs_unlit_select",
-            &self.pipeline_layout,
-            &face_layout,
-            true,
-        );
-
-        let sampled_direct = concat!(
-            include_str!("shaders/mesh3d_sampled.wgsl"),
-            "\n",
-            include_str!("shaders/mesh3d_select_sampled.wgsl")
-        );
-        let raster_direct = concat!(
-            include_str!("shaders/mesh3d_raster.wgsl"),
-            "\n",
-            include_str!("shaders/mesh3d_select_raster.wgsl")
-        );
-        let section = section_aa.map(|aa| {
-            let sec_shader = aa.shader(ctx.device, &base_wgsl, sampled_direct, raster_direct);
-            let flat_sec_shader = flat_wgsl.as_ref().map(|fw| {
-                let raw = aa.shader_source(fw, sampled_direct, raster_direct);
-                let flat_src = provoking::make_flat_color_wgsl(&raw, use_either);
-                ctx.device
-                    .create_shader_module(wgpu::ShaderModuleDescriptor {
-                        label: Some("iletki-3d flat section selection MRT shader"),
-                        source: wgpu::ShaderSource::Wgsl(flat_src.into()),
-                    })
-            });
-            match aa {
-                SectionAa::Sampled => SectionSelectPipelines {
-                    lit: color_select_pipeline(
+        if need_direct_faces || need_direct_edges {
+            if !demand.has_clip_planes || demand.has_clip_exempt {
+                let want_unclipped_non_cull = need_direct_faces
+                    && (demand.need_non_cull_faces
+                        || (demand.has_clip_planes && demand.has_clip_exempt));
+                let want_lu = want_unclipped_non_cull && need_smooth && sel.lit_unclipped.is_none();
+                let want_lc = need_direct_faces
+                    && !demand.has_clip_planes
+                    && demand.need_cull_faces
+                    && need_smooth
+                    && sel.lit_unclipped_cull.is_none();
+                let want_eu = need_direct_edges && sel.edge_unclipped.is_none();
+                let want_lfu =
+                    want_unclipped_non_cull && need_flat && sel.lit_flat_unclipped.is_none();
+                let want_lfc = need_direct_faces
+                    && !demand.has_clip_planes
+                    && demand.need_cull_faces
+                    && need_flat
+                    && sel.lit_flat_unclipped_cull.is_none();
+                if (want_lu || want_lc || want_eu)
+                    && sel.direct_shader.is_none()
+                    && let Some(src) = sel.base_wgsl.as_deref()
+                {
+                    sel.direct_shader = Some(ctx.device.create_shader_module(
+                        wgpu::ShaderModuleDescriptor {
+                            label: Some("iletki-3d selection MRT shader"),
+                            source: wgpu::ShaderSource::Wgsl(src.into()),
+                        },
+                    ));
+                }
+                if (want_lfu || want_lfc)
+                    && sel.direct_flat_shader.is_none()
+                    && let Some(src) = sel.flat_wgsl.as_deref()
+                {
+                    sel.direct_flat_shader = Some(ctx.device.create_shader_module(
+                        wgpu::ShaderModuleDescriptor {
+                            label: Some("iletki-3d flat selection MRT shader"),
+                            source: wgpu::ShaderSource::Wgsl(src.into()),
+                        },
+                    ));
+                }
+                if want_lu && let Some(sh) = sel.direct_shader.as_ref() {
+                    sel.lit_unclipped = Some(color_select_pipeline(
                         ctx,
-                        &sec_shader,
-                        "vs_mesh_select_sampled",
-                        "fs_lit_select_sampled",
+                        sh,
+                        "vs_mesh_select",
+                        "fs_lit_select_unclipped",
                         &self.pipeline_layout,
                         &face_layout,
                         false,
-                    ),
-                    lit_flat: flat_sec_shader.as_ref().map(|sh| {
-                        color_select_pipeline(
-                            ctx,
-                            sh,
-                            "vs_mesh_select_sampled",
-                            "fs_lit_select_sampled",
-                            &self.pipeline_layout,
-                            &face_layout,
-                            false,
-                        )
-                    }),
-                    edge: color_select_pipeline(
+                    ));
+                }
+                if want_lc && let Some(sh) = sel.direct_shader.as_ref() {
+                    sel.lit_unclipped_cull = Some(color_select_pipeline_with_cull(
                         ctx,
-                        &sec_shader,
-                        "vs_edge_select_sampled",
-                        "fs_edge_select_sampled",
-                        &self.pipeline_layout,
-                        &face_layout,
-                        true,
-                    ),
-                },
-                SectionAa::Raster => SectionSelectPipelines {
-                    lit: color_select_pipeline(
-                        ctx,
-                        &sec_shader,
-                        "vs_mesh_select_raster",
-                        "fs_lit_select_raster",
+                        sh,
+                        "vs_mesh_select",
+                        "fs_lit_select_unclipped",
                         &self.pipeline_layout,
                         &face_layout,
                         false,
-                    ),
-                    lit_flat: flat_sec_shader.as_ref().map(|sh| {
-                        color_select_pipeline(
-                            ctx,
-                            sh,
-                            "vs_mesh_select_raster",
-                            "fs_lit_select_raster",
-                            &self.pipeline_layout,
-                            &face_layout,
-                            false,
-                        )
-                    }),
-                    edge: color_select_pipeline(
+                        Some(wgpu::Face::Back),
+                    ));
+                }
+                if want_eu && let Some(sh) = sel.direct_shader.as_ref() {
+                    sel.edge_unclipped = Some(color_select_pipeline(
                         ctx,
-                        &sec_shader,
-                        "vs_edge_select_raster",
-                        "fs_unlit_select_raster",
+                        sh,
+                        "vs_edge_select",
+                        "fs_unlit_select",
                         &self.pipeline_layout,
                         &face_layout,
                         true,
-                    ),
-                },
+                    ));
+                }
+                if want_lfu && let Some(sh) = sel.direct_flat_shader.as_ref() {
+                    sel.lit_flat_unclipped = Some(color_select_pipeline(
+                        ctx,
+                        sh,
+                        "vs_mesh_select",
+                        "fs_lit_select_unclipped",
+                        &self.pipeline_layout,
+                        &face_layout,
+                        false,
+                    ));
+                }
+                if want_lfc && let Some(sh) = sel.direct_flat_shader.as_ref() {
+                    sel.lit_flat_unclipped_cull = Some(color_select_pipeline_with_cull(
+                        ctx,
+                        sh,
+                        "vs_mesh_select",
+                        "fs_lit_select_unclipped",
+                        &self.pipeline_layout,
+                        &face_layout,
+                        false,
+                        Some(wgpu::Face::Back),
+                    ));
+                }
             }
-        });
-
-        let storage = self.storage.as_ref().map(|storage_pl| {
-            let storage_base = crate::storage_batch::storage_wgsl();
-            let storage_src = format!(
-                "{base_wgsl}\n{storage_base}\n{}",
-                include_str!("shaders/mesh3d_storage_select.wgsl")
-            );
-            let shader = ctx
-                .device
-                .create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("iletki-3d storage selection MRT shader"),
-                    source: wgpu::ShaderSource::Wgsl(storage_src.as_str().into()),
-                });
-            let flat_storage_src = flat_wgsl.as_ref().map(|fw| {
-                format!(
-                    "{fw}\n{storage_base}\n{}",
-                    include_str!("shaders/mesh3d_storage_select.wgsl")
-                )
-            });
-            let flat_shader = flat_storage_src.as_ref().map(|src| {
-                ctx.device
-                    .create_shader_module(wgpu::ShaderModuleDescriptor {
-                        label: Some("iletki-3d storage flat selection MRT shader"),
-                        source: wgpu::ShaderSource::Wgsl(src.as_str().into()),
-                    })
-            });
-            let mut buffers = face_layout.clone();
-            buffers.push(Some(wgpu::VertexBufferLayout {
-                array_stride: size_of::<u32>() as u64,
-                step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &wgpu::vertex_attr_array![3 => Uint32],
-            }));
-            let base = StorageSelectPipelines::color(
-                ctx,
-                &shader,
-                &storage_pl.pipeline_layout,
-                &buffers,
-                None,
-                false,
-            );
-            let unclipped = StorageSelectPipelines::color(
-                ctx,
-                &shader,
-                &storage_pl.pipeline_layout,
-                &buffers,
-                None,
-                true,
-            );
-            let unclipped_cull = StorageSelectPipelines::face_only_cull(
-                ctx,
-                &shader,
-                &storage_pl.pipeline_layout,
-                &buffers,
-            );
-            let flat_base = flat_shader.as_ref().map(|sh| {
-                StorageSelectPipelines::face_only(
-                    ctx,
-                    sh,
-                    &storage_pl.pipeline_layout,
-                    &buffers,
-                    None,
-                    false,
-                )
-            });
-            let flat_unclipped = flat_shader.as_ref().map(|sh| {
-                StorageSelectPipelines::face_only(
-                    ctx,
-                    sh,
-                    &storage_pl.pipeline_layout,
-                    &buffers,
-                    None,
-                    true,
-                )
-            });
-            let flat_unclipped_cull = flat_shader.as_ref().map(|sh| {
-                StorageSelectPipelines::face_only_cull(
-                    ctx,
-                    sh,
-                    &storage_pl.pipeline_layout,
-                    &buffers,
-                )
-            });
-            let sampled_extra = concat!(
-                include_str!("shaders/mesh3d_sampled.wgsl"),
-                "\n",
-                include_str!("shaders/mesh3d_select_sampled.wgsl"),
-                "\n",
-                include_str!("shaders/mesh3d_storage_select_sampled.wgsl")
-            );
-            let raster_extra = concat!(
-                include_str!("shaders/mesh3d_raster.wgsl"),
-                "\n",
-                include_str!("shaders/mesh3d_select_raster.wgsl"),
-                "\n",
-                include_str!("shaders/mesh3d_storage_select_raster.wgsl")
-            );
-            let section_shader = section_aa.map(|aa| {
-                (
-                    aa,
-                    aa.shader(ctx.device, &storage_src, sampled_extra, raster_extra),
-                )
-            });
-            let flat_section_shader = section_aa.and_then(|aa| {
-                let base_src = flat_storage_src.as_ref()?;
-                let raw = aa.shader_source(base_src, sampled_extra, raster_extra);
-                let flat_src = provoking::make_flat_color_wgsl(&raw, use_either);
-                let module = ctx
-                    .device
-                    .create_shader_module(wgpu::ShaderModuleDescriptor {
-                        label: Some("iletki-3d storage flat section selection MRT shader"),
-                        source: wgpu::ShaderSource::Wgsl(flat_src.into()),
-                    });
-                Some((aa, module))
-            });
-            let section = section_shader.as_ref().map(|(aa, sh)| {
-                StorageSelectPipelines::color(
-                    ctx,
-                    sh,
-                    &storage_pl.pipeline_layout,
-                    &buffers,
-                    Some(*aa),
-                    false,
-                )
-            });
-            let flat_section = flat_section_shader.as_ref().map(|(aa, sh)| {
-                StorageSelectPipelines::face_only(
-                    ctx,
-                    sh,
-                    &storage_pl.pipeline_layout,
-                    &buffers,
-                    Some(*aa),
-                    false,
-                )
-            });
-            StorageSelectPipelines {
-                base,
-                unclipped,
-                unclipped_cull,
-                flat_base,
-                flat_unclipped,
-                flat_unclipped_cull,
-                section,
-                flat_section,
-                shader,
-                flat_shader,
-                section_shader,
-                flat_section_shader,
-                repeated: None,
+            if demand.has_clip_planes {
+                if let Some(aa) = section_aa.filter(|_| use_section_aa) {
+                    let want_sl = need_direct_faces
+                        && need_smooth
+                        && sel.section.as_ref().is_none_or(|s| s.lit.is_none());
+                    let want_slf = need_direct_faces
+                        && need_flat
+                        && sel.section.as_ref().is_none_or(|s| s.lit_flat.is_none());
+                    let want_se =
+                        need_direct_edges && sel.section.as_ref().is_none_or(|s| s.edge.is_none());
+                    let sampled_direct = concat!(
+                        include_str!("shaders/mesh3d_sampled.wgsl"),
+                        "\n",
+                        include_str!("shaders/mesh3d_select_sampled.wgsl")
+                    );
+                    let raster_direct = concat!(
+                        include_str!("shaders/mesh3d_raster.wgsl"),
+                        "\n",
+                        include_str!("shaders/mesh3d_select_raster.wgsl")
+                    );
+                    if (want_sl || want_se)
+                        && sel.direct_section_shader.is_none()
+                        && let Some(base) = sel.base_wgsl.as_deref()
+                    {
+                        sel.direct_section_shader =
+                            Some(aa.shader(ctx.device, base, sampled_direct, raster_direct));
+                    }
+                    if want_slf
+                        && sel.direct_flat_section_shader.is_none()
+                        && let Some(fw) = sel.flat_wgsl.as_deref()
+                    {
+                        let raw = aa.shader_source(fw, sampled_direct, raster_direct);
+                        let flat_src = provoking::make_flat_color_wgsl(&raw, use_either);
+                        sel.direct_flat_section_shader = Some(ctx.device.create_shader_module(
+                            wgpu::ShaderModuleDescriptor {
+                                label: Some("iletki-3d flat section selection MRT shader"),
+                                source: wgpu::ShaderSource::Wgsl(flat_src.into()),
+                            },
+                        ));
+                    }
+                    if want_sl || want_slf || want_se {
+                        let (face_vs, face_fs, edge_vs, edge_fs) = match aa {
+                            SectionAa::Sampled => (
+                                "vs_mesh_select_sampled",
+                                "fs_lit_select_sampled",
+                                "vs_edge_select_sampled",
+                                "fs_edge_select_sampled",
+                            ),
+                            SectionAa::Raster => (
+                                "vs_mesh_select_raster",
+                                "fs_lit_select_raster",
+                                "vs_edge_select_raster",
+                                "fs_unlit_select_raster",
+                            ),
+                        };
+                        let sec = sel
+                            .section
+                            .get_or_insert_with(SectionSelectPipelines::default);
+                        if want_sl && let Some(sh) = sel.direct_section_shader.as_ref() {
+                            sec.lit = Some(color_select_pipeline(
+                                ctx,
+                                sh,
+                                face_vs,
+                                face_fs,
+                                &self.pipeline_layout,
+                                &face_layout,
+                                false,
+                            ));
+                        }
+                        if want_slf && let Some(sh) = sel.direct_flat_section_shader.as_ref() {
+                            sec.lit_flat = Some(color_select_pipeline(
+                                ctx,
+                                sh,
+                                face_vs,
+                                face_fs,
+                                &self.pipeline_layout,
+                                &face_layout,
+                                false,
+                            ));
+                        }
+                        if want_se && let Some(sh) = sel.direct_section_shader.as_ref() {
+                            sec.edge = Some(color_select_pipeline(
+                                ctx,
+                                sh,
+                                edge_vs,
+                                edge_fs,
+                                &self.pipeline_layout,
+                                &face_layout,
+                                true,
+                            ));
+                        }
+                    }
+                } else {
+                    let want_l = need_direct_faces && need_smooth && sel.lit.is_none();
+                    let want_lf = need_direct_faces && need_flat && sel.lit_flat.is_none();
+                    let want_e = need_direct_edges && sel.edge.is_none();
+                    if (want_l || want_e)
+                        && sel.direct_shader.is_none()
+                        && let Some(src) = sel.base_wgsl.as_deref()
+                    {
+                        sel.direct_shader = Some(ctx.device.create_shader_module(
+                            wgpu::ShaderModuleDescriptor {
+                                label: Some("iletki-3d selection MRT shader"),
+                                source: wgpu::ShaderSource::Wgsl(src.into()),
+                            },
+                        ));
+                    }
+                    if want_lf
+                        && sel.direct_flat_shader.is_none()
+                        && let Some(src) = sel.flat_wgsl.as_deref()
+                    {
+                        sel.direct_flat_shader = Some(ctx.device.create_shader_module(
+                            wgpu::ShaderModuleDescriptor {
+                                label: Some("iletki-3d flat selection MRT shader"),
+                                source: wgpu::ShaderSource::Wgsl(src.into()),
+                            },
+                        ));
+                    }
+                    if want_l && let Some(sh) = sel.direct_shader.as_ref() {
+                        sel.lit = Some(color_select_pipeline(
+                            ctx,
+                            sh,
+                            "vs_mesh_select",
+                            "fs_lit_select",
+                            &self.pipeline_layout,
+                            &face_layout,
+                            false,
+                        ));
+                    }
+                    if want_lf && let Some(sh) = sel.direct_flat_shader.as_ref() {
+                        sel.lit_flat = Some(color_select_pipeline(
+                            ctx,
+                            sh,
+                            "vs_mesh_select",
+                            "fs_lit_select",
+                            &self.pipeline_layout,
+                            &face_layout,
+                            false,
+                        ));
+                    }
+                    if want_e && let Some(sh) = sel.direct_shader.as_ref() {
+                        sel.edge = Some(color_select_pipeline(
+                            ctx,
+                            sh,
+                            "vs_edge_select",
+                            "fs_edge_select",
+                            &self.pipeline_layout,
+                            &face_layout,
+                            true,
+                        ));
+                    }
+                }
             }
-        });
+        }
 
-        self.select = Some(SelectPipelines {
-            lit,
-            lit_unclipped,
-            lit_unclipped_cull,
-            lit_flat,
-            lit_flat_unclipped,
-            lit_flat_unclipped_cull,
-            edge,
-            edge_unclipped,
-            section,
-            storage,
-        });
+        if need_storage_any
+            && let (Some(st_sel), Some(storage_pl), Some(base_wgsl)) = (
+                sel.storage.as_mut(),
+                self.storage.as_ref(),
+                sel.base_wgsl.as_deref(),
+            )
+        {
+            st_sel.ensure_for_demand(
+                ctx,
+                self.vertex_layout,
+                &storage_pl.pipeline_layout,
+                base_wgsl,
+                sel.flat_wgsl.as_deref(),
+                use_either,
+                demand,
+            );
+        }
     }
 
     /// Lazily compiles material-aware pipelines (direct `@group(2)` + storage `@group(1) @binding(3)`

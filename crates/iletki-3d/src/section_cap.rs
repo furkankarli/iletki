@@ -418,11 +418,16 @@ pub(crate) struct SectionCapPipelines {
     color_format: wgpu::TextureFormat,
     depth_format: wgpu::TextureFormat,
     msaa_samples: u32,
+    vertex_layout: VertexLayout,
     has_storage: bool,
     has_packed: bool,
+    use_clip_distances: bool,
+    base_wgsl: String,
     pub(crate) plane_layout: wgpu::BindGroupLayout,
     pub(crate) quad_layout: wgpu::BindGroupLayout,
-    pub(crate) direct_stencil: wgpu::RenderPipeline,
+    storage_shader: Option<wgpu::ShaderModule>,
+    storage_pl_layout: Option<wgpu::PipelineLayout>,
+    pub(crate) direct_stencil: Option<wgpu::RenderPipeline>,
     pub(crate) packed_stencil: Option<wgpu::RenderPipeline>,
     pub(crate) storage_stencil: Option<wgpu::RenderPipeline>,
     pub(crate) storage_repeated_stencil: Option<wgpu::RenderPipeline>,
@@ -448,9 +453,8 @@ impl SectionCapPipelines {
     pub(crate) fn build<W>(
         ctx: &PrepareCtx<'_, W>,
         vertex_layout: VertexLayout,
-        object_layout: &wgpu::BindGroupLayout,
-        packed_layout: Option<&wgpu::BindGroupLayout>,
-        storage_layout: Option<&wgpu::BindGroupLayout>,
+        has_packed: bool,
+        has_storage: bool,
         use_either_flat: bool,
     ) -> Self {
         let use_clip_distances = ctx
@@ -492,210 +496,6 @@ impl SectionCapPipelines {
             &format!("{CAMERA_WGSL}\n{}", crate::globals::mesh3d_with_stub()),
             use_either_flat,
         );
-        let stencil_prefix = if use_clip_distances {
-            "enable clip_distances;\n"
-        } else {
-            ""
-        };
-        let stencil_helper = if use_clip_distances {
-            include_str!("shaders/section_cap_stencil_raster.wgsl")
-        } else {
-            include_str!("shaders/section_cap_stencil_discard.wgsl")
-        };
-
-        let make_stencil_pipeline =
-            |label: &str,
-             shader: &wgpu::ShaderModule,
-             vs_entry: &str,
-             layout: &wgpu::PipelineLayout,
-             buffers: &[Option<wgpu::VertexBufferLayout<'_>>]| {
-                let fragment = (!use_clip_distances).then_some(wgpu::FragmentState {
-                    module: shader,
-                    entry_point: Some("fs_cap_stencil"),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    targets: &[],
-                });
-                ctx.device
-                    .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                        label: Some(label),
-                        layout: Some(layout),
-                        vertex: wgpu::VertexState {
-                            module: shader,
-                            entry_point: Some(vs_entry),
-                            compilation_options: wgpu::PipelineCompilationOptions::default(),
-                            buffers,
-                        },
-                        fragment,
-                        primitive: wgpu::PrimitiveState {
-                            topology: wgpu::PrimitiveTopology::TriangleList,
-                            front_face: wgpu::FrontFace::Ccw,
-                            cull_mode: None,
-                            ..wgpu::PrimitiveState::default()
-                        },
-                        depth_stencil: Some(wgpu::DepthStencilState {
-                            format: ctx.depth_format,
-                            depth_write_enabled: Some(false),
-                            depth_compare: Some(wgpu::CompareFunction::Always),
-                            stencil: wgpu::StencilState {
-                                front: wgpu::StencilFaceState {
-                                    compare: wgpu::CompareFunction::Always,
-                                    fail_op: wgpu::StencilOperation::Keep,
-                                    depth_fail_op: wgpu::StencilOperation::Keep,
-                                    pass_op: wgpu::StencilOperation::DecrementWrap,
-                                },
-                                back: wgpu::StencilFaceState {
-                                    compare: wgpu::CompareFunction::Always,
-                                    fail_op: wgpu::StencilOperation::Keep,
-                                    depth_fail_op: wgpu::StencilOperation::Keep,
-                                    pass_op: wgpu::StencilOperation::IncrementWrap,
-                                },
-                                read_mask: 0xFF,
-                                write_mask: 0xFF,
-                            },
-                            bias: wgpu::DepthBiasState::default(),
-                        }),
-                        multisample: wgpu::MultisampleState {
-                            count: ctx.msaa_samples,
-                            ..wgpu::MultisampleState::default()
-                        },
-                        multiview_mask: None,
-                        cache: None,
-                    })
-            };
-
-        // Direct stencil pipeline (@group(1) = object_layout, @group(2) = plane_layout).
-        let direct_src = format!(
-            "{stencil_prefix}{base_wgsl}\n{stencil_helper}\n\
-             @vertex\n\
-             fn vs_cap_stencil_direct(@location(0) position: vec3<f32>) -> CapStencilOut {{\n\
-                 return cap_stencil_vertex(position, object);\n\
-             }}\n"
-        );
-        let direct_shader = ctx
-            .device
-            .create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("iletki-3d direct section cap stencil shader"),
-                source: wgpu::ShaderSource::Wgsl(direct_src.into()),
-            });
-        let direct_pipeline_layout =
-            ctx.device
-                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                    label: Some("iletki-3d direct section cap stencil layout"),
-                    bind_group_layouts: &[
-                        Some(ctx.camera_bind_group_layout),
-                        Some(object_layout),
-                        Some(&plane_layout),
-                    ],
-                    immediate_size: 0,
-                });
-        let pos_only = [Some(vertex_layout.position())];
-        let direct_stencil = make_stencil_pipeline(
-            "iletki-3d direct section cap stencil",
-            &direct_shader,
-            "vs_cap_stencil_direct",
-            &direct_pipeline_layout,
-            &pos_only,
-        );
-
-        let slot_vertex_layout = wgpu::VertexBufferLayout {
-            array_stride: size_of::<u32>() as u64,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &wgpu::vertex_attr_array![3 => Uint32],
-        };
-        let slot_instance_layout = wgpu::VertexBufferLayout {
-            array_stride: size_of::<u32>() as u64,
-            step_mode: wgpu::VertexStepMode::Instance,
-            attributes: &wgpu::vertex_attr_array![3 => Uint32],
-        };
-        let pos_and_slot_vertex = [Some(vertex_layout.position()), Some(slot_vertex_layout)];
-        let pos_and_slot_instance = [Some(vertex_layout.position()), Some(slot_instance_layout)];
-
-        // Packed fallback stencil pipeline (@group(1) = packed_layout, @group(2) = plane_layout).
-        let packed_stencil = packed_layout.map(|layout| {
-            let src = format!(
-                "{stencil_prefix}{base_wgsl}\n{}\n{stencil_helper}\n\
-                 @vertex\n\
-                 fn vs_cap_stencil_batched(@location(0) position: vec3<f32>, @location(3) slot: u32) -> CapStencilOut {{\n\
-                     return cap_stencil_vertex(position, page_objects[slot]);\n\
-                 }}\n",
-                include_str!("shaders/mesh3d_batched.wgsl")
-            );
-            let shader = ctx
-                .device
-                .create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("iletki-3d packed section cap stencil shader"),
-                    source: wgpu::ShaderSource::Wgsl(src.into()),
-                });
-            let pl_layout = ctx
-                .device
-                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                    label: Some("iletki-3d packed section cap stencil layout"),
-                    bind_group_layouts: &[
-                        Some(ctx.camera_bind_group_layout),
-                        Some(layout),
-                        Some(&plane_layout),
-                    ],
-                    immediate_size: 0,
-                });
-            make_stencil_pipeline(
-                "iletki-3d packed section cap stencil",
-                &shader,
-                "vs_cap_stencil_batched",
-                &pl_layout,
-                &pos_and_slot_vertex,
-            )
-        });
-
-        // Storage & repeated-instance stencil pipelines (@group(1) = storage_layout, @group(2) = plane_layout).
-        let (storage_stencil, storage_repeated_stencil) = match storage_layout {
-            Some(layout) => {
-                let src = format!(
-                    "{stencil_prefix}{base_wgsl}\n{}\n{stencil_helper}\n\
-                     @vertex\n\
-                     fn vs_cap_stencil_storage(@location(0) position: vec3<f32>, @location(3) slot: u32) -> CapStencilOut {{\n\
-                         let st = load_storage_transform(slot);\n\
-                         if (!st.visible) {{\n\
-                             return cap_stencil_hidden();\n\
-                         }}\n\
-                         return cap_stencil_vertex(position, st.placement);\n\
-                     }}\n",
-                    crate::storage_batch::storage_wgsl()
-                );
-                let shader = ctx
-                    .device
-                    .create_shader_module(wgpu::ShaderModuleDescriptor {
-                        label: Some("iletki-3d storage section cap stencil shader"),
-                        source: wgpu::ShaderSource::Wgsl(src.into()),
-                    });
-                let pl_layout =
-                    ctx.device
-                        .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                            label: Some("iletki-3d storage section cap stencil layout"),
-                            bind_group_layouts: &[
-                                Some(ctx.camera_bind_group_layout),
-                                Some(layout),
-                                Some(&plane_layout),
-                            ],
-                            immediate_size: 0,
-                        });
-                let per_vert = make_stencil_pipeline(
-                    "iletki-3d storage section cap stencil",
-                    &shader,
-                    "vs_cap_stencil_storage",
-                    &pl_layout,
-                    &pos_and_slot_vertex,
-                );
-                let per_inst = make_stencil_pipeline(
-                    "iletki-3d repeated section cap stencil",
-                    &shader,
-                    "vs_cap_stencil_storage",
-                    &pl_layout,
-                    &pos_and_slot_instance,
-                );
-                (Some(per_vert), Some(per_inst))
-            }
-            None => (None, None),
-        };
 
         // Pass B: Plane-aligned cap quad pipeline.
         let quad_src = format!(
@@ -726,16 +526,280 @@ impl SectionCapPipelines {
             color_format: ctx.color_format,
             depth_format: ctx.depth_format,
             msaa_samples: ctx.msaa_samples,
-            has_storage: storage_layout.is_some(),
-            has_packed: packed_layout.is_some(),
+            vertex_layout,
+            has_storage,
+            has_packed,
+            use_clip_distances,
+            base_wgsl,
             plane_layout,
             quad_layout,
-            direct_stencil,
-            packed_stencil,
-            storage_stencil,
-            storage_repeated_stencil,
+            storage_shader: None,
+            storage_pl_layout: None,
+            direct_stencil: None,
+            packed_stencil: None,
+            storage_stencil: None,
+            storage_repeated_stencil: None,
             cap_quad,
             colors: None,
+        }
+    }
+
+    fn make_stencil_pipeline<W>(
+        &self,
+        ctx: &PrepareCtx<'_, W>,
+        label: &str,
+        shader: &wgpu::ShaderModule,
+        vs_entry: &str,
+        layout: &wgpu::PipelineLayout,
+        buffers: &[Option<wgpu::VertexBufferLayout<'_>>],
+    ) -> wgpu::RenderPipeline {
+        let fragment = (!self.use_clip_distances).then_some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_cap_stencil"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[],
+        });
+        ctx.device
+            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(layout),
+                vertex: wgpu::VertexState {
+                    module: shader,
+                    entry_point: Some(vs_entry),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers,
+                },
+                fragment,
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: None,
+                    ..wgpu::PrimitiveState::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: self.depth_format,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(wgpu::CompareFunction::Always),
+                    stencil: wgpu::StencilState {
+                        front: wgpu::StencilFaceState {
+                            compare: wgpu::CompareFunction::Always,
+                            fail_op: wgpu::StencilOperation::Keep,
+                            depth_fail_op: wgpu::StencilOperation::Keep,
+                            pass_op: wgpu::StencilOperation::DecrementWrap,
+                        },
+                        back: wgpu::StencilFaceState {
+                            compare: wgpu::CompareFunction::Always,
+                            fail_op: wgpu::StencilOperation::Keep,
+                            depth_fail_op: wgpu::StencilOperation::Keep,
+                            pass_op: wgpu::StencilOperation::IncrementWrap,
+                        },
+                        read_mask: 0xFF,
+                        write_mask: 0xFF,
+                    },
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState {
+                    count: self.msaa_samples,
+                    ..wgpu::MultisampleState::default()
+                },
+                multiview_mask: None,
+                cache: None,
+            })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn ensure_stencils<W>(
+        &mut self,
+        ctx: &PrepareCtx<'_, W>,
+        object_layout: &wgpu::BindGroupLayout,
+        packed_layout: Option<&wgpu::BindGroupLayout>,
+        storage_layout: Option<&wgpu::BindGroupLayout>,
+        need_direct: bool,
+        need_packed: bool,
+        need_storage: bool,
+        need_storage_repeated: bool,
+    ) {
+        let stencil_prefix = if self.use_clip_distances {
+            "enable clip_distances;\n"
+        } else {
+            ""
+        };
+        let stencil_helper = if self.use_clip_distances {
+            include_str!("shaders/section_cap_stencil_raster.wgsl")
+        } else {
+            include_str!("shaders/section_cap_stencil_discard.wgsl")
+        };
+
+        if need_direct && self.direct_stencil.is_none() {
+            let direct_src = format!(
+                "{stencil_prefix}{}\n{stencil_helper}\n\
+                 @vertex\n\
+                 fn vs_cap_stencil_direct(@location(0) position: vec3<f32>) -> CapStencilOut {{\n\
+                     return cap_stencil_vertex(position, object);\n\
+                 }}\n",
+                self.base_wgsl,
+            );
+            let direct_shader = ctx
+                .device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("iletki-3d direct section cap stencil shader"),
+                    source: wgpu::ShaderSource::Wgsl(direct_src.into()),
+                });
+            let direct_pipeline_layout =
+                ctx.device
+                    .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                        label: Some("iletki-3d direct section cap stencil layout"),
+                        bind_group_layouts: &[
+                            Some(ctx.camera_bind_group_layout),
+                            Some(object_layout),
+                            Some(&self.plane_layout),
+                        ],
+                        immediate_size: 0,
+                    });
+            let pos_only = [Some(self.vertex_layout.position())];
+            self.direct_stencil = Some(self.make_stencil_pipeline(
+                ctx,
+                "iletki-3d direct section cap stencil",
+                &direct_shader,
+                "vs_cap_stencil_direct",
+                &direct_pipeline_layout,
+                &pos_only,
+            ));
+        }
+
+        if need_packed
+            && self.packed_stencil.is_none()
+            && let Some(layout) = packed_layout
+        {
+            let src = format!(
+                "{stencil_prefix}{}\n{}\n{stencil_helper}\n\
+                 @vertex\n\
+                 fn vs_cap_stencil_batched(@location(0) position: vec3<f32>, @location(3) slot: u32) -> CapStencilOut {{\n\
+                     return cap_stencil_vertex(position, page_objects[slot]);\n\
+                 }}\n",
+                self.base_wgsl,
+                include_str!("shaders/mesh3d_batched.wgsl")
+            );
+            let shader = ctx
+                .device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("iletki-3d packed section cap stencil shader"),
+                    source: wgpu::ShaderSource::Wgsl(src.into()),
+                });
+            let pl_layout = ctx
+                .device
+                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("iletki-3d packed section cap stencil layout"),
+                    bind_group_layouts: &[
+                        Some(ctx.camera_bind_group_layout),
+                        Some(layout),
+                        Some(&self.plane_layout),
+                    ],
+                    immediate_size: 0,
+                });
+            let slot_vertex_layout = wgpu::VertexBufferLayout {
+                array_stride: size_of::<u32>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &wgpu::vertex_attr_array![3 => Uint32],
+            };
+            let pos_and_slot_vertex = [
+                Some(self.vertex_layout.position()),
+                Some(slot_vertex_layout),
+            ];
+            self.packed_stencil = Some(self.make_stencil_pipeline(
+                ctx,
+                "iletki-3d packed section cap stencil",
+                &shader,
+                "vs_cap_stencil_batched",
+                &pl_layout,
+                &pos_and_slot_vertex,
+            ));
+        }
+
+        let want_storage = need_storage && self.storage_stencil.is_none();
+        let want_rep = need_storage_repeated && self.storage_repeated_stencil.is_none();
+        if (want_storage || want_rep)
+            && let Some(layout) = storage_layout
+        {
+            if self.storage_shader.is_none() {
+                let src = format!(
+                    "{stencil_prefix}{}\n{}\n{stencil_helper}\n\
+                     @vertex\n\
+                     fn vs_cap_stencil_storage(@location(0) position: vec3<f32>, @location(3) slot: u32) -> CapStencilOut {{\n\
+                         let st = load_storage_transform(slot);\n\
+                         if (!st.visible) {{\n\
+                             return cap_stencil_hidden();\n\
+                         }}\n\
+                         return cap_stencil_vertex(position, st.placement);\n\
+                     }}\n",
+                    self.base_wgsl,
+                    crate::storage_batch::storage_wgsl()
+                );
+                self.storage_shader = Some(ctx.device.create_shader_module(
+                    wgpu::ShaderModuleDescriptor {
+                        label: Some("iletki-3d storage section cap stencil shader"),
+                        source: wgpu::ShaderSource::Wgsl(src.into()),
+                    },
+                ));
+            }
+            if self.storage_pl_layout.is_none() {
+                self.storage_pl_layout = Some(ctx.device.create_pipeline_layout(
+                    &wgpu::PipelineLayoutDescriptor {
+                        label: Some("iletki-3d storage section cap stencil layout"),
+                        bind_group_layouts: &[
+                            Some(ctx.camera_bind_group_layout),
+                            Some(layout),
+                            Some(&self.plane_layout),
+                        ],
+                        immediate_size: 0,
+                    },
+                ));
+            }
+            if let (Some(shader), Some(pl_layout)) = (
+                self.storage_shader.as_ref(),
+                self.storage_pl_layout.as_ref(),
+            ) {
+                if want_storage {
+                    let slot_vertex_layout = wgpu::VertexBufferLayout {
+                        array_stride: size_of::<u32>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &wgpu::vertex_attr_array![3 => Uint32],
+                    };
+                    let pos_and_slot_vertex = [
+                        Some(self.vertex_layout.position()),
+                        Some(slot_vertex_layout),
+                    ];
+                    let pl = self.make_stencil_pipeline(
+                        ctx,
+                        "iletki-3d storage section cap stencil",
+                        shader,
+                        "vs_cap_stencil_storage",
+                        pl_layout,
+                        &pos_and_slot_vertex,
+                    );
+                    self.storage_stencil = Some(pl);
+                }
+                if want_rep {
+                    let slot_instance_layout = wgpu::VertexBufferLayout {
+                        array_stride: size_of::<u32>() as u64,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes: &wgpu::vertex_attr_array![3 => Uint32],
+                    };
+                    let pos_and_slot_instance = [
+                        Some(self.vertex_layout.position()),
+                        Some(slot_instance_layout),
+                    ];
+                    let pl = self.make_stencil_pipeline(
+                        ctx,
+                        "iletki-3d repeated section cap stencil",
+                        shader,
+                        "vs_cap_stencil_storage",
+                        pl_layout,
+                        &pos_and_slot_instance,
+                    );
+                    self.storage_repeated_stencil = Some(pl);
+                }
+            }
         }
     }
 }

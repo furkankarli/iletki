@@ -84,21 +84,42 @@ struct WideEdgeParamsGpu {
 }
 
 /// Pipelines of one pass (visible or hidden edges) for one colour-target layout (plain, or with
-/// the selection-ID attachment).
+/// the selection-ID attachment). Every variant compiles lazily on first demand.
+#[derive(Default)]
 pub(crate) struct WideEdgeTargets {
-    pub(crate) direct: wgpu::RenderPipeline,
-    pub(crate) direct_unclipped: wgpu::RenderPipeline,
-    /// Packed pages and repeated pages (storage transforms only).
-    pub(crate) page: Option<(wgpu::RenderPipeline, wgpu::RenderPipeline)>,
-    /// Packed pages and repeated pages without section clipping.
-    pub(crate) page_unclipped: Option<(wgpu::RenderPipeline, wgpu::RenderPipeline)>,
+    pub(crate) direct: Option<wgpu::RenderPipeline>,
+    pub(crate) direct_unclipped: Option<wgpu::RenderPipeline>,
+    /// Packed pages (storage transforms only).
+    pub(crate) page: Option<wgpu::RenderPipeline>,
+    /// Repeated pages (storage transforms only).
+    pub(crate) repeated: Option<wgpu::RenderPipeline>,
+    /// Packed pages without section clipping.
+    pub(crate) page_unclipped: Option<wgpu::RenderPipeline>,
+    /// Repeated pages without section clipping.
+    pub(crate) repeated_unclipped: Option<wgpu::RenderPipeline>,
+}
+
+/// Demand mask telling [`WideEdges::ensure_pipelines`] which exact variants this frame uses.
+#[derive(Clone, Copy)]
+pub(crate) struct WideEdgeDemand {
+    pub(crate) select: bool,
+    pub(crate) has_clips: bool,
+    pub(crate) need_visible: bool,
+    pub(crate) need_hidden: bool,
+    pub(crate) has_direct: bool,
+    pub(crate) has_clip_exempt_direct: bool,
+    pub(crate) has_pages: bool,
+    pub(crate) has_repeated: bool,
 }
 
 pub(crate) struct WideEdgePipelines {
+    base_wgsl: String,
+    direct_parts: Option<(wgpu::ShaderModule, wgpu::PipelineLayout)>,
+    storage_parts: Option<(wgpu::ShaderModule, wgpu::PipelineLayout)>,
     pub(crate) plain: WideEdgeTargets,
     pub(crate) select: WideEdgeTargets,
-    /// Hidden edges ([`crate::HiddenEdgeStyle`]), built while the style has them.
-    pub(crate) hidden: Option<(WideEdgeTargets, WideEdgeTargets)>,
+    /// Hidden edges ([`crate::HiddenEdgeStyle`]), lazily populated when hidden edges are enabled.
+    pub(crate) hidden: (WideEdgeTargets, WideEdgeTargets),
 }
 
 /// What the pipelines were built for.
@@ -109,7 +130,6 @@ struct PipelineKey {
     msaa: u32,
     custom_lighting: bool,
     storage: bool,
-    hidden: bool,
 }
 
 /// A layer's wide-edge state: the parameter uniform, shared quad pattern index buffer,
@@ -263,7 +283,8 @@ impl WideEdges {
         }
     }
 
-    /// Builds the pipelines unless they match `ctx` and the layer's shading already.
+    /// Ensures only the exact wide/hidden edge pipeline variants demanded by `demand` are compiled.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn ensure_pipelines<W>(
         &mut self,
         ctx: &PrepareCtx<'_, W>,
@@ -271,7 +292,7 @@ impl WideEdges {
         globals_layout: &wgpu::BindGroupLayout,
         custom_lighting: bool,
         storage: bool,
-        hidden: bool,
+        demand: WideEdgeDemand,
     ) {
         let key = PipelineKey {
             color: ctx.color_format,
@@ -279,48 +300,77 @@ impl WideEdges {
             msaa: ctx.msaa_samples,
             custom_lighting,
             storage,
-            hidden,
         };
-        if self.pipelines.as_ref().is_some_and(|(k, _)| *k == key) {
-            return;
-        }
-        let base = format!(
-            "{CAMERA_WGSL}\n{}\n{}",
-            crate::globals::mesh3d_with_globals(custom_lighting),
-            include_str!("shaders/wide_edges.wgsl")
-        );
-        let module = |label, source: String| {
-            ctx.device
-                .create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some(label),
-                    source: wgpu::ShaderSource::Wgsl(source.into()),
-                })
-        };
-        let direct_shader = module(
-            "iletki-3d wide edge shader",
-            format!("{base}\n{}", include_str!("shaders/wide_edges_direct.wgsl")),
-        );
-        let direct_layout = ctx
-            .device
-            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("iletki-3d wide edge layout"),
-                bind_group_layouts: &[
-                    Some(ctx.camera_bind_group_layout),
-                    Some(object_layout),
-                    Some(&self.layout),
-                    Some(globals_layout),
-                ],
-                immediate_size: 0,
-            });
-        let storage_parts = storage.then(|| {
-            let shader = module(
-                "iletki-3d wide edge storage shader",
-                format!(
-                    "{base}\n{}\n{}",
-                    crate::storage_batch::storage_wgsl(),
-                    include_str!("shaders/wide_edges_storage.wgsl")
-                ),
+        if !self.pipelines.as_ref().is_some_and(|(k, _)| *k == key) {
+            let base_wgsl = format!(
+                "{CAMERA_WGSL}\n{}\n{}",
+                crate::globals::mesh3d_with_globals(custom_lighting),
+                include_str!("shaders/wide_edges.wgsl")
             );
+            self.pipelines = Some((
+                key,
+                WideEdgePipelines {
+                    base_wgsl,
+                    direct_parts: None,
+                    storage_parts: None,
+                    plain: WideEdgeTargets::default(),
+                    select: WideEdgeTargets::default(),
+                    hidden: (WideEdgeTargets::default(), WideEdgeTargets::default()),
+                },
+            ));
+        }
+        let Some((_, pl)) = self.pipelines.as_mut() else {
+            return;
+        };
+
+        let need_any_direct = (demand.need_visible || demand.need_hidden) && demand.has_direct;
+        let need_any_storage = storage
+            && (demand.need_visible || demand.need_hidden)
+            && (demand.has_pages || demand.has_repeated);
+
+        if need_any_direct && pl.direct_parts.is_none() {
+            let shader = ctx
+                .device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("iletki-3d wide edge shader"),
+                    source: wgpu::ShaderSource::Wgsl(
+                        format!(
+                            "{}\n{}",
+                            pl.base_wgsl,
+                            include_str!("shaders/wide_edges_direct.wgsl")
+                        )
+                        .into(),
+                    ),
+                });
+            let layout = ctx
+                .device
+                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("iletki-3d wide edge layout"),
+                    bind_group_layouts: &[
+                        Some(ctx.camera_bind_group_layout),
+                        Some(object_layout),
+                        Some(&self.layout),
+                        Some(globals_layout),
+                    ],
+                    immediate_size: 0,
+                });
+            pl.direct_parts = Some((shader, layout));
+        }
+        if need_any_storage && pl.storage_parts.is_none() {
+            let shader = ctx
+                .device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("iletki-3d wide edge storage shader"),
+                    source: wgpu::ShaderSource::Wgsl(
+                        format!(
+                            "{}\n{}\n{}",
+                            pl.base_wgsl,
+                            crate::storage_batch::storage_wgsl(),
+                            include_str!("shaders/wide_edges_storage.wgsl")
+                        )
+                        .into(),
+                    ),
+                });
             let group = crate::storage_batch::bind_layout(ctx.device);
             let layout = ctx
                 .device
@@ -334,15 +384,23 @@ impl WideEdges {
                     ],
                     immediate_size: 0,
                 });
-            (shader, layout)
-        });
+            pl.storage_parts = Some((shader, layout));
+        }
+
         let slot = [Some(wgpu::VertexBufferLayout {
             array_stride: size_of::<u32>() as u64,
             step_mode: wgpu::VertexStepMode::Instance,
             attributes: &wgpu::vertex_attr_array![3 => Uint32],
         })];
-        // Visible edges pass where nothing nearer was drawn; hidden edges only behind faces.
-        let targets = |select: bool, hidden: bool| {
+
+        let ensure_targets = |targets: &mut WideEdgeTargets,
+                              direct_parts: Option<&(wgpu::ShaderModule, wgpu::PipelineLayout)>,
+                              storage_parts: Option<&(
+            wgpu::ShaderModule,
+            wgpu::PipelineLayout,
+        )>,
+                              select: bool,
+                              hidden: bool| {
             let (kind, compare) = if hidden {
                 ("hidden", wgpu::CompareFunction::Less)
             } else {
@@ -360,31 +418,61 @@ impl WideEdges {
                     compare,
                 )
             };
-            WideEdgeTargets {
-                direct: build(&direct_shader, &direct_layout, "direct", &[]),
-                direct_unclipped: build(&direct_shader, &direct_layout, "direct_unclipped", &[]),
-                page: storage_parts.as_ref().map(|(shader, layout)| {
-                    (
-                        build(shader, layout, "page", &[]),
-                        build(shader, layout, "repeated", &slot),
-                    )
-                }),
-                page_unclipped: storage_parts.as_ref().map(|(shader, layout)| {
-                    (
-                        build(shader, layout, "page_unclipped", &[]),
-                        build(shader, layout, "repeated_unclipped", &slot),
-                    )
-                }),
+            if demand.has_direct
+                && let Some((shader, layout)) = direct_parts
+            {
+                if demand.has_clips && targets.direct.is_none() {
+                    targets.direct = Some(build(shader, layout, "direct", &[]));
+                }
+                if (!demand.has_clips || demand.has_clip_exempt_direct)
+                    && targets.direct_unclipped.is_none()
+                {
+                    targets.direct_unclipped = Some(build(shader, layout, "direct_unclipped", &[]));
+                }
+            }
+            if let Some((shader, layout)) = storage_parts {
+                if demand.has_pages {
+                    if demand.has_clips && targets.page.is_none() {
+                        targets.page = Some(build(shader, layout, "page", &[]));
+                    }
+                    if !demand.has_clips && targets.page_unclipped.is_none() {
+                        targets.page_unclipped = Some(build(shader, layout, "page_unclipped", &[]));
+                    }
+                }
+                if demand.has_repeated {
+                    if demand.has_clips && targets.repeated.is_none() {
+                        targets.repeated = Some(build(shader, layout, "repeated", &slot));
+                    }
+                    if !demand.has_clips && targets.repeated_unclipped.is_none() {
+                        targets.repeated_unclipped =
+                            Some(build(shader, layout, "repeated_unclipped", &slot));
+                    }
+                }
             }
         };
-        self.pipelines = Some((
-            key,
-            WideEdgePipelines {
-                plain: targets(false, false),
-                select: targets(true, false),
-                hidden: hidden.then(|| (targets(false, true), targets(true, true))),
-            },
-        ));
+
+        let direct_ref = pl.direct_parts.as_ref();
+        let storage_ref = pl.storage_parts.as_ref();
+        if demand.need_visible {
+            let dst = if demand.select {
+                &mut pl.select
+            } else {
+                &mut pl.plain
+            };
+            ensure_targets(dst, direct_ref, storage_ref, demand.select, false);
+        }
+        if demand.need_hidden {
+            let dst = if demand.select {
+                &mut pl.hidden.1
+            } else {
+                &mut pl.hidden.0
+            };
+            ensure_targets(dst, direct_ref, storage_ref, demand.select, true);
+        }
+    }
+
+    pub(crate) fn has_direct_groups(&self) -> bool {
+        !self.direct.is_empty()
     }
 
     pub(crate) fn pipelines(&self) -> Option<&WideEdgePipelines> {

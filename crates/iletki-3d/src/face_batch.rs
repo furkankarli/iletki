@@ -133,12 +133,32 @@ impl VertexBuffers {
                         color: vertex.color,
                     });
                 }
-                Self::Separate([
-                    buffer("iletki-3d positions", bytemuck::cast_slice(&positions)),
-                    buffer("iletki-3d shade attrs", bytemuck::cast_slice(&attrs)),
-                ])
+                Self::upload_separate_slices(device, &positions, &attrs, extra)
             }
         }
+    }
+
+    /// Uploads pre-split separate position and shading attribute streams directly without an extra
+    /// de-interleave allocation.
+    fn upload_separate_slices(
+        device: &wgpu::Device,
+        positions: &[[f32; 3]],
+        attrs: &[ShadeAttributes],
+        extra: wgpu::BufferUsages,
+    ) -> Self {
+        let usage = wgpu::BufferUsages::VERTEX | extra;
+        Self::Separate([
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("iletki-3d positions"),
+                contents: bytemuck::cast_slice(positions),
+                usage,
+            }),
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("iletki-3d shade attrs"),
+                contents: bytemuck::cast_slice(attrs),
+                usage,
+            }),
+        ])
     }
 
     /// The position buffer and the buffer holding colours (the same buffer when interleaved),
@@ -476,12 +496,15 @@ pub(crate) fn upload_index_buffer_u32(device: &wgpu::Device, indices: &[u32]) ->
 
 pub(crate) struct PageBuilder {
     vertices: Vec<Vertex3D>,
+    positions: Vec<[f32; 3]>,
+    attrs: Vec<ShadeAttributes>,
     indices: Vec<u16>,
     slots: Vec<u32>,
     picks: Vec<[u32; 2]>,
     // (chunk_index, element_range, vertex_range, base_vertex)
     objects: Vec<(usize, Range<u32>, Range<u32>, i32)>,
     current_base_vertex: u32,
+    all_identical: bool,
     max_page_vertices: usize,
     max_page_indices: usize,
     kind: PageKind,
@@ -492,7 +515,30 @@ pub(crate) struct PageBuilder {
     extra_usage: wgpu::BufferUsages,
 }
 
+impl Default for PageBuilder {
+    fn default() -> Self {
+        Self::new(VertexLayout::Separate, PageKind::Unindexed, false, false, 0)
+    }
+}
+
 impl PageBuilder {
+    fn compute_limits(kind: PageKind, global_slots: bool, max_buffer_size: u64) -> (usize, usize) {
+        if global_slots {
+            // Separate layout max buffer is ShadeAttributes (16 B/vert); interleaved is 28 B/vert.
+            let vert_budget = usize::try_from(max_buffer_size / 32).unwrap_or(MAX_VERTICES);
+            let max_verts = vert_budget.clamp(MAX_VERTICES, MAX_STORAGE_INDEXED_VERTICES);
+            let max_indices = if kind != PageKind::Unindexed {
+                let idx_budget = usize::try_from(max_buffer_size / 4).unwrap_or(MAX_VERTICES * 6);
+                idx_budget.clamp(MAX_VERTICES * 6, MAX_STORAGE_INDEXED_INDICES)
+            } else {
+                usize::MAX
+            };
+            (max_verts, max_indices)
+        } else {
+            (MAX_VERTICES, usize::MAX)
+        }
+    }
+
     pub(crate) fn new(
         layout: VertexLayout,
         kind: PageKind,
@@ -500,24 +546,18 @@ impl PageBuilder {
         global_slots: bool,
         max_buffer_size: u64,
     ) -> Self {
-        let (max_page_vertices, max_page_indices) = if global_slots && kind != PageKind::Unindexed {
-            // Separate layout max buffer is ShadeAttributes (16 B/vert); interleaved is 28 B/vert.
-            let vert_budget = usize::try_from(max_buffer_size / 32).unwrap_or(MAX_VERTICES);
-            let idx_budget = usize::try_from(max_buffer_size / 4).unwrap_or(MAX_VERTICES * 6);
-            (
-                vert_budget.clamp(MAX_VERTICES, MAX_STORAGE_INDEXED_VERTICES),
-                idx_budget.clamp(MAX_VERTICES * 6, MAX_STORAGE_INDEXED_INDICES),
-            )
-        } else {
-            (MAX_VERTICES, usize::MAX)
-        };
+        let (max_page_vertices, max_page_indices) =
+            Self::compute_limits(kind, global_slots, max_buffer_size);
         Self {
             vertices: Vec::new(),
+            positions: Vec::new(),
+            attrs: Vec::new(),
             indices: Vec::new(),
             slots: Vec::new(),
             picks: Vec::new(),
             objects: Vec::new(),
             current_base_vertex: 0,
+            all_identical: false,
             max_page_vertices,
             max_page_indices,
             kind,
@@ -528,10 +568,105 @@ impl PageBuilder {
         }
     }
 
-    /// Adds `usage` to the page buffers' usages.
-    pub(crate) fn with_extra_usage(mut self, usage: wgpu::BufferUsages) -> Self {
-        self.extra_usage = usage;
-        self
+    /// Reconfigures this builder for a new upload batch while keeping its allocated scratch buffers.
+    pub(crate) fn reset(
+        &mut self,
+        layout: VertexLayout,
+        kind: PageKind,
+        repeatable: bool,
+        global_slots: bool,
+        max_buffer_size: u64,
+        extra_usage: wgpu::BufferUsages,
+    ) {
+        let (max_page_vertices, max_page_indices) =
+            Self::compute_limits(kind, global_slots, max_buffer_size);
+        self.vertices.clear();
+        self.positions.clear();
+        self.attrs.clear();
+        self.indices.clear();
+        self.slots.clear();
+        self.picks.clear();
+        self.objects.clear();
+        self.current_base_vertex = 0;
+        self.all_identical = false;
+        self.max_page_vertices = max_page_vertices;
+        self.max_page_indices = max_page_indices;
+        self.kind = kind;
+        self.repeatable = repeatable;
+        self.global_slots = global_slots;
+        self.layout = layout;
+        self.extra_usage = extra_usage;
+    }
+
+    /// Releases scratch heap capacity once streaming finishes so idle memory stays minimal.
+    pub(crate) fn release_scratch(&mut self) {
+        self.vertices = Vec::new();
+        self.positions = Vec::new();
+        self.attrs = Vec::new();
+        self.indices = Vec::new();
+        self.slots = Vec::new();
+        self.picks = Vec::new();
+        self.objects = Vec::new();
+    }
+
+    /// Pre-reserves scratch capacity for an incoming upload batch (capped to one page's limit)
+    /// to avoid repeated `Vec` reallocations on large `UNLIMITED` uploads.
+    #[cfg(all(feature = "threaded", not(target_arch = "wasm32")))]
+    pub(crate) fn reserve_for_batch(&mut self, verts: usize, indices: usize, picks: usize) {
+        let v_cap = verts.min(self.max_page_vertices);
+        if v_cap > 0 {
+            match self.layout {
+                VertexLayout::Interleaved => {
+                    if self.vertices.capacity() < v_cap {
+                        self.vertices
+                            .reserve(v_cap.saturating_sub(self.vertices.len()));
+                    }
+                }
+                VertexLayout::Separate => {
+                    if self.positions.capacity() < v_cap {
+                        self.positions
+                            .reserve(v_cap.saturating_sub(self.positions.len()));
+                    }
+                    if self.attrs.capacity() < v_cap {
+                        self.attrs.reserve(v_cap.saturating_sub(self.attrs.len()));
+                    }
+                }
+            }
+            if self.slots.capacity() < v_cap {
+                self.slots.reserve(v_cap.saturating_sub(self.slots.len()));
+            }
+        }
+        let i_cap = indices.min(self.max_page_indices);
+        if i_cap > 0 && self.indices.capacity() < i_cap {
+            self.indices
+                .reserve(i_cap.saturating_sub(self.indices.len()));
+        }
+        let p_cap = picks.min(self.max_page_vertices);
+        if p_cap > 0 && self.picks.capacity() < p_cap {
+            self.picks.reserve(p_cap.saturating_sub(self.picks.len()));
+        }
+    }
+
+    #[inline]
+    fn vertex_len(&self) -> usize {
+        match self.layout {
+            VertexLayout::Interleaved => self.vertices.len(),
+            VertexLayout::Separate => self.positions.len(),
+        }
+    }
+
+    #[inline]
+    fn extend_vertices(&mut self, vertices: &[Vertex3D]) {
+        match self.layout {
+            VertexLayout::Interleaved => self.vertices.extend_from_slice(vertices),
+            VertexLayout::Separate => {
+                self.positions.extend(vertices.iter().map(|v| v.position));
+                self.attrs.extend(vertices.iter().map(|v| ShadeAttributes {
+                    normal: v.normal,
+                    color: v.color,
+                }));
+            }
+        }
     }
 
     pub(crate) fn supports(device: &wgpu::Device) -> bool {
@@ -546,56 +681,42 @@ impl PageBuilder {
             && vertices.len().is_multiple_of(primitive_vertices)
     }
 
+    fn vertex_slice_matches(&self, proto_end: usize, range: Range<u32>) -> bool {
+        let s = range.start as usize;
+        let e = range.end as usize;
+        match self.layout {
+            VertexLayout::Interleaved => {
+                let proto = self.vertices.get(..proto_end).unwrap_or_default();
+                let proto_bytes = bytemuck::cast_slice::<_, u8>(proto);
+                self.vertices
+                    .get(s..e)
+                    .is_some_and(|v| bytemuck::cast_slice::<_, u8>(v) == proto_bytes)
+            }
+            VertexLayout::Separate => {
+                let proto_p = self.positions.get(..proto_end).unwrap_or_default();
+                let proto_a = self.attrs.get(..proto_end).unwrap_or_default();
+                let p_bytes = bytemuck::cast_slice::<_, u8>(proto_p);
+                let a_bytes = bytemuck::cast_slice::<_, u8>(proto_a);
+                self.positions
+                    .get(s..e)
+                    .is_some_and(|p| bytemuck::cast_slice::<_, u8>(p) == p_bytes)
+                    && self
+                        .attrs
+                        .get(s..e)
+                        .is_some_and(|a| bytemuck::cast_slice::<_, u8>(a) == a_bytes)
+            }
+        }
+    }
+
     fn repeated_elements(&self) -> u32 {
-        let Some((_, first_elem, first_vert, _)) = self.objects.first() else {
+        let Some((_, first_elem, _, _)) = self.objects.first() else {
             return 0;
         };
-        if !self.repeatable
-            || self.current_base_vertex != 0
-            || !(1..=64).contains(&first_elem.end)
-            || self.objects.len() < 8
-        {
-            return 0;
+        if self.all_identical && self.current_base_vertex == 0 && self.objects.len() >= 8 {
+            first_elem.end
+        } else {
+            0
         }
-        let prototype = self
-            .vertices
-            .get(..first_vert.end as usize)
-            .unwrap_or_default();
-        let proto_bytes = bytemuck::cast_slice::<_, u8>(prototype);
-        if self.kind == PageKind::Unindexed {
-            let identical = self.objects.iter().all(|(_, _, vertices, _)| {
-                self.vertices
-                    .get(vertices.start as usize..vertices.end as usize)
-                    .is_some_and(|v| bytemuck::cast_slice::<_, u8>(v) == proto_bytes)
-            });
-            return if identical { first_elem.end } else { 0 };
-        }
-        let proto_idx = self
-            .indices
-            .get(..first_elem.end as usize)
-            .unwrap_or_default();
-        let identical = self.objects.iter().all(|(_, elems, verts, _)| {
-            let verts_match = self
-                .vertices
-                .get(verts.start as usize..verts.end as usize)
-                .is_some_and(|v| bytemuck::cast_slice::<_, u8>(v) == proto_bytes);
-            if !verts_match {
-                return false;
-            }
-            let Some(base) = u16::try_from(verts.start).ok() else {
-                return false;
-            };
-            self.indices
-                .get(elems.start as usize..elems.end as usize)
-                .is_some_and(|idx| {
-                    idx.len() == proto_idx.len()
-                        && idx
-                            .iter()
-                            .zip(proto_idx)
-                            .all(|(&a, &b)| a.checked_sub(base) == Some(b))
-                })
-        });
-        if identical { first_elem.end } else { 0 }
     }
 
     pub(crate) fn push(
@@ -611,27 +732,39 @@ impl PageBuilder {
         } else {
             OBJECTS
         };
+        let keep_repeatable_64k = self.all_identical
+            && self.current_base_vertex == 0
+            && self.vertex_len() + vertices.len() > MAX_VERTICES;
         if self.objects.len() == max_objects
-            || self.vertices.len() + vertices.len() > self.max_page_vertices
+            || keep_repeatable_64k
+            || self.vertex_len() + vertices.len() > self.max_page_vertices
         {
             self.flush(device, uploaded);
         }
-        let start = self.vertices.len() as u32;
+        let start = self.vertex_len() as u32;
         if let Some(picks) = picks {
-            self.picks.resize(self.vertices.len(), [0, 0]);
+            self.picks.resize(start as usize, [0, 0]);
             self.picks.extend_from_slice(picks);
         } else if !self.picks.is_empty() {
-            self.picks
-                .resize(self.vertices.len() + vertices.len(), [0, 0]);
+            self.picks.resize(start as usize + vertices.len(), [0, 0]);
         }
-        self.vertices.extend_from_slice(vertices);
+        self.extend_vertices(vertices);
         let slot_id = if self.global_slots {
             chunk as u32
         } else {
             self.objects.len() as u32
         };
-        self.slots.resize(self.vertices.len(), slot_id);
-        let range = start..self.vertices.len() as u32;
+        self.slots.resize(self.vertex_len(), slot_id);
+        let range = start..self.vertex_len() as u32;
+        if self.objects.is_empty() {
+            self.all_identical = self.repeatable && (1..=64).contains(&range.end);
+        } else if self.all_identical {
+            let proto_end = self
+                .objects
+                .first()
+                .map_or(0, |(_, _, first_vert, _)| first_vert.end as usize);
+            self.all_identical = self.vertex_slice_matches(proto_end, range.clone());
+        }
         self.objects.push((chunk, range.clone(), range, 0));
     }
 
@@ -649,59 +782,80 @@ impl PageBuilder {
         } else {
             OBJECTS
         };
-        // Keep small potentially-repeatable pages under 65,536 vertices so identical CAD parts
-        // still collapse into single-prototype repeated pages without mega-page base_vertex splits.
-        let keep_repeatable_64k = self.repeatable
+        // Keep genuinely repeatable pages under 65,536 vertices so identical CAD parts still
+        // collapse into single-prototype repeated pages without mega-page base_vertex splits.
+        let keep_repeatable_64k = self.all_identical
             && self.current_base_vertex == 0
-            && self
-                .objects
-                .first()
-                .is_some_and(|(_, first_elem, _, _)| (1..=64).contains(&first_elem.end))
-            && self.vertices.len() + vertices.len() > MAX_VERTICES;
+            && self.vertex_len() + vertices.len() > MAX_VERTICES;
         if self.objects.len() == max_objects
             || keep_repeatable_64k
-            || self.vertices.len() + vertices.len() > self.max_page_vertices
+            || self.vertex_len() + vertices.len() > self.max_page_vertices
             || self.indices.len() + indices.len() > self.max_page_indices
         {
             self.flush(device, uploaded);
         }
         if self
-            .vertices
-            .len()
+            .vertex_len()
             .saturating_sub(self.current_base_vertex as usize)
             + vertices.len()
             > MAX_VERTICES
         {
-            self.current_base_vertex = self.vertices.len() as u32;
+            self.current_base_vertex = self.vertex_len() as u32;
+            self.all_identical = false;
         }
-        let vert_start = self.vertices.len() as u32;
+        let vert_start = self.vertex_len() as u32;
         let local_vert_start = vert_start.saturating_sub(self.current_base_vertex);
         let idx_start = self.indices.len() as u32;
         if let Some(picks) = picks {
-            self.picks.resize(self.vertices.len(), [0, 0]);
+            self.picks.resize(vert_start as usize, [0, 0]);
             self.picks.extend_from_slice(picks);
         } else if !self.picks.is_empty() {
             self.picks
-                .resize(self.vertices.len() + vertices.len(), [0, 0]);
+                .resize(vert_start as usize + vertices.len(), [0, 0]);
         }
-        self.vertices.extend_from_slice(vertices);
+        self.extend_vertices(vertices);
         let slot_id = if self.global_slots {
             chunk as u32
         } else {
             self.objects.len() as u32
         };
-        self.slots.resize(self.vertices.len(), slot_id);
-        self.indices.reserve(indices.len());
-        for &idx in indices {
-            let page_idx = local_vert_start
+        self.slots.resize(self.vertex_len(), slot_id);
+        self.indices.extend(indices.iter().map(|&idx| {
+            local_vert_start
                 .saturating_add(idx)
-                .min(u32::from(u16::MAX)) as u16;
-            self.indices.push(page_idx);
+                .min(u32::from(u16::MAX)) as u16
+        }));
+        let elem_range = idx_start..self.indices.len() as u32;
+        let vert_range = vert_start..self.vertex_len() as u32;
+        if self.objects.is_empty() {
+            self.all_identical = self.repeatable
+                && self.current_base_vertex == 0
+                && (1..=64).contains(&elem_range.end);
+        } else if self.all_identical {
+            let (proto_elem_end, proto_vert_end) = self
+                .objects
+                .first()
+                .map_or((0, 0), |(_, fe, fv, _)| (fe.end as usize, fv.end as usize));
+            let verts_match = self.vertex_slice_matches(proto_vert_end, vert_range.clone());
+            let idx_match = verts_match
+                && u16::try_from(vert_range.start).ok().is_some_and(|base| {
+                    let proto_idx = self.indices.get(..proto_elem_end).unwrap_or_default();
+                    self.indices
+                        .get(elem_range.start as usize..elem_range.end as usize)
+                        .is_some_and(|idx| {
+                            idx.len() == proto_idx.len()
+                                && idx
+                                    .iter()
+                                    .zip(proto_idx)
+                                    .all(|(&a, &b)| a.checked_sub(base) == Some(b))
+                        })
+                });
+            self.all_identical = idx_match;
         }
         self.objects.push((
             chunk,
-            idx_start..self.indices.len() as u32,
-            vert_start..self.vertices.len() as u32,
+            elem_range,
+            vert_range,
             self.current_base_vertex as i32,
         ));
     }
@@ -746,13 +900,19 @@ impl PageBuilder {
                 wgpu::BufferUsages::INDEX,
             ))
         };
-        let page = Arc::new(GeometryPage {
-            vertices: VertexBuffers::upload_with(
+        let vertex_buffers = match self.layout {
+            VertexLayout::Interleaved => {
+                VertexBuffers::upload_with(device, self.layout, &self.vertices, self.extra_usage)
+            }
+            VertexLayout::Separate => VertexBuffers::upload_separate_slices(
                 device,
-                self.layout,
-                &self.vertices,
+                &self.positions,
+                &self.attrs,
                 self.extra_usage,
             ),
+        };
+        let page = Arc::new(GeometryPage {
+            vertices: vertex_buffers,
             indices,
             slots: make_buffer(
                 "iletki-3d geometry slots",
@@ -782,10 +942,13 @@ impl PageBuilder {
             ));
         }
         self.vertices.clear();
+        self.positions.clear();
+        self.attrs.clear();
         self.indices.clear();
         self.slots.clear();
         self.picks.clear();
         self.current_base_vertex = 0;
+        self.all_identical = false;
     }
 }
 
@@ -811,14 +974,14 @@ pub(crate) fn bind_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
 
 #[derive(Clone, Copy)]
 pub(crate) struct CullFacePipelines<'a> {
-    pub(crate) smooth: &'a wgpu::RenderPipeline,
+    pub(crate) smooth: Option<&'a wgpu::RenderPipeline>,
     pub(crate) flat: Option<&'a wgpu::RenderPipeline>,
     pub(crate) repeated_smooth: Option<&'a wgpu::RenderPipeline>,
     pub(crate) repeated_flat: Option<&'a wgpu::RenderPipeline>,
 }
 
 pub(crate) struct PaintPipelines<'a> {
-    pub(crate) smooth: &'a wgpu::RenderPipeline,
+    pub(crate) smooth: Option<&'a wgpu::RenderPipeline>,
     pub(crate) flat: Option<&'a wgpu::RenderPipeline>,
     pub(crate) repeated_smooth: Option<&'a wgpu::RenderPipeline>,
     pub(crate) repeated_flat: Option<&'a wgpu::RenderPipeline>,
@@ -1139,7 +1302,7 @@ impl PackedDraws {
         direct: impl FnMut(&mut wgpu::RenderPass<'_>, usize),
     ) {
         let pipelines = PaintPipelines {
-            smooth: pipeline,
+            smooth: Some(pipeline),
             flat: None,
             repeated_smooth: None,
             repeated_flat: None,
@@ -1191,10 +1354,12 @@ impl PackedDraws {
                             pass.set_pipeline(pipeline);
                             slots
                         } else {
-                            let pipeline = if is_flat {
-                                pipelines.flat.unwrap_or(pipelines.smooth)
+                            let Some(pipeline) = (if is_flat {
+                                pipelines.flat.or(pipelines.smooth)
                             } else {
                                 pipelines.smooth
+                            }) else {
+                                continue;
                             };
                             pass.set_pipeline(pipeline);
                             &geometry.slots
@@ -1232,5 +1397,163 @@ impl PackedDraws {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_limits_enables_storage_megapages_for_unindexed_and_indexed() {
+        let large = 256 * 1024 * 1024u64;
+        for kind in [
+            PageKind::Unindexed,
+            PageKind::IndexedSmooth,
+            PageKind::IndexedFlat,
+        ] {
+            let (max_v, _) = PageBuilder::compute_limits(kind, true, large);
+            assert_eq!(max_v, MAX_STORAGE_INDEXED_VERTICES);
+            let (non_global_v, _) = PageBuilder::compute_limits(kind, false, large);
+            assert_eq!(non_global_v, MAX_VERTICES);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+    fn page_builder_preserves_repeated_pages_without_shattering_heterogeneous_megapages() {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::task::{Context, Poll, Waker};
+
+        fn block_on<F: Future>(fut: F) -> F::Output {
+            let mut boxed: Pin<Box<F>> = Box::pin(fut);
+            let mut cx = Context::from_waker(Waker::noop());
+            loop {
+                if let Poll::Ready(v) = boxed.as_mut().poll(&mut cx) {
+                    return v;
+                }
+                std::thread::yield_now();
+            }
+        }
+
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let Ok(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            ..Default::default()
+        })) else {
+            return;
+        };
+        let Ok((device, _queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("face_batch page_builder test"),
+            required_limits: adapter.limits(),
+            ..Default::default()
+        })) else {
+            return;
+        };
+
+        let max_buf = device.limits().max_buffer_size;
+
+        // 1. Homogeneous small repeatable parts: stay under 65,536 vertices per page and set
+        //    `repeated_elements != 0` so single-prototype instanced drawing activates.
+        let proto_verts: Vec<Vertex3D> = (0..8)
+            .map(|i| {
+                Vertex3D::new(
+                    [i as f32, (i % 3) as f32, 0.0],
+                    [0.0, 0.0, 1.0],
+                    [200, 100, 50, 255],
+                )
+            })
+            .collect();
+        let proto_idx: Vec<u32> = (0..36).map(|i| i % 8).collect();
+        let mut builder = PageBuilder::new(
+            VertexLayout::Separate,
+            PageKind::IndexedFlat,
+            true,
+            true,
+            max_buf,
+        );
+        let mut uploaded = Vec::new();
+        // 8,500 * 8 = 68,000 > 65,536 -> must split cleanly into 2 repeated pages.
+        for chunk in 0..8_500usize {
+            builder.push_indexed(
+                chunk,
+                &proto_verts,
+                &proto_idx,
+                None,
+                &device,
+                &mut uploaded,
+            );
+        }
+        builder.flush(&device, &mut uploaded);
+        assert_eq!(uploaded.len(), 8_500);
+        let first_page = match &uploaded[0].1 {
+            VertexRange::Packed { page, .. } => page.clone(),
+            _ => panic!("expected packed range"),
+        };
+        let last_page = match &uploaded[8_499].1 {
+            VertexRange::Packed { page, .. } => page.clone(),
+            _ => panic!("expected packed range"),
+        };
+        assert_eq!(first_page.repeated_elements(), 36);
+        assert_eq!(last_page.repeated_elements(), 36);
+        assert!(
+            !Arc::ptr_eq(&first_page, &last_page),
+            "homogeneous repeatable parts must flush at 64K to stay repeated"
+        );
+
+        // 2. Heterogeneous CAD batch whose FIRST chunk happens to be a small 8-vertex box
+        //    followed by larger distinct meshes exceeding 65,536 total vertices must pack into ONE
+        //    mega-page (via `base_vertex` shifts) instead of shattering at 64K.
+        builder.reset(
+            VertexLayout::Separate,
+            PageKind::IndexedFlat,
+            true,
+            true,
+            max_buf,
+            wgpu::BufferUsages::empty(),
+        );
+        uploaded.clear();
+        builder.push_indexed(0, &proto_verts, &proto_idx, None, &device, &mut uploaded);
+        for chunk in 1..=20usize {
+            let verts: Vec<Vertex3D> = (0..4_000)
+                .map(|i| {
+                    Vertex3D::new(
+                        [(chunk * 100 + i) as f32, 0.0, 0.0],
+                        [0.0, 0.0, 1.0],
+                        [80, 140, 220, 255],
+                    )
+                })
+                .collect();
+            let idx: Vec<u32> = (0..4_000).collect();
+            builder.push_indexed(chunk, &verts, &idx, None, &device, &mut uploaded);
+        }
+        builder.flush(&device, &mut uploaded);
+        assert_eq!(uploaded.len(), 21);
+        let mega_first = match &uploaded[0].1 {
+            VertexRange::Packed { page, .. } => page.clone(),
+            _ => panic!("expected packed range"),
+        };
+        let mega_last = match &uploaded[20].1 {
+            VertexRange::Packed {
+                page, base_vertex, ..
+            } => {
+                assert!(
+                    *base_vertex > 0,
+                    "expected shifted base_vertex in mega-page"
+                );
+                page.clone()
+            }
+            _ => panic!("expected packed range"),
+        };
+        assert_eq!(mega_first.repeated_elements(), 0);
+        assert!(
+            Arc::ptr_eq(&mega_first, &mega_last),
+            "heterogeneous chunks exceeding 64K must stay in one storage mega-page"
+        );
     }
 }

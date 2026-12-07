@@ -228,6 +228,120 @@ pub(crate) fn first_triangle_is_flat(vertices: &[Vertex3D], picks: Option<&[[u32
     true
 }
 
+/// Single-pass mesh vertex analysis combining bounds coverage, alpha translucency check, and
+/// flat-triangle eligibility so upload workers touch vertex memory once instead of three times.
+pub(crate) fn analyze_vertices_single_pass(
+    bounds: iletki_core::Bounds3,
+    vertices: &[Vertex3D],
+    picks: Option<&[[u32; 2]]>,
+    palette_translucent: Option<bool>,
+    check_flat: bool,
+) -> (bool, bool, bool) {
+    let bounds_empty = bounds.is_empty();
+    let (min, max) = if bounds_empty {
+        ([0.0f32; 3], [0.0f32; 3])
+    } else {
+        (bounds.min.to_f32(), bounds.max.to_f32())
+    };
+    let mut face_bounds = !bounds_empty;
+    let check_alpha = palette_translucent.is_none();
+    let mut has_translucent = palette_translucent.unwrap_or(false);
+    let mut flat_eligible = check_flat
+        && !vertices.is_empty()
+        && vertices.len().is_multiple_of(3)
+        && picks.is_none_or(|p| p.len() == vertices.len());
+
+    #[inline]
+    fn in_bounds(p: [f32; 3], min: [f32; 3], max: [f32; 3]) -> bool {
+        p[0] >= min[0]
+            && p[0] <= max[0]
+            && p[1] >= min[1]
+            && p[1] <= max[1]
+            && p[2] >= min[2]
+            && p[2] <= max[2]
+    }
+
+    if vertices.len().is_multiple_of(3) {
+        let (v_tris, _) = vertices.as_chunks::<3>();
+        if let Some(picks) = picks.filter(|p| p.len() == vertices.len()) {
+            let (p_tris, _) = picks.as_chunks::<3>();
+            for ([v0, v1, v2], [p0, p1, p2]) in v_tris.iter().zip(p_tris) {
+                if face_bounds
+                    && (!in_bounds(v0.position, min, max)
+                        || !in_bounds(v1.position, min, max)
+                        || !in_bounds(v2.position, min, max))
+                {
+                    face_bounds = false;
+                }
+                if check_alpha
+                    && !has_translucent
+                    && (v0.color[3] < 255 || v1.color[3] < 255 || v2.color[3] < 255)
+                {
+                    has_translucent = true;
+                }
+                if flat_eligible {
+                    let n0 = vec3_bits(v0.normal);
+                    if vec3_bits(v1.normal) != n0
+                        || vec3_bits(v2.normal) != n0
+                        || v1.color != v0.color
+                        || v2.color != v0.color
+                        || p1 != p0
+                        || p2 != p0
+                    {
+                        flat_eligible = false;
+                    }
+                }
+                if !face_bounds && (!check_alpha || has_translucent) && !flat_eligible {
+                    break;
+                }
+            }
+        } else {
+            for [v0, v1, v2] in v_tris {
+                if face_bounds
+                    && (!in_bounds(v0.position, min, max)
+                        || !in_bounds(v1.position, min, max)
+                        || !in_bounds(v2.position, min, max))
+                {
+                    face_bounds = false;
+                }
+                if check_alpha
+                    && !has_translucent
+                    && (v0.color[3] < 255 || v1.color[3] < 255 || v2.color[3] < 255)
+                {
+                    has_translucent = true;
+                }
+                if flat_eligible {
+                    let n0 = vec3_bits(v0.normal);
+                    if vec3_bits(v1.normal) != n0
+                        || vec3_bits(v2.normal) != n0
+                        || v1.color != v0.color
+                        || v2.color != v0.color
+                    {
+                        flat_eligible = false;
+                    }
+                }
+                if !face_bounds && (!check_alpha || has_translucent) && !flat_eligible {
+                    break;
+                }
+            }
+        }
+    } else {
+        for v in vertices {
+            if face_bounds && !in_bounds(v.position, min, max) {
+                face_bounds = false;
+            }
+            if check_alpha && !has_translucent && v.color[3] < 255 {
+                has_translucent = true;
+            }
+            if !face_bounds && (!check_alpha || has_translucent) {
+                break;
+            }
+        }
+    }
+
+    (face_bounds, has_translucent, flat_eligible)
+}
+
 /// Returns `true` iff every triangle in `vertices` has bit-identical normal, color and pick ID
 /// across all three corners.
 pub(crate) fn is_flat_eligible(vertices: &[Vertex3D], picks: Option<&[[u32; 2]]>) -> bool {
@@ -687,5 +801,113 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn analyze_vertices_single_pass_matches_separate_checks_and_guards_hostile_inputs() {
+        let mut mesh = Mesh3D::at_origin(Vec3::ZERO);
+        mesh.push_box(
+            Vec3::new(-1.0, -1.0, -1.0),
+            Vec3::new(1.0, 1.0, 1.0),
+            [120, 170, 200, 255],
+            PickId::new(1, 7, 0),
+            true,
+        );
+        let tight = iletki_core::Bounds3::from_corners(
+            Vec3::new(-1.0, -1.0, -1.0),
+            Vec3::new(1.0, 1.0, 1.0),
+        );
+        assert_eq!(
+            analyze_vertices_single_pass(tight, &mesh.vertices, Some(&mesh.pick_ids), None, true),
+            (true, false, true)
+        );
+        assert_eq!(
+            analyze_vertices_single_pass(tight, &mesh.vertices, Some(&mesh.pick_ids), None, false),
+            (true, false, false)
+        );
+        assert_eq!(
+            analyze_vertices_single_pass(
+                tight,
+                &mesh.vertices,
+                Some(&mesh.pick_ids),
+                Some(true),
+                true,
+            ),
+            (true, true, true)
+        );
+
+        // Empty bounds disables bounds coverage.
+        assert_eq!(
+            analyze_vertices_single_pass(
+                iletki_core::Bounds3::EMPTY,
+                &mesh.vertices,
+                Some(&mesh.pick_ids),
+                None,
+                true,
+            ),
+            (false, false, true)
+        );
+
+        // Smaller bounds misses vertices.
+        let small = iletki_core::Bounds3::from_corners(
+            Vec3::new(-0.5, -0.5, -0.5),
+            Vec3::new(0.5, 0.5, 0.5),
+        );
+        assert_eq!(
+            analyze_vertices_single_pass(small, &mesh.vertices, Some(&mesh.pick_ids), None, true),
+            (false, false, true)
+        );
+
+        // Translucent alpha is detected when palette does not override it, and ignored when overridden.
+        let mut trans = mesh.vertices.clone();
+        if let Some(last) = trans.last_mut() {
+            last.color[3] = 128;
+        }
+        assert_eq!(
+            analyze_vertices_single_pass(tight, &trans, Some(&mesh.pick_ids), None, true),
+            (true, true, false)
+        );
+        assert_eq!(
+            analyze_vertices_single_pass(tight, &trans, Some(&mesh.pick_ids), Some(false), true),
+            (true, false, false)
+        );
+
+        // Mismatched pick ID inside one triangle disqualifies flat-vertex indexing.
+        let mut bad_picks = mesh.pick_ids.clone();
+        if let Some(p) = bad_picks.get_mut(1) {
+            *p = [99, 0];
+        }
+        assert_eq!(
+            analyze_vertices_single_pass(tight, &mesh.vertices, Some(&bad_picks), None, true),
+            (true, false, false)
+        );
+
+        // Hostile NaN/Inf positions fail bounds coverage safely without panicking.
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut hostile = mesh.vertices.clone();
+            if let Some(v) = hostile.first_mut() {
+                v.position[0] = bad;
+            }
+            let (in_b, _, _) =
+                analyze_vertices_single_pass(tight, &hostile, Some(&mesh.pick_ids), None, true);
+            assert!(
+                !in_b,
+                "non-finite position {bad} must not pass bounds check"
+            );
+        }
+
+        // Non-multiple-of-3 vertex streams (e.g. edge segments) still check bounds and alpha.
+        let line_verts = [
+            Vertex3D::new([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [255, 255, 255, 255]),
+            Vertex3D::new([0.5, 0.5, 0.5], [0.0, 0.0, 1.0], [255, 255, 255, 100]),
+        ];
+        assert_eq!(
+            analyze_vertices_single_pass(tight, &line_verts, None, None, true),
+            (true, true, false)
+        );
+        assert_eq!(
+            analyze_vertices_single_pass(tight, &[], None, None, true),
+            (true, false, false)
+        );
     }
 }

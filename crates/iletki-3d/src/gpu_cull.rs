@@ -895,7 +895,9 @@ impl GpuCullScene {
     ) -> Option<Self> {
         let mut buckets: Vec<GpuCullBucket> = Vec::new();
         let mut bucket_map: HashMap<(usize, BucketKind, bool), u32> = HashMap::new();
-        let mut items: Vec<ChunkCullItem> = Vec::new();
+        let mut last_face_bucket: Option<((usize, BucketKind, bool), u32)> = None;
+        let mut last_edge_bucket: Option<((usize, BucketKind, bool), u32)> = None;
+        let mut items: Vec<ChunkCullItem> = Vec::with_capacity(chunks.size_hint().0);
         let mut extra_chunks: Vec<usize> = Vec::new();
         let mut packed_chunk_count = 0usize;
         let mut has_edges = false;
@@ -909,7 +911,20 @@ impl GpuCullScene {
                                      world_bounds: Bounds3|
          -> u32 {
             let key = (Arc::as_ptr(page) as usize, kind, closed_solid);
-            if let Some(&id) = bucket_map.get(&key) {
+            let cache_slot = if kind == BucketKind::Edge {
+                &mut last_edge_bucket
+            } else {
+                &mut last_face_bucket
+            };
+            let existing = if let Some((ck, cid)) = *cache_slot
+                && ck == key
+            {
+                Some(cid)
+            } else {
+                bucket_map.get(&key).copied()
+            };
+            if let Some(id) = existing {
+                *cache_slot = Some((key, id));
                 if let Some(bucket) = buckets.get_mut(id as usize) {
                     bucket.max_draws = bucket.max_draws.saturating_add(draw_count);
                     if !world_bounds.is_empty() {
@@ -935,6 +950,7 @@ impl GpuCullScene {
                 hidden_instance_base: 0,
             });
             bucket_map.insert(key, id);
+            *cache_slot = Some((key, id));
             id
         };
 
@@ -1367,7 +1383,7 @@ impl GpuCullScene {
         view: &GpuCullView,
         storage_bg: &wgpu::BindGroup,
         index_buf: &wgpu::Buffer,
-        pipelines: (&wgpu::RenderPipeline, &wgpu::RenderPipeline),
+        pipelines: (Option<&wgpu::RenderPipeline>, Option<&wgpu::RenderPipeline>),
         page_group: impl Fn(&GeometryPage) -> Option<&'a wgpu::BindGroup>,
     ) {
         if !self.has_edges {
@@ -1385,7 +1401,10 @@ impl GpuCullScene {
             let indirect_offset = u64::from(self.total_indexed.saturating_add(bucket.hidden_base))
                 .saturating_mul(DRAW_INDEXED_STRIDE);
             if bucket.repeated_elements != 0 {
-                pass.set_pipeline(repeated);
+                let Some(repeated_pl) = repeated else {
+                    continue;
+                };
+                pass.set_pipeline(repeated_pl);
                 pass.set_bind_group(1, storage_bg, &[]);
                 pass.set_bind_group(2, group, &[]);
                 let byte_start = u64::from(bucket.instance_base).saturating_mul(4);
@@ -1400,7 +1419,10 @@ impl GpuCullScene {
                     1,
                 );
             } else {
-                pass.set_pipeline(page);
+                let Some(page_pl) = page else {
+                    continue;
+                };
+                pass.set_pipeline(page_pl);
                 pass.set_bind_group(1, storage_bg, &[]);
                 pass.set_bind_group(2, group, &[]);
                 pass.multi_draw_indexed_indirect_count(
@@ -1423,7 +1445,7 @@ impl GpuCullScene {
         view: &GpuCullView,
         storage_bg: &wgpu::BindGroup,
         index_buf: &wgpu::Buffer,
-        pipelines: (&wgpu::RenderPipeline, &wgpu::RenderPipeline),
+        pipelines: (Option<&wgpu::RenderPipeline>, Option<&wgpu::RenderPipeline>),
         page_group: impl Fn(&GeometryPage) -> Option<&'a wgpu::BindGroup>,
     ) {
         let Some(hidden) = view.hidden.as_ref() else {
@@ -1442,7 +1464,10 @@ impl GpuCullScene {
             pass.set_bind_group(1, storage_bg, &[]);
             pass.set_bind_group(2, group, &[]);
             if bucket.repeated_elements != 0 {
-                pass.set_pipeline(repeated);
+                let Some(repeated_pl) = repeated else {
+                    continue;
+                };
+                pass.set_pipeline(repeated_pl);
                 let byte_start = u64::from(bucket.hidden_instance_base).saturating_mul(4);
                 let byte_end =
                     u64::from(bucket.hidden_instance_base.saturating_add(bucket.max_draws))
@@ -1456,7 +1481,10 @@ impl GpuCullScene {
                     1,
                 );
             } else {
-                pass.set_pipeline(page);
+                let Some(page_pl) = page else {
+                    continue;
+                };
+                pass.set_pipeline(page_pl);
                 pass.multi_draw_indexed_indirect_count(
                     &hidden.args_buf,
                     indirect_offset,
@@ -1539,10 +1567,11 @@ impl GpuCullScene {
                 return;
             };
             pl
-        } else if use_flat {
-            flat.unwrap_or(smooth)
         } else {
-            smooth
+            let Some(pl) = (if use_flat { flat.or(smooth) } else { smooth }) else {
+                return;
+            };
+            pl
         };
         if !*group_bound {
             pass.set_bind_group(1, storage_bg, &[]);

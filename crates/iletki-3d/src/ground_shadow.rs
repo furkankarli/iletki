@@ -497,23 +497,23 @@ impl MaskTextures {
 
 struct MaskPipelines {
     vertex_layout: VertexLayout,
+    has_storage: bool,
+    frame_layout: wgpu::BindGroupLayout,
     frame_buf: wgpu::Buffer,
     frame_bg: wgpu::BindGroup,
     direct_obj_layout: wgpu::BindGroupLayout,
-    direct_pipeline: wgpu::RenderPipeline,
+    direct_pipeline: Option<wgpu::RenderPipeline>,
+    storage_shader: Option<wgpu::ShaderModule>,
+    storage_pl_layout: Option<wgpu::PipelineLayout>,
     storage_pipeline: Option<wgpu::RenderPipeline>,
     storage_repeated_pipeline: Option<wgpu::RenderPipeline>,
     blur_layout: wgpu::BindGroupLayout,
-    blur_pipeline: wgpu::RenderPipeline,
+    blur_pipeline: Option<wgpu::RenderPipeline>,
     sampler: wgpu::Sampler,
 }
 
 impl MaskPipelines {
-    fn new(
-        device: &wgpu::Device,
-        vertex_layout: VertexLayout,
-        storage_layout: Option<&wgpu::BindGroupLayout>,
-    ) -> Self {
+    fn new(device: &wgpu::Device, vertex_layout: VertexLayout, has_storage: bool) -> Self {
         let frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("iletki-3d ground shadow mask frame layout"),
             entries: &[wgpu::BindGroupLayoutEntry {
@@ -556,118 +556,6 @@ impl MaskPipelines {
             }],
         });
 
-        let base_wgsl = include_str!("shaders/ground_shadow_mask.wgsl");
-        let direct_wgsl = format!(
-            "{base_wgsl}\n{}",
-            include_str!("shaders/ground_shadow_mask_direct.wgsl")
-        );
-        let direct_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("iletki-3d ground shadow direct mask shader"),
-            source: wgpu::ShaderSource::Wgsl(direct_wgsl.into()),
-        });
-        let direct_pl_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("iletki-3d ground shadow direct mask pipeline layout"),
-            bind_group_layouts: &[Some(&frame_layout), Some(&direct_obj_layout)],
-            immediate_size: 0,
-        });
-        let pos_layout = vertex_layout.position();
-        let direct_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("iletki-3d ground shadow direct mask pipeline"),
-            layout: Some(&direct_pl_layout),
-            vertex: wgpu::VertexState {
-                module: &direct_shader,
-                entry_point: Some("vs_mask_direct"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[Some(pos_layout.clone())],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &direct_shader,
-                entry_point: Some("fs_mask"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: MASK_FORMAT,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::RED,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                ..wgpu::PrimitiveState::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-
-        let (storage_pipeline, storage_repeated_pipeline) =
-            if let Some(storage_bgl) = storage_layout {
-                let storage_wgsl = format!(
-                    "{Q32_SUB_WGSL}\n{base_wgsl}\n{}",
-                    include_str!("shaders/ground_shadow_mask_storage.wgsl")
-                );
-                let storage_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("iletki-3d ground shadow storage mask shader"),
-                    source: wgpu::ShaderSource::Wgsl(storage_wgsl.into()),
-                });
-                let storage_pl_layout =
-                    device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                        label: Some("iletki-3d ground shadow storage mask pipeline layout"),
-                        bind_group_layouts: &[Some(&frame_layout), Some(storage_bgl)],
-                        immediate_size: 0,
-                    });
-                const SLOT_ATTR: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![3 => Uint32];
-                let make_storage_pl = |label, step_mode| {
-                    let slot_layout = wgpu::VertexBufferLayout {
-                        array_stride: size_of::<u32>() as u64,
-                        step_mode,
-                        attributes: &SLOT_ATTR,
-                    };
-                    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                        label: Some(label),
-                        layout: Some(&storage_pl_layout),
-                        vertex: wgpu::VertexState {
-                            module: &storage_shader,
-                            entry_point: Some("vs_mask_storage"),
-                            compilation_options: wgpu::PipelineCompilationOptions::default(),
-                            buffers: &[Some(pos_layout.clone()), Some(slot_layout)],
-                        },
-                        fragment: Some(wgpu::FragmentState {
-                            module: &storage_shader,
-                            entry_point: Some("fs_mask"),
-                            compilation_options: wgpu::PipelineCompilationOptions::default(),
-                            targets: &[Some(wgpu::ColorTargetState {
-                                format: MASK_FORMAT,
-                                blend: None,
-                                write_mask: wgpu::ColorWrites::RED,
-                            })],
-                        }),
-                        primitive: wgpu::PrimitiveState {
-                            topology: wgpu::PrimitiveTopology::TriangleList,
-                            cull_mode: None,
-                            ..wgpu::PrimitiveState::default()
-                        },
-                        depth_stencil: None,
-                        multisample: wgpu::MultisampleState::default(),
-                        multiview_mask: None,
-                        cache: None,
-                    })
-                };
-                (
-                    Some(make_storage_pl(
-                        "iletki-3d ground shadow storage mask pipeline",
-                        wgpu::VertexStepMode::Vertex,
-                    )),
-                    Some(make_storage_pl(
-                        "iletki-3d ground shadow storage repeated mask pipeline",
-                        wgpu::VertexStepMode::Instance,
-                    )),
-                )
-            } else {
-                (None, None)
-            };
-
         let blur_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("iletki-3d ground shadow blur layout"),
             entries: &[
@@ -699,42 +587,6 @@ impl MaskPipelines {
                 },
             ],
         });
-        let blur_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("iletki-3d ground shadow blur shader"),
-            source: wgpu::ShaderSource::Wgsl(
-                include_str!("shaders/ground_shadow_blur.wgsl").into(),
-            ),
-        });
-        let blur_pl_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("iletki-3d ground shadow blur pipeline layout"),
-            bind_group_layouts: &[Some(&blur_layout)],
-            immediate_size: 0,
-        });
-        let blur_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("iletki-3d ground shadow blur pipeline"),
-            layout: Some(&blur_pl_layout),
-            vertex: wgpu::VertexState {
-                module: &blur_shader,
-                entry_point: Some("vs_blur"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &blur_shader,
-                entry_point: Some("fs_blur"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: MASK_FORMAT,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::RED,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
 
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("iletki-3d ground shadow linear sampler"),
@@ -749,16 +601,198 @@ impl MaskPipelines {
 
         Self {
             vertex_layout,
+            has_storage,
+            frame_layout,
             frame_buf,
             frame_bg,
             direct_obj_layout,
-            direct_pipeline,
-            storage_pipeline,
-            storage_repeated_pipeline,
+            direct_pipeline: None,
+            storage_shader: None,
+            storage_pl_layout: None,
+            storage_pipeline: None,
+            storage_repeated_pipeline: None,
             blur_layout,
-            blur_pipeline,
+            blur_pipeline: None,
             sampler,
         }
+    }
+
+    fn ensure_direct(&mut self, device: &wgpu::Device) {
+        if self.direct_pipeline.is_some() {
+            return;
+        }
+        let base_wgsl = include_str!("shaders/ground_shadow_mask.wgsl");
+        let direct_wgsl = format!(
+            "{base_wgsl}\n{}",
+            include_str!("shaders/ground_shadow_mask_direct.wgsl")
+        );
+        let direct_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("iletki-3d ground shadow direct mask shader"),
+            source: wgpu::ShaderSource::Wgsl(direct_wgsl.into()),
+        });
+        let direct_pl_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("iletki-3d ground shadow direct mask pipeline layout"),
+            bind_group_layouts: &[Some(&self.frame_layout), Some(&self.direct_obj_layout)],
+            immediate_size: 0,
+        });
+        let pos_layout = self.vertex_layout.position();
+        self.direct_pipeline = Some(device.create_render_pipeline(
+            &wgpu::RenderPipelineDescriptor {
+                label: Some("iletki-3d ground shadow direct mask pipeline"),
+                layout: Some(&direct_pl_layout),
+                vertex: wgpu::VertexState {
+                    module: &direct_shader,
+                    entry_point: Some("vs_mask_direct"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[Some(pos_layout)],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &direct_shader,
+                    entry_point: Some("fs_mask"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: MASK_FORMAT,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::RED,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: None,
+                    ..wgpu::PrimitiveState::default()
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            },
+        ));
+    }
+
+    fn ensure_storage(
+        &mut self,
+        device: &wgpu::Device,
+        storage_bgl: &wgpu::BindGroupLayout,
+        need_normal: bool,
+        need_repeated: bool,
+    ) {
+        let want_normal = need_normal && self.storage_pipeline.is_none();
+        let want_repeated = need_repeated && self.storage_repeated_pipeline.is_none();
+        if !want_normal && !want_repeated {
+            return;
+        }
+        let storage_shader = self.storage_shader.get_or_insert_with(|| {
+            let base_wgsl = include_str!("shaders/ground_shadow_mask.wgsl");
+            let storage_wgsl = format!(
+                "{Q32_SUB_WGSL}\n{base_wgsl}\n{}",
+                include_str!("shaders/ground_shadow_mask_storage.wgsl")
+            );
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("iletki-3d ground shadow storage mask shader"),
+                source: wgpu::ShaderSource::Wgsl(storage_wgsl.into()),
+            })
+        });
+        let storage_pl_layout = self.storage_pl_layout.get_or_insert_with(|| {
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("iletki-3d ground shadow storage mask pipeline layout"),
+                bind_group_layouts: &[Some(&self.frame_layout), Some(storage_bgl)],
+                immediate_size: 0,
+            })
+        });
+        const SLOT_ATTR: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![3 => Uint32];
+        let pos_layout = self.vertex_layout.position();
+        let make_storage_pl = |label, step_mode| {
+            let slot_layout = wgpu::VertexBufferLayout {
+                array_stride: size_of::<u32>() as u64,
+                step_mode,
+                attributes: &SLOT_ATTR,
+            };
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(storage_pl_layout),
+                vertex: wgpu::VertexState {
+                    module: storage_shader,
+                    entry_point: Some("vs_mask_storage"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[Some(pos_layout.clone()), Some(slot_layout)],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: storage_shader,
+                    entry_point: Some("fs_mask"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: MASK_FORMAT,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::RED,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: None,
+                    ..wgpu::PrimitiveState::default()
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        if want_normal {
+            self.storage_pipeline = Some(make_storage_pl(
+                "iletki-3d ground shadow storage mask pipeline",
+                wgpu::VertexStepMode::Vertex,
+            ));
+        }
+        if want_repeated {
+            self.storage_repeated_pipeline = Some(make_storage_pl(
+                "iletki-3d ground shadow storage repeated mask pipeline",
+                wgpu::VertexStepMode::Instance,
+            ));
+        }
+    }
+
+    fn ensure_blur(&mut self, device: &wgpu::Device) {
+        if self.blur_pipeline.is_some() {
+            return;
+        }
+        let blur_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("iletki-3d ground shadow blur shader"),
+            source: wgpu::ShaderSource::Wgsl(
+                include_str!("shaders/ground_shadow_blur.wgsl").into(),
+            ),
+        });
+        let blur_pl_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("iletki-3d ground shadow blur pipeline layout"),
+            bind_group_layouts: &[Some(&self.blur_layout)],
+            immediate_size: 0,
+        });
+        self.blur_pipeline = Some(
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("iletki-3d ground shadow blur pipeline"),
+                layout: Some(&blur_pl_layout),
+                vertex: wgpu::VertexState {
+                    module: &blur_shader,
+                    entry_point: Some("vs_blur"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &blur_shader,
+                    entry_point: Some("fs_blur"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: MASK_FORMAT,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::RED,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            }),
+        );
     }
 }
 
@@ -769,7 +803,7 @@ struct QuadPipelines {
     bind_layout: wgpu::BindGroupLayout,
     pipeline_layout: wgpu::PipelineLayout,
     shader: wgpu::ShaderModule,
-    pipeline: wgpu::RenderPipeline,
+    pipeline: Option<wgpu::RenderPipeline>,
     select_pipeline: Option<wgpu::RenderPipeline>,
 }
 
@@ -827,23 +861,38 @@ impl QuadPipelines {
                 label: Some("iletki-3d ground shadow quad shader"),
                 source: wgpu::ShaderSource::Wgsl(wgsl.into()),
             });
-        let pipeline = ctx
-            .device
-            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        Self {
+            color_format: ctx.color_format,
+            depth_format: ctx.depth_format,
+            msaa_samples: ctx.msaa_samples,
+            bind_layout,
+            pipeline_layout,
+            shader,
+            pipeline: None,
+            select_pipeline: None,
+        }
+    }
+
+    fn ensure_plain_pipeline(&mut self, device: &wgpu::Device) {
+        if self.pipeline.is_some() {
+            return;
+        }
+        self.pipeline = Some(
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("iletki-3d ground shadow quad pipeline"),
-                layout: Some(&pipeline_layout),
+                layout: Some(&self.pipeline_layout),
                 vertex: wgpu::VertexState {
-                    module: &shader,
+                    module: &self.shader,
                     entry_point: Some("vs_ground_shadow"),
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
                     buffers: &[],
                 },
                 fragment: Some(wgpu::FragmentState {
-                    module: &shader,
+                    module: &self.shader,
                     entry_point: Some("fs_ground_shadow"),
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
                     targets: &[Some(wgpu::ColorTargetState {
-                        format: ctx.color_format,
+                        format: self.color_format,
                         blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
@@ -854,29 +903,20 @@ impl QuadPipelines {
                     ..wgpu::PrimitiveState::default()
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
-                    format: ctx.depth_format,
+                    format: self.depth_format,
                     depth_write_enabled: Some(false),
                     depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
                     stencil: wgpu::StencilState::default(),
                     bias: wgpu::DepthBiasState::default(),
                 }),
                 multisample: wgpu::MultisampleState {
-                    count: ctx.msaa_samples,
+                    count: self.msaa_samples,
                     ..wgpu::MultisampleState::default()
                 },
                 multiview_mask: None,
                 cache: None,
-            });
-        Self {
-            color_format: ctx.color_format,
-            depth_format: ctx.depth_format,
-            msaa_samples: ctx.msaa_samples,
-            bind_layout,
-            pipeline_layout,
-            shader,
-            pipeline,
-            select_pipeline: None,
-        }
+            }),
+        );
     }
 
     fn ensure_select_pipeline(&mut self, device: &wgpu::Device) {
@@ -1013,14 +1053,13 @@ impl GroundShadows {
         let target_key = GroundMaskKey::new(caster_rev, &clean, vertex_layout, can_storage);
 
         let mask_pl_stale = self.mask_pipelines.as_ref().is_none_or(|p| {
-            p.vertex_layout != vertex_layout
-                || p.storage_pipeline.is_some() != storage_layout.is_some()
+            p.vertex_layout != vertex_layout || p.has_storage != storage_layout.is_some()
         });
         if mask_pl_stale {
             self.mask_pipelines = Some(MaskPipelines::new(
                 ctx.device,
                 vertex_layout,
-                storage_layout,
+                storage_layout.is_some(),
             ));
             self.textures = None;
             self.cached_key = None;
@@ -1037,10 +1076,12 @@ impl GroundShadows {
             self.quad_pipelines = Some(QuadPipelines::new(ctx));
             self.views.clear();
         }
-        if ctx.selection_id_attachment()
-            && let Some(qp) = self.quad_pipelines.as_mut()
-        {
-            qp.ensure_select_pipeline(ctx.device);
+        if let Some(qp) = self.quad_pipelines.as_mut() {
+            if ctx.selection_id_attachment() {
+                qp.ensure_select_pipeline(ctx.device);
+            } else {
+                qp.ensure_plain_pipeline(ctx.device);
+            }
         }
 
         if self.prepared_key != Some(target_key) {
@@ -1110,10 +1151,7 @@ impl GroundShadows {
                     ctx.queue
                         .write_buffer(&tex.blur_v_buf, 0, bytemuck::bytes_of(&v_u));
                 }
-                (
-                    mask_pl.direct_obj_layout.clone(),
-                    mask_pl.storage_pipeline.is_some(),
-                )
+                (mask_pl.direct_obj_layout.clone(), mask_pl.has_storage)
             };
 
             let use_storage_now = can_storage
@@ -1123,6 +1161,17 @@ impl GroundShadows {
             self.direct_draws.clear();
 
             if use_storage_now && let Some(storage_bgl) = storage_layout {
+                let mut need_normal_storage = false;
+                let mut need_repeated_storage = false;
+                for c in &caster_list {
+                    if !c.vertex_buf.is_direct() {
+                        if c.vertex_buf.repeats() {
+                            need_repeated_storage = true;
+                        } else {
+                            need_normal_storage = true;
+                        }
+                    }
+                }
                 let binding = self
                     .storage_binding
                     .get_or_insert_with(|| StorageViewBinding::new(ctx.device));
@@ -1146,6 +1195,20 @@ impl GroundShadows {
                     frame.plane_center,
                     caster_list.iter().filter(|c| c.vertex_buf.is_direct()),
                 );
+                if let Some(mask_pl) = self.mask_pipelines.as_mut() {
+                    mask_pl.ensure_storage(
+                        ctx.device,
+                        storage_bgl,
+                        need_normal_storage,
+                        need_repeated_storage,
+                    );
+                    if !self.direct_draws.is_empty() {
+                        mask_pl.ensure_direct(ctx.device);
+                    }
+                    if clean.blur_texels > 0.0 {
+                        mask_pl.ensure_blur(ctx.device);
+                    }
+                }
             } else {
                 self.upload_direct_uniforms(
                     ctx.device,
@@ -1154,6 +1217,14 @@ impl GroundShadows {
                     frame.plane_center,
                     caster_list.iter(),
                 );
+                if let Some(mask_pl) = self.mask_pipelines.as_mut() {
+                    if !self.direct_draws.is_empty() {
+                        mask_pl.ensure_direct(ctx.device);
+                    }
+                    if clean.blur_texels > 0.0 {
+                        mask_pl.ensure_blur(ctx.device);
+                    }
+                }
             }
 
             self.frame = Some(frame);
@@ -1361,37 +1432,40 @@ impl GroundShadows {
             let direct_bg = self.direct_uniform_bg.as_ref();
             let direct_draws = &self.direct_draws;
             let draw_direct_slot = |pass: &mut wgpu::RenderPass<'_>, slot: usize| {
-                let Some(bg) = direct_bg else {
+                let (Some(bg), Some(direct_pl)) = (direct_bg, mask_pl.direct_pipeline.as_ref())
+                else {
                     return;
                 };
                 if let Some(rec) = direct_draws.iter().find(|r| r.chunk_slot == slot)
                     && let Some((vbuf, vcount)) = lookup_chunk(slot)
                 {
-                    pass.set_pipeline(&mask_pl.direct_pipeline);
+                    pass.set_pipeline(direct_pl);
                     pass.set_bind_group(1, bg, &[rec.uniform_offset]);
                     vbuf.draw_direct_position(pass, vcount);
                 }
             };
 
             if self.use_storage
-                && let (Some(storage_pl), Some(storage_bg)) = (
-                    mask_pl.storage_pipeline.as_ref(),
-                    self.storage_binding
-                        .as_ref()
-                        .and_then(StorageViewBinding::bind_group),
-                )
+                && (mask_pl.storage_pipeline.is_some()
+                    || mask_pl.storage_repeated_pipeline.is_some())
+                && let Some(storage_bg) = self
+                    .storage_binding
+                    .as_ref()
+                    .and_then(StorageViewBinding::bind_group)
             {
                 self.storage_draws.paint_position_only(
                     &mut pass,
                     storage_bg,
-                    storage_pl,
+                    mask_pl.storage_pipeline.as_ref(),
                     mask_pl.storage_repeated_pipeline.as_ref(),
                     |pass, slot| {
                         draw_direct_slot(pass, slot);
                     },
                 );
-            } else if let Some(bg) = direct_bg {
-                pass.set_pipeline(&mask_pl.direct_pipeline);
+            } else if let (Some(bg), Some(direct_pl)) =
+                (direct_bg, mask_pl.direct_pipeline.as_ref())
+            {
+                pass.set_pipeline(direct_pl);
                 for rec in direct_draws {
                     if let Some((vbuf, vcount)) = lookup_chunk(rec.chunk_slot) {
                         pass.set_bind_group(1, bg, &[rec.uniform_offset]);
@@ -1402,7 +1476,9 @@ impl GroundShadows {
         }
 
         // Pass 2 & 3: separable Gaussian blur (`mask -> temp -> blurred`).
-        if self.blur_texels > 0.0 {
+        if self.blur_texels > 0.0
+            && let Some(blur_pl) = mask_pl.blur_pipeline.as_ref()
+        {
             for (label, target_view, bg) in [
                 (
                     "iletki-3d ground shadow blur H",
@@ -1432,7 +1508,7 @@ impl GroundShadows {
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
-                pass.set_pipeline(&mask_pl.blur_pipeline);
+                pass.set_pipeline(blur_pl);
                 pass.set_bind_group(0, bg, &[]);
                 pass.draw(0..3, 0..1);
             }
@@ -1456,13 +1532,12 @@ impl GroundShadows {
         let Some(bg) = view.bind_group.as_ref() else {
             return;
         };
-        let pipeline = if ctx.selection_id_attachment() {
-            let Some(sp) = qp.select_pipeline.as_ref() else {
-                return;
-            };
-            sp
+        let Some(pipeline) = (if ctx.selection_id_attachment() {
+            qp.select_pipeline.as_ref()
         } else {
-            &qp.pipeline
+            qp.pipeline.as_ref()
+        }) else {
+            return;
         };
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, ctx.camera_bind_group, &[]);

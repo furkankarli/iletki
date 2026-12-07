@@ -1334,10 +1334,12 @@ impl StorageDraws {
                     enc.set_pipeline(pipeline);
                     slots
                 } else {
-                    let pipeline = if is_flat {
-                        pipelines.flat.unwrap_or(pipelines.smooth)
+                    let Some(pipeline) = (if is_flat {
+                        pipelines.flat.or(pipelines.smooth)
                     } else {
                         pipelines.smooth
+                    }) else {
+                        continue;
                     };
                     enc.set_pipeline(pipeline);
                     geometry.slots()
@@ -1369,8 +1371,8 @@ impl StorageDraws {
         pass: &mut wgpu::RenderPass<'_>,
         storage_bg: &wgpu::BindGroup,
         pattern: (&wgpu::Buffer, u32),
-        page: &wgpu::RenderPipeline,
-        repeated: &wgpu::RenderPipeline,
+        page: Option<&wgpu::RenderPipeline>,
+        repeated: Option<&wgpu::RenderPipeline>,
         page_group: impl Fn(&GeometryPage) -> Option<&'a wgpu::BindGroup>,
         mut direct: impl FnMut(&mut wgpu::RenderPass<'_>, usize),
     ) {
@@ -1402,13 +1404,18 @@ impl StorageDraws {
                             continue;
                         };
                         if is_repeated {
-                            let Some(slots) = geometry.repeated_chunk_ids() else {
+                            let (Some(slots), Some(rep_pl)) =
+                                (geometry.repeated_chunk_ids(), repeated)
+                            else {
                                 continue;
                             };
-                            pass.set_pipeline(repeated);
+                            pass.set_pipeline(rep_pl);
                             pass.set_vertex_buffer(0, slots.slice(..));
                         } else {
-                            pass.set_pipeline(page);
+                            let Some(page_pl) = page else {
+                                continue;
+                            };
+                            pass.set_pipeline(page_pl);
                         }
                         pass.set_bind_group(2, group, &[]);
                         bound_page = Some(page_key);
@@ -1445,7 +1452,7 @@ impl StorageDraws {
         &self,
         pass: &mut wgpu::RenderPass<'_>,
         storage_bg: &wgpu::BindGroup,
-        pipeline: &wgpu::RenderPipeline,
+        pipeline: Option<&wgpu::RenderPipeline>,
         repeated_pipeline: Option<&wgpu::RenderPipeline>,
         direct: impl FnMut(&mut wgpu::RenderPass<'_>, usize),
     ) {
@@ -1472,7 +1479,7 @@ impl StorageDraws {
         if !self.indirect.rep_groups.is_empty()
             && !picking
             && let Some(rep_buf) = self.indirect.rep_buf.as_ref()
-            && pipelines.repeated_smooth.is_some()
+            && (pipelines.repeated_smooth.is_some() || pipelines.repeated_flat.is_some())
         {
             pass.set_bind_group(1, storage_bg, &[]);
             let mut active_flat: Option<bool> = None;
@@ -1521,10 +1528,12 @@ impl StorageDraws {
                     let use_flat =
                         group.geometry.kind() == PageKind::IndexedFlat && pipelines.flat.is_some();
                     if active_flat != Some(use_flat) {
-                        let pipeline = if use_flat {
-                            pipelines.flat.unwrap_or(pipelines.smooth)
+                        let Some(pipeline) = (if use_flat {
+                            pipelines.flat.or(pipelines.smooth)
                         } else {
                             pipelines.smooth
+                        }) else {
+                            continue;
                         };
                         pass.set_pipeline(pipeline);
                         active_flat = Some(use_flat);
@@ -1599,10 +1608,12 @@ impl StorageDraws {
                             pass.set_pipeline(pipeline);
                             slots
                         } else {
-                            let pipeline = if is_flat {
-                                pipelines.flat.unwrap_or(pipelines.smooth)
+                            let Some(pipeline) = (if is_flat {
+                                pipelines.flat.or(pipelines.smooth)
                             } else {
                                 pipelines.smooth
+                            }) else {
+                                continue;
                             };
                             pass.set_pipeline(pipeline);
                             geometry.slots()
