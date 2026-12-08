@@ -32,6 +32,7 @@ const MAX_TREE_DEPTH: usize = 60;
 const TRAVERSAL_STACK_CAP: usize = 64;
 const CLIP_EPS: f64 = 1e-9;
 const OCCLUDER_TRI_CACHE_CAP: usize = 12;
+const MAX_FRUSTUM_PLANES: usize = 12;
 
 #[cfg(all(feature = "threaded", not(target_arch = "wasm32")))]
 const PARALLEL_BUILD_THRESHOLD: usize = 16_384;
@@ -76,6 +77,16 @@ impl BuildHasher for FastBuildHasher {
 }
 
 #[inline]
+fn min_f64(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+#[inline]
+fn max_f64(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+#[inline]
 fn ray_inv_dir(dir: Vec3) -> Vec3 {
     Vec3::new(
         if dir.x.abs() > 1e-18 {
@@ -94,6 +105,143 @@ fn ray_inv_dir(dir: Vec3) -> Vec3 {
             0.0
         },
     )
+}
+
+/// Precomputed ray slab parameters enabling branchless single-instruction `min`/`max` AABB
+/// intersection when all three direction components are finite and non-zero, falling back to the
+/// exact zero-component `Bounds3` slab test otherwise.
+#[derive(Clone, Copy)]
+struct RaySlab {
+    orig: Vec3,
+    dir: Vec3,
+    inv_dir: Vec3,
+    all_nonzero: bool,
+}
+
+impl RaySlab {
+    #[inline]
+    fn new(orig: Vec3, dir: Vec3) -> Self {
+        let inv_dir = ray_inv_dir(dir);
+        let all_nonzero = orig.is_finite()
+            && dir.is_finite()
+            && inv_dir.is_finite()
+            && dir.x.abs() > 1e-18
+            && dir.y.abs() > 1e-18
+            && dir.z.abs() > 1e-18;
+        Self {
+            orig,
+            dir,
+            inv_dir,
+            all_nonzero,
+        }
+    }
+
+    #[inline]
+    fn intersect_f32(&self, min: [f32; 3], max: [f32; 3], max_t: f64) -> Option<f64> {
+        let [min_x, min_y, min_z] = min;
+        let [max_x, max_y, max_z] = max;
+        if self.all_nonzero {
+            let tx0 = (f64::from(min_x) - self.orig.x) * self.inv_dir.x;
+            let tx1 = (f64::from(max_x) - self.orig.x) * self.inv_dir.x;
+            let ty0 = (f64::from(min_y) - self.orig.y) * self.inv_dir.y;
+            let ty1 = (f64::from(max_y) - self.orig.y) * self.inv_dir.y;
+            let tz0 = (f64::from(min_z) - self.orig.z) * self.inv_dir.z;
+            let tz1 = (f64::from(max_z) - self.orig.z) * self.inv_dir.z;
+            let tmin = max_f64(
+                max_f64(0.0, min_f64(tx0, tx1)),
+                max_f64(min_f64(ty0, ty1), min_f64(tz0, tz1)),
+            );
+            let tmax = min_f64(
+                min_f64(max_t, max_f64(tx0, tx1)),
+                min_f64(max_f64(ty0, ty1), max_f64(tz0, tz1)),
+            );
+            (tmax >= tmin).then_some(tmin)
+        } else {
+            Bounds3 {
+                min: Vec3::new(f64::from(min_x), f64::from(min_y), f64::from(min_z)),
+                max: Vec3::new(f64::from(max_x), f64::from(max_y), f64::from(max_z)),
+            }
+            .intersect_ray_precomputed(self.orig, self.dir, self.inv_dir, max_t)
+            .map(|(t, _)| t)
+        }
+    }
+
+    #[inline]
+    fn intersect_bounds3(&self, b: Bounds3, max_t: f64) -> Option<f64> {
+        if b.min.x > b.max.x {
+            return None;
+        }
+        if self.all_nonzero {
+            let tx0 = (b.min.x - self.orig.x) * self.inv_dir.x;
+            let tx1 = (b.max.x - self.orig.x) * self.inv_dir.x;
+            let ty0 = (b.min.y - self.orig.y) * self.inv_dir.y;
+            let ty1 = (b.max.y - self.orig.y) * self.inv_dir.y;
+            let tz0 = (b.min.z - self.orig.z) * self.inv_dir.z;
+            let tz1 = (b.max.z - self.orig.z) * self.inv_dir.z;
+            let tmin = max_f64(
+                max_f64(0.0, min_f64(tx0, tx1)),
+                max_f64(min_f64(ty0, ty1), min_f64(tz0, tz1)),
+            );
+            let tmax = min_f64(
+                min_f64(max_t, max_f64(tx0, tx1)),
+                min_f64(max_f64(ty0, ty1), max_f64(tz0, tz1)),
+            );
+            (tmax >= tmin).then_some(tmin)
+        } else {
+            b.intersect_ray_precomputed(self.orig, self.dir, self.inv_dir, max_t)
+                .map(|(t, _)| t)
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RawRayHit {
+    slot: usize,
+    t: f64,
+    u: f64,
+    v: f64,
+    front: bool,
+    a: Vec3,
+    b: Vec3,
+    c: Vec3,
+}
+
+trait TriIdx: Copy {
+    fn unpack(self) -> [u32; 3];
+}
+
+impl TriIdx for [u16; 3] {
+    #[inline]
+    fn unpack(self) -> [u32; 3] {
+        let [a, b, c] = self;
+        [u32::from(a), u32::from(b), u32::from(c)]
+    }
+}
+
+impl TriIdx for [u32; 3] {
+    #[inline]
+    fn unpack(self) -> [u32; 3] {
+        self
+    }
+}
+
+trait EdgeIdx: Copy {
+    fn unpack(self) -> [u32; 2];
+}
+
+impl EdgeIdx for [u16; 2] {
+    #[inline]
+    fn unpack(self) -> [u32; 2] {
+        let [a, b] = self;
+        [u32::from(a), u32::from(b)]
+    }
+}
+
+impl EdgeIdx for [u32; 2] {
+    #[inline]
+    fn unpack(self) -> [u32; 2] {
+        self
+    }
 }
 
 #[inline]
@@ -445,9 +593,9 @@ pub struct PickFrustum {
     pub min_t: f64,
     /// Maximum depth along `ray.direction` (`>= 0.0`).
     pub max_t: f64,
-    /// Up to 6 inward-pointing planes `[nx, ny, nz, d]` in the `origin_ref` frame:
-    /// left, right, bottom, top, near, and optional seal plane.
-    planes: [[f64; 4]; 6],
+    /// Up to 12 inward-pointing planes `[nx, ny, nz, d]` in the `origin_ref` frame:
+    /// left, right, bottom, top, near, optional seal plane, and up to 6 section clip planes.
+    planes: [[f64; 4]; MAX_FRUSTUM_PLANES],
     plane_count: usize,
     generation: u32,
 }
@@ -515,7 +663,10 @@ impl PickFrustum {
             ray_orig_rel: ray.origin - cam_pos,
             min_t: 0.0,
             max_t,
-            planes: [left, right, bottom, top, near, [0.0; 4]],
+            planes: [
+                left, right, bottom, top, near, [0.0; 4], [0.0; 4], [0.0; 4], [0.0; 4], [0.0; 4],
+                [0.0; 4], [0.0; 4],
+            ],
             plane_count: 5,
             generation: 0,
         })
@@ -612,10 +763,39 @@ impl PickFrustum {
     #[inline]
     #[must_use]
     pub fn with_world_half_space(mut self, point: Vec3, normal: Vec3, eps: f64) -> Self {
-        if self.plane_count < 6 && point.is_finite() && normal.is_finite() && eps.is_finite() {
+        if self.plane_count < MAX_FRUSTUM_PLANES
+            && point.is_finite()
+            && normal.is_finite()
+            && eps.is_finite()
+        {
             let d = normal.dot(self.origin_ref - point) + eps;
             if let Some(slot) = self.planes.get_mut(self.plane_count) {
                 *slot = [normal.x, normal.y, normal.z, d];
+                self.plane_count += 1;
+            }
+        }
+        self
+    }
+
+    /// Appends world-space section [`Plane`]s (`plane.signed_distance(p) >= 0` is kept) up to the
+    /// frustum's plane capacity, conservatively padded so boundary primitives are never falsely
+    /// culled at BVH nodes.
+    #[inline]
+    #[must_use]
+    pub fn with_clip_planes(mut self, clip_planes: &[Plane]) -> Self {
+        for plane in clip_planes {
+            if self.plane_count >= MAX_FRUSTUM_PLANES {
+                break;
+            }
+            if !plane.normal.is_finite() || !plane.d.is_finite() {
+                continue;
+            }
+            let d = plane.normal.dot(self.origin_ref) + plane.d + 1e-7;
+            if !d.is_finite() {
+                continue;
+            }
+            if let Some(slot) = self.planes.get_mut(self.plane_count) {
+                *slot = [plane.normal.x, plane.normal.y, plane.normal.z, d];
                 self.plane_count += 1;
             }
         }
@@ -684,6 +864,104 @@ impl PickFrustum {
             plane_count: self.plane_count,
             generation: self.generation,
         }
+    }
+
+    /// Fast local-space classification of a compact `f32` AABB assuming `origin_ref == Vec3::ZERO`
+    /// (after [`Self::shifted_to_local`] or [`Self::transformed_to_local`]).
+    ///
+    /// When `need_inside` is `false` (for example on BVH leaf nodes that have no children), skips
+    /// the second plane sweep that proves strict containment and returns `inside = false`.
+    #[inline]
+    #[must_use]
+    pub fn classify_aabb32_local(
+        &self,
+        min: [f32; 3],
+        max: [f32; 3],
+        need_inside: bool,
+    ) -> Option<(f64, bool)> {
+        let [min_x32, min_y32, min_z32] = min;
+        let [max_x32, max_y32, max_z32] = max;
+        let min_x = f64::from(min_x32);
+        let max_x = f64::from(max_x32);
+        let min_y = f64::from(min_y32);
+        let max_y = f64::from(max_y32);
+        let min_z = f64::from(min_z32);
+        let max_z = f64::from(max_z32);
+        if !(min_x <= max_x && min_y <= max_y && min_z <= max_z) {
+            return None;
+        }
+
+        if self.plane_count == 5 {
+            let [pl0, pl1, pl2, pl3, pl4, ..] = self.planes;
+            for [p0, p1, p2, p3] in [pl0, pl1, pl2, pl3, pl4] {
+                let px = if p0 >= 0.0 { max_x } else { min_x };
+                let py = if p1 >= 0.0 { max_y } else { min_y };
+                let pz = if p2 >= 0.0 { max_z } else { min_z };
+                if p0 * px + p1 * py + p2 * pz + p3 < -1e-9 {
+                    return None;
+                }
+            }
+        } else if let Some(active) = self.planes.get(..self.plane_count) {
+            for &[p0, p1, p2, p3] in active {
+                let px = if p0 >= 0.0 { max_x } else { min_x };
+                let py = if p1 >= 0.0 { max_y } else { min_y };
+                let pz = if p2 >= 0.0 { max_z } else { min_z };
+                if p0 * px + p1 * py + p2 * pz + p3 < -1e-9 {
+                    return None;
+                }
+            }
+        }
+        let dir = self.ray.direction;
+        let (nx, px) = if dir.x >= 0.0 {
+            (min_x, max_x)
+        } else {
+            (max_x, min_x)
+        };
+        let (ny, py) = if dir.y >= 0.0 {
+            (min_y, max_y)
+        } else {
+            (max_y, min_y)
+        };
+        let (nz, pz) = if dir.z >= 0.0 {
+            (min_z, max_z)
+        } else {
+            (max_z, min_z)
+        };
+        let ro = self.ray_orig_rel;
+        let t_max_box = (px - ro.x) * dir.x + (py - ro.y) * dir.y + (pz - ro.z) * dir.z;
+        if t_max_box < self.min_t - 1e-6 {
+            return None;
+        }
+        let t_min_box = (nx - ro.x) * dir.x + (ny - ro.y) * dir.y + (nz - ro.z) * dir.z;
+        if t_min_box > self.max_t {
+            return None;
+        }
+        let mut inside = need_inside && t_min_box >= self.min_t && t_max_box <= self.max_t;
+        if inside {
+            if self.plane_count == 5 {
+                let [pl0, pl1, pl2, pl3, pl4, ..] = self.planes;
+                for [p0, p1, p2, p3] in [pl0, pl1, pl2, pl3, pl4] {
+                    let vx = if p0 >= 0.0 { min_x } else { max_x };
+                    let vy = if p1 >= 0.0 { min_y } else { max_y };
+                    let vz = if p2 >= 0.0 { min_z } else { max_z };
+                    if p0 * vx + p1 * vy + p2 * vz + p3 < 0.0 {
+                        inside = false;
+                        break;
+                    }
+                }
+            } else if let Some(active) = self.planes.get(..self.plane_count) {
+                for &[p0, p1, p2, p3] in active {
+                    let vx = if p0 >= 0.0 { min_x } else { max_x };
+                    let vy = if p1 >= 0.0 { min_y } else { max_y };
+                    let vz = if p2 >= 0.0 { min_z } else { max_z };
+                    if p0 * vx + p1 * vy + p2 * vz + p3 < 0.0 {
+                        inside = false;
+                        break;
+                    }
+                }
+            }
+        }
+        Some((max_f64(t_min_box, self.min_t), inside))
     }
 
     /// Fast local-space classification assuming `origin_ref == Vec3::ZERO` (after
@@ -809,6 +1087,542 @@ impl PickFrustum {
             return None;
         }
         Some(t_min_box.max(self.min_t))
+    }
+}
+
+const MAX_DISK_EXTRA_PLANES: usize = 8;
+
+/// Precomputed plane with component-wise absolute normal for branchless center+half-extent AABB
+/// interval evaluation (`dot(n, c) + d ± dot(|n|, h)`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct DiskPlane {
+    n: Vec3,
+    d: f64,
+    abs_n: Vec3,
+}
+
+impl DiskPlane {
+    const ZERO: Self = Self {
+        n: Vec3::ZERO,
+        d: 0.0,
+        abs_n: Vec3::ZERO,
+    };
+
+    #[inline]
+    fn from_coeffs(x: f64, y: f64, z: f64, d: f64) -> Option<Self> {
+        if x.is_finite() && y.is_finite() && z.is_finite() && d.is_finite() {
+            let n = Vec3::new(x, y, z);
+            Some(Self {
+                n,
+                d,
+                abs_n: Vec3::new(x.abs(), y.abs(), z.abs()),
+            })
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn shifted(&self, delta: Vec3) -> Self {
+        Self {
+            n: self.n,
+            d: self.d + self.n.dot(delta),
+            abs_n: self.abs_n,
+        }
+    }
+
+    #[inline]
+    fn transformed(&self, transform: &RigidTransform3, delta: Vec3) -> Self {
+        let n = transform.inverse_transform_vector(self.n);
+        Self {
+            n,
+            d: self.d + self.n.dot(delta),
+            abs_n: Vec3::new(n.x.abs(), n.y.abs(), n.z.abs()),
+        }
+    }
+}
+
+/// Circular screen-space pick volume centered on `screen_pos` enabling single-pass best-first
+/// `(d2_lb, t_near)` branch-and-bound traversal across [`SceneBvh`] and [`TriangleBvh`].
+///
+/// Computes exact, branchless lower bounds on squared pixel distance `d2_lb <= (ex² + ey²) / cw²`
+/// directly from center/half-extent AABB intervals so shrinking `max_r_sq` dynamically prunes
+/// stacked BVH nodes in a single `f64` comparison without rebuilding frustum planes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PickDisk {
+    /// Center pick ray in world space (`ray.origin` sits on the near plane).
+    pub ray: Ray,
+    /// Camera-relative reference origin subtracted from world AABBs (`Vec3::ZERO` in BLAS-local
+    /// space after [`Self::shifted_to_local`] or [`Self::transformed_to_local`]).
+    origin_ref: Vec3,
+    /// Ray origin relative to `origin_ref`.
+    ray_orig_rel: Vec3,
+    /// Component-wise absolute ray direction for branchless depth-slab bounds.
+    abs_ray_dir: Vec3,
+    /// Minimum depth along `ray.direction` (`>= 0.0`).
+    pub min_t: f64,
+    /// Maximum depth along `ray.direction` (`>= 0.0`).
+    pub max_t: f64,
+    /// Screen-X offset plane: `sx · p = (screen_x(p) - screen_pos.x) * cw`.
+    sx: DiskPlane,
+    /// Screen-Y offset plane: `sy · p = (screen_y(p) - screen_pos.y) * cw`.
+    sy: DiskPlane,
+    /// Clip-space homogeneous W plane: `w · p = cw`.
+    w: DiskPlane,
+    /// Additional half-space cull planes (`p · n + d >= 0`): near plane, optional seal plane,
+    /// and up to 6 section clip planes.
+    extra_planes: [DiskPlane; MAX_DISK_EXTRA_PLANES],
+    extra_count: usize,
+}
+
+impl PickDisk {
+    /// Constructs a circular [`PickDisk`] around `screen_pos` for a 3D perspective or
+    /// orthographic [`Camera`].
+    #[must_use]
+    pub fn from_camera(camera: &Camera, screen_pos: Vec2, viewport_size: Vec2) -> Option<Self> {
+        if matches!(camera.projection, Projection::Ortho2D { .. })
+            || !screen_pos.is_finite()
+            || !viewport_size.is_finite()
+            || viewport_size.x <= 0.0
+            || viewport_size.y <= 0.0
+        {
+            return None;
+        }
+        let ray = camera.screen_ray(screen_pos, viewport_size)?;
+        let vp = camera.view_proj_relative(viewport_size);
+        let cam_pos = camera.position_3d();
+        let r0 = vp.row(0);
+        let r1 = vp.row(1);
+        let r2 = vp.row(2);
+        let r3 = vp.row(3);
+
+        let ncx = (2.0 * screen_pos.x / viewport_size.x) - 1.0;
+        let ncy = 1.0 - (2.0 * screen_pos.y / viewport_size.y);
+        let half_w = 0.5 * viewport_size.x;
+        let half_h = 0.5 * viewport_size.y;
+
+        let sx = DiskPlane::from_coeffs(
+            (r0.x - ncx * r3.x) * half_w,
+            (r0.y - ncx * r3.y) * half_w,
+            (r0.z - ncx * r3.z) * half_w,
+            (r0.w - ncx * r3.w) * half_w,
+        )?;
+        let sy = DiskPlane::from_coeffs(
+            (ncy * r3.x - r1.x) * half_h,
+            (ncy * r3.y - r1.y) * half_h,
+            (ncy * r3.z - r1.z) * half_h,
+            (ncy * r3.w - r1.w) * half_h,
+        )?;
+        let w = DiskPlane::from_coeffs(r3.x, r3.y, r3.z, r3.w)?;
+        let near = DiskPlane::from_coeffs(r3.x - r2.x, r3.y - r2.y, r3.z - r2.z, r3.w - r2.w)?;
+
+        let max_t = match camera.projection {
+            Projection::Perspective3D { .. } => 1e12,
+            Projection::Ortho3D { near, far, .. } => (far - near).abs().max(1.0) * 2.0,
+            Projection::Ortho2D { .. } => return None,
+        };
+
+        let mut extra_planes = [DiskPlane::ZERO; MAX_DISK_EXTRA_PLANES];
+        if let Some(slot) = extra_planes.first_mut() {
+            *slot = near;
+        }
+        Some(Self {
+            ray,
+            origin_ref: cam_pos,
+            ray_orig_rel: ray.origin - cam_pos,
+            abs_ray_dir: Vec3::new(
+                ray.direction.x.abs(),
+                ray.direction.y.abs(),
+                ray.direction.z.abs(),
+            ),
+            min_t: 0.0,
+            max_t,
+            sx,
+            sy,
+            w,
+            extra_planes,
+            extra_count: 1,
+        })
+    }
+
+    /// Returns a copy of this disk clamped to `max_t` (no-op if invalid or larger).
+    #[inline]
+    #[must_use]
+    pub fn with_max_t(mut self, max_t: f64) -> Self {
+        if max_t.is_finite() && max_t > 0.0 && max_t < self.max_t {
+            self.max_t = max_t;
+        }
+        self
+    }
+
+    /// Appends an extra world-space half-space cull plane `(p - point) · normal + eps >= 0`.
+    #[inline]
+    #[must_use]
+    pub fn with_world_half_space(mut self, point: Vec3, normal: Vec3, eps: f64) -> Self {
+        if self.extra_count < MAX_DISK_EXTRA_PLANES
+            && point.is_finite()
+            && normal.is_finite()
+            && eps.is_finite()
+            && let Some(p) = DiskPlane::from_coeffs(
+                normal.x,
+                normal.y,
+                normal.z,
+                normal.dot(self.origin_ref - point) + eps,
+            )
+            && let Some(slot) = self.extra_planes.get_mut(self.extra_count)
+        {
+            *slot = p;
+            self.extra_count += 1;
+        }
+        self
+    }
+
+    /// Appends world-space section [`Plane`]s (`plane.signed_distance(p) >= 0` is kept),
+    /// conservatively padded so boundary primitives are never falsely culled at BVH nodes.
+    #[inline]
+    #[must_use]
+    pub fn with_clip_planes(mut self, clip_planes: &[Plane]) -> Self {
+        for plane in clip_planes {
+            if self.extra_count >= MAX_DISK_EXTRA_PLANES {
+                break;
+            }
+            if !plane.normal.is_finite() || !plane.d.is_finite() {
+                continue;
+            }
+            let d = plane.normal.dot(self.origin_ref) + plane.d + 1e-7;
+            if let Some(p) =
+                DiskPlane::from_coeffs(plane.normal.x, plane.normal.y, plane.normal.z, d)
+                && let Some(slot) = self.extra_planes.get_mut(self.extra_count)
+            {
+                *slot = p;
+                self.extra_count += 1;
+            }
+        }
+        self
+    }
+
+    /// Shifts this pick disk into a BLAS's local coordinate space anchored at `blas_origin`.
+    #[inline]
+    #[must_use]
+    pub fn shifted_to_local(&self, blas_origin: Vec3) -> Self {
+        let delta = blas_origin - self.origin_ref;
+        let mut extra_planes = self.extra_planes;
+        if let Some(active) = extra_planes.get_mut(..self.extra_count) {
+            for p in active {
+                *p = p.shifted(delta);
+            }
+        }
+        Self {
+            ray: self.ray,
+            origin_ref: Vec3::ZERO,
+            ray_orig_rel: self.ray.origin - blas_origin,
+            abs_ray_dir: self.abs_ray_dir,
+            min_t: self.min_t,
+            max_t: self.max_t,
+            sx: self.sx.shifted(delta),
+            sy: self.sy.shifted(delta),
+            w: self.w.shifted(delta),
+            extra_planes,
+            extra_count: self.extra_count,
+        }
+    }
+
+    /// Moves this pick disk into the local frame of a BLAS placed by rigid `transform`.
+    #[inline]
+    #[must_use]
+    pub fn transformed_to_local(&self, transform: &RigidTransform3) -> Self {
+        if !transform.has_rotation() {
+            return self.shifted_to_local(transform.translation);
+        }
+        let delta = transform.translation - self.origin_ref;
+        let mut extra_planes = self.extra_planes;
+        if let Some(active) = extra_planes.get_mut(..self.extra_count) {
+            for p in active {
+                *p = p.transformed(transform, delta);
+            }
+        }
+        let local_origin = transform.inverse_transform_point(self.ray.origin);
+        let local_dir = transform.inverse_transform_vector(self.ray.direction);
+        Self {
+            ray: Ray {
+                origin: local_origin,
+                direction: local_dir,
+            },
+            origin_ref: Vec3::ZERO,
+            ray_orig_rel: local_origin,
+            abs_ray_dir: Vec3::new(local_dir.x.abs(), local_dir.y.abs(), local_dir.z.abs()),
+            min_t: self.min_t,
+            max_t: self.max_t,
+            sx: self.sx.transformed(transform, delta),
+            sy: self.sy.transformed(transform, delta),
+            w: self.w.transformed(transform, delta),
+            extra_planes,
+            extra_count: self.extra_count,
+        }
+    }
+
+    #[inline]
+    fn classify_center_half(&self, c: Vec3, h: Vec3, max_r_sq: f64) -> Option<(f64, f64)> {
+        if !(h.x >= 0.0 && h.y >= 0.0 && h.z >= 0.0) || !max_r_sq.is_finite() || max_r_sq < 0.0 {
+            return None;
+        }
+        let dir = self.ray.direction;
+        let ro = self.ray_orig_rel;
+        let tc = (c.x - ro.x) * dir.x + (c.y - ro.y) * dir.y + (c.z - ro.z) * dir.z;
+        let tr = h.x * self.abs_ray_dir.x + h.y * self.abs_ray_dir.y + h.z * self.abs_ray_dir.z;
+        if tc + tr < self.min_t - 1e-6 {
+            return None;
+        }
+        let t_min_box = tc - tr;
+        if t_min_box > self.max_t {
+            return None;
+        }
+
+        let wc = self.w.n.x * c.x + self.w.n.y * c.y + self.w.n.z * c.z + self.w.d;
+        let wr = self.w.abs_n.x * h.x + self.w.abs_n.y * h.y + self.w.abs_n.z * h.z;
+        let max_cw = wc + wr;
+        if max_cw <= 1e-12 {
+            return None;
+        }
+
+        let r_sq_pad = max_r_sq * (1.0 + 1e-6) + 1e-8;
+        let cw2 = max_cw * max_cw;
+        let limit_e2 = r_sq_pad * cw2;
+
+        let xc = self.sx.n.x * c.x + self.sx.n.y * c.y + self.sx.n.z * c.z + self.sx.d;
+        let xr = self.sx.abs_n.x * h.x + self.sx.abs_n.y * h.y + self.sx.abs_n.z * h.z;
+        let abs_ex = max_f64(xc.abs() - xr, 0.0);
+        let ex2 = abs_ex * abs_ex;
+        if ex2 > limit_e2 {
+            return None;
+        }
+
+        let yc = self.sy.n.x * c.x + self.sy.n.y * c.y + self.sy.n.z * c.z + self.sy.d;
+        let yr = self.sy.abs_n.x * h.x + self.sy.abs_n.y * h.y + self.sy.abs_n.z * h.z;
+        let abs_ey = max_f64(yc.abs() - yr, 0.0);
+        let e2 = ex2 + abs_ey * abs_ey;
+        if e2 > limit_e2 {
+            return None;
+        }
+
+        let [p0, p1, ..] = &self.extra_planes;
+        if self.extra_count == 1 {
+            let dc = p0.n.x * c.x + p0.n.y * c.y + p0.n.z * c.z + p0.d;
+            let dr = p0.abs_n.x * h.x + p0.abs_n.y * h.y + p0.abs_n.z * h.z;
+            if dc + dr < -1e-9 {
+                return None;
+            }
+        } else if self.extra_count == 2 {
+            let dc0 = p0.n.x * c.x + p0.n.y * c.y + p0.n.z * c.z + p0.d;
+            let dr0 = p0.abs_n.x * h.x + p0.abs_n.y * h.y + p0.abs_n.z * h.z;
+            if dc0 + dr0 < -1e-9 {
+                return None;
+            }
+            let dc1 = p1.n.x * c.x + p1.n.y * c.y + p1.n.z * c.z + p1.d;
+            let dr1 = p1.abs_n.x * h.x + p1.abs_n.y * h.y + p1.abs_n.z * h.z;
+            if dc1 + dr1 < -1e-9 {
+                return None;
+            }
+        } else if let Some(extras) = self.extra_planes.get(..self.extra_count) {
+            for p in extras {
+                let dc = p.n.x * c.x + p.n.y * c.y + p.n.z * c.z + p.d;
+                let dr = p.abs_n.x * h.x + p.abs_n.y * h.y + p.abs_n.z * h.z;
+                if dc + dr < -1e-9 {
+                    return None;
+                }
+            }
+        }
+
+        let d2_lb = if e2 <= 0.0 { 0.0 } else { e2 / cw2 };
+        Some((d2_lb, max_f64(t_min_box, self.min_t)))
+    }
+
+    /// Branchless local-space classification of a compact `f32` AABB against this disk with
+    /// active squared pixel radius `max_r_sq`. Returns `Some((d2_lb, t_near))` where `d2_lb` is a
+    /// guaranteed lower bound on squared pixel distance for every point inside the AABB.
+    #[inline]
+    #[must_use]
+    pub fn classify_aabb32_local(
+        &self,
+        min: [f32; 3],
+        max: [f32; 3],
+        max_r_sq: f64,
+    ) -> Option<(f64, f64)> {
+        let [min_x32, min_y32, min_z32] = min;
+        let [max_x32, max_y32, max_z32] = max;
+        let min_x = f64::from(min_x32);
+        let min_y = f64::from(min_y32);
+        let min_z = f64::from(min_z32);
+        let max_x = f64::from(max_x32);
+        let max_y = f64::from(max_y32);
+        let max_z = f64::from(max_z32);
+        let c = Vec3::new(
+            0.5 * (min_x + max_x),
+            0.5 * (min_y + max_y),
+            0.5 * (min_z + max_z),
+        );
+        let h = Vec3::new(
+            0.5 * (max_x - min_x),
+            0.5 * (max_y - min_y),
+            0.5 * (max_z - min_z),
+        );
+        self.classify_center_half(c, h, max_r_sq)
+    }
+
+    /// Branchless local-space classification of an `f64` [`Bounds3`] (`origin_ref == Vec3::ZERO`).
+    #[inline]
+    #[must_use]
+    pub fn classify_bounds_local(&self, bounds: Bounds3, max_r_sq: f64) -> Option<(f64, f64)> {
+        if bounds.min.x > bounds.max.x {
+            return None;
+        }
+        let c = (bounds.min + bounds.max) * 0.5;
+        let h = (bounds.max - bounds.min) * 0.5;
+        self.classify_center_half(c, h, max_r_sq)
+    }
+
+    /// Branchless world-space classification of an `f64` [`Bounds3`] in the `origin_ref` frame.
+    #[inline]
+    #[must_use]
+    pub fn classify_bounds(&self, bounds: Bounds3, max_r_sq: f64) -> Option<(f64, f64)> {
+        if bounds.min.x > bounds.max.x {
+            return None;
+        }
+        let bmin = bounds.min - self.origin_ref;
+        let bmax = bounds.max - self.origin_ref;
+        let c = (bmin + bmax) * 0.5;
+        let h = (bmax - bmin) * 0.5;
+        self.classify_center_half(c, h, max_r_sq)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DiskHeapEntry {
+    d2_lb: f64,
+    t_near: f64,
+    index: u32,
+    is_instance: bool,
+}
+
+impl DiskHeapEntry {
+    #[inline]
+    fn is_closer_than(&self, other: &Self) -> bool {
+        if self.d2_lb < other.d2_lb {
+            true
+        } else if self.d2_lb > other.d2_lb {
+            false
+        } else if self.t_near < other.t_near {
+            true
+        } else if self.t_near > other.t_near {
+            false
+        } else {
+            self.is_instance && !other.is_instance
+        }
+    }
+}
+
+/// Reusable best-first priority queue scratch buffer for zero-allocation [`PickDisk`] traversal
+/// across [`SceneBvh::visit_instances_in_disk_built`] and
+/// [`TriangleBvh::visit_triangles_indexed_in_disk_transformed`].
+#[derive(Debug, Clone, Default)]
+pub struct DiskHeap {
+    entries: Vec<DiskHeapEntry>,
+}
+
+impl DiskHeap {
+    /// Creates a reusable empty priority-queue scratch buffer.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            entries: Vec::with_capacity(128),
+        }
+    }
+
+    /// Releases excess capacity if a single very wide query expanded the buffer past 4096 entries.
+    pub fn shrink_if_oversized(&mut self) {
+        if self.entries.capacity() > 4096 {
+            self.entries = Vec::with_capacity(128);
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    #[inline]
+    fn peek_is_closer_than(&self, cand: &DiskHeapEntry) -> bool {
+        self.entries
+            .first()
+            .is_some_and(|top| top.is_closer_than(cand))
+    }
+
+    #[inline]
+    fn peek_d2_lb(&self) -> f64 {
+        self.entries.first().map_or(f64::INFINITY, |top| top.d2_lb)
+    }
+
+    #[inline]
+    fn push(&mut self, item: DiskHeapEntry) {
+        let mut idx = self.entries.len();
+        self.entries.push(item);
+        while idx > 0 {
+            let parent = (idx - 1) >> 1;
+            let Some(&p_item) = self.entries.get(parent) else {
+                break;
+            };
+            if item.is_closer_than(&p_item) {
+                if let Some(slot) = self.entries.get_mut(idx) {
+                    *slot = p_item;
+                }
+                idx = parent;
+            } else {
+                break;
+            }
+        }
+        if let Some(slot) = self.entries.get_mut(idx) {
+            *slot = item;
+        }
+    }
+
+    #[inline]
+    fn pop(&mut self) -> Option<DiskHeapEntry> {
+        let last = self.entries.pop()?;
+        let Some(&top) = self.entries.first() else {
+            return Some(last);
+        };
+        let len = self.entries.len();
+        let mut idx = 0usize;
+        loop {
+            let left = (idx << 1) + 1;
+            if left >= len {
+                break;
+            }
+            let right = left + 1;
+            let mut best = left;
+            if right < len
+                && let (Some(r_item), Some(l_item)) =
+                    (self.entries.get(right), self.entries.get(left))
+                && r_item.is_closer_than(l_item)
+            {
+                best = right;
+            }
+            let Some(&b_item) = self.entries.get(best) else {
+                break;
+            };
+            if b_item.is_closer_than(&last) {
+                if let Some(slot) = self.entries.get_mut(idx) {
+                    *slot = b_item;
+                }
+                idx = best;
+            } else {
+                break;
+            }
+        }
+        if let Some(slot) = self.entries.get_mut(idx) {
+            *slot = last;
+        }
+        Some(top)
     }
 }
 
@@ -1264,7 +2078,17 @@ fn build_flat_bvh_64(mut prims: Vec<BuildPrim>, leaf_max: usize) -> (Vec<BvhNode
     (nodes, ordered)
 }
 
-// Compact f32-space SAH builder for 32-byte BLAS nodes (40-byte BuildPrim32 -> 2x denser cache).
+// Compact f32-space SAH builder for 32-byte BLAS nodes (28-byte BuildPrim32 -> ~3x denser cache).
+#[inline]
+fn min_f32(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+#[inline]
+fn max_f32(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
 #[derive(Clone, Copy)]
 struct Bounds32 {
     min: [f32; 3],
@@ -1278,30 +2102,35 @@ impl Bounds32 {
     };
 
     #[inline]
+    fn is_empty(&self) -> bool {
+        self.min[0] > self.max[0]
+    }
+
+    #[inline]
     fn include_point(&mut self, p: [f32; 3]) {
-        self.min[0] = self.min[0].min(p[0]);
-        self.min[1] = self.min[1].min(p[1]);
-        self.min[2] = self.min[2].min(p[2]);
-        self.max[0] = self.max[0].max(p[0]);
-        self.max[1] = self.max[1].max(p[1]);
-        self.max[2] = self.max[2].max(p[2]);
+        self.min[0] = min_f32(self.min[0], p[0]);
+        self.min[1] = min_f32(self.min[1], p[1]);
+        self.min[2] = min_f32(self.min[2], p[2]);
+        self.max[0] = max_f32(self.max[0], p[0]);
+        self.max[1] = max_f32(self.max[1], p[1]);
+        self.max[2] = max_f32(self.max[2], p[2]);
     }
 
     #[inline]
     fn include_bounds(&mut self, other: Self) {
-        self.min[0] = self.min[0].min(other.min[0]);
-        self.min[1] = self.min[1].min(other.min[1]);
-        self.min[2] = self.min[2].min(other.min[2]);
-        self.max[0] = self.max[0].max(other.max[0]);
-        self.max[1] = self.max[1].max(other.max[1]);
-        self.max[2] = self.max[2].max(other.max[2]);
+        self.min[0] = min_f32(self.min[0], other.min[0]);
+        self.min[1] = min_f32(self.min[1], other.min[1]);
+        self.min[2] = min_f32(self.min[2], other.min[2]);
+        self.max[0] = max_f32(self.max[0], other.max[0]);
+        self.max[1] = max_f32(self.max[1], other.max[1]);
+        self.max[2] = max_f32(self.max[2], other.max[2]);
     }
 
     #[inline]
     fn surface_area(&self) -> f32 {
-        let dx = (self.max[0] - self.min[0]).max(0.0);
-        let dy = (self.max[1] - self.min[1]).max(0.0);
-        let dz = (self.max[2] - self.min[2]).max(0.0);
+        let dx = max_f32(self.max[0] - self.min[0], 0.0);
+        let dy = max_f32(self.max[1] - self.min[1], 0.0);
+        let dz = max_f32(self.max[2] - self.min[2], 0.0);
         2.0 * (dx * dy + dy * dz + dz * dx)
     }
 
@@ -1312,6 +2141,26 @@ impl Bounds32 {
             self.max[1] - self.min[1],
             self.max[2] - self.min[2],
         ]
+    }
+
+    #[inline]
+    fn to_bounds3(self) -> Bounds3 {
+        if self.is_empty() {
+            Bounds3::EMPTY
+        } else {
+            Bounds3 {
+                min: Vec3::new(
+                    f64::from(self.min[0]),
+                    f64::from(self.min[1]),
+                    f64::from(self.min[2]),
+                ),
+                max: Vec3::new(
+                    f64::from(self.max[0]),
+                    f64::from(self.max[1]),
+                    f64::from(self.max[2]),
+                ),
+            }
+        }
     }
 }
 
@@ -1354,129 +2203,194 @@ fn compute_prim_bounds_32(prims: &[BuildPrim32]) -> (Bounds32, Bounds32) {
     (bounds, cbounds)
 }
 
+#[inline]
+fn bin_prims_32_slice(
+    prims: &[BuildPrim32],
+    valid: [bool; 3],
+    min_c: [f32; 3],
+    scale: [f32; 3],
+) -> [[SahBin32; SAH_BINS]; 3] {
+    let mut bins = [[SahBin32::EMPTY; SAH_BINS]; 3];
+    let [vx, vy, vz] = valid;
+    let [mx, my, mz] = min_c;
+    let [sx, sy, sz] = scale;
+    for p in prims {
+        if vx {
+            let b = (max_f32((p.centroid[0] - mx) * sx, 0.0) as usize).min(SAH_BINS - 1);
+            if let Some(bin) = bins[0].get_mut(b) {
+                bin.count += 1;
+                bin.bounds.include_bounds(p.bounds);
+            }
+        }
+        if vy {
+            let b = (max_f32((p.centroid[1] - my) * sy, 0.0) as usize).min(SAH_BINS - 1);
+            if let Some(bin) = bins[1].get_mut(b) {
+                bin.count += 1;
+                bin.bounds.include_bounds(p.bounds);
+            }
+        }
+        if vz {
+            let b = (max_f32((p.centroid[2] - mz) * sz, 0.0) as usize).min(SAH_BINS - 1);
+            if let Some(bin) = bins[2].get_mut(b) {
+                bin.count += 1;
+                bin.bounds.include_bounds(p.bounds);
+            }
+        }
+    }
+    bins
+}
+
+fn evaluate_sah_bins_32(
+    bins: &[[SahBin32; SAH_BINS]; 3],
+    valid: [bool; 3],
+    centroid_bounds: Bounds32,
+    c_size: [f32; 3],
+) -> (f32, usize, f32) {
+    let mut best_cost = f32::INFINITY;
+    let mut best_axis = 0usize;
+    let mut best_split_pos = 0.0_f32;
+    let [vx, vy, vz] = valid;
+    let [min_x, min_y, min_z] = centroid_bounds.min;
+    let [ext_x, ext_y, ext_z] = c_size;
+    let [bins_x, bins_y, bins_z] = bins;
+    let axis_sets = [
+        (0usize, vx, min_x, ext_x, bins_x),
+        (1usize, vy, min_y, ext_y, bins_y),
+        (2usize, vz, min_z, ext_z, bins_z),
+    ];
+    for (axis, is_valid, min_c, extent, axis_bins) in axis_sets {
+        if !is_valid {
+            continue;
+        }
+        let mut left_area = [0.0_f32; SAH_BINS - 1];
+        let mut left_count = [0u32; SAH_BINS - 1];
+        let mut acc_bounds = Bounds32::EMPTY;
+        let mut acc_count = 0u32;
+        for i in 0..(SAH_BINS - 1) {
+            if let Some(bin) = axis_bins.get(i) {
+                acc_count += bin.count;
+                acc_bounds.include_bounds(bin.bounds);
+            }
+            if let Some(la) = left_area.get_mut(i) {
+                *la = acc_bounds.surface_area();
+            }
+            if let Some(lc) = left_count.get_mut(i) {
+                *lc = acc_count;
+            }
+        }
+        let mut right_bounds = Bounds32::EMPTY;
+        let mut right_count = 0u32;
+        for i in (0..(SAH_BINS - 1)).rev() {
+            if let Some(bin) = axis_bins.get(i + 1) {
+                right_count += bin.count;
+                right_bounds.include_bounds(bin.bounds);
+            }
+            let lc = left_count.get(i).copied().unwrap_or(0);
+            if lc == 0 || right_count == 0 {
+                continue;
+            }
+            let la = left_area.get(i).copied().unwrap_or(0.0);
+            let ra = right_bounds.surface_area();
+            let cost = (lc as f32) * la + (right_count as f32) * ra;
+            if cost < best_cost {
+                best_cost = cost;
+                best_axis = axis;
+                best_split_pos = min_c + ((i + 1) as f32) * (extent / (SAH_BINS as f32));
+            }
+        }
+    }
+    (best_cost, best_axis, best_split_pos)
+}
+
 fn choose_sah_split_32(
     prims: &[BuildPrim32],
     bounds: Bounds32,
     centroid_bounds: Bounds32,
+    allow_parallel: bool,
 ) -> (usize, f32) {
     let c_size = centroid_bounds.size();
     let parent_area = bounds.surface_area();
-    let mut best_cost = f32::INFINITY;
-    let mut best_axis = 0usize;
-    let mut best_split_pos = 0.0_f32;
+    let longest_axis = if c_size[0] >= c_size[1] && c_size[0] >= c_size[2] {
+        0
+    } else if c_size[1] >= c_size[2] {
+        1
+    } else {
+        2
+    };
 
     if parent_area > 1e-18 {
-        let valid_x = c_size[0] > 1e-12;
-        let valid_y = c_size[1] > 1e-12;
-        let valid_z = c_size[2] > 1e-12;
-        let scale_x = if valid_x {
-            (SAH_BINS as f32) / c_size[0]
-        } else {
-            0.0
-        };
-        let scale_y = if valid_y {
-            (SAH_BINS as f32) / c_size[1]
-        } else {
-            0.0
-        };
-        let scale_z = if valid_z {
-            (SAH_BINS as f32) / c_size[2]
-        } else {
-            0.0
-        };
-        let min_x = centroid_bounds.min[0];
-        let min_y = centroid_bounds.min[1];
-        let min_z = centroid_bounds.min[2];
-
-        let mut bins_x = [SahBin32::EMPTY; SAH_BINS];
-        let mut bins_y = [SahBin32::EMPTY; SAH_BINS];
-        let mut bins_z = [SahBin32::EMPTY; SAH_BINS];
-
-        for p in prims {
-            if valid_x {
-                let bx = (((p.centroid[0] - min_x) * scale_x).max(0.0) as usize).min(SAH_BINS - 1);
-                if let Some(bin) = bins_x.get_mut(bx) {
-                    bin.count += 1;
-                    bin.bounds.include_bounds(p.bounds);
-                }
-            }
-            if valid_y {
-                let by = (((p.centroid[1] - min_y) * scale_y).max(0.0) as usize).min(SAH_BINS - 1);
-                if let Some(bin) = bins_y.get_mut(by) {
-                    bin.count += 1;
-                    bin.bounds.include_bounds(p.bounds);
-                }
-            }
-            if valid_z {
-                let bz = (((p.centroid[2] - min_z) * scale_z).max(0.0) as usize).min(SAH_BINS - 1);
-                if let Some(bin) = bins_z.get_mut(bz) {
-                    bin.count += 1;
-                    bin.bounds.include_bounds(p.bounds);
-                }
-            }
-        }
-
-        let axis_sets = [
-            (0usize, valid_x, min_x, c_size[0], &bins_x),
-            (1usize, valid_y, min_y, c_size[1], &bins_y),
-            (2usize, valid_z, min_z, c_size[2], &bins_z),
+        let valid = [c_size[0] > 1e-12, c_size[1] > 1e-12, c_size[2] > 1e-12];
+        let scale = [
+            if valid[0] {
+                (SAH_BINS as f32) / c_size[0]
+            } else {
+                0.0
+            },
+            if valid[1] {
+                (SAH_BINS as f32) / c_size[1]
+            } else {
+                0.0
+            },
+            if valid[2] {
+                (SAH_BINS as f32) / c_size[2]
+            } else {
+                0.0
+            },
         ];
-        for (axis, valid, min_c, extent, bins) in axis_sets {
-            if !valid {
-                continue;
+        #[cfg(all(feature = "threaded", not(target_arch = "wasm32")))]
+        let bins = if allow_parallel && prims.len() >= 131_072 {
+            let workers = std::thread::available_parallelism()
+                .map_or(1, std::num::NonZeroUsize::get)
+                .min(8);
+            if workers > 1 {
+                let chunk_len = prims.len().div_ceil(workers);
+                let partials: Vec<Mutex<[[SahBin32; SAH_BINS]; 3]>> = (0..workers)
+                    .map(|_| Mutex::new([[SahBin32::EMPTY; SAH_BINS]; 3]))
+                    .collect();
+                std::thread::scope(|scope| {
+                    for (slot, chunk) in partials.iter().zip(prims.chunks(chunk_len)) {
+                        let _ = std::thread::Builder::new().spawn_scoped(scope, move || {
+                            let local =
+                                bin_prims_32_slice(chunk, valid, centroid_bounds.min, scale);
+                            if let Ok(mut g) = slot.lock() {
+                                *g = local;
+                            }
+                        });
+                    }
+                });
+                let mut merged = [[SahBin32::EMPTY; SAH_BINS]; 3];
+                for slot in partials {
+                    if let Ok(local) = slot.into_inner() {
+                        for (dst_axis, src_axis) in merged.iter_mut().zip(local.iter()) {
+                            for (dst, src) in dst_axis.iter_mut().zip(src_axis.iter()) {
+                                dst.count += src.count;
+                                dst.bounds.include_bounds(src.bounds);
+                            }
+                        }
+                    }
+                }
+                merged
+            } else {
+                bin_prims_32_slice(prims, valid, centroid_bounds.min, scale)
             }
-            let mut left_area = [0.0_f32; SAH_BINS - 1];
-            let mut left_count = [0u32; SAH_BINS - 1];
-            let mut acc_bounds = Bounds32::EMPTY;
-            let mut acc_count = 0u32;
-            for i in 0..(SAH_BINS - 1) {
-                if let Some(bin) = bins.get(i) {
-                    acc_count += bin.count;
-                    acc_bounds.include_bounds(bin.bounds);
-                }
-                if let Some(la) = left_area.get_mut(i) {
-                    *la = acc_bounds.surface_area();
-                }
-                if let Some(lc) = left_count.get_mut(i) {
-                    *lc = acc_count;
-                }
-            }
-            let mut right_bounds = Bounds32::EMPTY;
-            let mut right_count = 0u32;
-            for i in (0..(SAH_BINS - 1)).rev() {
-                if let Some(bin) = bins.get(i + 1) {
-                    right_count += bin.count;
-                    right_bounds.include_bounds(bin.bounds);
-                }
-                let lc = left_count.get(i).copied().unwrap_or(0);
-                if lc == 0 || right_count == 0 {
-                    continue;
-                }
-                let la = left_area.get(i).copied().unwrap_or(0.0);
-                let ra = right_bounds.surface_area();
-                let cost = (lc as f32) * la + (right_count as f32) * ra;
-                if cost < best_cost {
-                    best_cost = cost;
-                    best_axis = axis;
-                    best_split_pos = min_c + ((i + 1) as f32) * (extent / (SAH_BINS as f32));
-                }
-            }
+        } else {
+            bin_prims_32_slice(prims, valid, centroid_bounds.min, scale)
+        };
+        #[cfg(not(all(feature = "threaded", not(target_arch = "wasm32"))))]
+        let bins = {
+            let _ = allow_parallel;
+            bin_prims_32_slice(prims, valid, centroid_bounds.min, scale)
+        };
+        let (best_cost, best_axis, best_split_pos) =
+            evaluate_sah_bins_32(&bins, valid, centroid_bounds, c_size);
+        if best_cost.is_finite() {
+            return (best_axis, best_split_pos);
         }
     }
 
-    if best_cost.is_finite() {
-        (best_axis, best_split_pos)
-    } else {
-        let axis = if c_size[0] >= c_size[1] && c_size[0] >= c_size[2] {
-            0
-        } else if c_size[1] >= c_size[2] {
-            1
-        } else {
-            2
-        };
-        let split = axis_coord32(centroid_bounds.min, axis) + axis_coord32(c_size, axis) * 0.5;
-        (axis, split)
-    }
+    let split =
+        axis_coord32(centroid_bounds.min, longest_axis) + axis_coord32(c_size, longest_axis) * 0.5;
+    (longest_axis, split)
 }
 
 fn partition_with_bounds_32(
@@ -1490,22 +2404,42 @@ fn partition_with_bounds_32(
     let mut right_cb = Bounds32::EMPTY;
     let mut i = 0usize;
     let mut j = prims.len();
+    // Hoare two-pointer partition halves element swaps compared to single-sided end swapping.
     while i < j {
-        if let Some(&p) = prims.get(i) {
+        while i < j {
+            let Some(&p) = prims.get(i) else {
+                break;
+            };
             if axis_coord32(p.centroid, axis) < split_pos {
                 left_b.include_bounds(p.bounds);
                 left_cb.include_point(p.centroid);
                 i += 1;
             } else {
+                break;
+            }
+        }
+        while i < j {
+            let Some(&p) = prims.get(j - 1) else {
+                break;
+            };
+            if axis_coord32(p.centroid, axis) >= split_pos {
                 right_b.include_bounds(p.bounds);
                 right_cb.include_point(p.centroid);
                 j -= 1;
-                if i < j && j < prims.len() {
-                    prims.swap(i, j);
-                }
+            } else {
+                break;
             }
-        } else {
-            break;
+        }
+        if i < j {
+            j -= 1;
+            if let (Some(&pi), Some(&pj)) = (prims.get(i), prims.get(j)) {
+                left_b.include_bounds(pj.bounds);
+                left_cb.include_point(pj.centroid);
+                right_b.include_bounds(pi.bounds);
+                right_cb.include_point(pi.centroid);
+            }
+            prims.swap(i, j);
+            i += 1;
         }
     }
     (i, left_b, left_cb, right_b, right_cb)
@@ -1540,7 +2474,7 @@ fn build_node_32_serial(
         return node_idx;
     }
 
-    let (axis, split_pos) = choose_sah_split_32(prims, bounds, centroid_bounds);
+    let (axis, split_pos) = choose_sah_split_32(prims, bounds, centroid_bounds, false);
     let (mid, mut lb, mut lcb, mut rb, mut rcb) = partition_with_bounds_32(prims, axis, split_pos);
     let split_rel = if mid == 0 || mid >= count {
         let half = count / 2;
@@ -1629,7 +2563,7 @@ fn build_node_32_parallel(
         }];
     }
 
-    let (axis, split_pos) = choose_sah_split_32(prims, bounds, centroid_bounds);
+    let (axis, split_pos) = choose_sah_split_32(prims, bounds, centroid_bounds, par_depth > 0);
     let (mid, mut lb, mut lcb, mut rb, mut rcb) = partition_with_bounds_32(prims, axis, split_pos);
     let split_rel = if mid == 0 || mid >= count {
         let half = count / 2;
@@ -1726,6 +2660,11 @@ fn build_node_32_parallel(
     merged
 }
 
+#[cfg(all(feature = "threaded", not(target_arch = "wasm32")))]
+thread_local! {
+    static IN_PARALLEL_BLAS_BUILD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn build_flat_bvh_32(mut prims: Vec<BuildPrim32>, leaf_max: usize) -> (Vec<BvhNode32>, Vec<u32>) {
     if prims.is_empty() {
         return (Vec::new(), Vec::new());
@@ -1734,7 +2673,8 @@ fn build_flat_bvh_32(mut prims: Vec<BuildPrim32>, leaf_max: usize) -> (Vec<BvhNo
     let nodes = {
         #[cfg(all(feature = "threaded", not(target_arch = "wasm32")))]
         {
-            if prims.len() >= PARALLEL_BUILD_THRESHOLD {
+            let nested = IN_PARALLEL_BLAS_BUILD.with(std::cell::Cell::get);
+            if !nested && prims.len() >= PARALLEL_BUILD_THRESHOLD {
                 let threads =
                     std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
                 let par_depth = (usize::BITS - threads.leading_zeros()).min(4);
@@ -2010,7 +2950,8 @@ pub struct TriangleBvh {
     edge_orig: BvhOrigIndices,
     edge_picks: BvhPickIds,
     bounds: Bounds3,
-    single_pick_centroid: Option<(PickId, Vec3)>,
+    single_pick_id: Option<PickId>,
+    single_pick_centroid: OnceLock<Option<Vec3>>,
 }
 
 impl TriangleBvh {
@@ -2033,12 +2974,11 @@ impl TriangleBvh {
     ) -> Self {
         let pos_len = positions.len();
         let mut tri_prims = Vec::with_capacity(tri_indices.len());
-        let mut overall = Bounds3::EMPTY;
+        let mut overall32 = Bounds32::EMPTY;
 
         let mut uniform_pick: Option<PickId> = None;
         let mut single_pick = true;
-        let mut weighted = Vec3::ZERO;
-        let mut area_sum = 0.0_f64;
+        let tri_picks_slice = tri_picks.as_deref();
 
         for (i, &[ia, ib, ic]) in tri_indices.iter().enumerate() {
             let (Some(&pa), Some(&pb), Some(&pc)) = (
@@ -2062,35 +3002,18 @@ impl TriangleBvh {
             }
             let b32 = Bounds32 {
                 min: [
-                    pa[0].min(pb[0]).min(pc[0]),
-                    pa[1].min(pb[1]).min(pc[1]),
-                    pa[2].min(pb[2]).min(pc[2]),
+                    min_f32(min_f32(pa[0], pb[0]), pc[0]),
+                    min_f32(min_f32(pa[1], pb[1]), pc[1]),
+                    min_f32(min_f32(pa[2], pb[2]), pc[2]),
                 ],
                 max: [
-                    pa[0].max(pb[0]).max(pc[0]),
-                    pa[1].max(pb[1]).max(pc[1]),
-                    pa[2].max(pb[2]).max(pc[2]),
+                    max_f32(max_f32(pa[0], pb[0]), pc[0]),
+                    max_f32(max_f32(pa[1], pb[1]), pc[1]),
+                    max_f32(max_f32(pa[2], pb[2]), pc[2]),
                 ],
             };
-            overall.include_bounds(Bounds3 {
-                min: Vec3::new(
-                    f64::from(b32.min[0]),
-                    f64::from(b32.min[1]),
-                    f64::from(b32.min[2]),
-                ),
-                max: Vec3::new(
-                    f64::from(b32.max[0]),
-                    f64::from(b32.max[1]),
-                    f64::from(b32.max[2]),
-                ),
-            });
-            let c32 = [
-                (pa[0] + pb[0] + pc[0]) * (1.0_f32 / 3.0),
-                (pa[1] + pb[1] + pc[1]) * (1.0_f32 / 3.0),
-                (pa[2] + pb[2] + pc[2]) * (1.0_f32 / 3.0),
-            ];
-            let pid = tri_picks
-                .as_ref()
+            overall32.include_bounds(b32);
+            let pid = tri_picks_slice
                 .and_then(|v| v.get(i).copied())
                 .unwrap_or(uniform_tri_pick);
             if single_pick && !pid.is_none() {
@@ -2099,30 +3022,20 @@ impl TriangleBvh {
                     Some(prev) if prev != pid => single_pick = false,
                     Some(_) => {}
                 }
-                if single_pick {
-                    let va = Vec3::new(f64::from(pa[0]), f64::from(pa[1]), f64::from(pa[2]));
-                    let vb = Vec3::new(f64::from(pb[0]), f64::from(pb[1]), f64::from(pb[2]));
-                    let vc = Vec3::new(f64::from(pc[0]), f64::from(pc[1]), f64::from(pc[2]));
-                    let area = (vb - va).cross(vc - va).length() * 0.5;
-                    if area.is_finite() && area > 1e-18 {
-                        weighted += ((va + vb + vc) * (1.0 / 3.0)) * area;
-                        area_sum += area;
-                    }
-                }
             } else if pid.is_none() && uniform_pick.is_some() {
                 single_pick = false;
             }
             tri_prims.push(BuildPrim32 {
                 bounds: b32,
-                centroid: c32,
+                centroid: [
+                    (pa[0] + pb[0] + pc[0]) * (1.0_f32 / 3.0),
+                    (pa[1] + pb[1] + pc[1]) * (1.0_f32 / 3.0),
+                    (pa[2] + pb[2] + pc[2]) * (1.0_f32 / 3.0),
+                ],
                 index: i as u32,
             });
         }
-        let single_pick_centroid = if single_pick && area_sum > 1e-18 {
-            uniform_pick.map(|pid| (pid, weighted / area_sum))
-        } else {
-            None
-        };
+        let single_pick_id = if single_pick { uniform_pick } else { None };
 
         let (tri_nodes_32, tri_order) = build_flat_bvh_32(tri_prims, BLAS_LEAF_MAX_PRIMS);
         let use_u16_verts = pos_len <= usize::from(u16::MAX);
@@ -2195,21 +3108,18 @@ impl TriangleBvh {
                 continue;
             }
             let b32 = Bounds32 {
-                min: [pa[0].min(pb[0]), pa[1].min(pb[1]), pa[2].min(pb[2])],
-                max: [pa[0].max(pb[0]), pa[1].max(pb[1]), pa[2].max(pb[2])],
+                min: [
+                    min_f32(pa[0], pb[0]),
+                    min_f32(pa[1], pb[1]),
+                    min_f32(pa[2], pb[2]),
+                ],
+                max: [
+                    max_f32(pa[0], pb[0]),
+                    max_f32(pa[1], pb[1]),
+                    max_f32(pa[2], pb[2]),
+                ],
             };
-            overall.include_bounds(Bounds3 {
-                min: Vec3::new(
-                    f64::from(b32.min[0]),
-                    f64::from(b32.min[1]),
-                    f64::from(b32.min[2]),
-                ),
-                max: Vec3::new(
-                    f64::from(b32.max[0]),
-                    f64::from(b32.max[1]),
-                    f64::from(b32.max[2]),
-                ),
-            });
+            overall32.include_bounds(b32);
             let pid = edge_picks
                 .as_ref()
                 .and_then(|v| v.get(i).copied())
@@ -2231,6 +3141,7 @@ impl TriangleBvh {
                 index: i as u32,
             });
         }
+        let overall = overall32.to_bounds3();
         let (edge_nodes_32, edge_order) = build_flat_bvh_32(edge_prims, BLAS_EDGE_LEAF_MAX_PRIMS);
         let use_u16_edges = edge_indices.len() <= usize::from(u16::MAX);
 
@@ -2293,7 +3204,8 @@ impl TriangleBvh {
             edge_orig: ordered_edge_orig,
             edge_picks: ordered_edge_picks,
             bounds: overall,
-            single_pick_centroid,
+            single_pick_id,
+            single_pick_centroid: OnceLock::new(),
         }
     }
 
@@ -2445,8 +3357,6 @@ impl TriangleBvh {
         let mut overall = Bounds3::EMPTY;
         let mut uniform_pick: Option<PickId> = None;
         let mut single_pick = true;
-        let mut weighted = Vec3::ZERO;
-        let mut area_sum = 0.0_f64;
 
         for tri in &triangles {
             let b = tri.bounds();
@@ -2466,13 +3376,6 @@ impl TriangleBvh {
                     Some(prev) if prev != tri.pick_id => single_pick = false,
                     Some(_) => {}
                 }
-                if single_pick {
-                    let area = tri.area_vector().length() * 0.5;
-                    if area.is_finite() && area > 1e-18 {
-                        weighted += centroid * area;
-                        area_sum += area;
-                    }
-                }
             } else if tri.pick_id.is_none() && uniform_pick.is_some() {
                 single_pick = false;
             }
@@ -2482,11 +3385,7 @@ impl TriangleBvh {
                 index: raw_i,
             });
         }
-        let single_pick_centroid = if single_pick && area_sum > 1e-18 {
-            uniform_pick.map(|pid| (pid, weighted / area_sum))
-        } else {
-            None
-        };
+        let single_pick_id = if single_pick { uniform_pick } else { None };
         let (nodes_64, tri_order) = build_flat_bvh_64(tri_prims, BLAS_LEAF_MAX_PRIMS);
 
         let mut edge_prims = Vec::with_capacity(edges.len());
@@ -2660,7 +3559,8 @@ impl TriangleBvh {
             edge_orig: ordered_edge_orig,
             edge_picks: ordered_edge_picks,
             bounds: overall,
-            single_pick_centroid,
+            single_pick_id,
+            single_pick_centroid: OnceLock::new(),
         }
     }
 
@@ -2799,6 +3699,103 @@ impl TriangleBvh {
         self.raycast_any_tri_placed(world_ray, transform, clip_planes, max_t)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn raycast_any_tri_f32<I: TriIdx>(
+        nodes: &[BvhNode32],
+        positions: &[[f32; 3]],
+        tris: &[I],
+        world_ray: Ray,
+        local_ray: Ray,
+        slab: &RaySlab,
+        place: &RigidTransform3,
+        clip_planes: &[Plane],
+        max_t: f64,
+    ) -> Option<[Vec3; 3]> {
+        let root = nodes.first()?;
+        slab.intersect_f32(root.min, root.max, max_t)?;
+        let mut stack = [0u32; TRAVERSAL_STACK_CAP];
+        let mut sp = 1usize;
+        while sp > 0 {
+            sp -= 1;
+            let Some(&node_idx) = stack.get(sp) else {
+                break;
+            };
+            let Some(node) = nodes.get(node_idx as usize) else {
+                continue;
+            };
+            if node.count > 0 {
+                let first = node.second_or_first as usize;
+                let end = first.saturating_add(node.count as usize);
+                if let Some(tri_slice) = tris.get(first..end) {
+                    for &tri in tri_slice {
+                        let [ia, ib, ic] = tri.unpack();
+                        let (Some(&[ax, ay, az]), Some(&[bx, by, bz]), Some(&[cx, cy, cz])) = (
+                            positions.get(ia as usize),
+                            positions.get(ib as usize),
+                            positions.get(ic as usize),
+                        ) else {
+                            continue;
+                        };
+                        let a = Vec3::new(f64::from(ax), f64::from(ay), f64::from(az));
+                        let b = Vec3::new(f64::from(bx), f64::from(by), f64::from(bz));
+                        let c = Vec3::new(f64::from(cx), f64::from(cy), f64::from(cz));
+                        if let Some((t, _, _, _)) =
+                            intersect_triangle_f64(local_ray, a, b, c, max_t)
+                            && (clip_planes.is_empty()
+                                || point_passes_clip_planes(world_ray.at(t), clip_planes))
+                        {
+                            return Some([
+                                place.transform_point(a),
+                                place.transform_point(b),
+                                place.transform_point(c),
+                            ]);
+                        }
+                    }
+                }
+            } else {
+                let left_idx = node_idx.saturating_add(1);
+                let right_idx = node.second_or_first;
+                let hit_l = nodes
+                    .get(left_idx as usize)
+                    .and_then(|n| slab.intersect_f32(n.min, n.max, max_t));
+                let hit_r = nodes
+                    .get(right_idx as usize)
+                    .and_then(|n| slab.intersect_f32(n.min, n.max, max_t));
+                match (hit_l, hit_r) {
+                    (Some(tl), Some(tr)) => {
+                        let (near_i, far_i) = if tl <= tr {
+                            (left_idx, right_idx)
+                        } else {
+                            (right_idx, left_idx)
+                        };
+                        if let Some(slot) = stack.get_mut(sp) {
+                            *slot = far_i;
+                            sp += 1;
+                        }
+                        if let Some(slot) = stack.get_mut(sp) {
+                            *slot = near_i;
+                            sp += 1;
+                        }
+                    }
+                    (Some(_), None) => {
+                        if let Some(slot) = stack.get_mut(sp) {
+                            *slot = left_idx;
+                            sp += 1;
+                        }
+                    }
+                    (None, Some(_)) => {
+                        if let Some(slot) = stack.get_mut(sp) {
+                            *slot = right_idx;
+                            sp += 1;
+                        }
+                    }
+                    (None, None) => {}
+                }
+            }
+        }
+        None
+    }
+
     fn raycast_any_tri_placed(
         &self,
         world_ray: Ray,
@@ -2811,13 +3808,40 @@ impl TriangleBvh {
         }
         let local_orig = place.inverse_transform_point(world_ray.origin);
         let dir = place.inverse_transform_vector(world_ray.direction);
-        let inv_dir = ray_inv_dir(dir);
+        let slab = RaySlab::new(local_orig, dir);
         let local_ray = Ray {
             origin: local_orig,
             direction: dir,
         };
+        if let (BvhNodes::F32(nodes), BvhPositions::F32(positions)) = (&self.nodes, &self.positions)
+        {
+            return match &self.tri_indices {
+                BvhTriIndices::U16(tris) => Self::raycast_any_tri_f32(
+                    nodes,
+                    positions,
+                    tris,
+                    world_ray,
+                    local_ray,
+                    &slab,
+                    place,
+                    clip_planes,
+                    max_t,
+                ),
+                BvhTriIndices::U32(tris) => Self::raycast_any_tri_f32(
+                    nodes,
+                    positions,
+                    tris,
+                    world_ray,
+                    local_ray,
+                    &slab,
+                    place,
+                    clip_planes,
+                    max_t,
+                ),
+            };
+        }
         let root_bounds = self.nodes.first_bounds()?;
-        root_bounds.intersect_ray_precomputed(local_orig, dir, inv_dir, max_t)?;
+        slab.intersect_bounds3(root_bounds, max_t)?;
         let mut stack = [0u32; TRAVERSAL_STACK_CAP];
         let mut sp = 1usize;
         while sp > 0 {
@@ -2852,17 +3876,13 @@ impl TriangleBvh {
                 let hit_l = self
                     .nodes
                     .get_node(left_idx as usize)
-                    .and_then(|(b, _, _)| {
-                        b.intersect_ray_precomputed(local_orig, dir, inv_dir, max_t)
-                    });
+                    .and_then(|(b, _, _)| slab.intersect_bounds3(b, max_t));
                 let hit_r = self
                     .nodes
                     .get_node(right_idx as usize)
-                    .and_then(|(b, _, _)| {
-                        b.intersect_ray_precomputed(local_orig, dir, inv_dir, max_t)
-                    });
+                    .and_then(|(b, _, _)| slab.intersect_bounds3(b, max_t));
                 match (hit_l, hit_r) {
-                    (Some((tl, _)), Some((tr, _))) => {
+                    (Some(tl), Some(tr)) => {
                         let (near_i, far_i) = if tl <= tr {
                             (left_idx, right_idx)
                         } else {
@@ -2960,6 +3980,156 @@ impl TriangleBvh {
         self.raycast_placed(world_ray, transform, instance_id, clip_planes, max_t)
     }
 
+    fn finalize_ray_hit(
+        &self,
+        raw: RawRayHit,
+        world_ray: Ray,
+        local_dir: Vec3,
+        place: &RigidTransform3,
+        instance_id: u32,
+    ) -> RayHit {
+        let mut n = (raw.b - raw.a)
+            .cross(raw.c - raw.a)
+            .normalized()
+            .unwrap_or(Vec3::Z);
+        if n.dot(local_dir) > 0.0 {
+            n = -n;
+        }
+        let w = (1.0 - raw.u - raw.v).max(0.0);
+        RayHit {
+            t: raw.t,
+            point: world_ray.at(raw.t),
+            normal: place.transform_vector(n),
+            front_facing: raw.front,
+            barycentric: [w, raw.u, raw.v],
+            pick_id: self.tri_picks.get(raw.slot),
+            instance_id,
+            triangle_index: self.tri_orig.get(raw.slot),
+            vertices: [
+                place.transform_point(raw.a),
+                place.transform_point(raw.b),
+                place.transform_point(raw.c),
+            ],
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn raycast_f32<I: TriIdx>(
+        &self,
+        nodes: &[BvhNode32],
+        positions: &[[f32; 3]],
+        tris: &[I],
+        world_ray: Ray,
+        local_ray: Ray,
+        slab: &RaySlab,
+        place: &RigidTransform3,
+        instance_id: u32,
+        clip_planes: &[Plane],
+        max_t: f64,
+    ) -> Option<RayHit> {
+        let root = nodes.first()?;
+        let mut best_t = max_t;
+        let root_t = slab.intersect_f32(root.min, root.max, best_t)?;
+
+        let mut best_raw: Option<RawRayHit> = None;
+        let mut stack = [(0u32, root_t); TRAVERSAL_STACK_CAP];
+        let mut sp = 1usize;
+
+        while sp > 0 {
+            sp -= 1;
+            let Some(&(node_idx, t_near)) = stack.get(sp) else {
+                break;
+            };
+            if t_near > best_t {
+                continue;
+            }
+            let Some(node) = nodes.get(node_idx as usize) else {
+                continue;
+            };
+            if node.count > 0 {
+                let first = node.second_or_first as usize;
+                let end = first.saturating_add(node.count as usize);
+                if let Some(tri_slice) = tris.get(first..end) {
+                    for (off, &tri) in tri_slice.iter().enumerate() {
+                        let [ia, ib, ic] = tri.unpack();
+                        let (Some(&[ax, ay, az]), Some(&[bx, by, bz]), Some(&[cx, cy, cz])) = (
+                            positions.get(ia as usize),
+                            positions.get(ib as usize),
+                            positions.get(ic as usize),
+                        ) else {
+                            continue;
+                        };
+                        let a = Vec3::new(f64::from(ax), f64::from(ay), f64::from(az));
+                        let b = Vec3::new(f64::from(bx), f64::from(by), f64::from(bz));
+                        let c = Vec3::new(f64::from(cx), f64::from(cy), f64::from(cz));
+                        if let Some((t, u, v, front)) =
+                            intersect_triangle_f64(local_ray, a, b, c, best_t)
+                        {
+                            if !clip_planes.is_empty()
+                                && !point_passes_clip_planes(world_ray.at(t), clip_planes)
+                            {
+                                continue;
+                            }
+                            best_t = t;
+                            best_raw = Some(RawRayHit {
+                                slot: first + off,
+                                t,
+                                u,
+                                v,
+                                front,
+                                a,
+                                b,
+                                c,
+                            });
+                        }
+                    }
+                }
+            } else {
+                let left_idx = node_idx.saturating_add(1);
+                let right_idx = node.second_or_first;
+                let hit_l = nodes
+                    .get(left_idx as usize)
+                    .and_then(|n| slab.intersect_f32(n.min, n.max, best_t));
+                let hit_r = nodes
+                    .get(right_idx as usize)
+                    .and_then(|n| slab.intersect_f32(n.min, n.max, best_t));
+                match (hit_l, hit_r) {
+                    (Some(tl), Some(tr)) => {
+                        let ((near_i, near_t), (far_i, far_t)) = if tl <= tr {
+                            ((left_idx, tl), (right_idx, tr))
+                        } else {
+                            ((right_idx, tr), (left_idx, tl))
+                        };
+                        if let Some(slot) = stack.get_mut(sp) {
+                            *slot = (far_i, far_t);
+                            sp += 1;
+                        }
+                        if let Some(slot) = stack.get_mut(sp) {
+                            *slot = (near_i, near_t);
+                            sp += 1;
+                        }
+                    }
+                    (Some(tl), None) => {
+                        if let Some(slot) = stack.get_mut(sp) {
+                            *slot = (left_idx, tl);
+                            sp += 1;
+                        }
+                    }
+                    (None, Some(tr)) => {
+                        if let Some(slot) = stack.get_mut(sp) {
+                            *slot = (right_idx, tr);
+                            sp += 1;
+                        }
+                    }
+                    (None, None) => {}
+                }
+            }
+        }
+        best_raw.map(|raw| {
+            self.finalize_ray_hit(raw, world_ray, local_ray.direction, place, instance_id)
+        })
+    }
+
     fn raycast_placed(
         &self,
         world_ray: Ray,
@@ -2973,35 +4143,59 @@ impl TriangleBvh {
         }
         let local_orig = place.inverse_transform_point(world_ray.origin);
         let dir = place.inverse_transform_vector(world_ray.direction);
-        let inv_dir = ray_inv_dir(dir);
+        let slab = RaySlab::new(local_orig, dir);
         let local_ray = Ray {
             origin: local_orig,
             direction: dir,
         };
+        if let (BvhNodes::F32(nodes), BvhPositions::F32(positions)) = (&self.nodes, &self.positions)
+        {
+            return match &self.tri_indices {
+                BvhTriIndices::U16(tris) => self.raycast_f32(
+                    nodes,
+                    positions,
+                    tris,
+                    world_ray,
+                    local_ray,
+                    &slab,
+                    place,
+                    instance_id,
+                    clip_planes,
+                    max_t,
+                ),
+                BvhTriIndices::U32(tris) => self.raycast_f32(
+                    nodes,
+                    positions,
+                    tris,
+                    world_ray,
+                    local_ray,
+                    &slab,
+                    place,
+                    instance_id,
+                    clip_planes,
+                    max_t,
+                ),
+            };
+        }
         let root_bounds = self.nodes.first_bounds()?;
         let mut best_t = max_t;
-        root_bounds.intersect_ray_precomputed(local_orig, dir, inv_dir, best_t)?;
+        let root_t = slab.intersect_bounds3(root_bounds, best_t)?;
 
-        let mut best: Option<RayHit> = None;
-        let mut stack = [0u32; TRAVERSAL_STACK_CAP];
+        let mut best_raw: Option<RawRayHit> = None;
+        let mut stack = [(0u32, root_t); TRAVERSAL_STACK_CAP];
         let mut sp = 1usize;
 
         while sp > 0 {
             sp -= 1;
-            let Some(&node_idx) = stack.get(sp) else {
+            let Some(&(node_idx, t_near)) = stack.get(sp) else {
                 break;
             };
-            let Some((node_bounds, second_or_first, count)) =
-                self.nodes.get_node(node_idx as usize)
-            else {
-                continue;
-            };
-            if node_bounds
-                .intersect_ray_precomputed(local_orig, dir, inv_dir, best_t)
-                .is_none()
-            {
+            if t_near > best_t {
                 continue;
             }
+            let Some((_, second_or_first, count)) = self.nodes.get_node(node_idx as usize) else {
+                continue;
+            };
             if count > 0 {
                 let first = second_or_first as usize;
                 let end = first.saturating_add(count as usize);
@@ -3012,32 +4206,21 @@ impl TriangleBvh {
                     if let Some((t, u, v, front)) =
                         intersect_triangle_f64(local_ray, a, b, c, best_t)
                     {
-                        let world_pt = world_ray.at(t);
                         if !clip_planes.is_empty()
-                            && !point_passes_clip_planes(world_pt, clip_planes)
+                            && !point_passes_clip_planes(world_ray.at(t), clip_planes)
                         {
                             continue;
                         }
                         best_t = t;
-                        let mut n = (b - a).cross(c - a).normalized().unwrap_or(Vec3::Z);
-                        if n.dot(dir) > 0.0 {
-                            n = -n;
-                        }
-                        let w = (1.0 - u - v).max(0.0);
-                        best = Some(RayHit {
+                        best_raw = Some(RawRayHit {
+                            slot,
                             t,
-                            point: world_pt,
-                            normal: place.transform_vector(n),
-                            front_facing: front,
-                            barycentric: [w, u, v],
-                            pick_id: self.tri_picks.get(slot),
-                            instance_id,
-                            triangle_index: self.tri_orig.get(slot),
-                            vertices: [
-                                place.transform_point(a),
-                                place.transform_point(b),
-                                place.transform_point(c),
-                            ],
+                            u,
+                            v,
+                            front,
+                            a,
+                            b,
+                            c,
                         });
                     }
                 }
@@ -3047,40 +4230,36 @@ impl TriangleBvh {
                 let hit_l = self
                     .nodes
                     .get_node(left_idx as usize)
-                    .and_then(|(b, _, _)| {
-                        b.intersect_ray_precomputed(local_orig, dir, inv_dir, best_t)
-                    });
+                    .and_then(|(b, _, _)| slab.intersect_bounds3(b, best_t));
                 let hit_r = self
                     .nodes
                     .get_node(right_idx as usize)
-                    .and_then(|(b, _, _)| {
-                        b.intersect_ray_precomputed(local_orig, dir, inv_dir, best_t)
-                    });
+                    .and_then(|(b, _, _)| slab.intersect_bounds3(b, best_t));
                 match (hit_l, hit_r) {
-                    (Some((tl, _)), Some((tr, _))) => {
-                        let (near_i, far_i) = if tl <= tr {
-                            (left_idx, right_idx)
+                    (Some(tl), Some(tr)) => {
+                        let ((near_i, near_t), (far_i, far_t)) = if tl <= tr {
+                            ((left_idx, tl), (right_idx, tr))
                         } else {
-                            (right_idx, left_idx)
+                            ((right_idx, tr), (left_idx, tl))
                         };
                         if let Some(slot) = stack.get_mut(sp) {
-                            *slot = far_i;
+                            *slot = (far_i, far_t);
                             sp += 1;
                         }
                         if let Some(slot) = stack.get_mut(sp) {
-                            *slot = near_i;
-                            sp += 1;
-                        }
-                    }
-                    (Some(_), None) => {
-                        if let Some(slot) = stack.get_mut(sp) {
-                            *slot = left_idx;
+                            *slot = (near_i, near_t);
                             sp += 1;
                         }
                     }
-                    (None, Some(_)) => {
+                    (Some(tl), None) => {
                         if let Some(slot) = stack.get_mut(sp) {
-                            *slot = right_idx;
+                            *slot = (left_idx, tl);
+                            sp += 1;
+                        }
+                    }
+                    (None, Some(tr)) => {
+                        if let Some(slot) = stack.get_mut(sp) {
+                            *slot = (right_idx, tr);
                             sp += 1;
                         }
                     }
@@ -3088,7 +4267,7 @@ impl TriangleBvh {
                 }
             }
         }
-        best
+        best_raw.map(|raw| self.finalize_ray_hit(raw, world_ray, dir, place, instance_id))
     }
 
     /// Appends every unclipped triangle intersection along `world_ray` within `[0.0, max_t]`
@@ -3515,6 +4694,134 @@ impl TriangleBvh {
         self.visit_triangles_indexed_in_frustum_while_placed(world_frustum, transform, visitor)
     }
 
+    fn visit_tris_f32_static<I: TriIdx, F>(
+        nodes: &[BvhNode32],
+        positions: &[[f32; 3]],
+        tris: &[I],
+        tri_picks: &BvhPickIds,
+        local_frustum: &PickFrustum,
+        mut visitor: F,
+    ) where
+        F: FnMut([u32; 3], Vec3, Vec3, Vec3, PickId) -> bool,
+    {
+        let Some(root) = nodes.first() else {
+            return;
+        };
+        let Some((_, root_inside)) =
+            local_frustum.classify_aabb32_local(root.min, root.max, root.count == 0)
+        else {
+            return;
+        };
+        let uniform_pick = match tri_picks {
+            BvhPickIds::Uniform(pid) => Some(*pid),
+            BvhPickIds::PerPrim(_) => None,
+        };
+        if root_inside {
+            for (slot_idx, &tri) in tris.iter().enumerate() {
+                let [ia, ib, ic] = tri.unpack();
+                let (Some(&[ax, ay, az]), Some(&[bx, by, bz]), Some(&[cx, cy, cz])) = (
+                    positions.get(ia as usize),
+                    positions.get(ib as usize),
+                    positions.get(ic as usize),
+                ) else {
+                    continue;
+                };
+                let a = Vec3::new(f64::from(ax), f64::from(ay), f64::from(az));
+                let b = Vec3::new(f64::from(bx), f64::from(by), f64::from(bz));
+                let c = Vec3::new(f64::from(cx), f64::from(cy), f64::from(cz));
+                let pid = uniform_pick.unwrap_or_else(|| tri_picks.get(slot_idx));
+                if !visitor([ia, ib, ic], a, b, c, pid) {
+                    return;
+                }
+            }
+            return;
+        }
+        let mut stack = [(0u32, false); TRAVERSAL_STACK_CAP];
+        let mut sp = 1usize;
+        while sp > 0 {
+            sp -= 1;
+            let Some(&(node_idx, fully_inside)) = stack.get(sp) else {
+                break;
+            };
+            let Some(node) = nodes.get(node_idx as usize) else {
+                continue;
+            };
+            if node.count > 0 {
+                let first = node.second_or_first as usize;
+                let end = first.saturating_add(node.count as usize);
+                if let Some(tri_slice) = tris.get(first..end) {
+                    for (off, &tri) in tri_slice.iter().enumerate() {
+                        let [ia, ib, ic] = tri.unpack();
+                        let (Some(&[ax, ay, az]), Some(&[bx, by, bz]), Some(&[cx, cy, cz])) = (
+                            positions.get(ia as usize),
+                            positions.get(ib as usize),
+                            positions.get(ic as usize),
+                        ) else {
+                            continue;
+                        };
+                        let a = Vec3::new(f64::from(ax), f64::from(ay), f64::from(az));
+                        let b = Vec3::new(f64::from(bx), f64::from(by), f64::from(bz));
+                        let c = Vec3::new(f64::from(cx), f64::from(cy), f64::from(cz));
+                        let pid = uniform_pick.unwrap_or_else(|| tri_picks.get(first + off));
+                        if !visitor([ia, ib, ic], a, b, c, pid) {
+                            return;
+                        }
+                    }
+                }
+            } else {
+                let left_idx = node_idx.saturating_add(1);
+                let right_idx = node.second_or_first;
+                if fully_inside {
+                    if let Some(slot) = stack.get_mut(sp) {
+                        *slot = (right_idx, true);
+                        sp += 1;
+                    }
+                    if let Some(slot) = stack.get_mut(sp) {
+                        *slot = (left_idx, true);
+                        sp += 1;
+                    }
+                    continue;
+                }
+                let t_left = nodes
+                    .get(left_idx as usize)
+                    .and_then(|n| local_frustum.classify_aabb32_local(n.min, n.max, n.count == 0));
+                let t_right = nodes
+                    .get(right_idx as usize)
+                    .and_then(|n| local_frustum.classify_aabb32_local(n.min, n.max, n.count == 0));
+                match (t_left, t_right) {
+                    (Some((tl, ins_l)), Some((tr, ins_r))) => {
+                        let ((far, far_ins), (near, near_ins)) = if tl <= tr {
+                            ((right_idx, ins_r), (left_idx, ins_l))
+                        } else {
+                            ((left_idx, ins_l), (right_idx, ins_r))
+                        };
+                        if let Some(slot) = stack.get_mut(sp) {
+                            *slot = (far, far_ins);
+                            sp += 1;
+                        }
+                        if let Some(slot) = stack.get_mut(sp) {
+                            *slot = (near, near_ins);
+                            sp += 1;
+                        }
+                    }
+                    (Some((_, ins_l)), None) => {
+                        if let Some(slot) = stack.get_mut(sp) {
+                            *slot = (left_idx, ins_l);
+                            sp += 1;
+                        }
+                    }
+                    (None, Some((_, ins_r))) => {
+                        if let Some(slot) = stack.get_mut(sp) {
+                            *slot = (right_idx, ins_r);
+                            sp += 1;
+                        }
+                    }
+                    (None, None) => {}
+                }
+            }
+        }
+    }
+
     fn visit_triangles_indexed_in_frustum_while_placed<F>(
         &self,
         world_frustum: &PickFrustum,
@@ -3527,6 +4834,28 @@ impl TriangleBvh {
             return;
         }
         let local_frustum = world_frustum.transformed_to_local(place);
+        if let (BvhNodes::F32(nodes), BvhPositions::F32(positions)) = (&self.nodes, &self.positions)
+        {
+            match &self.tri_indices {
+                BvhTriIndices::U16(tris) => Self::visit_tris_f32_static(
+                    nodes,
+                    positions,
+                    tris,
+                    &self.tri_picks,
+                    &local_frustum,
+                    visitor,
+                ),
+                BvhTriIndices::U32(tris) => Self::visit_tris_f32_static(
+                    nodes,
+                    positions,
+                    tris,
+                    &self.tri_picks,
+                    &local_frustum,
+                    visitor,
+                ),
+            }
+            return;
+        }
         let Some(root_bounds) = self.nodes.first_bounds() else {
             return;
         };
@@ -3645,6 +4974,128 @@ impl TriangleBvh {
         self.visit_edges_indexed_in_frustum_while_placed(world_frustum, transform, visitor)
     }
 
+    fn visit_edges_f32_static<I: EdgeIdx, F>(
+        nodes: &[BvhNode32],
+        positions: &[[f32; 3]],
+        edges: &[I],
+        edge_picks: &BvhPickIds,
+        local_frustum: &PickFrustum,
+        mut visitor: F,
+    ) where
+        F: FnMut([u32; 2], Vec3, Vec3, PickId) -> bool,
+    {
+        let Some(root) = nodes.first() else {
+            return;
+        };
+        let Some((_, root_inside)) =
+            local_frustum.classify_aabb32_local(root.min, root.max, root.count == 0)
+        else {
+            return;
+        };
+        let uniform_pick = match edge_picks {
+            BvhPickIds::Uniform(pid) => Some(*pid),
+            BvhPickIds::PerPrim(_) => None,
+        };
+        if root_inside {
+            for (slot_idx, &edge) in edges.iter().enumerate() {
+                let [ia, ib] = edge.unpack();
+                let (Some(&[ax, ay, az]), Some(&[bx, by, bz])) =
+                    (positions.get(ia as usize), positions.get(ib as usize))
+                else {
+                    continue;
+                };
+                let a = Vec3::new(f64::from(ax), f64::from(ay), f64::from(az));
+                let b = Vec3::new(f64::from(bx), f64::from(by), f64::from(bz));
+                let pid = uniform_pick.unwrap_or_else(|| edge_picks.get(slot_idx));
+                if !visitor([ia, ib], a, b, pid) {
+                    return;
+                }
+            }
+            return;
+        }
+        let mut stack = [(0u32, false); TRAVERSAL_STACK_CAP];
+        let mut sp = 1usize;
+        while sp > 0 {
+            sp -= 1;
+            let Some(&(node_idx, fully_inside)) = stack.get(sp) else {
+                break;
+            };
+            let Some(node) = nodes.get(node_idx as usize) else {
+                continue;
+            };
+            if node.count > 0 {
+                let first = node.second_or_first as usize;
+                let end = first.saturating_add(node.count as usize);
+                if let Some(edge_slice) = edges.get(first..end) {
+                    for (off, &edge) in edge_slice.iter().enumerate() {
+                        let [ia, ib] = edge.unpack();
+                        let (Some(&[ax, ay, az]), Some(&[bx, by, bz])) =
+                            (positions.get(ia as usize), positions.get(ib as usize))
+                        else {
+                            continue;
+                        };
+                        let a = Vec3::new(f64::from(ax), f64::from(ay), f64::from(az));
+                        let b = Vec3::new(f64::from(bx), f64::from(by), f64::from(bz));
+                        let pid = uniform_pick.unwrap_or_else(|| edge_picks.get(first + off));
+                        if !visitor([ia, ib], a, b, pid) {
+                            return;
+                        }
+                    }
+                }
+            } else {
+                let left_idx = node_idx.saturating_add(1);
+                let right_idx = node.second_or_first;
+                if fully_inside {
+                    if let Some(slot) = stack.get_mut(sp) {
+                        *slot = (right_idx, true);
+                        sp += 1;
+                    }
+                    if let Some(slot) = stack.get_mut(sp) {
+                        *slot = (left_idx, true);
+                        sp += 1;
+                    }
+                    continue;
+                }
+                let t_left = nodes
+                    .get(left_idx as usize)
+                    .and_then(|n| local_frustum.classify_aabb32_local(n.min, n.max, n.count == 0));
+                let t_right = nodes
+                    .get(right_idx as usize)
+                    .and_then(|n| local_frustum.classify_aabb32_local(n.min, n.max, n.count == 0));
+                match (t_left, t_right) {
+                    (Some((tl, ins_l)), Some((tr, ins_r))) => {
+                        let ((far, far_ins), (near, near_ins)) = if tl <= tr {
+                            ((right_idx, ins_r), (left_idx, ins_l))
+                        } else {
+                            ((left_idx, ins_l), (right_idx, ins_r))
+                        };
+                        if let Some(slot) = stack.get_mut(sp) {
+                            *slot = (far, far_ins);
+                            sp += 1;
+                        }
+                        if let Some(slot) = stack.get_mut(sp) {
+                            *slot = (near, near_ins);
+                            sp += 1;
+                        }
+                    }
+                    (Some((_, ins_l)), None) => {
+                        if let Some(slot) = stack.get_mut(sp) {
+                            *slot = (left_idx, ins_l);
+                            sp += 1;
+                        }
+                    }
+                    (None, Some((_, ins_r))) => {
+                        if let Some(slot) = stack.get_mut(sp) {
+                            *slot = (right_idx, ins_r);
+                            sp += 1;
+                        }
+                    }
+                    (None, None) => {}
+                }
+            }
+        }
+    }
+
     fn visit_edges_indexed_in_frustum_while_placed<F>(
         &self,
         world_frustum: &PickFrustum,
@@ -3657,121 +5108,26 @@ impl TriangleBvh {
             return;
         }
         let local_frustum = world_frustum.transformed_to_local(place);
-        // Fast specialized path for the overwhelmingly common compact `F32` nodes + `F32`
-        // positions + `U16` edge indices layout (eliminates 4 enum dispatches per edge/node).
-        if let (BvhNodes::F32(nodes), BvhPositions::F32(positions), BvhEdgeIndices::U16(edges)) =
-            (&self.edge_nodes, &self.positions, &self.edge_indices)
+        if let (BvhNodes::F32(nodes), BvhPositions::F32(positions)) =
+            (&self.edge_nodes, &self.positions)
         {
-            let Some(root) = nodes.first() else {
-                return;
-            };
-            let Some((_, root_inside)) = local_frustum.classify_bounds_local(root.bounds()) else {
-                return;
-            };
-            let uniform_pick = match &self.edge_picks {
-                BvhPickIds::Uniform(pid) => Some(*pid),
-                BvhPickIds::PerPrim(_) => None,
-            };
-            if root_inside {
-                for (slot_idx, &[a_idx, b_idx]) in edges.iter().enumerate() {
-                    let ia = u32::from(a_idx);
-                    let ib = u32::from(b_idx);
-                    let (Some(&pa), Some(&pb)) =
-                        (positions.get(ia as usize), positions.get(ib as usize))
-                    else {
-                        continue;
-                    };
-                    let a = Vec3::new(f64::from(pa[0]), f64::from(pa[1]), f64::from(pa[2]));
-                    let b = Vec3::new(f64::from(pb[0]), f64::from(pb[1]), f64::from(pb[2]));
-                    let pid = uniform_pick.unwrap_or_else(|| self.edge_picks.get(slot_idx));
-                    if !visitor([ia, ib], a, b, pid) {
-                        return;
-                    }
-                }
-                return;
-            }
-            let mut stack = [(0u32, false); TRAVERSAL_STACK_CAP];
-            let mut sp = 1usize;
-            while sp > 0 {
-                sp -= 1;
-                let Some(&(node_idx, fully_inside)) = stack.get(sp) else {
-                    break;
-                };
-                let Some(node) = nodes.get(node_idx as usize) else {
-                    continue;
-                };
-                if node.count > 0 {
-                    let first = node.second_or_first as usize;
-                    let end = first.saturating_add(node.count as usize);
-                    if let Some(edge_slice) = edges.get(first..end) {
-                        for (off, &[a_idx, b_idx]) in edge_slice.iter().enumerate() {
-                            let ia = u32::from(a_idx);
-                            let ib = u32::from(b_idx);
-                            let (Some(&pa), Some(&pb)) =
-                                (positions.get(ia as usize), positions.get(ib as usize))
-                            else {
-                                continue;
-                            };
-                            let a = Vec3::new(f64::from(pa[0]), f64::from(pa[1]), f64::from(pa[2]));
-                            let b = Vec3::new(f64::from(pb[0]), f64::from(pb[1]), f64::from(pb[2]));
-                            let pid =
-                                uniform_pick.unwrap_or_else(|| self.edge_picks.get(first + off));
-                            if !visitor([ia, ib], a, b, pid) {
-                                return;
-                            }
-                        }
-                    }
-                } else {
-                    let left_idx = node_idx.saturating_add(1);
-                    let right_idx = node.second_or_first;
-                    if fully_inside {
-                        if let Some(slot) = stack.get_mut(sp) {
-                            *slot = (right_idx, true);
-                            sp += 1;
-                        }
-                        if let Some(slot) = stack.get_mut(sp) {
-                            *slot = (left_idx, true);
-                            sp += 1;
-                        }
-                        continue;
-                    }
-                    let t_left = nodes
-                        .get(left_idx as usize)
-                        .and_then(|n| local_frustum.classify_bounds_local(n.bounds()));
-                    let t_right = nodes
-                        .get(right_idx as usize)
-                        .and_then(|n| local_frustum.classify_bounds_local(n.bounds()));
-                    match (t_left, t_right) {
-                        (Some((tl, ins_l)), Some((tr, ins_r))) => {
-                            let ((far, far_ins), (near, near_ins)) = if tl <= tr {
-                                ((right_idx, ins_r), (left_idx, ins_l))
-                            } else {
-                                ((left_idx, ins_l), (right_idx, ins_r))
-                            };
-                            if let Some(slot) = stack.get_mut(sp) {
-                                *slot = (far, far_ins);
-                                sp += 1;
-                            }
-                            if let Some(slot) = stack.get_mut(sp) {
-                                *slot = (near, near_ins);
-                                sp += 1;
-                            }
-                        }
-                        (Some((_, ins_l)), None) => {
-                            if let Some(slot) = stack.get_mut(sp) {
-                                *slot = (left_idx, ins_l);
-                                sp += 1;
-                            }
-                        }
-                        (None, Some((_, ins_r))) => {
-                            if let Some(slot) = stack.get_mut(sp) {
-                                *slot = (right_idx, ins_r);
-                                sp += 1;
-                            }
-                        }
-                        (None, None) => {}
-                    }
-                }
+            match &self.edge_indices {
+                BvhEdgeIndices::U16(edges) => Self::visit_edges_f32_static(
+                    nodes,
+                    positions,
+                    edges,
+                    &self.edge_picks,
+                    &local_frustum,
+                    visitor,
+                ),
+                BvhEdgeIndices::U32(edges) => Self::visit_edges_f32_static(
+                    nodes,
+                    positions,
+                    edges,
+                    &self.edge_picks,
+                    &local_frustum,
+                    visitor,
+                ),
             }
             return;
         }
@@ -3854,6 +5210,640 @@ impl TriangleBvh {
                         }
                     }
                     (None, None) => {}
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn visit_tris_f32_disk<I: TriIdx, F>(
+        nodes: &[BvhNode32],
+        positions: &[[f32; 3]],
+        tris: &[I],
+        tri_picks: &BvhPickIds,
+        local_disk: &PickDisk,
+        max_r_sq: &mut f64,
+        heap: &mut DiskHeap,
+        mut visitor: F,
+    ) where
+        F: FnMut([u32; 3], Vec3, Vec3, Vec3, PickId, f64, &mut f64) -> bool,
+    {
+        let Some(root) = nodes.first() else {
+            return;
+        };
+        let Some((root_d2, root_t)) =
+            local_disk.classify_aabb32_local(root.min, root.max, *max_r_sq)
+        else {
+            return;
+        };
+        let uniform_pick = match tri_picks {
+            BvhPickIds::Uniform(pid) => Some(*pid),
+            BvhPickIds::PerPrim(_) => None,
+        };
+        // Small BLAS fast path: zero-heap stack DFS ordered by `(d2_lb, t_near)`.
+        if nodes.len() <= 32 {
+            let mut stack = [(0u32, root_d2); TRAVERSAL_STACK_CAP];
+            let mut sp = 1usize;
+            while sp > 0 {
+                sp -= 1;
+                let Some(&(node_idx, d2_lb)) = stack.get(sp) else {
+                    break;
+                };
+                if d2_lb > (*max_r_sq) * (1.0 + 1e-6) + 1e-8 {
+                    continue;
+                }
+                let Some(node) = nodes.get(node_idx as usize) else {
+                    continue;
+                };
+                if node.count > 0 {
+                    let first = node.second_or_first as usize;
+                    let end = first.saturating_add(node.count as usize);
+                    if let Some(tri_slice) = tris.get(first..end) {
+                        for (off, &tri) in tri_slice.iter().enumerate() {
+                            let [ia, ib, ic] = tri.unpack();
+                            let (Some(&[ax, ay, az]), Some(&[bx, by, bz]), Some(&[cx, cy, cz])) = (
+                                positions.get(ia as usize),
+                                positions.get(ib as usize),
+                                positions.get(ic as usize),
+                            ) else {
+                                continue;
+                            };
+                            let a = Vec3::new(f64::from(ax), f64::from(ay), f64::from(az));
+                            let b = Vec3::new(f64::from(bx), f64::from(by), f64::from(bz));
+                            let c = Vec3::new(f64::from(cx), f64::from(cy), f64::from(cz));
+                            let pid = uniform_pick.unwrap_or_else(|| tri_picks.get(first + off));
+                            if !visitor([ia, ib, ic], a, b, c, pid, 0.0, max_r_sq) {
+                                return;
+                            }
+                        }
+                    }
+                } else {
+                    let left_idx = node_idx.saturating_add(1);
+                    let right_idx = node.second_or_first;
+                    let c_left = nodes
+                        .get(left_idx as usize)
+                        .and_then(|n| local_disk.classify_aabb32_local(n.min, n.max, *max_r_sq));
+                    let c_right = nodes
+                        .get(right_idx as usize)
+                        .and_then(|n| local_disk.classify_aabb32_local(n.min, n.max, *max_r_sq));
+                    match (c_left, c_right) {
+                        (Some((dl, tl)), Some((dr, tr))) => {
+                            let left_first = dl < dr || (dl <= dr && tl <= tr);
+                            let ((far_i, far_d), (near_i, near_d)) = if left_first {
+                                ((right_idx, dr), (left_idx, dl))
+                            } else {
+                                ((left_idx, dl), (right_idx, dr))
+                            };
+                            if let Some(slot) = stack.get_mut(sp) {
+                                *slot = (far_i, far_d);
+                                sp += 1;
+                            }
+                            if let Some(slot) = stack.get_mut(sp) {
+                                *slot = (near_i, near_d);
+                                sp += 1;
+                            }
+                        }
+                        (Some((dl, _)), None) => {
+                            if let Some(slot) = stack.get_mut(sp) {
+                                *slot = (left_idx, dl);
+                                sp += 1;
+                            }
+                        }
+                        (None, Some((dr, _))) => {
+                            if let Some(slot) = stack.get_mut(sp) {
+                                *slot = (right_idx, dr);
+                                sp += 1;
+                            }
+                        }
+                        (None, None) => {}
+                    }
+                }
+            }
+            return;
+        }
+
+        // Large BLAS best-first path: monotonically pops leaves in global `(d2_lb, t_near)` order
+        // with direct register descent into the nearer child to avoid unnecessary heap round-trips,
+        // terminating immediately as soon as `cur.d2_lb > *max_r_sq`.
+        heap.clear();
+        let mut cur = DiskHeapEntry {
+            d2_lb: root_d2,
+            t_near: root_t,
+            index: 0,
+            is_instance: false,
+        };
+        loop {
+            if cur.d2_lb > (*max_r_sq) * (1.0 + 1e-6) + 1e-8 {
+                break;
+            }
+            if let Some(node) = nodes.get(cur.index as usize) {
+                if node.count > 0 {
+                    let first = node.second_or_first as usize;
+                    let end = first.saturating_add(node.count as usize);
+                    if let Some(tri_slice) = tris.get(first..end) {
+                        for (off, &tri) in tri_slice.iter().enumerate() {
+                            let [ia, ib, ic] = tri.unpack();
+                            let (Some(&[ax, ay, az]), Some(&[bx, by, bz]), Some(&[cx, cy, cz])) = (
+                                positions.get(ia as usize),
+                                positions.get(ib as usize),
+                                positions.get(ic as usize),
+                            ) else {
+                                continue;
+                            };
+                            let a = Vec3::new(f64::from(ax), f64::from(ay), f64::from(az));
+                            let b = Vec3::new(f64::from(bx), f64::from(by), f64::from(bz));
+                            let c = Vec3::new(f64::from(cx), f64::from(cy), f64::from(cz));
+                            let pid = uniform_pick.unwrap_or_else(|| tri_picks.get(first + off));
+                            if !visitor([ia, ib, ic], a, b, c, pid, cur.d2_lb, max_r_sq) {
+                                return;
+                            }
+                            if cur.d2_lb > (*max_r_sq) * (1.0 + 1e-6) + 1e-8 {
+                                return;
+                            }
+                        }
+                    }
+                } else {
+                    let left_idx = cur.index.saturating_add(1);
+                    let right_idx = node.second_or_first;
+                    let c_left = nodes
+                        .get(left_idx as usize)
+                        .and_then(|n| local_disk.classify_aabb32_local(n.min, n.max, *max_r_sq));
+                    let c_right = nodes
+                        .get(right_idx as usize)
+                        .and_then(|n| local_disk.classify_aabb32_local(n.min, n.max, *max_r_sq));
+                    let next_child = match (c_left, c_right) {
+                        (Some((dl, tl)), Some((dr, tr))) => {
+                            let left_entry = DiskHeapEntry {
+                                d2_lb: dl,
+                                t_near: tl,
+                                index: left_idx,
+                                is_instance: false,
+                            };
+                            let right_entry = DiskHeapEntry {
+                                d2_lb: dr,
+                                t_near: tr,
+                                index: right_idx,
+                                is_instance: false,
+                            };
+                            if left_entry.is_closer_than(&right_entry) {
+                                heap.push(right_entry);
+                                Some(left_entry)
+                            } else {
+                                heap.push(left_entry);
+                                Some(right_entry)
+                            }
+                        }
+                        (Some((dl, tl)), None) => Some(DiskHeapEntry {
+                            d2_lb: dl,
+                            t_near: tl,
+                            index: left_idx,
+                            is_instance: false,
+                        }),
+                        (None, Some((dr, tr))) => Some(DiskHeapEntry {
+                            d2_lb: dr,
+                            t_near: tr,
+                            index: right_idx,
+                            is_instance: false,
+                        }),
+                        (None, None) => None,
+                    };
+                    if let Some(cand) = next_child {
+                        if !heap.peek_is_closer_than(&cand) {
+                            cur = cand;
+                            continue;
+                        }
+                        heap.push(cand);
+                    }
+                }
+            }
+            let Some(next) = heap.pop() else {
+                break;
+            };
+            cur = next;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn visit_edges_f32_disk<I: EdgeIdx, F>(
+        nodes: &[BvhNode32],
+        positions: &[[f32; 3]],
+        edges: &[I],
+        edge_picks: &BvhPickIds,
+        local_disk: &PickDisk,
+        max_r_sq: &mut f64,
+        heap: &mut DiskHeap,
+        mut visitor: F,
+    ) where
+        F: FnMut([u32; 2], Vec3, Vec3, PickId, f64, &mut f64) -> bool,
+    {
+        let Some(root) = nodes.first() else {
+            return;
+        };
+        let Some((root_d2, root_t)) =
+            local_disk.classify_aabb32_local(root.min, root.max, *max_r_sq)
+        else {
+            return;
+        };
+        let uniform_pick = match edge_picks {
+            BvhPickIds::Uniform(pid) => Some(*pid),
+            BvhPickIds::PerPrim(_) => None,
+        };
+        if nodes.len() <= 32 {
+            let mut stack = [(0u32, root_d2); TRAVERSAL_STACK_CAP];
+            let mut sp = 1usize;
+            while sp > 0 {
+                sp -= 1;
+                let Some(&(node_idx, d2_lb)) = stack.get(sp) else {
+                    break;
+                };
+                if d2_lb > (*max_r_sq) * (1.0 + 1e-6) + 1e-8 {
+                    continue;
+                }
+                let Some(node) = nodes.get(node_idx as usize) else {
+                    continue;
+                };
+                if node.count > 0 {
+                    let first = node.second_or_first as usize;
+                    let end = first.saturating_add(node.count as usize);
+                    if let Some(edge_slice) = edges.get(first..end) {
+                        for (off, &edge) in edge_slice.iter().enumerate() {
+                            let [ia, ib] = edge.unpack();
+                            let (Some(&[ax, ay, az]), Some(&[bx, by, bz])) =
+                                (positions.get(ia as usize), positions.get(ib as usize))
+                            else {
+                                continue;
+                            };
+                            let a = Vec3::new(f64::from(ax), f64::from(ay), f64::from(az));
+                            let b = Vec3::new(f64::from(bx), f64::from(by), f64::from(bz));
+                            let pid = uniform_pick.unwrap_or_else(|| edge_picks.get(first + off));
+                            if !visitor([ia, ib], a, b, pid, 0.0, max_r_sq) {
+                                return;
+                            }
+                        }
+                    }
+                } else {
+                    let left_idx = node_idx.saturating_add(1);
+                    let right_idx = node.second_or_first;
+                    let c_left = nodes
+                        .get(left_idx as usize)
+                        .and_then(|n| local_disk.classify_aabb32_local(n.min, n.max, *max_r_sq));
+                    let c_right = nodes
+                        .get(right_idx as usize)
+                        .and_then(|n| local_disk.classify_aabb32_local(n.min, n.max, *max_r_sq));
+                    match (c_left, c_right) {
+                        (Some((dl, tl)), Some((dr, tr))) => {
+                            let left_first = dl < dr || (dl <= dr && tl <= tr);
+                            let ((far_i, far_d), (near_i, near_d)) = if left_first {
+                                ((right_idx, dr), (left_idx, dl))
+                            } else {
+                                ((left_idx, dl), (right_idx, dr))
+                            };
+                            if let Some(slot) = stack.get_mut(sp) {
+                                *slot = (far_i, far_d);
+                                sp += 1;
+                            }
+                            if let Some(slot) = stack.get_mut(sp) {
+                                *slot = (near_i, near_d);
+                                sp += 1;
+                            }
+                        }
+                        (Some((dl, _)), None) => {
+                            if let Some(slot) = stack.get_mut(sp) {
+                                *slot = (left_idx, dl);
+                                sp += 1;
+                            }
+                        }
+                        (None, Some((dr, _))) => {
+                            if let Some(slot) = stack.get_mut(sp) {
+                                *slot = (right_idx, dr);
+                                sp += 1;
+                            }
+                        }
+                        (None, None) => {}
+                    }
+                }
+            }
+            return;
+        }
+
+        heap.clear();
+        let mut cur = DiskHeapEntry {
+            d2_lb: root_d2,
+            t_near: root_t,
+            index: 0,
+            is_instance: false,
+        };
+        loop {
+            if cur.d2_lb > (*max_r_sq) * (1.0 + 1e-6) + 1e-8 {
+                break;
+            }
+            if let Some(node) = nodes.get(cur.index as usize) {
+                if node.count > 0 {
+                    let first = node.second_or_first as usize;
+                    let end = first.saturating_add(node.count as usize);
+                    if let Some(edge_slice) = edges.get(first..end) {
+                        for (off, &edge) in edge_slice.iter().enumerate() {
+                            let [ia, ib] = edge.unpack();
+                            let (Some(&[ax, ay, az]), Some(&[bx, by, bz])) =
+                                (positions.get(ia as usize), positions.get(ib as usize))
+                            else {
+                                continue;
+                            };
+                            let a = Vec3::new(f64::from(ax), f64::from(ay), f64::from(az));
+                            let b = Vec3::new(f64::from(bx), f64::from(by), f64::from(bz));
+                            let pid = uniform_pick.unwrap_or_else(|| edge_picks.get(first + off));
+                            if !visitor([ia, ib], a, b, pid, cur.d2_lb, max_r_sq) {
+                                return;
+                            }
+                            if cur.d2_lb > (*max_r_sq) * (1.0 + 1e-6) + 1e-8 {
+                                return;
+                            }
+                        }
+                    }
+                } else {
+                    let left_idx = cur.index.saturating_add(1);
+                    let right_idx = node.second_or_first;
+                    let c_left = nodes
+                        .get(left_idx as usize)
+                        .and_then(|n| local_disk.classify_aabb32_local(n.min, n.max, *max_r_sq));
+                    let c_right = nodes
+                        .get(right_idx as usize)
+                        .and_then(|n| local_disk.classify_aabb32_local(n.min, n.max, *max_r_sq));
+                    let next_child = match (c_left, c_right) {
+                        (Some((dl, tl)), Some((dr, tr))) => {
+                            let left_entry = DiskHeapEntry {
+                                d2_lb: dl,
+                                t_near: tl,
+                                index: left_idx,
+                                is_instance: false,
+                            };
+                            let right_entry = DiskHeapEntry {
+                                d2_lb: dr,
+                                t_near: tr,
+                                index: right_idx,
+                                is_instance: false,
+                            };
+                            if left_entry.is_closer_than(&right_entry) {
+                                heap.push(right_entry);
+                                Some(left_entry)
+                            } else {
+                                heap.push(left_entry);
+                                Some(right_entry)
+                            }
+                        }
+                        (Some((dl, tl)), None) => Some(DiskHeapEntry {
+                            d2_lb: dl,
+                            t_near: tl,
+                            index: left_idx,
+                            is_instance: false,
+                        }),
+                        (None, Some((dr, tr))) => Some(DiskHeapEntry {
+                            d2_lb: dr,
+                            t_near: tr,
+                            index: right_idx,
+                            is_instance: false,
+                        }),
+                        (None, None) => None,
+                    };
+                    if let Some(cand) = next_child {
+                        if !heap.peek_is_closer_than(&cand) {
+                            cur = cand;
+                            continue;
+                        }
+                        heap.push(cand);
+                    }
+                }
+            }
+            let Some(next) = heap.pop() else {
+                break;
+            };
+            cur = next;
+        }
+    }
+
+    /// Visits indexed triangles overlapping `world_disk` within squared pixel radius `*max_r_sq`
+    /// in center-out `(d2_lb, t_near)` order, allowing `visitor` to shrink `*max_r_sq` dynamically
+    /// or return `false` to stop immediately.
+    pub fn visit_triangles_indexed_in_disk_transformed<F>(
+        &self,
+        world_disk: &PickDisk,
+        transform: &RigidTransform3,
+        max_r_sq: &mut f64,
+        heap: &mut DiskHeap,
+        mut visitor: F,
+    ) where
+        F: FnMut([u32; 3], Vec3, Vec3, Vec3, PickId, f64, &mut f64) -> bool,
+    {
+        if self.nodes.is_empty() || !transform.is_finite() {
+            return;
+        }
+        let local_disk = world_disk.transformed_to_local(transform);
+        if let (BvhNodes::F32(nodes), BvhPositions::F32(positions)) = (&self.nodes, &self.positions)
+        {
+            match &self.tri_indices {
+                BvhTriIndices::U16(tris) => Self::visit_tris_f32_disk(
+                    nodes,
+                    positions,
+                    tris,
+                    &self.tri_picks,
+                    &local_disk,
+                    max_r_sq,
+                    heap,
+                    visitor,
+                ),
+                BvhTriIndices::U32(tris) => Self::visit_tris_f32_disk(
+                    nodes,
+                    positions,
+                    tris,
+                    &self.tri_picks,
+                    &local_disk,
+                    max_r_sq,
+                    heap,
+                    visitor,
+                ),
+            }
+            return;
+        }
+        let Some(root_bounds) = self.nodes.first_bounds() else {
+            return;
+        };
+        let Some((root_d2, root_t)) = local_disk.classify_bounds_local(root_bounds, *max_r_sq)
+        else {
+            return;
+        };
+        heap.clear();
+        heap.push(DiskHeapEntry {
+            d2_lb: root_d2,
+            t_near: root_t,
+            index: 0,
+            is_instance: false,
+        });
+        while let Some(top) = heap.pop() {
+            if top.d2_lb > (*max_r_sq) * (1.0 + 1e-6) + 1e-8 {
+                break;
+            }
+            let Some((_, second_or_first, count)) = self.nodes.get_node(top.index as usize) else {
+                continue;
+            };
+            if count > 0 {
+                let first = second_or_first as usize;
+                let end = first.saturating_add(count as usize);
+                for slot in first..end {
+                    let Some((verts, a, b, c)) = self.tri_verts(slot) else {
+                        continue;
+                    };
+                    if !visitor(
+                        verts,
+                        a,
+                        b,
+                        c,
+                        self.tri_picks.get(slot),
+                        top.d2_lb,
+                        max_r_sq,
+                    ) {
+                        return;
+                    }
+                    if top.d2_lb > (*max_r_sq) * (1.0 + 1e-6) + 1e-8 {
+                        return;
+                    }
+                }
+            } else {
+                let left_idx = top.index.saturating_add(1);
+                let right_idx = second_or_first;
+                if let Some((dl, tl)) = self
+                    .nodes
+                    .get_node(left_idx as usize)
+                    .and_then(|(b, _, _)| local_disk.classify_bounds_local(b, *max_r_sq))
+                {
+                    heap.push(DiskHeapEntry {
+                        d2_lb: dl,
+                        t_near: tl,
+                        index: left_idx,
+                        is_instance: false,
+                    });
+                }
+                if let Some((dr, tr)) = self
+                    .nodes
+                    .get_node(right_idx as usize)
+                    .and_then(|(b, _, _)| local_disk.classify_bounds_local(b, *max_r_sq))
+                {
+                    heap.push(DiskHeapEntry {
+                        d2_lb: dr,
+                        t_near: tr,
+                        index: right_idx,
+                        is_instance: false,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Visits indexed CAD edges overlapping `world_disk` within squared pixel radius `*max_r_sq`
+    /// in center-out `(d2_lb, t_near)` order, allowing `visitor` to shrink `*max_r_sq` dynamically
+    /// or return `false` to stop immediately.
+    pub fn visit_edges_indexed_in_disk_transformed<F>(
+        &self,
+        world_disk: &PickDisk,
+        transform: &RigidTransform3,
+        max_r_sq: &mut f64,
+        heap: &mut DiskHeap,
+        mut visitor: F,
+    ) where
+        F: FnMut([u32; 2], Vec3, Vec3, PickId, f64, &mut f64) -> bool,
+    {
+        if self.edge_nodes.is_empty() || !transform.is_finite() {
+            return;
+        }
+        let local_disk = world_disk.transformed_to_local(transform);
+        if let (BvhNodes::F32(nodes), BvhPositions::F32(positions)) =
+            (&self.edge_nodes, &self.positions)
+        {
+            match &self.edge_indices {
+                BvhEdgeIndices::U16(edges) => Self::visit_edges_f32_disk(
+                    nodes,
+                    positions,
+                    edges,
+                    &self.edge_picks,
+                    &local_disk,
+                    max_r_sq,
+                    heap,
+                    visitor,
+                ),
+                BvhEdgeIndices::U32(edges) => Self::visit_edges_f32_disk(
+                    nodes,
+                    positions,
+                    edges,
+                    &self.edge_picks,
+                    &local_disk,
+                    max_r_sq,
+                    heap,
+                    visitor,
+                ),
+            }
+            return;
+        }
+        let Some(root_bounds) = self.edge_nodes.first_bounds() else {
+            return;
+        };
+        let Some((root_d2, root_t)) = local_disk.classify_bounds_local(root_bounds, *max_r_sq)
+        else {
+            return;
+        };
+        heap.clear();
+        heap.push(DiskHeapEntry {
+            d2_lb: root_d2,
+            t_near: root_t,
+            index: 0,
+            is_instance: false,
+        });
+        while let Some(top) = heap.pop() {
+            if top.d2_lb > (*max_r_sq) * (1.0 + 1e-6) + 1e-8 {
+                break;
+            }
+            let Some((_, second_or_first, count)) = self.edge_nodes.get_node(top.index as usize)
+            else {
+                continue;
+            };
+            if count > 0 {
+                let first = second_or_first as usize;
+                let end = first.saturating_add(count as usize);
+                for slot in first..end {
+                    let Some((verts, a, b)) = self.edge_verts(slot) else {
+                        continue;
+                    };
+                    if !visitor(verts, a, b, self.edge_picks.get(slot), top.d2_lb, max_r_sq) {
+                        return;
+                    }
+                    if top.d2_lb > (*max_r_sq) * (1.0 + 1e-6) + 1e-8 {
+                        return;
+                    }
+                }
+            } else {
+                let left_idx = top.index.saturating_add(1);
+                let right_idx = second_or_first;
+                if let Some((dl, tl)) = self
+                    .edge_nodes
+                    .get_node(left_idx as usize)
+                    .and_then(|(b, _, _)| local_disk.classify_bounds_local(b, *max_r_sq))
+                {
+                    heap.push(DiskHeapEntry {
+                        d2_lb: dl,
+                        t_near: tl,
+                        index: left_idx,
+                        is_instance: false,
+                    });
+                }
+                if let Some((dr, tr)) = self
+                    .edge_nodes
+                    .get_node(right_idx as usize)
+                    .and_then(|(b, _, _)| local_disk.classify_bounds_local(b, *max_r_sq))
+                {
+                    heap.push(DiskHeapEntry {
+                        d2_lb: dr,
+                        t_near: tr,
+                        index: right_idx,
+                        is_instance: false,
+                    });
                 }
             }
         }
@@ -4258,8 +6248,25 @@ impl TriangleBvh {
         if !place.is_finite() || pick_id.is_none() {
             return None;
         }
-        if let Some((uniform_pid, local_centroid)) = self.single_pick_centroid {
-            return (uniform_pid == pick_id).then_some(place.transform_point(local_centroid));
+        if let Some(uniform_pid) = self.single_pick_id {
+            if uniform_pid != pick_id {
+                return None;
+            }
+            let cached = *self.single_pick_centroid.get_or_init(|| {
+                let mut weighted = Vec3::ZERO;
+                let mut area_sum = 0.0_f64;
+                for slot in 0..self.tri_indices.len() {
+                    if let Some((_, a, b, c)) = self.tri_verts(slot) {
+                        let area = (b - a).cross(c - a).length() * 0.5;
+                        if area.is_finite() && area > 1e-18 {
+                            weighted += ((a + b + c) * (1.0 / 3.0)) * area;
+                            area_sum += area;
+                        }
+                    }
+                }
+                (area_sum > 1e-18).then_some(weighted / area_sum)
+            });
+            return cached.map(|local_centroid| place.transform_point(local_centroid));
         }
         let mut weighted = Vec3::ZERO;
         let mut area_sum = 0.0_f64;
@@ -4589,6 +6596,7 @@ pub struct SceneBvh {
     tlas_order: Vec<u32>,
     tlas_inst_bounds: Vec<Bounds3>,
     tlas_dirty: bool,
+    unclipped_instances: usize,
 }
 
 impl SceneBvh {
@@ -4610,6 +6618,11 @@ impl SceneBvh {
             self.instances.resize_with(slot + 1, || None);
         }
         if let Some(entry) = self.instances.get_mut(slot) {
+            if let Some(prev) = entry
+                && !prev.clipped
+            {
+                self.unclipped_instances = self.unclipped_instances.saturating_sub(1);
+            }
             *entry = Some(SceneInstance {
                 instance_id: slot as u32,
                 origin: if origin.is_finite() {
@@ -4646,6 +6659,11 @@ impl SceneBvh {
             self.instances.resize_with(slot + 1, || None);
         }
         if let Some(entry) = self.instances.get_mut(slot) {
+            if let Some(prev) = entry
+                && !prev.clipped
+            {
+                self.unclipped_instances = self.unclipped_instances.saturating_sub(1);
+            }
             *entry = Some(SceneInstance {
                 instance_id: slot as u32,
                 origin: if origin.is_finite() {
@@ -4671,9 +6689,11 @@ impl SceneBvh {
     /// Removes the instance at `slot`.
     pub fn remove_instance(&mut self, slot: usize) {
         if let Some(entry) = self.instances.get_mut(slot)
-            && entry.is_some()
+            && let Some(prev) = entry.take()
         {
-            *entry = None;
+            if !prev.clipped {
+                self.unclipped_instances = self.unclipped_instances.saturating_sub(1);
+            }
             self.tlas_dirty = true;
         }
     }
@@ -4709,9 +6729,26 @@ impl SceneBvh {
 
     /// Sets whether query clip planes apply to `slot` (see [`SceneInstance::clipped`]).
     pub fn set_clipped(&mut self, slot: usize, clipped: bool) {
-        if let Some(Some(inst)) = self.instances.get_mut(slot) {
+        if let Some(Some(inst)) = self.instances.get_mut(slot)
+            && inst.clipped != clipped
+        {
             inst.clipped = clipped;
+            if clipped {
+                self.unclipped_instances = self.unclipped_instances.saturating_sub(1);
+            } else {
+                self.unclipped_instances = self.unclipped_instances.saturating_add(1);
+            }
         }
+    }
+
+    /// Returns `true` if any active instance is marked unclipped via [`Self::set_clipped`].
+    ///
+    /// When `false`, section clip planes apply uniformly to every instance and may safely be
+    /// folded directly into top-level TLAS [`PickFrustum`] pruning.
+    #[inline]
+    #[must_use]
+    pub const fn has_unclipped_instances(&self) -> bool {
+        self.unclipped_instances > 0
     }
 
     /// Updates the visibility flag of `slot` without rebuilding its triangle BLAS.
@@ -4731,6 +6768,7 @@ impl SceneBvh {
         self.tlas_order.clear();
         self.tlas_inst_bounds.clear();
         self.tlas_dirty = false;
+        self.unclipped_instances = 0;
     }
 
     /// Returns a reference to the instance stored at `slot`, if any.
@@ -4743,6 +6781,14 @@ impl SceneBvh {
     #[must_use]
     pub fn instance_count(&self) -> usize {
         self.instances.iter().flatten().count()
+    }
+
+    /// Number of visible instances indexed in the built TLAS (caller must have called
+    /// [`Self::ensure_built`]).
+    #[inline]
+    #[must_use]
+    pub fn tlas_instance_count(&self) -> usize {
+        self.tlas_order.len()
     }
 
     /// Number of active instances whose bottom-level [`TriangleBvh`] is already built.
@@ -4793,7 +6839,7 @@ impl SceneBvh {
         #[cfg(all(feature = "threaded", not(target_arch = "wasm32")))]
         {
             use std::sync::atomic::{AtomicUsize, Ordering};
-            let pending: Vec<&SceneInstance> = self
+            let mut pending: Vec<&SceneInstance> = self
                 .instances
                 .iter()
                 .flatten()
@@ -4803,8 +6849,27 @@ impl SceneBvh {
                 .map_or(1, std::num::NonZeroUsize::get)
                 .min(pending.len());
             if pending.len() >= 4 && workers > 1 {
+                // Process largest bounding volumes first so heavy parts start immediately rather
+                // than stalling the tail of the parallel build.
+                pending.sort_unstable_by(|a, b| {
+                    b.local_bounds()
+                        .surface_area()
+                        .total_cmp(&a.local_bounds().surface_area())
+                });
                 let next_idx = AtomicUsize::new(0);
                 let run_worker = || {
+                    struct ParallelGuard(bool);
+                    impl Drop for ParallelGuard {
+                        fn drop(&mut self) {
+                            IN_PARALLEL_BLAS_BUILD.with(|c| c.set(self.0));
+                        }
+                    }
+                    let prev = IN_PARALLEL_BLAS_BUILD.with(|c| {
+                        let p = c.get();
+                        c.set(true);
+                        p
+                    });
+                    let _guard = ParallelGuard(prev);
                     loop {
                         let idx = next_idx.fetch_add(1, Ordering::Relaxed);
                         let Some(&inst) = pending.get(idx) else {
@@ -4917,36 +6982,25 @@ impl SceneBvh {
     }
 
     /// Read-only occlusion test on an already-built TLAS (caller must have called
-    /// [`Self::ensure_built`]), allowing simultaneous traversal and occlusion checks without
-    /// re-borrowing `&mut self`. Accepts `max_t = f64::INFINITY`.
+    /// [`Self::ensure_built`] and already checked [`OccluderHint::test_cached_triangles_mut`]),
+    /// skipping redundant cached-triangle re-tests. Accepts `max_t = f64::INFINITY`.
     #[must_use]
-    pub fn raycast_any_hinted_built(
+    pub fn raycast_any_uncached_built(
         &self,
         ray: Ray,
         clip_planes: &[Plane],
         max_t: f64,
         hint: &mut OccluderHint,
     ) -> bool {
-        if max_t.is_nan() || max_t < 0.0 {
+        if max_t.is_nan() || max_t < 0.0 || self.tlas_nodes.is_empty() {
             return false;
         }
-        if hint.test_cached_triangles(ray, clip_planes, max_t) {
-            return true;
-        }
-        if self.tlas_nodes.is_empty() {
-            return false;
-        }
-        let orig = ray.origin;
-        let dir = ray.direction;
-        let inv_dir = ray_inv_dir(dir);
+        let slab = RaySlab::new(ray.origin, ray.direction);
         let hinted = hint.slot;
         if let Some(slot) = hinted
             && let Some(Some(inst)) = self.instances.get(slot)
             && inst.visible
-            && inst
-                .world_bounds()
-                .intersect_ray_precomputed(orig, dir, inv_dir, max_t)
-                .is_some()
+            && slab.intersect_bounds3(inst.world_bounds(), max_t).is_some()
             && let Some(tri) = inst.blas().raycast_any_tri_transformed(
                 ray,
                 &inst.transform(),
@@ -4963,11 +7017,7 @@ impl SceneBvh {
         let Some(root) = self.tlas_nodes.first() else {
             return false;
         };
-        if root
-            .bounds
-            .intersect_ray_precomputed(orig, dir, inv_dir, max_t)
-            .is_none()
-        {
+        if slab.intersect_bounds3(root.bounds, max_t).is_none() {
             return false;
         }
         let mut stack = [0u32; TRAVERSAL_STACK_CAP];
@@ -4989,9 +7039,7 @@ impl SceneBvh {
                 ) {
                     for (&slot, &b) in slots.iter().zip(bounds_slice.iter()) {
                         let slot_usize = slot as usize;
-                        if hinted == Some(slot_usize)
-                            || b.intersect_ray_precomputed(orig, dir, inv_dir, max_t)
-                                .is_none()
+                        if hinted == Some(slot_usize) || slab.intersect_bounds3(b, max_t).is_none()
                         {
                             continue;
                         }
@@ -5020,16 +7068,16 @@ impl SceneBvh {
             } else {
                 let left_idx = node_idx.saturating_add(1);
                 let right_idx = node.second_or_first;
-                let hit_l = self.tlas_nodes.get(left_idx as usize).and_then(|n| {
-                    n.bounds
-                        .intersect_ray_precomputed(orig, dir, inv_dir, max_t)
-                });
-                let hit_r = self.tlas_nodes.get(right_idx as usize).and_then(|n| {
-                    n.bounds
-                        .intersect_ray_precomputed(orig, dir, inv_dir, max_t)
-                });
+                let hit_l = self
+                    .tlas_nodes
+                    .get(left_idx as usize)
+                    .and_then(|n| slab.intersect_bounds3(n.bounds, max_t));
+                let hit_r = self
+                    .tlas_nodes
+                    .get(right_idx as usize)
+                    .and_then(|n| slab.intersect_bounds3(n.bounds, max_t));
                 match (hit_l, hit_r) {
-                    (Some((tl, _)), Some((tr, _))) => {
+                    (Some(tl), Some(tr)) => {
                         let (near_i, far_i) = if tl <= tr {
                             (left_idx, right_idx)
                         } else {
@@ -5063,6 +7111,26 @@ impl SceneBvh {
         false
     }
 
+    /// Read-only occlusion test on an already-built TLAS (caller must have called
+    /// [`Self::ensure_built`]), allowing simultaneous traversal and occlusion checks without
+    /// re-borrowing `&mut self`. Accepts `max_t = f64::INFINITY`.
+    #[must_use]
+    pub fn raycast_any_hinted_built(
+        &self,
+        ray: Ray,
+        clip_planes: &[Plane],
+        max_t: f64,
+        hint: &mut OccluderHint,
+    ) -> bool {
+        if max_t.is_nan() || max_t < 0.0 {
+            return false;
+        }
+        if hint.test_cached_triangles_mut(ray, clip_planes, max_t) {
+            return true;
+        }
+        self.raycast_any_uncached_built(ray, clip_planes, max_t, hint)
+    }
+
     /// Returns `true` if any visible, unclipped triangle in the scene intersects `ray` within
     /// `[0, max_t]` (`f64::INFINITY` accepted), testing cached occluding triangles and the last
     /// occluding instance slot in `hint` first and updating `hint` on hit.
@@ -5077,11 +7145,11 @@ impl SceneBvh {
         if max_t.is_nan() || max_t < 0.0 {
             return false;
         }
-        if hint.test_cached_triangles(ray, clip_planes, max_t) {
+        if hint.test_cached_triangles_mut(ray, clip_planes, max_t) {
             return true;
         }
         self.ensure_built();
-        self.raycast_any_hinted_built(ray, clip_planes, max_t, hint)
+        self.raycast_any_uncached_built(ray, clip_planes, max_t, hint)
     }
 
     /// Returns the closest unclipped analytical `f64` intersection along `ray` within `[0, max_t]`
@@ -5092,33 +7160,26 @@ impl SceneBvh {
         if self.tlas_nodes.is_empty() || max_t.is_nan() || max_t < 0.0 {
             return None;
         }
-        let orig = ray.origin;
-        let dir = ray.direction;
-        let inv_dir = ray_inv_dir(dir);
+        let slab = RaySlab::new(ray.origin, ray.direction);
         let root = self.tlas_nodes.first()?;
         let mut best_t = max_t;
-        root.bounds
-            .intersect_ray_precomputed(orig, dir, inv_dir, best_t)?;
+        let root_t = slab.intersect_bounds3(root.bounds, best_t)?;
 
         let mut best: Option<RayHit> = None;
-        let mut stack = [0u32; TRAVERSAL_STACK_CAP];
+        let mut stack = [(0u32, root_t); TRAVERSAL_STACK_CAP];
         let mut sp = 1usize;
 
         while sp > 0 {
             sp -= 1;
-            let Some(&node_idx) = stack.get(sp) else {
+            let Some(&(node_idx, t_near)) = stack.get(sp) else {
                 break;
             };
+            if t_near > best_t {
+                continue;
+            }
             let Some(node) = self.tlas_nodes.get(node_idx as usize) else {
                 continue;
             };
-            if node
-                .bounds
-                .intersect_ray_precomputed(orig, dir, inv_dir, best_t)
-                .is_none()
-            {
-                continue;
-            }
             if node.is_leaf() {
                 let first = node.second_or_first as usize;
                 let end = first.saturating_add(node.count as usize);
@@ -5126,66 +7187,109 @@ impl SceneBvh {
                     self.tlas_order.get(first..end),
                     self.tlas_inst_bounds.get(first..end),
                 ) {
-                    for (&slot, &b) in slots.iter().zip(bounds_slice.iter()) {
-                        if b.intersect_ray_precomputed(orig, dir, inv_dir, best_t)
-                            .is_none()
-                        {
-                            continue;
+                    let mut hits = [(0.0_f64, 0u32); TLAS_LEAF_MAX_PRIMS];
+                    let mut hit_len = 0usize;
+                    let mut overflow_start = None;
+                    for (idx, (&slot, &b)) in slots.iter().zip(bounds_slice.iter()).enumerate() {
+                        if let Some(t_inst) = slab.intersect_bounds3(b, best_t) {
+                            if let Some(dst) = hits.get_mut(hit_len) {
+                                *dst = (t_inst, slot);
+                                hit_len += 1;
+                            } else {
+                                overflow_start = Some(idx);
+                                break;
+                            }
                         }
-                        let Some(Some(inst)) = self.instances.get(slot as usize) else {
-                            continue;
-                        };
-                        if !inst.visible {
-                            continue;
+                    }
+                    if let Some(active_hits) = hits.get_mut(..hit_len) {
+                        if active_hits.len() > 1 {
+                            active_hits.sort_by(|a, b| a.0.total_cmp(&b.0));
                         }
-                        if let Some(hit) = inst.blas().raycast_transformed(
-                            ray,
-                            &inst.transform(),
-                            inst.instance_id,
-                            inst.clip_planes(clip_planes),
-                            best_t,
-                        ) {
-                            best_t = hit.t;
-                            best = Some(hit);
+                        for &(t_inst, slot) in active_hits.iter() {
+                            if t_inst > best_t {
+                                break;
+                            }
+                            let Some(Some(inst)) = self.instances.get(slot as usize) else {
+                                continue;
+                            };
+                            if !inst.visible {
+                                continue;
+                            }
+                            if let Some(hit) = inst.blas().raycast_transformed(
+                                ray,
+                                &inst.transform(),
+                                inst.instance_id,
+                                inst.clip_planes(clip_planes),
+                                best_t,
+                            ) {
+                                best_t = hit.t;
+                                best = Some(hit);
+                            }
+                        }
+                    }
+                    if let Some(start) = overflow_start
+                        && let (Some(rem_slots), Some(rem_bounds)) =
+                            (slots.get(start..), bounds_slice.get(start..))
+                    {
+                        for (&slot, &b) in rem_slots.iter().zip(rem_bounds.iter()) {
+                            if slab.intersect_bounds3(b, best_t).is_none() {
+                                continue;
+                            }
+                            let Some(Some(inst)) = self.instances.get(slot as usize) else {
+                                continue;
+                            };
+                            if !inst.visible {
+                                continue;
+                            }
+                            if let Some(hit) = inst.blas().raycast_transformed(
+                                ray,
+                                &inst.transform(),
+                                inst.instance_id,
+                                inst.clip_planes(clip_planes),
+                                best_t,
+                            ) {
+                                best_t = hit.t;
+                                best = Some(hit);
+                            }
                         }
                     }
                 }
             } else {
                 let left_idx = node_idx.saturating_add(1);
                 let right_idx = node.second_or_first;
-                let hit_l = self.tlas_nodes.get(left_idx as usize).and_then(|n| {
-                    n.bounds
-                        .intersect_ray_precomputed(orig, dir, inv_dir, best_t)
-                });
-                let hit_r = self.tlas_nodes.get(right_idx as usize).and_then(|n| {
-                    n.bounds
-                        .intersect_ray_precomputed(orig, dir, inv_dir, best_t)
-                });
+                let hit_l = self
+                    .tlas_nodes
+                    .get(left_idx as usize)
+                    .and_then(|n| slab.intersect_bounds3(n.bounds, best_t));
+                let hit_r = self
+                    .tlas_nodes
+                    .get(right_idx as usize)
+                    .and_then(|n| slab.intersect_bounds3(n.bounds, best_t));
                 match (hit_l, hit_r) {
-                    (Some((tl, _)), Some((tr, _))) => {
-                        let (near_i, far_i) = if tl <= tr {
-                            (left_idx, right_idx)
+                    (Some(tl), Some(tr)) => {
+                        let ((near_i, near_t), (far_i, far_t)) = if tl <= tr {
+                            ((left_idx, tl), (right_idx, tr))
                         } else {
-                            (right_idx, left_idx)
+                            ((right_idx, tr), (left_idx, tl))
                         };
                         if let Some(slot) = stack.get_mut(sp) {
-                            *slot = far_i;
+                            *slot = (far_i, far_t);
                             sp += 1;
                         }
                         if let Some(slot) = stack.get_mut(sp) {
-                            *slot = near_i;
-                            sp += 1;
-                        }
-                    }
-                    (Some(_), None) => {
-                        if let Some(slot) = stack.get_mut(sp) {
-                            *slot = left_idx;
+                            *slot = (near_i, near_t);
                             sp += 1;
                         }
                     }
-                    (None, Some(_)) => {
+                    (Some(tl), None) => {
                         if let Some(slot) = stack.get_mut(sp) {
-                            *slot = right_idx;
+                            *slot = (left_idx, tl);
+                            sp += 1;
+                        }
+                    }
+                    (None, Some(tr)) => {
+                        if let Some(slot) = stack.get_mut(sp) {
+                            *slot = (right_idx, tr);
                             sp += 1;
                         }
                     }
@@ -5554,6 +7658,126 @@ impl SceneBvh {
                     (None, None) => {}
                 }
             }
+        }
+    }
+
+    /// Read-only best-first `(d2_lb, t_near)` circular disk traversal on an already-built TLAS
+    /// (caller must have called [`Self::ensure_built`]), visiting visible instances in global
+    /// center-out order and passing `(inst, inst_d2_lb, next_d2_lb, max_r_sq)` where `next_d2_lb`
+    /// is a guaranteed lower bound on all remaining unvisited instances (`f64::INFINITY` when none
+    /// remain). Stops immediately once `inst_d2_lb > *max_r_sq` or `visitor` returns `false`.
+    pub fn visit_instances_in_disk_built<F>(
+        &self,
+        disk: &PickDisk,
+        max_r_sq: &mut f64,
+        heap: &mut DiskHeap,
+        mut visitor: F,
+    ) where
+        F: FnMut(&SceneInstance, f64, f64, &mut f64) -> bool,
+    {
+        let Some(root) = self.tlas_nodes.first() else {
+            return;
+        };
+        let Some((root_d2, root_t)) = disk.classify_bounds(root.bounds, *max_r_sq) else {
+            return;
+        };
+        heap.clear();
+        let mut cur = DiskHeapEntry {
+            d2_lb: root_d2,
+            t_near: root_t,
+            index: 0,
+            is_instance: false,
+        };
+        loop {
+            if cur.d2_lb > (*max_r_sq) * (1.0 + 1e-6) + 1e-8 {
+                break;
+            }
+            if cur.is_instance {
+                if let Some(Some(inst)) = self.instances.get(cur.index as usize)
+                    && inst.visible
+                    && !visitor(inst, cur.d2_lb, heap.peek_d2_lb(), max_r_sq)
+                {
+                    return;
+                }
+            } else if let Some(node) = self.tlas_nodes.get(cur.index as usize) {
+                if node.is_leaf() {
+                    let first = node.second_or_first as usize;
+                    let end = first.saturating_add(node.count as usize);
+                    if let (Some(slots), Some(bounds_slice)) = (
+                        self.tlas_order.get(first..end),
+                        self.tlas_inst_bounds.get(first..end),
+                    ) {
+                        for (&slot, &b) in slots.iter().zip(bounds_slice.iter()) {
+                            if let Some((d2_i, t_i)) = disk.classify_bounds(b, *max_r_sq) {
+                                heap.push(DiskHeapEntry {
+                                    d2_lb: d2_i,
+                                    t_near: t_i,
+                                    index: slot,
+                                    is_instance: true,
+                                });
+                            }
+                        }
+                    }
+                } else {
+                    let left_idx = cur.index.saturating_add(1);
+                    let right_idx = node.second_or_first;
+                    let c_left = self
+                        .tlas_nodes
+                        .get(left_idx as usize)
+                        .and_then(|n| disk.classify_bounds(n.bounds, *max_r_sq));
+                    let c_right = self
+                        .tlas_nodes
+                        .get(right_idx as usize)
+                        .and_then(|n| disk.classify_bounds(n.bounds, *max_r_sq));
+                    let next_child = match (c_left, c_right) {
+                        (Some((dl, tl)), Some((dr, tr))) => {
+                            let left_entry = DiskHeapEntry {
+                                d2_lb: dl,
+                                t_near: tl,
+                                index: left_idx,
+                                is_instance: false,
+                            };
+                            let right_entry = DiskHeapEntry {
+                                d2_lb: dr,
+                                t_near: tr,
+                                index: right_idx,
+                                is_instance: false,
+                            };
+                            if left_entry.is_closer_than(&right_entry) {
+                                heap.push(right_entry);
+                                Some(left_entry)
+                            } else {
+                                heap.push(left_entry);
+                                Some(right_entry)
+                            }
+                        }
+                        (Some((dl, tl)), None) => Some(DiskHeapEntry {
+                            d2_lb: dl,
+                            t_near: tl,
+                            index: left_idx,
+                            is_instance: false,
+                        }),
+                        (None, Some((dr, tr))) => Some(DiskHeapEntry {
+                            d2_lb: dr,
+                            t_near: tr,
+                            index: right_idx,
+                            is_instance: false,
+                        }),
+                        (None, None) => None,
+                    };
+                    if let Some(cand) = next_child {
+                        if !heap.peek_is_closer_than(&cand) {
+                            cur = cand;
+                            continue;
+                        }
+                        heap.push(cand);
+                    }
+                }
+            }
+            let Some(next) = heap.pop() else {
+                break;
+            };
+            cur = next;
         }
     }
 
@@ -6309,5 +8533,342 @@ mod tests {
             },
         );
         assert_eq!(scene.instance(0).unwrap().origin, origin);
+    }
+
+    #[test]
+    fn lazy_face_centroid_handles_uniform_per_prim_and_degenerate() {
+        let pid = PickId::new(2, 11, 0);
+        let other = PickId::new(2, 11, 1);
+        // Right triangle in XY: (0,0,0), (3,0,0), (0,6,0) => centroid (1,2,0).
+        let tri = BvhTriangle::new(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(3.0, 0.0, 0.0),
+            Vec3::new(0.0, 6.0, 0.0),
+            pid,
+            0,
+        )
+        .unwrap();
+        let blas = TriangleBvh::build(vec![tri], Vec::new());
+        let expected = Vec3::new(1.0, 2.0, 0.0);
+        assert!(
+            blas.face_centroid(pid, Vec3::ZERO)
+                .unwrap()
+                .approx_eq(expected, 1e-5)
+        );
+        // Second call hits the cached OnceLock value.
+        let shift = Vec3::new(10.0, -4.0, 2.5);
+        assert!(
+            blas.face_centroid(pid, shift)
+                .unwrap()
+                .approx_eq(expected + shift, 1e-5)
+        );
+        assert!(blas.face_centroid(other, Vec3::ZERO).is_none());
+
+        // Per-prim PickIds compute distinct centroids per face ID.
+        let tri_b = BvhTriangle::new(
+            Vec3::new(0.0, 0.0, 4.0),
+            Vec3::new(6.0, 0.0, 4.0),
+            Vec3::new(0.0, 3.0, 4.0),
+            other,
+            1,
+        )
+        .unwrap();
+        let multi = TriangleBvh::build(vec![tri, tri_b], Vec::new());
+        assert!(
+            multi
+                .face_centroid(pid, Vec3::ZERO)
+                .unwrap()
+                .approx_eq(expected, 1e-5)
+        );
+        assert!(
+            multi
+                .face_centroid(other, Vec3::ZERO)
+                .unwrap()
+                .approx_eq(Vec3::new(2.0, 1.0, 4.0), 1e-5)
+        );
+
+        // Empty BLAS returns None safely.
+        let empty = TriangleBvh::build(Vec::new(), Vec::new());
+        assert!(empty.face_centroid(pid, Vec3::ZERO).is_none());
+    }
+
+    #[test]
+    fn pick_frustum_aabb32_and_clip_planes_and_unclipped_tracking() {
+        let vp = Vec2::new(1280.0, 720.0);
+        let cam = Camera::perspective_3d(
+            Vec3::new(0.0, -8.0, 2.0),
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::Z,
+            45.0_f64.to_radians(),
+            0.05,
+        );
+        let base = PickFrustum::from_camera_box(&cam, Vec2::new(640.0, 360.0), vp, 24.0).unwrap();
+        let clip = Plane::from_normal_point(Vec3::X, Vec3::ZERO).unwrap();
+        let clipped = base.with_clip_planes(&[clip]);
+
+        for frustum in [base, clipped] {
+            let local = frustum.shifted_to_local(Vec3::ZERO);
+            let boxes = [
+                ([-0.2_f32, -0.2, -0.2], [0.2_f32, 0.2, 0.2]),
+                ([0.1, -0.1, -0.1], [0.3, 0.1, 0.1]),
+                ([-2.0, -0.5, -0.5], [-0.5, 0.5, 0.5]),
+                ([50.0, 0.0, 0.0], [51.0, 1.0, 1.0]),
+                ([0.0, -20.0, 0.0], [1.0, -15.0, 1.0]),
+            ];
+            for (mn, mx) in boxes {
+                let b = Bounds3::from_corners(
+                    Vec3::new(f64::from(mn[0]), f64::from(mn[1]), f64::from(mn[2])),
+                    Vec3::new(f64::from(mx[0]), f64::from(mx[1]), f64::from(mx[2])),
+                );
+                let c64 = local.classify_bounds_local(b);
+                let c32_in = local.classify_aabb32_local(mn, mx, true);
+                let c32_leaf = local.classify_aabb32_local(mn, mx, false);
+                assert_eq!(c64.is_some(), c32_in.is_some());
+                assert_eq!(c64.is_some(), c32_leaf.is_some());
+                if let (Some((t64, ins64)), Some((t32, ins32))) = (c64, c32_in) {
+                    assert!((t64 - t32).abs() < 1e-5);
+                    assert_eq!(ins64, ins32);
+                }
+            }
+            // Hostile inverted/NaN AABBs return None cleanly.
+            assert!(
+                local
+                    .classify_aabb32_local([1.0, 0.0, 0.0], [0.0, 1.0, 1.0], true)
+                    .is_none()
+            );
+            assert!(
+                local
+                    .classify_aabb32_local([f32::NAN, 0.0, 0.0], [1.0, 1.0, 1.0], true)
+                    .is_none()
+            );
+        }
+
+        // Unclipped instance tracking and TLAS instance count across all mutations.
+        let box_blas = unit_box_bvh(PickId::new(1, 1, 0));
+        let mut scene = SceneBvh::new();
+        assert!(!scene.has_unclipped_instances());
+        scene.set_instance(0, Vec3::ZERO, true, Arc::clone(&box_blas));
+        scene.set_lazy_instance(1, Vec3::new(4.0, 0.0, 0.0), true, box_blas.bounds(), {
+            let b = Arc::clone(&box_blas);
+            move || (*b).clone()
+        });
+        scene.ensure_built();
+        assert_eq!(scene.tlas_instance_count(), 2);
+        assert!(!scene.has_unclipped_instances());
+
+        scene.set_clipped(0, false);
+        assert!(scene.has_unclipped_instances());
+        scene.set_clipped(1, false);
+        assert!(scene.has_unclipped_instances());
+        // Overwriting slot 0 resets its clipped state to default true.
+        scene.set_instance(0, Vec3::new(0.0, 0.0, 1.0), true, Arc::clone(&box_blas));
+        assert!(scene.has_unclipped_instances());
+        scene.remove_instance(1);
+        assert!(!scene.has_unclipped_instances());
+        scene.ensure_built();
+        assert_eq!(scene.tlas_instance_count(), 1);
+        scene.set_visible(0, false);
+        scene.ensure_built();
+        assert_eq!(scene.tlas_instance_count(), 0);
+        scene.set_clipped(0, false);
+        assert!(scene.has_unclipped_instances());
+        scene.clear();
+        assert!(!scene.has_unclipped_instances());
+    }
+
+    #[test]
+    fn pick_disk_lower_bounds_and_best_first_traversal_are_conservative_and_exact() {
+        let vp = Vec2::new(1280.0, 720.0);
+        let utm = Vec3::new(512_340.0, 4_540_120.0, 85.0);
+        let cams = [
+            Camera::perspective_3d(
+                utm + Vec3::new(0.0, -12.0, 4.0),
+                utm,
+                Vec3::Z,
+                45.0_f64.to_radians(),
+                0.05,
+            ),
+            Camera::ortho_3d(
+                utm + Vec3::new(0.0, -12.0, 4.0),
+                utm,
+                Vec3::Z,
+                8.0,
+                0.05,
+                100.0,
+            ),
+        ];
+
+        // 2D camera returns None cleanly.
+        let cam2d = Camera::ortho_2d(Vec2::ZERO, 10.0);
+        assert!(PickDisk::from_camera(&cam2d, Vec2::new(100.0, 100.0), vp).is_none());
+
+        // Build a large grid mesh (> 32 BVH nodes) and a small box mesh (<= 32 BVH nodes).
+        let mut grid_tris = Vec::new();
+        let mut grid_edges = Vec::new();
+        let mut grid_verts = Vec::new();
+        let n = 18usize;
+        let pid = PickId::new(1, 7, 0);
+        for iy in 0..n {
+            for ix in 0..n {
+                let x0 = (ix as f64 - 9.0) * 0.25;
+                let z0 = (iy as f64 - 9.0) * 0.25;
+                let a = Vec3::new(x0, 0.0, z0);
+                let b = Vec3::new(x0 + 0.25, 0.0, z0);
+                let c = Vec3::new(x0 + 0.25, 0.0, z0 + 0.25);
+                let d = Vec3::new(x0, 0.0, z0 + 0.25);
+                grid_verts.extend_from_slice(&[a, b, c, d]);
+                let base = grid_tris.len() as u32;
+                grid_tris.push(BvhTriangle::new(a, b, c, pid, base).unwrap());
+                grid_tris.push(BvhTriangle::new(a, c, d, pid, base + 1).unwrap());
+                let eb = grid_edges.len() as u32;
+                grid_edges.push(BvhEdge::new(a, b, pid, eb).unwrap());
+                grid_edges.push(BvhEdge::new(a, d, pid, eb + 1).unwrap());
+            }
+        }
+        let large_blas = Arc::new(TriangleBvh::build(grid_tris, grid_edges));
+        let small_blas = unit_box_bvh(PickId::new(1, 8, 0));
+
+        let rot = RigidTransform3 {
+            rotation: Quat::from_axis_angle(Vec3::Z, 0.35),
+            translation: utm,
+        };
+
+        for cam in &cams {
+            let cursor = Vec2::new(645.0, 355.0);
+            let disk = PickDisk::from_camera(cam, cursor, vp)
+                .unwrap()
+                .with_max_t(500.0);
+            let tol = 30.0;
+            let tol_sq = tol * tol;
+
+            // Verify conservative lower bound across points and AABBs (including camera-straddling).
+            for &local_p in &grid_verts {
+                let wp = rot.transform_point(local_p);
+                let Some(sp) = cam.world_to_screen_3d(wp, vp) else {
+                    continue;
+                };
+                let actual_d2 = (sp.x - cursor.x).powi(2) + (sp.y - cursor.y).powi(2);
+                let box_b = Bounds3::from_corners(wp - Vec3::splat(0.15), wp + Vec3::splat(0.15));
+                if actual_d2 <= tol_sq {
+                    let (d2_lb, _) = disk
+                        .classify_bounds(box_b, tol_sq)
+                        .expect("containing box must never be culled");
+                    assert!(
+                        d2_lb <= actual_d2 + 1e-5,
+                        "d2_lb={d2_lb} exceeded actual_d2={actual_d2}"
+                    );
+                }
+            }
+            // Box straddling camera origin in perspective must never falsely cull points in front.
+            let cam_pos = cam.position_3d();
+            let straddle = Bounds3::from_corners(
+                cam_pos - Vec3::splat(2.0),
+                cam_pos + Vec3::new(2.0, 20.0, 2.0),
+            );
+            assert!(disk.classify_bounds(straddle, tol_sq).is_some());
+
+            // Verify large-BLAS best-first monotonicity and lossless coverage for tris & edges.
+            let mut heap = DiskHeap::new();
+            let mut visited_tri_verts = std::collections::BTreeSet::new();
+            let mut last_lb = 0.0_f64;
+            let mut r_sq = tol_sq;
+            large_blas.visit_triangles_indexed_in_disk_transformed(
+                &disk,
+                &rot,
+                &mut r_sq,
+                &mut heap,
+                |verts, _, _, _, _, leaf_lb, _| {
+                    assert!(leaf_lb + 1e-12 >= last_lb, "non-monotonic leaf d2_lb");
+                    last_lb = leaf_lb;
+                    for vi in verts {
+                        visited_tri_verts.insert(vi);
+                    }
+                    true
+                },
+            );
+            let mut visited_edge_verts = std::collections::BTreeSet::new();
+            let mut last_edge_lb = 0.0_f64;
+            let mut r_sq_e = tol_sq;
+            large_blas.visit_edges_indexed_in_disk_transformed(
+                &disk,
+                &rot,
+                &mut r_sq_e,
+                &mut heap,
+                |verts, _, _, _, leaf_lb, _| {
+                    assert!(leaf_lb + 1e-12 >= last_edge_lb, "non-monotonic edge d2_lb");
+                    last_edge_lb = leaf_lb;
+                    for vi in verts {
+                        visited_edge_verts.insert(vi);
+                    }
+                    true
+                },
+            );
+            assert!(!visited_tri_verts.is_empty());
+            assert!(!visited_edge_verts.is_empty());
+
+            // Every vertex within tol must appear in visited_tri_verts.
+            for vi in 0..large_blas.vertex_count() as u32 {
+                let wp = rot.transform_point(large_blas.vertex(vi).unwrap());
+                if let Some(sp) = cam.world_to_screen_3d(wp, vp) {
+                    let d2 = (sp.x - cursor.x).powi(2) + (sp.y - cursor.y).powi(2);
+                    if d2 <= (tol - 1e-3).powi(2) {
+                        assert!(
+                            visited_tri_verts.contains(&vi),
+                            "vertex {vi} at d2={d2} missed by PickDisk traversal"
+                        );
+                    }
+                }
+            }
+
+            // Small-BLAS stack path + TLAS best-first monotonicity (`inst_d2_lb <= next_d2_lb`).
+            let mut scene = SceneBvh::new();
+            scene.set_instance(0, rot.translation, true, Arc::clone(&large_blas));
+            scene.set_transform(0, rot);
+            scene.set_instance(
+                1,
+                utm + Vec3::new(0.2, -1.0, 0.1),
+                true,
+                Arc::clone(&small_blas),
+            );
+            scene.set_instance(
+                2,
+                utm + Vec3::new(-0.8, 0.5, 0.2),
+                true,
+                Arc::clone(&small_blas),
+            );
+            scene.ensure_built();
+
+            let mut tlas_heap = DiskHeap::new();
+            let mut tlas_last_lb = 0.0_f64;
+            let mut tlas_r_sq = tol_sq;
+            let mut seen_insts = Vec::new();
+            scene.visit_instances_in_disk_built(
+                &disk,
+                &mut tlas_r_sq,
+                &mut tlas_heap,
+                |inst, inst_lb, next_lb, _| {
+                    assert!(inst_lb + 1e-12 >= tlas_last_lb);
+                    assert!(inst_lb <= next_lb + 1e-12);
+                    tlas_last_lb = inst_lb;
+                    seen_insts.push(inst.instance_id);
+                    true
+                },
+            );
+            assert!(seen_insts.contains(&0));
+            assert!(seen_insts.contains(&1));
+
+            // Hostile radii never panic or emit entries.
+            for bad_r in [f64::NAN, -1.0, f64::NEG_INFINITY] {
+                let mut r = bad_r;
+                let mut count = 0usize;
+                scene.visit_instances_in_disk_built(&disk, &mut r, &mut tlas_heap, |_, _, _, _| {
+                    count += 1;
+                    true
+                });
+                assert_eq!(count, 0);
+            }
+            heap.shrink_if_oversized();
+            tlas_heap.shrink_if_oversized();
+        }
     }
 }

@@ -28,8 +28,8 @@ pub mod spatial;
 pub mod target;
 
 pub use bvh::{
-    BvhEdge, BvhTriangle, OccluderHint, PickFrustum, RayCone, RayHit, SceneBvh, SceneInstance,
-    TriangleBvh,
+    BvhEdge, BvhTriangle, DiskHeap, OccluderHint, PickDisk, PickFrustum, RayCone, RayHit, SceneBvh,
+    SceneInstance, TriangleBvh,
 };
 pub use camera::{
     Camera, CameraTransition, CameraUniformData, MAX_CLIP_PLANES, MAX_ZOOM, MIN_ZOOM, Projection,
