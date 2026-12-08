@@ -22,6 +22,19 @@ pub(crate) fn in_pass<'p, R>(
     draw(pass)
 }
 
+/// Returns whether a GPU/CPU profiling capture is currently active.
+#[inline]
+pub(crate) fn is_active() -> bool {
+    #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+    {
+        iletki_wgpu::profiling::active()
+    }
+    #[cfg(not(all(feature = "profiling", not(target_arch = "wasm32"))))]
+    {
+        false
+    }
+}
+
 /// GPU timer for a whole render pass during a profiling capture.
 pub(crate) struct PassTimer {
     #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]

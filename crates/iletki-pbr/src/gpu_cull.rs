@@ -1430,6 +1430,22 @@ impl PbrCullView {
         let (wg_x, wg_y, _) =
             dispatch_grid_2d(scene.item_count, WORKGROUP_SIZE, pipelines.max_wg_x);
         let bucket_wgs = scene.bucket_count.div_ceil(WORKGROUP_SIZE).max(1);
+        if !crate::trace::is_active() {
+            // Coalesce all three dispatches into a single compute pass when not capturing
+            // per-dispatch GPU timestamps to cut CommandEncoder::finish() overhead.
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("iletki-pbr gpu cull p1"),
+                timestamp_writes: None,
+            });
+            pass.set_bind_group(0, &self.main_bg, &[]);
+            pass.set_pipeline(&pipelines.p1_count);
+            pass.dispatch_workgroups(wg_x, wg_y, 1);
+            pass.set_pipeline(&pipelines.p1_prefix);
+            pass.dispatch_workgroups(bucket_wgs, 1, 1);
+            pass.set_pipeline(&pipelines.p1_scatter);
+            pass.dispatch_workgroups(wg_x, wg_y, 1);
+            return;
+        }
         {
             let gpu_timer = crate::trace::PassTimer::new("iletki-pbr gpu cull p1 count");
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
