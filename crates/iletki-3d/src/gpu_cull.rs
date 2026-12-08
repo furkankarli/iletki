@@ -1952,44 +1952,64 @@ impl GpuCullView {
         self.clear_repeated_args(encoder, scene);
         let item_wgs = scene.item_count.div_ceil(64);
         let bucket_wgs = scene.bucket_count.div_ceil(64);
-        {
-            #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
-            let gpu_timer = iletki_wgpu::profiling::pass("iletki gpu cull p1");
-            #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
-            let timestamp_writes = gpu_timer.as_ref().and_then(|t| t.compute_writes());
-            #[cfg(not(all(feature = "profiling", not(target_arch = "wasm32"))))]
-            let timestamp_writes = None;
+        #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+        let profiling_active = iletki_wgpu::profiling::active();
+        #[cfg(not(all(feature = "profiling", not(target_arch = "wasm32"))))]
+        let profiling_active = false;
+        if !profiling_active {
+            // Coalesce count -> prefix -> scatter into one compute pass when not capturing
+            // per-dispatch GPU timestamps to cut CommandEncoder::finish() overhead.
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("iletki-3d gpu cull phase1 count"),
-                timestamp_writes,
-            });
-            pass.set_pipeline(&pipelines.phase1_count_pipeline);
-            pass.set_bind_group(0, &self.group0_bg, &[]);
-            pass.dispatch_workgroups(item_wgs, 1, 1);
-        }
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("iletki-3d gpu cull phase1 prefix"),
+                label: Some("iletki-3d gpu cull phase1"),
                 timestamp_writes: None,
             });
-            pass.set_pipeline(&pipelines.phase1_prefix_pipeline);
             pass.set_bind_group(0, &self.group0_bg, &[]);
-            pass.dispatch_workgroups(bucket_wgs, 1, 1);
-        }
-        {
-            #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
-            let gpu_timer = iletki_wgpu::profiling::pass("iletki gpu cull p1 scatter");
-            #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
-            let timestamp_writes = gpu_timer.as_ref().and_then(|t| t.compute_writes());
-            #[cfg(not(all(feature = "profiling", not(target_arch = "wasm32"))))]
-            let timestamp_writes = None;
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("iletki-3d gpu cull phase1 scatter"),
-                timestamp_writes,
-            });
-            pass.set_pipeline(&pipelines.phase1_scatter_pipeline);
-            pass.set_bind_group(0, &self.group0_bg, &[]);
+            pass.set_pipeline(&pipelines.phase1_count_pipeline);
             pass.dispatch_workgroups(item_wgs, 1, 1);
+            pass.set_pipeline(&pipelines.phase1_prefix_pipeline);
+            pass.dispatch_workgroups(bucket_wgs, 1, 1);
+            pass.set_pipeline(&pipelines.phase1_scatter_pipeline);
+            pass.dispatch_workgroups(item_wgs, 1, 1);
+        } else {
+            {
+                #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+                let gpu_timer = iletki_wgpu::profiling::pass("iletki gpu cull p1");
+                #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+                let timestamp_writes = gpu_timer.as_ref().and_then(|t| t.compute_writes());
+                #[cfg(not(all(feature = "profiling", not(target_arch = "wasm32"))))]
+                let timestamp_writes = None;
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("iletki-3d gpu cull phase1 count"),
+                    timestamp_writes,
+                });
+                pass.set_pipeline(&pipelines.phase1_count_pipeline);
+                pass.set_bind_group(0, &self.group0_bg, &[]);
+                pass.dispatch_workgroups(item_wgs, 1, 1);
+            }
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("iletki-3d gpu cull phase1 prefix"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&pipelines.phase1_prefix_pipeline);
+                pass.set_bind_group(0, &self.group0_bg, &[]);
+                pass.dispatch_workgroups(bucket_wgs, 1, 1);
+            }
+            {
+                #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+                let gpu_timer = iletki_wgpu::profiling::pass("iletki gpu cull p1 scatter");
+                #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+                let timestamp_writes = gpu_timer.as_ref().and_then(|t| t.compute_writes());
+                #[cfg(not(all(feature = "profiling", not(target_arch = "wasm32"))))]
+                let timestamp_writes = None;
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("iletki-3d gpu cull phase1 scatter"),
+                    timestamp_writes,
+                });
+                pass.set_pipeline(&pipelines.phase1_scatter_pipeline);
+                pass.set_bind_group(0, &self.group0_bg, &[]);
+                pass.dispatch_workgroups(item_wgs, 1, 1);
+            }
         }
         if let (Some(hidden), Some(hp)) = (&self.hidden, &pipelines.hidden) {
             encoder.clear_buffer(&hidden.counts_buf, 0, None);
@@ -2000,29 +2020,43 @@ impl GpuCullView {
                     Some(u64::from(hidden.repeated_count).saturating_mul(DRAW_INDEXED_STRIDE)),
                 );
             }
-            {
-                #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
-                let gpu_timer = iletki_wgpu::profiling::pass("iletki gpu cull hidden edges");
-                #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
-                let timestamp_writes = gpu_timer.as_ref().and_then(|t| t.compute_writes());
-                #[cfg(not(all(feature = "profiling", not(target_arch = "wasm32"))))]
-                let timestamp_writes = None;
+            if !profiling_active {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("iletki-3d gpu cull hidden edges"),
-                    timestamp_writes,
-                });
-                pass.set_pipeline(&hp.emit);
-                pass.set_bind_group(0, &hidden.bind_group, &[]);
-                pass.dispatch_workgroups(item_wgs, 1, 1);
-            }
-            if hidden.repeated_count != 0 {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("iletki-3d gpu cull hidden edges finalize"),
                     timestamp_writes: None,
                 });
-                pass.set_pipeline(&hp.finalize);
                 pass.set_bind_group(0, &hidden.bind_group, &[]);
-                pass.dispatch_workgroups(hidden.repeated_count.div_ceil(64), 1, 1);
+                pass.set_pipeline(&hp.emit);
+                pass.dispatch_workgroups(item_wgs, 1, 1);
+                if hidden.repeated_count != 0 {
+                    pass.set_pipeline(&hp.finalize);
+                    pass.dispatch_workgroups(hidden.repeated_count.div_ceil(64), 1, 1);
+                }
+            } else {
+                {
+                    #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+                    let gpu_timer = iletki_wgpu::profiling::pass("iletki gpu cull hidden edges");
+                    #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+                    let timestamp_writes = gpu_timer.as_ref().and_then(|t| t.compute_writes());
+                    #[cfg(not(all(feature = "profiling", not(target_arch = "wasm32"))))]
+                    let timestamp_writes = None;
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("iletki-3d gpu cull hidden edges"),
+                        timestamp_writes,
+                    });
+                    pass.set_pipeline(&hp.emit);
+                    pass.set_bind_group(0, &hidden.bind_group, &[]);
+                    pass.dispatch_workgroups(item_wgs, 1, 1);
+                }
+                if hidden.repeated_count != 0 {
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("iletki-3d gpu cull hidden edges finalize"),
+                        timestamp_writes: None,
+                    });
+                    pass.set_pipeline(&hp.finalize);
+                    pass.set_bind_group(0, &hidden.bind_group, &[]);
+                    pass.dispatch_workgroups(hidden.repeated_count.div_ceil(64), 1, 1);
+                }
             }
         }
     }
@@ -2054,34 +2088,54 @@ impl GpuCullView {
         let Some((_, hiz_bg)) = &self.cached_hiz else {
             return;
         };
-        {
-            #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
-            let gpu_timer = iletki_wgpu::profiling::pass("iletki gpu cull p2");
-            #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
-            let timestamp_writes = gpu_timer.as_ref().and_then(|t| t.compute_writes());
-            #[cfg(not(all(feature = "profiling", not(target_arch = "wasm32"))))]
-            let timestamp_writes = None;
+        #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+        let profiling_active = iletki_wgpu::profiling::active();
+        #[cfg(not(all(feature = "profiling", not(target_arch = "wasm32"))))]
+        let profiling_active = false;
+        let has_finalize = scene.has_repeated() || scene.hidden_repeated_count != 0;
+        let finalize_count = scene
+            .repeated_indexed_count
+            .max(scene.repeated_non_indexed_count)
+            .max(scene.hidden_repeated_count);
+        if !profiling_active {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("iletki-3d gpu cull phase2"),
-                timestamp_writes,
+                timestamp_writes: None,
             });
             pass.set_pipeline(&pipelines.phase2_pipeline);
             pass.set_bind_group(0, &self.group0_bg, &[]);
             pass.set_bind_group(1, hiz_bg, &[]);
             pass.dispatch_workgroups(scene.item_count.div_ceil(64), 1, 1);
-        }
-        if scene.has_repeated() || scene.hidden_repeated_count != 0 {
-            let count = scene
-                .repeated_indexed_count
-                .max(scene.repeated_non_indexed_count)
-                .max(scene.hidden_repeated_count);
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("iletki-3d gpu cull phase2 finalize"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&pipelines.phase2_finalize_pipeline);
-            pass.set_bind_group(0, &self.group0_bg, &[]);
-            pass.dispatch_workgroups(count.div_ceil(64), 1, 1);
+            if has_finalize {
+                pass.set_pipeline(&pipelines.phase2_finalize_pipeline);
+                pass.dispatch_workgroups(finalize_count.div_ceil(64), 1, 1);
+            }
+        } else {
+            {
+                #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+                let gpu_timer = iletki_wgpu::profiling::pass("iletki gpu cull p2");
+                #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+                let timestamp_writes = gpu_timer.as_ref().and_then(|t| t.compute_writes());
+                #[cfg(not(all(feature = "profiling", not(target_arch = "wasm32"))))]
+                let timestamp_writes = None;
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("iletki-3d gpu cull phase2"),
+                    timestamp_writes,
+                });
+                pass.set_pipeline(&pipelines.phase2_pipeline);
+                pass.set_bind_group(0, &self.group0_bg, &[]);
+                pass.set_bind_group(1, hiz_bg, &[]);
+                pass.dispatch_workgroups(scene.item_count.div_ceil(64), 1, 1);
+            }
+            if has_finalize {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("iletki-3d gpu cull phase2 finalize"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&pipelines.phase2_finalize_pipeline);
+                pass.set_bind_group(0, &self.group0_bg, &[]);
+                pass.dispatch_workgroups(finalize_count.div_ceil(64), 1, 1);
+            }
         }
     }
 }

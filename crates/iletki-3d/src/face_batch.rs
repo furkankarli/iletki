@@ -16,8 +16,11 @@ struct ShadeAttributes {
 pub(crate) const OBJECTS: usize = 256;
 pub(crate) const MAX_VERTICES: usize = 65_536;
 // Mega-page vertex/index ceilings for storage-backed indexed pages using u16 indices + base_vertex.
-const MAX_STORAGE_INDEXED_VERTICES: usize = 2_097_152;
-const MAX_STORAGE_INDEXED_INDICES: usize = 16_777_216;
+// Still bounded per device by `max_buffer_size / 32` (vertices) and `max_buffer_size / 4` (indices),
+// keeping every buffer <= 128 MiB on standard 256 MiB WebGPU limits while cutting page count 4x on
+// 100M-triangle scenes.
+const MAX_STORAGE_INDEXED_VERTICES: usize = 8_388_608;
+const MAX_STORAGE_INDEXED_INDICES: usize = 67_108_864;
 // Bound the extra vertex work in exchange for one fewer draw.
 const MAX_SECTION_GAP_VERTICES: u32 = 256;
 const UNIFORM_BLOCK_BYTES: usize = 1024 * 1024;
