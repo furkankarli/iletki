@@ -173,6 +173,7 @@ impl BlitResources {
         sample_count: u32,
         depth_format: Option<wgpu::TextureFormat>,
         blend_premultiplied: bool,
+        cache: Option<&wgpu::PipelineCache>,
     ) {
         let key = PipelineKey {
             format,
@@ -220,7 +221,7 @@ impl BlitResources {
                 ..wgpu::MultisampleState::default()
             },
             multiview_mask: None,
-            cache: None,
+            cache,
         });
         self.pipelines.push((key, pipeline));
     }
@@ -285,7 +286,7 @@ fn fs_depth_copy(@builtin(position) pos: vec4<f32>) -> @location(0) u32 {
 "#;
 
 impl DepthCopyPipeline {
-    pub(crate) fn new(device: &wgpu::Device) -> Self {
+    pub(crate) fn new(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
         let gl_float = device.adapter_info().backend == wgpu::Backend::Gl;
         let source = if gl_float {
             DEPTH_COPY_GL_WGSL
@@ -354,7 +355,7 @@ impl DepthCopyPipeline {
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
             multiview_mask: None,
-            cache: None,
+            cache,
         });
         let params_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("iletki depth copy params"),

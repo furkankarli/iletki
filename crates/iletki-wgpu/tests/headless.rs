@@ -659,7 +659,7 @@ impl ViewportLayer<()> for HookProbeLayer {
                     depth_stencil: None,
                     multisample: wgpu::MultisampleState::default(),
                     multiview_mask: None,
-                    cache: None,
+                    cache: ctx.pipeline_cache(),
                 },
             ));
         }
@@ -672,6 +672,7 @@ impl ViewportLayer<()> for HookProbeLayer {
         encoder: &mut wgpu::CommandEncoder,
         ctx: &PassHookCtx<'_, ()>,
     ) {
+        assert!(ctx.pipeline_cache().is_none());
         self.stages_seen.push(stage);
         match stage {
             PassHookStage::PreScene => {}
@@ -857,4 +858,7 @@ fn pass_hooks_and_lazy_stencil_execute_and_toggle_cleanly() {
     queue.submit([enc.finish()]);
     assert_eq!(host.depth_format(), DEPTH_FORMAT);
     assert!(probe.stages_seen.is_empty());
+    assert!(host.pipeline_cache().is_none());
+    host.set_pipeline_cache(None);
+    assert!(host.pipeline_cache().is_none());
 }

@@ -8,7 +8,7 @@ use crate::layer::{
     GpuCullCtx, LayerRevision, PaintCtx, PassHookCtx, PassHookMask, PassHookStage, PrepareCtx,
     UploadTracker, ViewportLayer,
 };
-use crate::outline::OutlineEngine;
+use crate::outline::{OutlineEngine, OutlineTargetsDesc};
 use crate::pass_graph::{FramePlanInput, PassGraph, PassId};
 use crate::selection_preview::{
     PendingSlotPreview, SelectionPreviewReducer, SelectionPreviewSnapshot, SelectionPreviewStats,
@@ -166,6 +166,7 @@ pub struct ViewportHost {
     pending_reallocated: bool,
     streaming_pending: bool,
     upload_clock: Option<fn() -> f64>,
+    pipeline_cache: Option<wgpu::PipelineCache>,
     cached_layers: Vec<LayerState>,
     prepared_layers: Vec<LayerState>,
 }
@@ -234,9 +235,7 @@ impl ViewportHost {
             1.0
         };
         let camera_gpu = CameraGpu::new(device);
-        let mut blit = BlitResources::new(device);
-        // Pre-create the internal blit pipeline used when copying static_cache into output target.
-        blit.ensure_pipeline(device, config.color_format, msaa, Some(DEPTH_FORMAT), false);
+        let blit = BlitResources::new(device);
         let targets = TargetSet::new(device, &blit, config.initial_px, config.color_format, msaa);
         Ok(Self {
             id,
@@ -268,9 +267,37 @@ impl ViewportHost {
             pending_reallocated: false,
             streaming_pending: false,
             upload_clock: None,
+            pipeline_cache: None,
             cached_layers: Vec::new(),
             prepared_layers: Vec::new(),
         })
+    }
+
+    /// Attaches an optional [`wgpu::PipelineCache`] for all pipelines compiled by this viewport
+    /// and its layers.
+    ///
+    /// Applications remain responsible for creating the cache on the same `wgpu::Device` (when
+    /// [`wgpu::Features::PIPELINE_CACHE`] is enabled) and persisting [`wgpu::PipelineCache::get_data`]
+    /// bytes under a key such as `wgpu::util::pipeline_cache_key(&adapter.get_info())`.
+    /// [`ViewportHost::new`] and [`ViewportHost::new_with_adapter`] defer internal blit pipeline
+    /// creation until the first draw that requires it, so chaining this method right after
+    /// construction routes every viewport and layer pipeline through `cache`.
+    #[must_use]
+    pub fn with_pipeline_cache(mut self, cache: wgpu::PipelineCache) -> Self {
+        self.pipeline_cache = Some(cache);
+        self
+    }
+
+    /// Replaces or clears the optional [`wgpu::PipelineCache`] used for subsequent pipeline
+    /// compilations in this viewport and its layers.
+    pub fn set_pipeline_cache(&mut self, cache: Option<wgpu::PipelineCache>) {
+        self.pipeline_cache = cache;
+    }
+
+    /// Returns the currently attached [`wgpu::PipelineCache`], if any.
+    #[must_use]
+    pub const fn pipeline_cache(&self) -> Option<&wgpu::PipelineCache> {
+        self.pipeline_cache.as_ref()
     }
 
     /// Returns this viewport's unique [`ViewportId`].
@@ -572,8 +599,14 @@ impl ViewportHost {
             if let Some(depth_format) = depth {
                 validate_depth_attachment(device, depth_format, samples)?;
             }
-            self.blit
-                .ensure_pipeline(device, format, samples, depth, blend);
+            self.blit.ensure_pipeline(
+                device,
+                format,
+                samples,
+                depth,
+                blend,
+                self.pipeline_cache.as_ref(),
+            );
         }
         let stats = self.execute_frame(device, queue, encoder, world, layers);
         self.blit
@@ -631,13 +664,6 @@ impl ViewportHost {
         };
         if self.targets.set_depth_format(device, desired_depth_format) {
             let _depth_upgrade = crate::trace::scope("host.depth_upgrade");
-            self.blit.ensure_pipeline(
-                device,
-                self.targets.format(),
-                self.targets.msaa_samples(),
-                Some(desired_depth_format),
-                false,
-            );
             self.target_generation = self.target_generation.wrapping_add(1);
             self.static_valid = false;
             self.selection_id_valid = false;
@@ -716,6 +742,7 @@ impl ViewportHost {
                 size.active_px,
                 self.targets.msaa_samples(),
                 self.target_generation,
+                self.pipeline_cache.as_ref(),
             );
         }
 
@@ -763,11 +790,31 @@ impl ViewportHost {
             OutlineEngine::ensure(
                 &mut self.outline,
                 device,
-                size.allocated_px,
+                OutlineTargetsDesc {
+                    allocated_px: size.allocated_px,
+                    composite_format: self.targets.format(),
+                    composite_msaa: self.targets.msaa_samples(),
+                    depth_format,
+                    multisampled_mask,
+                },
+                self.pipeline_cache.as_ref(),
+            );
+        }
+
+        let needs_dynamic_blit = match self.config.mode {
+            ViewportMode::OnDemand => has_dynamic_layers,
+            ViewportMode::Continuous => {
+                has_gizmo_or_overlay && combined_hooks.contains(PassHookStage::PostSceneResolved)
+            }
+        };
+        if needs_dynamic_blit {
+            self.blit.ensure_pipeline(
+                device,
                 self.targets.format(),
                 self.targets.msaa_samples(),
-                depth_format,
-                multisampled_mask,
+                Some(depth_format),
+                false,
+                self.pipeline_cache.as_ref(),
             );
         }
 
@@ -971,6 +1018,7 @@ impl ViewportHost {
             &mut self.selection_reducer,
             device,
             self.targets.msaa_samples(),
+            self.pipeline_cache.as_ref(),
         );
         let Some((staging, word_count)) = reducer.encode(
             device,
@@ -1037,6 +1085,7 @@ impl ViewportHost {
                     self.targets.msaa_samples(),
                 ),
             picking_rect,
+            pipeline_cache: self.pipeline_cache.as_ref(),
             viewport_id: self.id,
             device,
             queue,
@@ -1220,6 +1269,7 @@ impl ViewportHost {
     ) {
         let size = self.targets.size();
         let hook_ctx = PassHookCtx {
+            pipeline_cache: self.pipeline_cache.as_ref(),
             viewport_id: self.id,
             device,
             queue,
@@ -1389,6 +1439,7 @@ impl ViewportHost {
         let depth_format = self.targets.depth_format();
         let keep_stencil_after_p1 = plan.is_live(PassId::PostOpaqueHooks);
         let cull_ctx = GpuCullCtx {
+            pipeline_cache: self.pipeline_cache.as_ref(),
             viewport_id: self.id,
             device,
             queue,
@@ -2323,6 +2374,7 @@ impl ViewportHost {
         });
         {
             let cull_ctx = GpuCullCtx {
+                pipeline_cache: self.pipeline_cache.as_ref(),
                 viewport_id: self.id,
                 device,
                 queue,
@@ -2431,9 +2483,9 @@ impl ViewportHost {
         }
         let depth_r32f = {
             let _profile = crate::trace::scope("pick.depth_copy_encode");
-            let depth_copy = self
-                .depth_copy
-                .get_or_insert_with(|| DepthCopyPipeline::new(device));
+            let depth_copy = self.depth_copy.get_or_insert_with(|| {
+                DepthCopyPipeline::new(device, self.pipeline_cache.as_ref())
+            });
             depth_copy.copy_subrect(
                 device,
                 queue,

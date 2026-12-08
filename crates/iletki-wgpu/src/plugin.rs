@@ -242,6 +242,7 @@ pub struct ViewportBuilder<W = ()> {
     scene: Option<Box<dyn ViewportPlugin<W>>>,
     plugins: Vec<Box<dyn ViewportPlugin<W>>>,
     scene_bounds: Option<Bounds3>,
+    pipeline_cache: Option<wgpu::PipelineCache>,
 }
 
 impl<W> std::fmt::Debug for ViewportBuilder<W> {
@@ -267,6 +268,7 @@ impl<W: 'static> ViewportBuilder<W> {
             scene: None,
             plugins: Vec::new(),
             scene_bounds: None,
+            pipeline_cache: None,
         }
     }
 
@@ -320,6 +322,14 @@ impl<W: 'static> ViewportBuilder<W> {
         self
     }
 
+    /// Attaches an optional [`wgpu::PipelineCache`] for all pipelines compiled by the built
+    /// viewport and its layers.
+    #[must_use]
+    pub fn with_pipeline_cache(mut self, cache: wgpu::PipelineCache) -> Self {
+        self.pipeline_cache = Some(cache);
+        self
+    }
+
     /// Finalizes the [`Viewport`] using only `device`.
     pub fn build(self, device: &wgpu::Device) -> Result<Viewport<W>, ViewportError> {
         let host = ViewportHost::new(device, self.config)?;
@@ -338,6 +348,9 @@ impl<W: 'static> ViewportBuilder<W> {
     }
 
     fn finish(self, mut host: ViewportHost) -> Viewport<W> {
+        if let Some(cache) = self.pipeline_cache {
+            host.set_pipeline_cache(Some(cache));
+        }
         if let Some(cam) = self.camera {
             *host.camera_mut() = cam;
         }
@@ -395,6 +408,17 @@ impl<W: 'static> Viewport<W> {
     #[must_use]
     pub fn host_mut(&mut self) -> &mut ViewportHost {
         &mut self.host
+    }
+
+    /// Replaces or clears the optional [`wgpu::PipelineCache`] attached to this viewport.
+    pub fn set_pipeline_cache(&mut self, cache: Option<wgpu::PipelineCache>) {
+        self.host.set_pipeline_cache(cache);
+    }
+
+    /// Returns the currently attached [`wgpu::PipelineCache`], if any.
+    #[must_use]
+    pub const fn pipeline_cache(&self) -> Option<&wgpu::PipelineCache> {
+        self.host.pipeline_cache()
     }
 
     /// Returns the active [`Camera`].

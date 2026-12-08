@@ -224,6 +224,7 @@ impl HiZPyramid {
         active_px: [u32; 2],
         msaa_samples: u32,
         target_generation: u64,
+        cache: Option<&wgpu::PipelineCache>,
     ) -> &'a Self {
         let needs_rebuild = slot.as_ref().is_none_or(|hiz| {
             hiz.active_px != active_px
@@ -237,6 +238,7 @@ impl HiZPyramid {
                 active_px,
                 msaa_samples,
                 target_generation,
+                cache,
             ));
         }
         slot.get_or_insert_with(|| {
@@ -246,6 +248,7 @@ impl HiZPyramid {
                 active_px,
                 msaa_samples,
                 target_generation,
+                cache,
             )
         })
     }
@@ -256,6 +259,7 @@ impl HiZPyramid {
         active_px: [u32; 2],
         msaa_samples: u32,
         target_generation: u64,
+        cache: Option<&wgpu::PipelineCache>,
     ) -> Self {
         let max_dim = device.limits().max_texture_dimension_2d.max(1);
         let aw = active_px[0].max(1).min(max_dim);
@@ -333,12 +337,14 @@ impl HiZPyramid {
             "iletki hiz depth pipeline",
             &depth_layout,
             &depth_suffix,
+            cache,
         );
         let downsample_pipeline = create_pipeline(
             device,
             "iletki hiz downsample pipeline",
             &downsample_layout,
             DOWNSAMPLE_SUFFIX,
+            cache,
         );
 
         let mip_dims = |mip: u32| -> [u32; 2] { [(w0 >> mip).max(1), (h0 >> mip).max(1)] };
@@ -586,6 +592,7 @@ fn create_pipeline(
     label: &str,
     layout: &wgpu::BindGroupLayout,
     suffix: &str,
+    cache: Option<&wgpu::PipelineCache>,
 ) -> wgpu::ComputePipeline {
     let wgsl = format!("{}\n{suffix}", include_str!("shaders/hiz.wgsl"));
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -603,6 +610,6 @@ fn create_pipeline(
         module: &module,
         entry_point: Some("hiz_main"),
         compilation_options: wgpu::PipelineCompilationOptions::default(),
-        cache: None,
+        cache,
     })
 }

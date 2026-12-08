@@ -137,6 +137,7 @@ pub struct PrepareCtx<'a, W = ()> {
     pub(crate) selection_id_attachment: bool,
     pub(crate) gpu_culling: bool,
     pub(crate) picking_rect: Option<[u32; 4]>,
+    pub(crate) pipeline_cache: Option<&'a wgpu::PipelineCache>,
     /// Unique identifier of the viewport being prepared (use as key for per-viewport GPU buffers
     /// when one scene is shared across multiple split viewports).
     pub viewport_id: ViewportId,
@@ -172,7 +173,7 @@ pub struct PrepareCtx<'a, W = ()> {
     pub msaa_samples: u32,
 }
 
-impl<W> PrepareCtx<'_, W> {
+impl<'a, W> PrepareCtx<'a, W> {
     /// Returns the clipped physical-pixel picking rectangle, or `None` when preparing a frame.
     ///
     /// Layers may use this hint to discard objects that cannot contribute to the pick pass.
@@ -206,6 +207,12 @@ impl<W> PrepareCtx<'_, W> {
     pub fn viewport_lifetime(&self) -> ViewportLifetime {
         ViewportLifetime(Arc::downgrade(self.viewport_lifetime))
     }
+
+    /// Returns the optional [`wgpu::PipelineCache`] attached to the host viewport.
+    #[must_use]
+    pub const fn pipeline_cache(&self) -> Option<&'a wgpu::PipelineCache> {
+        self.pipeline_cache
+    }
 }
 
 impl<W> std::fmt::Debug for PrepareCtx<'_, W> {
@@ -221,6 +228,7 @@ impl<W> std::fmt::Debug for PrepareCtx<'_, W> {
 
 /// Context handed to two-phase GPU culling hooks before and between scene passes.
 pub struct GpuCullCtx<'a, W = ()> {
+    pub(crate) pipeline_cache: Option<&'a wgpu::PipelineCache>,
     /// Unique identifier of the viewport being rendered.
     pub viewport_id: ViewportId,
     /// Shared GPU device.
@@ -235,6 +243,14 @@ pub struct GpuCullCtx<'a, W = ()> {
     pub active_px: [u32; 2],
     /// Active viewport size in logical points.
     pub logical_size: Vec2,
+}
+
+impl<'a, W> GpuCullCtx<'a, W> {
+    /// Returns the optional [`wgpu::PipelineCache`] attached to the host viewport.
+    #[must_use]
+    pub const fn pipeline_cache(&self) -> Option<&'a wgpu::PipelineCache> {
+        self.pipeline_cache
+    }
 }
 
 impl<W> std::fmt::Debug for GpuCullCtx<'_, W> {
@@ -308,6 +324,7 @@ impl PassHookMask {
 
 /// Typed context handed to [`ViewportLayer::encode_pass_hook`] during optional frame stages.
 pub struct PassHookCtx<'a, W = ()> {
+    pub(crate) pipeline_cache: Option<&'a wgpu::PipelineCache>,
     /// Unique identifier of the viewport being rendered.
     pub viewport_id: ViewportId,
     /// Shared GPU device.
@@ -347,6 +364,14 @@ pub struct PassHookCtx<'a, W = ()> {
     pub depth_sample_view: Option<&'a wgpu::TextureView>,
     /// Active MRT selection slot-ID attachment view when color-frame selection is enabled.
     pub selection_id_view: Option<&'a wgpu::TextureView>,
+}
+
+impl<'a, W> PassHookCtx<'a, W> {
+    /// Returns the optional [`wgpu::PipelineCache`] attached to the host viewport.
+    #[must_use]
+    pub const fn pipeline_cache(&self) -> Option<&'a wgpu::PipelineCache> {
+        self.pipeline_cache
+    }
 }
 
 impl<W> std::fmt::Debug for PassHookCtx<'_, W> {

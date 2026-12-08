@@ -60,53 +60,47 @@ impl std::fmt::Debug for OutlineEngine {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct OutlineTargetsDesc {
+    pub(crate) allocated_px: [u32; 2],
+    pub(crate) composite_format: wgpu::TextureFormat,
+    pub(crate) composite_msaa: u32,
+    pub(crate) depth_format: wgpu::TextureFormat,
+    pub(crate) multisampled_mask: bool,
+}
+
 impl OutlineEngine {
     pub(crate) fn ensure<'a>(
         slot: &'a mut Option<Self>,
         device: &wgpu::Device,
-        allocated_px: [u32; 2],
-        composite_format: wgpu::TextureFormat,
-        composite_msaa: u32,
-        depth_format: wgpu::TextureFormat,
-        multisampled_mask: bool,
+        desc: OutlineTargetsDesc,
+        cache: Option<&wgpu::PipelineCache>,
     ) -> &'a mut Self {
         let needs_rebuild = slot.as_ref().is_none_or(|e| {
-            e.extent != allocated_px
-                || e.composite_format != composite_format
-                || e.composite_msaa != composite_msaa
-                || e.depth_format != depth_format
-                || e.multisampled_mask_view.is_some() != multisampled_mask
+            e.extent != desc.allocated_px
+                || e.composite_format != desc.composite_format
+                || e.composite_msaa != desc.composite_msaa
+                || e.depth_format != desc.depth_format
+                || e.multisampled_mask_view.is_some() != desc.multisampled_mask
         });
         if needs_rebuild {
-            *slot = Some(Self::new(
-                device,
-                allocated_px,
-                composite_format,
-                composite_msaa,
-                depth_format,
-                multisampled_mask,
-            ));
+            *slot = Some(Self::new(device, desc, cache));
         }
-        slot.get_or_insert_with(|| {
-            Self::new(
-                device,
-                allocated_px,
-                composite_format,
-                composite_msaa,
-                depth_format,
-                multisampled_mask,
-            )
-        })
+        slot.get_or_insert_with(|| Self::new(device, desc, cache))
     }
 
     fn new(
         device: &wgpu::Device,
-        allocated_px: [u32; 2],
-        composite_format: wgpu::TextureFormat,
-        composite_msaa: u32,
-        depth_format: wgpu::TextureFormat,
-        multisampled_mask: bool,
+        desc: OutlineTargetsDesc,
+        cache: Option<&wgpu::PipelineCache>,
     ) -> Self {
+        let OutlineTargetsDesc {
+            allocated_px,
+            composite_format,
+            composite_msaa,
+            depth_format,
+            multisampled_mask,
+        } = desc;
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("iletki outline jfa shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/outline_jfa.wgsl").into()),
@@ -176,7 +170,7 @@ impl OutlineEngine {
                 depth_stencil: None,
                 multisample: wgpu::MultisampleState::default(),
                 multiview_mask: None,
-                cache: None,
+                cache,
             })
         };
 
@@ -214,7 +208,7 @@ impl OutlineEngine {
                 ..wgpu::MultisampleState::default()
             },
             multiview_mask: None,
-            cache: None,
+            cache,
         });
         let composite_pipe_1x = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("iletki jfa composite 1x"),
@@ -239,7 +233,7 @@ impl OutlineEngine {
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
             multiview_mask: None,
-            cache: None,
+            cache,
         });
 
         let [width, height] = allocated_px;
