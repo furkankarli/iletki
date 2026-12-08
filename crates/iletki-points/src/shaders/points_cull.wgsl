@@ -32,7 +32,7 @@ struct CullParams {
     clip_count: u32,
     dispatch_x_threads: u32,
     lod_budget: u32,
-    _pad0: u32,
+    vertex_count: u32,
     _pad1: u32,
 };
 
@@ -130,7 +130,7 @@ fn cull_leaves(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
     let drawn = select(0u, leaf.count, visible);
-    args[i] = DrawArgs(4u, drawn, 0u, leaf.start);
+    args[i] = DrawArgs(params.vertex_count, drawn, 0u, leaf.start);
     scratch[i] = vec2<u32>(bitcast<u32>(weight), drawn);
 }
 

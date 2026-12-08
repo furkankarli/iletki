@@ -98,7 +98,9 @@ struct PointUniforms {
     offset_rel_and_elev: [f32; 4],
     elev_axis_and_inv_span: [f32; 4],
     size_and_range: [f32; 4],
-    proj_params: [f32; 4],
+    proj_and_inv_vp: [f32; 4],
+    pixels_circle: [f32; 4],
+    pixels_square_and_outer_sq: [f32; 4],
     modes: [u32; 4],
 }
 
@@ -124,8 +126,10 @@ struct Pipelines {
     lut_view: wgpu::TextureView,
     lut_sampler: wgpu::Sampler,
     lut_revision: u64,
-    color_pipeline: wgpu::RenderPipeline,
-    select_pipeline: Option<wgpu::RenderPipeline>,
+    circle_pipeline: wgpu::RenderPipeline,
+    square_pipeline: Option<wgpu::RenderPipeline>,
+    circle_select_pipeline: Option<wgpu::RenderPipeline>,
+    square_select_pipeline: Option<wgpu::RenderPipeline>,
     pick_pipeline: wgpu::RenderPipeline,
     color_shader: wgpu::ShaderModule,
     pipeline_layout: wgpu::PipelineLayout,
@@ -217,12 +221,18 @@ impl Pipelines {
         });
 
         let raw_wgsl = include_str!("shaders/points3d.wgsl");
-        let adapted = if ctx.device.adapter_info().backend == wgpu::Backend::Gl {
+        let is_gl = ctx.device.adapter_info().backend == wgpu::Backend::Gl;
+        let flat_first_def = if is_gl {
+            "const ILETKI_FLAT_FIRST: bool = false;"
+        } else {
+            "const ILETKI_FLAT_FIRST: bool = true;"
+        };
+        let adapted = if is_gl {
             raw_wgsl.replace("@interpolate(flat)", "@interpolate(flat, either)")
         } else {
             raw_wgsl.to_owned()
         };
-        let full_src = format!("{CAMERA_WGSL}\n{adapted}");
+        let full_src = format!("{CAMERA_WGSL}\n{flat_first_def}\n{adapted}");
         let color_shader = ctx
             .device
             .create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -238,13 +248,14 @@ impl Pipelines {
                 immediate_size: 0,
             });
 
-        let color_pipeline = Self::create_color_pipeline(
+        let circle_pipeline = Self::create_color_pipeline(
             ctx.device,
             &pipeline_layout,
             &color_shader,
             ctx.color_format,
             ctx.depth_format,
             ctx.msaa_samples,
+            PointShape::Circle,
             false,
         );
         let pick_pipeline = Self::create_pick_pipeline(ctx.device, &pipeline_layout, &color_shader);
@@ -258,25 +269,52 @@ impl Pipelines {
             lut_view,
             lut_sampler,
             lut_revision,
-            color_pipeline,
-            select_pipeline: None,
+            circle_pipeline,
+            square_pipeline: None,
+            circle_select_pipeline: None,
+            square_select_pipeline: None,
             pick_pipeline,
             color_shader,
             pipeline_layout,
         }
     }
 
-    fn ensure_select<W>(&mut self, ctx: &PrepareCtx<'_, W>) {
-        if self.select_pipeline.is_none() {
-            self.select_pipeline = Some(Self::create_color_pipeline(
+    fn ensure_color_pipeline<W>(
+        &mut self,
+        ctx: &PrepareCtx<'_, W>,
+        shape: PointShape,
+        with_select_mrt: bool,
+    ) {
+        let slot = match (shape, with_select_mrt) {
+            (PointShape::Circle, false) => return,
+            (PointShape::Square, false) => &mut self.square_pipeline,
+            (PointShape::Circle, true) => &mut self.circle_select_pipeline,
+            (PointShape::Square, true) => &mut self.square_select_pipeline,
+        };
+        if slot.is_none() {
+            *slot = Some(Self::create_color_pipeline(
                 ctx.device,
                 &self.pipeline_layout,
                 &self.color_shader,
                 ctx.color_format,
                 ctx.depth_format,
                 ctx.msaa_samples,
-                true,
+                shape,
+                with_select_mrt,
             ));
+        }
+    }
+
+    fn color_pipeline(
+        &self,
+        shape: PointShape,
+        with_select_mrt: bool,
+    ) -> Option<&wgpu::RenderPipeline> {
+        match (shape, with_select_mrt) {
+            (PointShape::Circle, false) => Some(&self.circle_pipeline),
+            (PointShape::Square, false) => self.square_pipeline.as_ref(),
+            (PointShape::Circle, true) => self.circle_select_pipeline.as_ref(),
+            (PointShape::Square, true) => self.square_select_pipeline.as_ref(),
         }
     }
 
@@ -306,6 +344,7 @@ impl Pipelines {
         self.lut_revision = lut_revision;
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn create_color_pipeline(
         device: &wgpu::Device,
         layout: &wgpu::PipelineLayout,
@@ -313,6 +352,7 @@ impl Pipelines {
         color_format: wgpu::TextureFormat,
         depth_format: wgpu::TextureFormat,
         msaa_samples: u32,
+        shape: PointShape,
         with_select_mrt: bool,
     ) -> wgpu::RenderPipeline {
         const POINT_ATTRS: [wgpu::VertexAttribute; 3] =
@@ -336,16 +376,38 @@ impl Pipelines {
         ];
         let targets: &[Option<wgpu::ColorTargetState>] =
             if with_select_mrt { &mrt } else { &single };
+        let (label, vs_entry, fs_entry, topology) = match (shape, with_select_mrt) {
+            (PointShape::Circle, false) => (
+                "iletki-points circle pipeline",
+                "vs_color_circle",
+                "fs_color_circle",
+                wgpu::PrimitiveTopology::TriangleList,
+            ),
+            (PointShape::Circle, true) => (
+                "iletki-points circle mrt pipeline",
+                "vs_color_circle",
+                "fs_color_circle",
+                wgpu::PrimitiveTopology::TriangleList,
+            ),
+            (PointShape::Square, false) => (
+                "iletki-points square pipeline",
+                "vs_color_square",
+                "fs_color_square",
+                wgpu::PrimitiveTopology::TriangleStrip,
+            ),
+            (PointShape::Square, true) => (
+                "iletki-points square mrt pipeline",
+                "vs_color_square",
+                "fs_color_square",
+                wgpu::PrimitiveTopology::TriangleStrip,
+            ),
+        };
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some(if with_select_mrt {
-                "iletki-points color mrt pipeline"
-            } else {
-                "iletki-points color pipeline"
-            }),
+            label: Some(label),
             layout: Some(layout),
             vertex: wgpu::VertexState {
                 module,
-                entry_point: Some("vs_color"),
+                entry_point: Some(vs_entry),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 buffers: &[Some(wgpu::VertexBufferLayout {
                     array_stride: size_of::<Point3D>() as u64,
@@ -355,12 +417,12 @@ impl Pipelines {
             },
             fragment: Some(wgpu::FragmentState {
                 module,
-                entry_point: Some("fs_color"),
+                entry_point: Some(fs_entry),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 targets,
             }),
             primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
+                topology,
                 strip_index_format: None,
                 front_face: wgpu::FrontFace::Ccw,
                 cull_mode: None,
@@ -792,9 +854,7 @@ impl PointCloud3DLayer {
         if self.pipelines.as_ref().is_some_and(|p| p.matches(ctx)) {
             if let Some(p) = self.pipelines.as_mut() {
                 p.update_lut(ctx.queue, &self.lut_bytes, self.lut_revision);
-                if ctx.selection_id_attachment() {
-                    p.ensure_select(ctx);
-                }
+                p.ensure_color_pipeline(ctx, self.config.shape, ctx.selection_id_attachment());
             }
             return;
         }
@@ -804,13 +864,17 @@ impl PointCloud3DLayer {
         self.leaf_table = None;
         self.leaf_table_dirty = true;
         let mut built = Pipelines::build(ctx, &self.lut_bytes, self.lut_revision);
-        if ctx.selection_id_attachment() {
-            built.ensure_select(ctx);
-        }
+        built.ensure_color_pipeline(ctx, self.config.shape, ctx.selection_id_attachment());
         self.pipelines = Some(built);
     }
 
-    fn build_uniform(&self, chunk: &CloudChunk, camera: &Camera) -> PointUniforms {
+    fn build_uniform(
+        &self,
+        chunk: &CloudChunk,
+        camera: &Camera,
+        logical_size: iletki_core::Vec2,
+        dpi_scale: f32,
+    ) -> PointUniforms {
         let cam_pos = camera.position_3d();
         let offset_rel = (chunk.origin - cam_pos).to_f32();
         let (color_mode_u, elev_axis, elev_offset, scalar_min, inv_span) = match &self.color_mode {
@@ -863,11 +927,29 @@ impl PointCloud3DLayer {
             Projection::Ortho2D { zoom, .. } => (zoom.max(1e-9) as f32, 0u32),
         };
 
+        let dpi = if dpi_scale.is_finite() && dpi_scale > 0.0 {
+            dpi_scale
+        } else {
+            1.0
+        };
+        let vp_x = ((logical_size.x.max(0.0) as f32) * dpi).max(1.0);
+        let vp_y = ((logical_size.y.max(0.0) as f32) * dpi).max(1.0);
+        let inv_vp_2x = 2.0 / vp_x;
+        let inv_vp_2y = 2.0 / vp_y;
+        let r_px = (size_val * dpi * 0.5).clamp(min_r, max_r);
+        let r_denom = r_px.max(0.25);
+        let aa = (1.0 / r_px.max(0.5)).max(0.02);
+        let outer = 1.0 + aa * 0.5;
+        let inv_aa = 1.0 / aa;
+        let eff_r = r_px + 0.5;
+
         PointUniforms {
             offset_rel_and_elev: [offset_rel[0], offset_rel[1], offset_rel[2], elev_offset],
             elev_axis_and_inv_span: [elev_axis[0], elev_axis[1], elev_axis[2], inv_span],
             size_and_range: [scalar_min, size_val, min_r, max_r],
-            proj_params: [proj_y_scale, 0.0, 0.0, 0.0],
+            proj_and_inv_vp: [proj_y_scale, inv_vp_2x, inv_vp_2y, eff_r / r_denom],
+            pixels_circle: [eff_r * inv_vp_2x, eff_r * inv_vp_2y, outer, inv_aa],
+            pixels_square_and_outer_sq: [r_px * inv_vp_2x, r_px * inv_vp_2y, outer * outer, 0.0],
             modes: [color_mode_u, shape_u, size_mode_u, is_persp],
         }
     }
@@ -933,13 +1015,18 @@ impl PointCloud3DLayer {
             };
             draws.push(GpuDraw {
                 chunk_index: cl.chunk_index,
+                dense_index: cl.dense_index,
                 uniform_slot: uniforms.len(),
                 leaf_base: cl.base,
                 leaf_count: cl.count,
             });
-            uniforms.push(self.build_uniform(chunk, ctx.camera));
+            uniforms.push(self.build_uniform(chunk, ctx.camera, ctx.logical_size, ctx.dpi_scale));
         }
         let (clip_planes, clip_count) = pack_clip_planes(ctx.camera);
+        let vertex_count = match self.config.shape {
+            PointShape::Circle => 3,
+            PointShape::Square => 4,
+        };
         let params = CullParams {
             view_proj: vp.to_cols_array_f32(),
             clip_planes,
@@ -948,7 +1035,8 @@ impl PointCloud3DLayer {
             clip_count,
             dispatch_x_threads: 0,
             lod_budget: lod_budget.unwrap_or(0),
-            _pad: [0; 2],
+            vertex_count,
+            _pad1: 0,
         };
         let Some(view) = self.views.get_mut(view_idx) else {
             return;
@@ -1175,19 +1263,23 @@ impl PointCloud3DLayer {
         }
         let pipeline = if picking {
             &pipelines.pick_pipeline
-        } else if ctx.selection_id_attachment() {
-            let Some(sel) = &pipelines.select_pipeline else {
-                return;
-            };
-            sel
+        } else if let Some(p) =
+            pipelines.color_pipeline(self.config.shape, ctx.selection_id_attachment())
+        {
+            p
         } else {
-            &pipelines.color_pipeline
+            return;
         };
         pass.set_pipeline(pipeline);
         if gpu {
             let Some(vc) = &view.gpu else {
                 return;
             };
+            let use_count = self
+                .cull_pipelines
+                .as_ref()
+                .is_some_and(CullPipelines::supports_indirect_count);
+            let counts_buf = self.leaf_table.as_ref().map(LeafTable::counts_buf);
             for draw in &view.gpu_draws {
                 let (Some(Some(chunk)), Some(slot)) = (
                     self.chunks.get(draw.chunk_index),
@@ -1200,14 +1292,29 @@ impl PointCloud3DLayer {
                 };
                 pass.set_bind_group(1, &slot.bg, &[]);
                 pass.set_vertex_buffer(0, pt_buf.slice(..));
-                pass.multi_draw_indirect(
-                    vc.args(),
-                    u64::from(draw.leaf_base) * ARGS_STRIDE,
-                    draw.leaf_count,
-                );
+                if use_count && let Some(cbuf) = counts_buf {
+                    pass.multi_draw_indirect_count(
+                        vc.args(),
+                        u64::from(draw.leaf_base) * ARGS_STRIDE,
+                        cbuf,
+                        u64::from(draw.dense_index) * 4,
+                        draw.leaf_count,
+                    );
+                } else {
+                    pass.multi_draw_indirect(
+                        vc.args(),
+                        u64::from(draw.leaf_base) * ARGS_STRIDE,
+                        draw.leaf_count,
+                    );
+                }
             }
             return;
         }
+        let vertex_count = if picking || self.config.shape == PointShape::Square {
+            4u32
+        } else {
+            3u32
+        };
         for draw in &view.draws {
             let Some(Some(chunk)) = self.chunks.get(draw.chunk_index) else {
                 continue;
@@ -1228,7 +1335,7 @@ impl PointCloud3DLayer {
             }
             for range in &draw.ranges {
                 if range.end > range.start {
-                    pass.draw(0..4, range.clone());
+                    pass.draw(0..vertex_count, range.clone());
                 }
             }
         }
@@ -1521,7 +1628,10 @@ impl<W> ViewportLayer<W> for PointCloud3DLayer {
             } else {
                 let slot_idx = uniforms_to_upload.len();
                 if let Some(Some(chunk)) = self.chunks.get(cand.chunk_index) {
-                    uniforms_to_upload.push((slot_idx, self.build_uniform(chunk, ctx.camera)));
+                    uniforms_to_upload.push((
+                        slot_idx,
+                        self.build_uniform(chunk, ctx.camera, ctx.logical_size, ctx.dpi_scale),
+                    ));
                     draws.push(PreparedDraw {
                         chunk_index: cand.chunk_index,
                         uniform_slot: slot_idx,

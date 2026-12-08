@@ -60,7 +60,8 @@ pub(crate) struct CullParams {
     pub(crate) clip_count: u32,
     pub(crate) dispatch_x_threads: u32,
     pub(crate) lod_budget: u32,
-    pub(crate) _pad: [u32; 2],
+    pub(crate) vertex_count: u32,
+    pub(crate) _pad1: u32,
 }
 
 /// Rounds `v` toward `-inf` (`down`) or `+inf` so the `f32` value bounds the `f64` one.
@@ -96,6 +97,7 @@ pub(crate) struct CullPipelines {
     reduce: wgpu::ComputePipeline,
     apply: wgpu::ComputePipeline,
     max_wg_x: u32,
+    supports_indirect_count: bool,
 }
 
 impl CullPipelines {
@@ -159,11 +161,18 @@ impl CullPipelines {
             apply: make("apply_lod"),
             layout,
             max_wg_x: device.limits().max_compute_workgroups_per_dimension,
+            supports_indirect_count: device
+                .features()
+                .contains(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT),
         }
     }
 
     pub(crate) const fn max_wg_x(&self) -> u32 {
         self.max_wg_x
+    }
+
+    pub(crate) const fn supports_indirect_count(&self) -> bool {
+        self.supports_indirect_count
     }
 }
 
@@ -171,6 +180,7 @@ impl CullPipelines {
 #[derive(Clone, Copy)]
 pub(crate) struct ChunkLeaves {
     pub(crate) chunk_index: usize,
+    pub(crate) dense_index: u32,
     pub(crate) base: u32,
     pub(crate) count: u32,
 }
@@ -178,12 +188,17 @@ pub(crate) struct ChunkLeaves {
 /// Layer-wide leaf table in draw order, rebuilt when chunks are uploaded or removed.
 pub(crate) struct LeafTable {
     buf: wgpu::Buffer,
+    counts_buf: wgpu::Buffer,
     pub(crate) chunks: Vec<ChunkLeaves>,
     pub(crate) leaf_count: u32,
     pub(crate) generation: u64,
 }
 
 impl LeafTable {
+    pub(crate) const fn counts_buf(&self) -> &wgpu::Buffer {
+        &self.counts_buf
+    }
+
     /// Builds the table from `(chunk_index, leaves)` in draw order; `None` if it would be empty or
     /// overflow `u32` indices.
     pub(crate) fn build<'a>(
@@ -193,6 +208,7 @@ impl LeafTable {
     ) -> Option<Self> {
         let mut gpu: Vec<LeafGpu> = Vec::new();
         let mut table = Vec::new();
+        let mut counts: Vec<u32> = Vec::new();
         for (chunk_index, leaves) in chunks {
             let dense = u32::try_from(table.len()).ok()?;
             let base = u32::try_from(gpu.len()).ok()?;
@@ -218,9 +234,11 @@ impl LeafTable {
             let count = u32::try_from(leaves.len()).ok()?;
             table.push(ChunkLeaves {
                 chunk_index,
+                dense_index: dense,
                 base,
                 count,
             });
+            counts.push(count);
         }
         let leaf_count = u32::try_from(gpu.len()).ok().filter(|&n| n > 0)?;
         // Larger tables than the device can bind stay on the CPU path instead of failing.
@@ -237,8 +255,17 @@ impl LeafTable {
                 usage: wgpu::BufferUsages::STORAGE,
             },
         );
+        let counts_buf = wgpu::util::DeviceExt::create_buffer_init(
+            device,
+            &wgpu::util::BufferInitDescriptor {
+                label: Some("iletki-points leaf draw counts"),
+                contents: bytemuck::cast_slice(&counts),
+                usage: wgpu::BufferUsages::INDIRECT,
+            },
+        );
         Some(Self {
             buf,
+            counts_buf,
             chunks: table,
             leaf_count,
             generation,
@@ -249,6 +276,7 @@ impl LeafTable {
 /// Chunk drawn by the GPU path: its uniform slot and indirect slot range.
 pub(crate) struct GpuDraw {
     pub(crate) chunk_index: usize,
+    pub(crate) dense_index: u32,
     pub(crate) uniform_slot: usize,
     pub(crate) leaf_base: u32,
     pub(crate) leaf_count: u32,
