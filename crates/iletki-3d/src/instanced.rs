@@ -1156,7 +1156,7 @@ impl InstancedMesh3DLayer {
                         ..wgpu::MultisampleState::default()
                     },
                     multiview_mask: None,
-                    cache: None,
+                    cache: ctx.pipeline_cache(),
                 })
         };
         let make_lit_variants = |layout: &wgpu::PipelineLayout,
@@ -1277,7 +1277,7 @@ impl InstancedMesh3DLayer {
                     }),
                     multisample: wgpu::MultisampleState::default(),
                     multiview_mask: None,
-                    cache: None,
+                    cache: ctx.pipeline_cache(),
                 })
         };
 
@@ -1612,7 +1612,7 @@ impl InstancedMesh3DLayer {
                         module,
                         entry_point: Some(entry),
                         compilation_options: wgpu::PipelineCompilationOptions::default(),
-                        cache: None,
+                        cache: ctx.pipeline_cache(),
                     })
             };
 

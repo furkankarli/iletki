@@ -603,7 +603,7 @@ impl SectionCapPipelines {
                     ..wgpu::MultisampleState::default()
                 },
                 multiview_mask: None,
-                cache: None,
+                cache: ctx.pipeline_cache(),
             })
     }
 
@@ -864,7 +864,7 @@ pub(crate) fn cap_quad_pipeline<W>(
                 ..wgpu::MultisampleState::default()
             },
             multiview_mask: None,
-            cache: None,
+            cache: ctx.pipeline_cache(),
         })
 }
 

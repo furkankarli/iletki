@@ -646,7 +646,7 @@ impl AnnotationLayer {
                 depth_stencil: depth_state.clone(),
                 multisample,
                 multiview_mask: None,
-                cache: None,
+                cache: ctx.pipeline_cache(),
             });
 
         let glyph_pipe = ctx
@@ -678,7 +678,7 @@ impl AnnotationLayer {
                 depth_stencil: depth_state,
                 multisample,
                 multiview_mask: None,
-                cache: None,
+                cache: ctx.pipeline_cache(),
             });
 
         self.gpu = Some(AnnotationGpu {

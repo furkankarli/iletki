@@ -395,7 +395,7 @@ fn color_select_pipeline_with_cull<W>(
                 ..wgpu::MultisampleState::default()
             },
             multiview_mask: None,
-            cache: None,
+            cache: ctx.pipeline_cache(),
         })
 }
 
@@ -472,12 +472,12 @@ fn color_pipeline_with_cull<W>(
                 ..wgpu::MultisampleState::default()
             },
             multiview_mask: None,
-            cache: None,
+            cache: ctx.pipeline_cache(),
         })
 }
 
-fn mask_pipeline(
-    device: &wgpu::Device,
+fn mask_pipeline<W>(
+    ctx: &PrepareCtx<'_, W>,
     shader: &wgpu::ShaderModule,
     vertex: &str,
     fragment: &str,
@@ -485,84 +485,86 @@ fn mask_pipeline(
     layout: &wgpu::PipelineLayout,
     buffers: &[Option<wgpu::VertexBufferLayout<'_>>],
 ) -> wgpu::RenderPipeline {
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("iletki-3d outline mask"),
-        layout: Some(layout),
-        vertex: wgpu::VertexState {
-            module: shader,
-            entry_point: Some(vertex),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            buffers,
-        },
-        fragment: Some(wgpu::FragmentState {
-            module: shader,
-            entry_point: Some(fragment),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            targets: &[Some(wgpu::ColorTargetState {
-                format: OUTLINE_MASK_FORMAT,
-                blend: None,
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-        }),
-        primitive: wgpu::PrimitiveState {
-            topology: wgpu::PrimitiveTopology::TriangleList,
-            cull_mode: None,
-            ..wgpu::PrimitiveState::default()
-        },
-        depth_stencil: None,
-        multisample: wgpu::MultisampleState {
-            count,
-            ..Default::default()
-        },
-        multiview_mask: None,
-        cache: None,
-    })
+    ctx.device
+        .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("iletki-3d outline mask"),
+            layout: Some(layout),
+            vertex: wgpu::VertexState {
+                module: shader,
+                entry_point: Some(vertex),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers,
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: shader,
+                entry_point: Some(fragment),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: OUTLINE_MASK_FORMAT,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..wgpu::PrimitiveState::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState {
+                count,
+                ..Default::default()
+            },
+            multiview_mask: None,
+            cache: ctx.pipeline_cache(),
+        })
 }
 
-fn pick_pipeline(
-    device: &wgpu::Device,
+fn pick_pipeline<W>(
+    ctx: &PrepareCtx<'_, W>,
     shader: &wgpu::ShaderModule,
     vertex: &str,
     fragment: &str,
     layout: &wgpu::PipelineLayout,
     buffers: &[Option<wgpu::VertexBufferLayout<'_>>],
 ) -> wgpu::RenderPipeline {
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("iletki-3d pick mesh"),
-        layout: Some(layout),
-        vertex: wgpu::VertexState {
-            module: shader,
-            entry_point: Some(vertex),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            buffers,
-        },
-        fragment: Some(wgpu::FragmentState {
-            module: shader,
-            entry_point: Some(fragment),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            targets: &[Some(wgpu::ColorTargetState {
-                format: PICK_ID_FORMAT,
-                blend: None,
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-        }),
-        primitive: wgpu::PrimitiveState {
-            topology: wgpu::PrimitiveTopology::TriangleList,
-            cull_mode: None,
-            ..wgpu::PrimitiveState::default()
-        },
-        depth_stencil: Some(wgpu::DepthStencilState {
-            format: DEPTH_FORMAT,
-            // An `Under` layer's picks never hide another layer's, as its colour never does.
-            depth_write_enabled: Some(depth_write::current()),
-            depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
-            stencil: wgpu::StencilState::default(),
-            bias: wgpu::DepthBiasState::default(),
-        }),
-        multisample: wgpu::MultisampleState::default(),
-        multiview_mask: None,
-        cache: None,
-    })
+    ctx.device
+        .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("iletki-3d pick mesh"),
+            layout: Some(layout),
+            vertex: wgpu::VertexState {
+                module: shader,
+                entry_point: Some(vertex),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers,
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: shader,
+                entry_point: Some(fragment),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: PICK_ID_FORMAT,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..wgpu::PrimitiveState::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                // An `Under` layer's picks never hide another layer's, as its colour never does.
+                depth_write_enabled: Some(depth_write::current()),
+                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: ctx.pipeline_cache(),
+        })
 }
 
 impl StorageSelectPipelines {
@@ -2364,7 +2366,7 @@ impl PackedPipelines {
                     let mask_buffers = [Some(vertex_layout.position()), Some(rep_slot_layout)];
                     if want_m1 && let Some(sh) = self.shader.as_ref() {
                         rep.mask = Some(mask_pipeline(
-                            ctx.device,
+                            ctx,
                             sh,
                             "vs_mask_storage",
                             "fs_mask",
@@ -2375,7 +2377,7 @@ impl PackedPipelines {
                     }
                     if want_m4 && let Some(sh) = self.shader.as_ref() {
                         rep.multisampled_mask = Some(mask_pipeline(
-                            ctx.device,
+                            ctx,
                             sh,
                             "vs_mask_storage",
                             "fs_mask",
@@ -2395,7 +2397,7 @@ impl PackedPipelines {
                             SectionAa::Raster => ("vs_mask_storage_raster", "fs_mask_unclipped"),
                         };
                         rep.section_mask = Some(mask_pipeline(
-                            ctx.device,
+                            ctx,
                             sh,
                             vertex,
                             fragment,
@@ -2437,7 +2439,7 @@ impl PackedPipelines {
                 };
                 if want_m1 && let Some(sh) = self.shader.as_ref() {
                     self.mask = Some(mask_pipeline(
-                        ctx.device,
+                        ctx,
                         sh,
                         mask_vs,
                         "fs_mask",
@@ -2448,7 +2450,7 @@ impl PackedPipelines {
                 }
                 if want_m4 && let Some(sh) = self.shader.as_ref() {
                     self.multisampled_mask = Some(mask_pipeline(
-                        ctx.device,
+                        ctx,
                         sh,
                         mask_vs,
                         "fs_mask",
@@ -2475,7 +2477,7 @@ impl PackedPipelines {
                         }
                     };
                     self.section_mask = Some(mask_pipeline(
-                        ctx.device,
+                        ctx,
                         sh,
                         vertex,
                         fragment,
@@ -2512,7 +2514,7 @@ impl PackedPipelines {
                 ];
                 if want_clipped && let Some(sh) = self.shader.as_ref() {
                     self.pick = Some(pick_pipeline(
-                        ctx.device,
+                        ctx,
                         sh,
                         pick_vs,
                         "fs_pick",
@@ -2522,7 +2524,7 @@ impl PackedPipelines {
                 }
                 if want_unclipped && let Some(sh) = self.shader.as_ref() {
                     self.pick_unclipped = Some(pick_pipeline(
-                        ctx.device,
+                        ctx,
                         sh,
                         pick_vs,
                         "fs_pick_unclipped",
@@ -3066,7 +3068,7 @@ impl ScenePipelines {
                     let pick_buffers = [Some(self.vertex_layout.position()), Some(pick_layout)];
                     if want_p {
                         self.pick = Some(pick_pipeline(
-                            ctx.device,
+                            ctx,
                             sh,
                             "vs_mesh_pick",
                             "fs_pick",
@@ -3076,7 +3078,7 @@ impl ScenePipelines {
                     }
                     if want_pu {
                         self.pick_unclipped = Some(pick_pipeline(
-                            ctx.device,
+                            ctx,
                             sh,
                             "vs_mesh_pick",
                             "fs_pick_unclipped",
@@ -3108,7 +3110,7 @@ impl ScenePipelines {
                 let _profile = iletki_wgpu::profiling::scope("pipelines.direct_pick_mask");
                 if want_m1 && let Some(sh) = self.direct_shader.as_ref() {
                     self.mask = Some(mask_pipeline(
-                        ctx.device,
+                        ctx,
                         sh,
                         "vs_mask",
                         "fs_mask",
@@ -3119,7 +3121,7 @@ impl ScenePipelines {
                 }
                 if want_m4 && let Some(sh) = self.direct_shader.as_ref() {
                     self.multisampled_mask = Some(mask_pipeline(
-                        ctx.device,
+                        ctx,
                         sh,
                         "vs_mask",
                         "fs_mask",
@@ -3138,7 +3140,7 @@ impl ScenePipelines {
                     };
                     let sec = self.section.get_or_insert_with(SectionPipelines::default);
                     sec.multisampled_mask = Some(mask_pipeline(
-                        ctx.device,
+                        ctx,
                         sh,
                         vs,
                         fs,
@@ -3270,7 +3272,7 @@ impl ScenePipelines {
             });
         let face_layout = self.vertex_layout.buffers();
         let single = mask_pipeline(
-            ctx.device,
+            ctx,
             &shader,
             "vs_mask",
             "fs_mask",
@@ -3280,7 +3282,7 @@ impl ScenePipelines {
         );
         let multisampled = (self.msaa == 4).then(|| {
             mask_pipeline(
-                ctx.device,
+                ctx,
                 &shader,
                 "vs_mask",
                 "fs_mask",

@@ -205,7 +205,7 @@ impl CadSnapOverlayLayer {
                     ..wgpu::MultisampleState::default()
                 },
                 multiview_mask: None,
-                cache: None,
+                cache: ctx.pipeline_cache(),
             });
         self.gpu = Some(SnapOverlayGpu {
             color_format: ctx.color_format,

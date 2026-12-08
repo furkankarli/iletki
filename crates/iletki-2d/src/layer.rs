@@ -941,7 +941,7 @@ impl Scene2DLayer {
                         ..wgpu::MultisampleState::default()
                     },
                     multiview_mask: None,
-                    cache: None,
+                    cache: ctx.pipeline_cache(),
                 })
         };
 

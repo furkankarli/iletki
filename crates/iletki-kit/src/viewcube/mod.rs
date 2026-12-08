@@ -385,7 +385,7 @@ impl ViewCubeLayer {
                     ..wgpu::MultisampleState::default()
                 },
                 multiview_mask: None,
-                cache: None,
+                cache: ctx.pipeline_cache(),
             });
 
         let label_pipe = ctx
@@ -425,7 +425,7 @@ impl ViewCubeLayer {
                     ..wgpu::MultisampleState::default()
                 },
                 multiview_mask: None,
-                cache: None,
+                cache: ctx.pipeline_cache(),
             });
 
         self.gpu = Some(ViewCubeGpu {

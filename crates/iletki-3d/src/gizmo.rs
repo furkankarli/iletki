@@ -255,7 +255,7 @@ impl TransformGizmoLayer {
                     ..wgpu::MultisampleState::default()
                 },
                 multiview_mask: None,
-                cache: None,
+                cache: ctx.pipeline_cache(),
             });
 
         let pick_pipe = ctx
@@ -289,7 +289,7 @@ impl TransformGizmoLayer {
                 }),
                 multisample: wgpu::MultisampleState::default(),
                 multiview_mask: None,
-                cache: None,
+                cache: ctx.pipeline_cache(),
             });
 
         self.gpu = Some(GizmoGpu {

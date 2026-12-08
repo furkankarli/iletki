@@ -237,7 +237,7 @@ impl OitPipelines {
                             ..wgpu::MultisampleState::default()
                         },
                         multiview_mask: None,
-                        cache: None,
+                        cache: ctx.pipeline_cache(),
                     })
             };
 
@@ -522,7 +522,7 @@ impl OitPipelines {
                     ..wgpu::MultisampleState::default()
                 },
                 multiview_mask: None,
-                cache: None,
+                cache: ctx.pipeline_cache(),
             });
 
         Self {

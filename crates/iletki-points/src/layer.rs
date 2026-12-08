@@ -257,8 +257,14 @@ impl Pipelines {
             ctx.msaa_samples,
             PointShape::Circle,
             false,
+            ctx.pipeline_cache(),
         );
-        let pick_pipeline = Self::create_pick_pipeline(ctx.device, &pipeline_layout, &color_shader);
+        let pick_pipeline = Self::create_pick_pipeline(
+            ctx.device,
+            &pipeline_layout,
+            &color_shader,
+            ctx.pipeline_cache(),
+        );
 
         Self {
             color_format: ctx.color_format,
@@ -301,6 +307,7 @@ impl Pipelines {
                 ctx.msaa_samples,
                 shape,
                 with_select_mrt,
+                ctx.pipeline_cache(),
             ));
         }
     }
@@ -354,6 +361,7 @@ impl Pipelines {
         msaa_samples: u32,
         shape: PointShape,
         with_select_mrt: bool,
+        cache: Option<&wgpu::PipelineCache>,
     ) -> wgpu::RenderPipeline {
         const POINT_ATTRS: [wgpu::VertexAttribute; 3] =
             wgpu::vertex_attr_array![0 => Float32x3, 1 => Unorm8x4, 2 => Float32];
@@ -441,7 +449,7 @@ impl Pipelines {
                 alpha_to_coverage_enabled: false,
             },
             multiview_mask: None,
-            cache: None,
+            cache,
         })
     }
 
@@ -449,6 +457,7 @@ impl Pipelines {
         device: &wgpu::Device,
         layout: &wgpu::PipelineLayout,
         module: &wgpu::ShaderModule,
+        cache: Option<&wgpu::PipelineCache>,
     ) -> wgpu::RenderPipeline {
         const POS_ATTR: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![0 => Float32x3];
         const PICK_ATTR: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![3 => Uint32x2];
@@ -498,7 +507,7 @@ impl Pipelines {
             }),
             multisample: wgpu::MultisampleState::default(),
             multiview_mask: None,
-            cache: None,
+            cache,
         })
     }
 }
@@ -859,8 +868,8 @@ impl PointCloud3DLayer {
             return;
         }
         self.views.clear();
-        self.cull_pipelines =
-            crate::gpu_cull::supports(ctx.device).then(|| CullPipelines::new(ctx.device));
+        self.cull_pipelines = crate::gpu_cull::supports(ctx.device)
+            .then(|| CullPipelines::new(ctx.device, ctx.pipeline_cache()));
         self.leaf_table = None;
         self.leaf_table_dirty = true;
         let mut built = Pipelines::build(ctx, &self.lut_bytes, self.lut_revision);

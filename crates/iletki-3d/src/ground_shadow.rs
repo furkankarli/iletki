@@ -617,7 +617,7 @@ impl MaskPipelines {
         }
     }
 
-    fn ensure_direct(&mut self, device: &wgpu::Device) {
+    fn ensure_direct(&mut self, device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) {
         if self.direct_pipeline.is_some() {
             return;
         }
@@ -664,7 +664,7 @@ impl MaskPipelines {
                 depth_stencil: None,
                 multisample: wgpu::MultisampleState::default(),
                 multiview_mask: None,
-                cache: None,
+                cache,
             },
         ));
     }
@@ -675,6 +675,7 @@ impl MaskPipelines {
         storage_bgl: &wgpu::BindGroupLayout,
         need_normal: bool,
         need_repeated: bool,
+        cache: Option<&wgpu::PipelineCache>,
     ) {
         let want_normal = need_normal && self.storage_pipeline.is_none();
         let want_repeated = need_repeated && self.storage_repeated_pipeline.is_none();
@@ -734,7 +735,7 @@ impl MaskPipelines {
                 depth_stencil: None,
                 multisample: wgpu::MultisampleState::default(),
                 multiview_mask: None,
-                cache: None,
+                cache,
             })
         };
         if want_normal {
@@ -751,7 +752,7 @@ impl MaskPipelines {
         }
     }
 
-    fn ensure_blur(&mut self, device: &wgpu::Device) {
+    fn ensure_blur(&mut self, device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) {
         if self.blur_pipeline.is_some() {
             return;
         }
@@ -790,7 +791,7 @@ impl MaskPipelines {
                 depth_stencil: None,
                 multisample: wgpu::MultisampleState::default(),
                 multiview_mask: None,
-                cache: None,
+                cache,
             }),
         );
     }
@@ -873,7 +874,11 @@ impl QuadPipelines {
         }
     }
 
-    fn ensure_plain_pipeline(&mut self, device: &wgpu::Device) {
+    fn ensure_plain_pipeline(
+        &mut self,
+        device: &wgpu::Device,
+        cache: Option<&wgpu::PipelineCache>,
+    ) {
         if self.pipeline.is_some() {
             return;
         }
@@ -914,12 +919,16 @@ impl QuadPipelines {
                     ..wgpu::MultisampleState::default()
                 },
                 multiview_mask: None,
-                cache: None,
+                cache,
             }),
         );
     }
 
-    fn ensure_select_pipeline(&mut self, device: &wgpu::Device) {
+    fn ensure_select_pipeline(
+        &mut self,
+        device: &wgpu::Device,
+        cache: Option<&wgpu::PipelineCache>,
+    ) {
         if self.select_pipeline.is_some() {
             return;
         }
@@ -967,7 +976,7 @@ impl QuadPipelines {
                     ..wgpu::MultisampleState::default()
                 },
                 multiview_mask: None,
-                cache: None,
+                cache,
             },
         ));
     }
@@ -1078,9 +1087,9 @@ impl GroundShadows {
         }
         if let Some(qp) = self.quad_pipelines.as_mut() {
             if ctx.selection_id_attachment() {
-                qp.ensure_select_pipeline(ctx.device);
+                qp.ensure_select_pipeline(ctx.device, ctx.pipeline_cache());
             } else {
-                qp.ensure_plain_pipeline(ctx.device);
+                qp.ensure_plain_pipeline(ctx.device, ctx.pipeline_cache());
             }
         }
 
@@ -1196,17 +1205,19 @@ impl GroundShadows {
                     caster_list.iter().filter(|c| c.vertex_buf.is_direct()),
                 );
                 if let Some(mask_pl) = self.mask_pipelines.as_mut() {
+                    let cache = ctx.pipeline_cache();
                     mask_pl.ensure_storage(
                         ctx.device,
                         storage_bgl,
                         need_normal_storage,
                         need_repeated_storage,
+                        cache,
                     );
                     if !self.direct_draws.is_empty() {
-                        mask_pl.ensure_direct(ctx.device);
+                        mask_pl.ensure_direct(ctx.device, cache);
                     }
                     if clean.blur_texels > 0.0 {
-                        mask_pl.ensure_blur(ctx.device);
+                        mask_pl.ensure_blur(ctx.device, cache);
                     }
                 }
             } else {
@@ -1218,11 +1229,12 @@ impl GroundShadows {
                     caster_list.iter(),
                 );
                 if let Some(mask_pl) = self.mask_pipelines.as_mut() {
+                    let cache = ctx.pipeline_cache();
                     if !self.direct_draws.is_empty() {
-                        mask_pl.ensure_direct(ctx.device);
+                        mask_pl.ensure_direct(ctx.device, cache);
                     }
                     if clean.blur_texels > 0.0 {
-                        mask_pl.ensure_blur(ctx.device);
+                        mask_pl.ensure_blur(ctx.device, cache);
                     }
                 }
             }

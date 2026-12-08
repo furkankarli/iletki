@@ -5856,14 +5856,15 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
             if self.gpu_cull_pipelines.is_none() {
                 #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
                 let _profile = iletki_wgpu::profiling::scope("scene.gpu_cull_pipelines");
-                self.gpu_cull_pipelines = Some(GpuCullPipelines::new(ctx.device));
+                self.gpu_cull_pipelines =
+                    Some(GpuCullPipelines::new(ctx.device, ctx.pipeline_cache()));
             }
             if self.hidden_edges_active()
                 && let Some(pipelines) = self.gpu_cull_pipelines.as_mut()
             {
                 #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
                 let _profile = iletki_wgpu::profiling::scope("scene.gpu_cull_pipelines");
-                pipelines.ensure_hidden(ctx.device);
+                pipelines.ensure_hidden(ctx.device, ctx.pipeline_cache());
             }
             if self.gpu_cull_built_rev != self.geometry_revision {
                 #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]

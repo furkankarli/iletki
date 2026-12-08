@@ -378,7 +378,7 @@ impl EdlPipelines {
                     depth_stencil: None,
                     multisample: wgpu::MultisampleState::default(),
                     multiview_mask: None,
-                    cache: None,
+                    cache: ctx.pipeline_cache(),
                 });
             Some(MsaaResolvePipeline { layout, pipeline })
         } else {
@@ -446,7 +446,7 @@ impl EdlPipelines {
                 depth_stencil: None,
                 multisample: wgpu::MultisampleState::default(),
                 multiview_mask: None,
-                cache: None,
+                cache: ctx.pipeline_cache(),
             });
         Self {
             color_format: ctx.color_format,

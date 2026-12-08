@@ -182,7 +182,12 @@ struct Pipeline {
 }
 
 impl Pipeline {
-    fn build(device: &wgpu::Device, color: wgpu::TextureFormat, msaa: u32) -> Self {
+    fn build(
+        device: &wgpu::Device,
+        color: wgpu::TextureFormat,
+        msaa: u32,
+        cache: Option<&wgpu::PipelineCache>,
+    ) -> Self {
         let multisampled = msaa > 1;
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("iletki-3d silhouette layout"),
@@ -255,7 +260,7 @@ impl Pipeline {
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
             multiview_mask: None,
-            cache: None,
+            cache,
         });
         Self {
             key: (color, msaa),
@@ -301,6 +306,7 @@ impl Silhouettes {
                 ctx.device,
                 ctx.color_format,
                 ctx.msaa_samples,
+                ctx.pipeline_cache(),
             ));
             for view in self.views.values_mut() {
                 view.group = None;

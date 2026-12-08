@@ -531,7 +531,7 @@ impl TechnicalEdgePipeline {
                 ..wgpu::MultisampleState::default()
             },
             multiview_mask: None,
-            cache: None,
+            cache: ctx.pipeline_cache(),
         });
         Self { layout, pipeline }
     }
@@ -941,7 +941,7 @@ impl StylePipelines {
                             ..wgpu::MultisampleState::default()
                         },
                         multiview_mask: None,
-                        cache: None,
+                        cache: ctx.pipeline_cache(),
                     })
             };
 
@@ -1036,7 +1036,7 @@ impl StylePipelines {
                         ..wgpu::MultisampleState::default()
                     },
                     multiview_mask: None,
-                    cache: None,
+                    cache: ctx.pipeline_cache(),
                 });
             StylePipelineSet {
                 opaque,

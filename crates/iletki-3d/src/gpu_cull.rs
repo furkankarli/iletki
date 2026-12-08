@@ -672,7 +672,7 @@ struct HiddenCullPipelines {
 }
 
 impl HiddenCullPipelines {
-    fn new(device: &wgpu::Device) -> Self {
+    fn new(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
         let entry = |binding, ty, min_bytes: u64| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::COMPUTE,
@@ -724,7 +724,7 @@ impl HiddenCullPipelines {
                 module: &module,
                 entry_point: Some(entry),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
-                cache: None,
+                cache,
             })
         };
         Self {
@@ -739,7 +739,7 @@ impl HiddenCullPipelines {
 }
 
 impl GpuCullPipelines {
-    pub(crate) fn new(device: &wgpu::Device) -> Self {
+    pub(crate) fn new(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
         let storage_entry = |binding, read_only, min_bytes| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::COMPUTE,
@@ -806,7 +806,7 @@ impl GpuCullPipelines {
                 module: &p1_mod,
                 entry_point: Some(entry),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
-                cache: None,
+                cache,
             })
         };
         let phase1_count_pipeline = make_p1("iletki-3d gpu cull phase1 count", "cull_phase1_count");
@@ -822,7 +822,7 @@ impl GpuCullPipelines {
             module: &p2_mod,
             entry_point: Some("cull_phase2"),
             compilation_options: wgpu::PipelineCompilationOptions::default(),
-            cache: None,
+            cache,
         });
 
         Self {
@@ -838,9 +838,13 @@ impl GpuCullPipelines {
     }
 
     /// Makes the hidden-edge pipelines, once.
-    pub(crate) fn ensure_hidden(&mut self, device: &wgpu::Device) {
+    pub(crate) fn ensure_hidden(
+        &mut self,
+        device: &wgpu::Device,
+        cache: Option<&wgpu::PipelineCache>,
+    ) {
         if self.hidden.is_none() {
-            self.hidden = Some(HiddenCullPipelines::new(device));
+            self.hidden = Some(HiddenCullPipelines::new(device, cache));
         }
     }
 }

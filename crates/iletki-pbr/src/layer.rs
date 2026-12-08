@@ -404,6 +404,7 @@ impl ColorVariantGroup {
         has_clips: bool,
         backface_culling: bool,
         cull_face: PbrCullFace,
+        cache: Option<&wgpu::PipelineCache>,
     ) {
         let (slot, fs_entry, cull_mode) = if has_clips {
             (&mut self.clipped, "fs_main_clipped", None)
@@ -436,6 +437,7 @@ impl ColorVariantGroup {
                 msaa_samples,
                 with_select_mrt,
                 is_storage,
+                cache,
             ));
         }
     }
@@ -608,6 +610,7 @@ impl ModePipelines {
         select_mrt: bool,
         backface_culling: bool,
         cull_face: PbrCullFace,
+        cache: Option<&wgpu::PipelineCache>,
     ) {
         let use_flat = flat && self.flat_support.is_some();
         if use_flat {
@@ -630,6 +633,7 @@ impl ModePipelines {
                     has_clips,
                     backface_culling,
                     cull_face,
+                    cache,
                 );
             }
         } else {
@@ -652,12 +656,19 @@ impl ModePipelines {
                     has_clips,
                     backface_culling,
                     cull_face,
+                    cache,
                 );
             }
         }
     }
 
-    fn ensure_pick(&mut self, device: &wgpu::Device, varying_picks: bool, has_clips: bool) {
+    fn ensure_pick(
+        &mut self,
+        device: &wgpu::Device,
+        varying_picks: bool,
+        has_clips: bool,
+        cache: Option<&wgpu::PipelineCache>,
+    ) {
         let already = match (varying_picks, has_clips) {
             (false, false) => self.pick_uniform_unclipped.is_some(),
             (false, true) => self.pick_uniform_clipped.is_some(),
@@ -678,6 +689,7 @@ impl ModePipelines {
             varying_picks,
             has_clips,
             self.is_storage,
+            cache,
         );
         match (varying_picks, has_clips) {
             (false, false) => self.pick_uniform_unclipped = Some(pl),
@@ -687,7 +699,12 @@ impl ModePipelines {
         }
     }
 
-    fn ensure_shadow(&mut self, device: &wgpu::Device, want_instanced: bool) {
+    fn ensure_shadow(
+        &mut self,
+        device: &wgpu::Device,
+        want_instanced: bool,
+        cache: Option<&wgpu::PipelineCache>,
+    ) {
         let instanced = want_instanced && self.supports_shadow_instanced;
         let already = if instanced {
             self.shadow_instanced.is_some()
@@ -707,6 +724,7 @@ impl ModePipelines {
             sh,
             self.is_storage,
             instanced,
+            cache,
         );
         if instanced {
             self.shadow_instanced = Some(pl);
@@ -760,6 +778,7 @@ fn create_color_pipeline(
     msaa_samples: u32,
     with_select_mrt: bool,
     is_storage: bool,
+    cache: Option<&wgpu::PipelineCache>,
 ) -> wgpu::RenderPipeline {
     const POS_ATTR: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![0 => Float32x3];
     const SHADE_ATTRS: [wgpu::VertexAttribute; 4] = wgpu::vertex_attr_array![
@@ -846,7 +865,7 @@ fn create_color_pipeline(
             alpha_to_coverage_enabled: false,
         },
         multiview_mask: None,
-        cache: None,
+        cache,
     })
 }
 
@@ -857,6 +876,7 @@ fn build_pick_pipeline(
     varying_picks: bool,
     has_clips: bool,
     is_storage: bool,
+    cache: Option<&wgpu::PipelineCache>,
 ) -> wgpu::RenderPipeline {
     const POS_ATTR: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![0 => Float32x3];
     const SLOT_ATTR: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![5 => Uint32];
@@ -929,7 +949,7 @@ fn build_pick_pipeline(
         }),
         multisample: wgpu::MultisampleState::default(),
         multiview_mask: None,
-        cache: None,
+        cache,
     })
 }
 
@@ -939,6 +959,7 @@ fn build_shadow_pipeline(
     module: &wgpu::ShaderModule,
     is_storage: bool,
     instanced_slot: bool,
+    cache: Option<&wgpu::PipelineCache>,
 ) -> wgpu::RenderPipeline {
     const POS_ATTR: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![0 => Float32x3];
     const SLOT_ATTR: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![5 => Uint32];
@@ -994,11 +1015,14 @@ fn build_shadow_pipeline(
         }),
         multisample: wgpu::MultisampleState::default(),
         multiview_mask: None,
-        cache: None,
+        cache,
     })
 }
 
-fn build_shadow_clear_pipeline(device: &wgpu::Device) -> wgpu::RenderPipeline {
+fn build_shadow_clear_pipeline(
+    device: &wgpu::Device,
+    cache: Option<&wgpu::PipelineCache>,
+) -> wgpu::RenderPipeline {
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("iletki-pbr shadow clear shader"),
         source: wgpu::ShaderSource::Wgsl(SHADOW_CLEAR_WGSL.into()),
@@ -1033,7 +1057,7 @@ fn build_shadow_clear_pipeline(device: &wgpu::Device) -> wgpu::RenderPipeline {
         }),
         multisample: wgpu::MultisampleState::default(),
         multiview_mask: None,
-        cache: None,
+        cache,
     })
 }
 
@@ -1293,15 +1317,15 @@ impl Pipelines {
         }
     }
 
-    fn ensure_gpu_cull(&mut self, device: &wgpu::Device) {
+    fn ensure_gpu_cull(&mut self, device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) {
         if self.gpu_cull_supported && self.gpu_cull.is_none() {
-            self.gpu_cull = Some(PbrCullPipelines::new(device));
+            self.gpu_cull = Some(PbrCullPipelines::new(device, cache));
         }
     }
 
-    fn ensure_shadow_clear(&mut self, device: &wgpu::Device) {
+    fn ensure_shadow_clear(&mut self, device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) {
         if self.shadow_clear.is_none() {
-            self.shadow_clear = Some(build_shadow_clear_pipeline(device));
+            self.shadow_clear = Some(build_shadow_clear_pipeline(device, cache));
         }
     }
 
@@ -2439,7 +2463,7 @@ impl<W> ViewportLayer<W> for PbrScene3DLayer {
             && let Some(p) = self.pipelines.as_mut()
         {
             let _profile = crate::trace::scope("pbr.pipelines");
-            p.ensure_gpu_cull(ctx.device);
+            p.ensure_gpu_cull(ctx.device, ctx.pipeline_cache());
         }
         self.ensure_gpu_cull_scene(ctx.device);
 
@@ -2959,8 +2983,9 @@ impl<W> ViewportLayer<W> for PbrScene3DLayer {
         // Lazily compile only the exact PBR pipelines demanded by this frame.
         if let (Some(p), Some(view)) = (self.pipelines.as_mut(), self.views.get(view_idx)) {
             let _profile = crate::trace::scope("pbr.pipelines");
+            let cache = ctx.pipeline_cache();
             if shadows_active && csm_dirty_mask != 0 && csm_preserve_cached {
-                p.ensure_shadow_clear(ctx.device);
+                p.ensure_shadow_clear(ctx.device, cache);
             }
             let mode = if use_storage {
                 p.storage_mode.as_mut()
@@ -2982,10 +3007,10 @@ impl<W> ViewportLayer<W> for PbrScene3DLayer {
                         }
                     }
                     if need_uniform {
-                        mode.ensure_pick(ctx.device, false, has_clips);
+                        mode.ensure_pick(ctx.device, false, has_clips, cache);
                     }
                     if need_varying {
-                        mode.ensure_pick(ctx.device, true, has_clips);
+                        mode.ensure_pick(ctx.device, true, has_clips, cache);
                     }
                 } else if gpu_cull_active {
                     if let Some(scene) = self.gpu_cull_scene.as_ref() {
@@ -3003,6 +3028,7 @@ impl<W> ViewportLayer<W> for PbrScene3DLayer {
                                 select_mrt,
                                 self.backface_culling,
                                 bk.cull_face,
+                                cache,
                             );
                         }
                     }
@@ -3018,14 +3044,15 @@ impl<W> ViewportLayer<W> for PbrScene3DLayer {
                             select_mrt,
                             self.backface_culling,
                             d.cull_face,
+                            cache,
                         );
                     }
                 }
                 if shadows_active && csm_dirty_mask != 0 {
                     if gpu_csm_active {
-                        mode.ensure_shadow(ctx.device, mode.supports_shadow_instanced);
+                        mode.ensure_shadow(ctx.device, mode.supports_shadow_instanced, cache);
                     } else if view.shadow_draws.iter().any(|l| !l.is_empty()) {
-                        mode.ensure_shadow(ctx.device, false);
+                        mode.ensure_shadow(ctx.device, false, cache);
                     }
                 }
             }

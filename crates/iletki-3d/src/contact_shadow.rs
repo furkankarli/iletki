@@ -265,7 +265,12 @@ struct ContactShadowPipeline {
 }
 
 impl ContactShadowPipeline {
-    fn new(device: &wgpu::Device, format: wgpu::TextureFormat, multisampled: bool) -> Self {
+    fn new(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        multisampled: bool,
+        cache: Option<&wgpu::PipelineCache>,
+    ) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("iletki-3d contact shadow layout"),
             entries: &[
@@ -345,7 +350,7 @@ impl ContactShadowPipeline {
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
             multiview_mask: None,
-            cache: None,
+            cache,
         });
         Self {
             format,
@@ -410,6 +415,7 @@ impl ContactShadows {
                 ctx.device,
                 ctx.color_format,
                 multisampled,
+                ctx.pipeline_cache(),
             ));
             self.views.clear();
         }
