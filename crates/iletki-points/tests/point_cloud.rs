@@ -439,11 +439,153 @@ fn point_and_edl_passes_report_gpu_timings_without_changing_the_image() {
     let after = host.readback_rgba_blocking(&device, &queue).unwrap();
 
     let labels: Vec<&str> = capture.gpu.iter().map(|(label, _)| *label).collect();
-    for wanted in ["iletki-points splats", "iletki-points edl pass"] {
+    for wanted in [
+        "iletki-points splats",
+        "iletki-points edl depth",
+        "iletki-points edl pass",
+    ] {
         assert!(
             labels.contains(&wanted),
             "missing GPU timing {wanted:?} in {labels:?}"
         );
     }
     assert_eq!(before.pixels, after.pixels, "a capture changed the image");
+}
+
+#[test]
+fn circle_and_square_gpu_cull_and_ortho_edl_resize_work_cleanly() {
+    let instance =
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    let Ok(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::LowPower,
+        ..wgpu::RequestAdapterOptions::default()
+    })) else {
+        return;
+    };
+    let wanted = wgpu::Features::MULTI_DRAW_INDIRECT_COUNT
+        | wgpu::Features::INDIRECT_FIRST_INSTANCE
+        | wgpu::Features::DEPTH32FLOAT_STENCIL8;
+    let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("iletki-points p4 regression device"),
+        required_features: adapter.features() & wanted,
+        required_limits: adapter.limits(),
+        ..wgpu::DeviceDescriptor::default()
+    })) else {
+        return;
+    };
+    let is_gl = adapter.get_info().backend == wgpu::Backend::Gl;
+
+    // Step wall split across 6 chunks (>32 octree leaves total) so GPU `multi_draw_indirect_count`
+    // and CPU fallback paths are both exercised alongside 1x/4x Ortho EDL + resize.
+    let mut chunks = Vec::new();
+    for strip in 0..6 {
+        let mut cloud = PointCloud::at_origin(Vec3::ZERO);
+        let z0 = -2.0 + f64::from(strip) * (4.0 / 6.0);
+        let z1 = z0 + (4.0 / 6.0);
+        for iy in 0..70 {
+            for ix in 0..160 {
+                let x = (f64::from(ix) / 159.0 - 0.5) * 6.0;
+                let z = z0 + (f64::from(iy) / 69.0) * (z1 - z0);
+                cloud.push_point(Vec3::new(x, 4.0, z), [200, 180, 160, 255], PickId::NONE);
+                if x <= 0.0 {
+                    cloud.push_point(Vec3::new(x, 0.0, z), [200, 180, 160, 255], PickId::NONE);
+                }
+            }
+        }
+        chunks.push(cloud);
+    }
+
+    for (msaa, fmt) in [
+        (1u32, wgpu::TextureFormat::Rgba8Unorm),
+        (4u32, wgpu::TextureFormat::Rgba8Unorm),
+        (4u32, wgpu::TextureFormat::Rgba8UnormSrgb),
+    ] {
+        let mut layer = PointCloud3DLayer::new(12);
+        for c in &chunks {
+            layer.insert(c.clone());
+        }
+        let mut host = ViewportHost::new_with_adapter(
+            &device,
+            &adapter,
+            ViewportConfig {
+                color_format: fmt,
+                msaa_samples: msaa,
+                clear_color: [0.05, 0.07, 0.11, 1.0],
+                upload_budget: UploadBudget::UNLIMITED,
+                initial_px: [200, 140],
+                ..ViewportConfig::default()
+            },
+        )
+        .unwrap();
+        *host.camera_mut() = Camera::ortho_3d(
+            Vec3::new(0.0, -5.5, 0.0),
+            Vec3::new(0.0, 2.0, 0.0),
+            Vec3::Z,
+            6.0,
+            0.1,
+            40.0,
+        );
+
+        let render = |host: &mut ViewportHost, layer: &mut PointCloud3DLayer| {
+            let mut enc = device.create_command_encoder(&Default::default());
+            host.render_to_texture(&device, &queue, &mut enc, &(), &mut [layer]);
+            queue.submit([enc.finish()]);
+            host.readback_rgba_blocking(&device, &queue).unwrap()
+        };
+
+        // Switch Circle -> Square -> Circle and compare GPU cull vs CPU cull bit-exactness.
+        for shape in [PointShape::Circle, PointShape::Square, PointShape::Circle] {
+            layer.set_config(PointCloudConfig {
+                shape,
+                size: PointSizeMode::Pixels(5.0),
+                lod_point_budget: None,
+            });
+            layer.set_gpu_culling_enabled(true);
+            let gpu_img = render(&mut host, &mut layer);
+            assert!(
+                layer.leaf_count() >= 32,
+                "expected >=32 octree leaves to exercise GPU cull path, got {}",
+                layer.leaf_count()
+            );
+            layer.set_gpu_culling_enabled(false);
+            let cpu_img = render(&mut host, &mut layer);
+            assert_eq!(
+                gpu_img.pixels, cpu_img.pixels,
+                "msaa={msaa} fmt={fmt:?} shape={shape:?}: GPU and CPU cull images must match"
+            );
+        }
+
+        // Enable Ortho3D EDL, verify step darkening and background preservation, then resize
+        // viewport to confirm the MSAA log-depth target reallocates cleanly.
+        layer.set_gpu_culling_enabled(true);
+        layer.set_config(PointCloudConfig {
+            shape: PointShape::Circle,
+            size: PointSizeMode::Pixels(5.0),
+            lod_point_budget: None,
+        });
+        let base_img = render(&mut host, &mut layer);
+        layer.set_edl(EdlConfig::with_strength(2.5, 2.0));
+        let edl_img = render(&mut host, &mut layer);
+        assert_eq!(base_img.pixel(3, 3), edl_img.pixel(3, 3));
+        if !is_gl {
+            let mut max_drop = 0i32;
+            for x in 90..115 {
+                let b = base_img.pixel(x, 70).unwrap();
+                let e = edl_img.pixel(x, 70).unwrap();
+                max_drop = max_drop.max(i32::from(b[0]) - i32::from(e[0]));
+            }
+            assert!(
+                max_drop > 20,
+                "msaa={msaa} fmt={fmt:?}: Ortho3D EDL must darken depth step (max_drop={max_drop})"
+            );
+        }
+
+        // Resize viewport and re-render with EDL active, then toggle EDL off.
+        host.resize(&device, [256, 176], 1.0);
+        let resized = render(&mut host, &mut layer);
+        assert_eq!(resized.width, 256);
+        assert_eq!(resized.height, 176);
+        layer.set_edl(EdlConfig::default());
+        let _ = render(&mut host, &mut layer);
+    }
 }
