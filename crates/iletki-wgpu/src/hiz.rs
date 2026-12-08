@@ -471,6 +471,28 @@ impl HiZPyramid {
     }
 
     pub(crate) fn encode(&self, encoder: &mut wgpu::CommandEncoder) {
+        if !crate::trace::active() {
+            if self.passes.is_empty() {
+                return;
+            }
+            // Coalesce depth + mip dispatches into a single compute pass when not capturing
+            // per-dispatch GPU timestamps to cut CommandEncoder::finish() overhead.
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("iletki hiz pyramid"),
+                timestamp_writes: None,
+            });
+            for dispatch in &self.passes {
+                let [wg_x, wg_y] = dispatch.workgroups;
+                pass.set_pipeline(if dispatch.is_depth {
+                    &self.depth_pipeline
+                } else {
+                    &self.downsample_pipeline
+                });
+                pass.set_bind_group(0, &dispatch.bind_group, &[]);
+                pass.dispatch_workgroups(wg_x, wg_y, 1);
+            }
+            return;
+        }
         for (idx, dispatch) in self.passes.iter().enumerate() {
             let gpu_timer = if idx == 0 {
                 crate::trace::pass("iletki hiz depth")
