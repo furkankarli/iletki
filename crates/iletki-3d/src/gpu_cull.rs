@@ -1378,6 +1378,20 @@ impl GpuCullScene {
         }
     }
 
+    /// Replays only the GPU-culled 1 px edge buckets (used when visible edges are deferred after
+    /// hidden-edge compositing).
+    pub(crate) fn paint_phase2_edges(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        view: &GpuCullView,
+        storage_bg: &wgpu::BindGroup,
+        edge_pipelines: &PaintPipelines<'_>,
+    ) {
+        if self.has_edges {
+            self.paint_buckets(pass, view, storage_bg, edge_pipelines, BucketKind::Edge);
+        }
+    }
+
     /// Replays the GPU-culled edge buckets as indexed wide-edge quads ([`crate::wide_edges`]):
     /// each draw uses the shared `index_buf` (`[0, 1, 2, 0, 2, 3] + 4k`), and each page is bound
     /// at `@group(2)` by `page_group`.

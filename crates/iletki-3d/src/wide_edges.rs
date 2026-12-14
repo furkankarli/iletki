@@ -31,6 +31,161 @@ const PATTERN_BYTES_PER_SEGMENT: u64 = 24;
 /// Read-only storage buffers bound in the vertex stage (1 transform table + 3 edge buffers).
 const VERTEX_STORAGE_BINDINGS: u32 = 4;
 
+/// Offscreen coverage mask format for hidden-edge Max-blending compositing (`1 B/px`).
+pub(crate) const HIDDEN_MASK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
+
+const HIDDEN_COMPOSITE_WGSL: &str = r#"
+struct WideEdgeParams {
+    width_px: f32,
+    antialiased: f32,
+    interleaved: u32,
+    _pad: u32,
+    hidden_color: vec4<f32>,
+    hidden_width_px: f32,
+    dash_px: f32,
+    gap_px: f32,
+    _pad2: u32,
+};
+
+@group(1) @binding(0)
+var<uniform> wide_params: WideEdgeParams;
+
+@group(1) @binding(1)
+var hidden_mask_tex: texture_2d<f32>;
+
+@vertex
+fn vs_hidden_composite(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+    var pos = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0),
+    );
+    return vec4<f32>(pos[vid], 0.0, 1.0);
+}
+
+@fragment
+fn fs_hidden_composite(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let cov = textureLoad(hidden_mask_tex, vec2<i32>(frag_pos.xy), 0).r;
+    if (cov <= 0.0) {
+        discard;
+    }
+    let c = wide_params.hidden_color;
+    return vec4<f32>(iletki_color_to_target(c.rgb), c.a * cov);
+}
+"#;
+
+/// Per-viewport lazily allocated `R8Unorm` coverage mask target for hidden-edge compositing.
+pub(crate) struct ViewHiddenEdgeTargets {
+    allocated_px: [u32; 2],
+    msaa_samples: u32,
+    mask_msaa: Option<wgpu::TextureView>,
+    mask_resolved: wgpu::TextureView,
+    composite_bg: wgpu::BindGroup,
+}
+
+impl ViewHiddenEdgeTargets {
+    pub(crate) fn ensure<'a>(
+        slot: &'a mut Option<Self>,
+        device: &wgpu::Device,
+        composite_layout: &wgpu::BindGroupLayout,
+        params_buf: &wgpu::Buffer,
+        allocated_px: [u32; 2],
+        msaa_samples: u32,
+    ) -> &'a Self {
+        let rebuild = slot
+            .as_ref()
+            .is_none_or(|t| t.allocated_px != allocated_px || t.msaa_samples != msaa_samples);
+        if rebuild {
+            *slot = Some(Self::new(
+                device,
+                composite_layout,
+                params_buf,
+                allocated_px,
+                msaa_samples,
+            ));
+        }
+        slot.get_or_insert_with(|| {
+            Self::new(
+                device,
+                composite_layout,
+                params_buf,
+                allocated_px,
+                msaa_samples,
+            )
+        })
+    }
+
+    fn new(
+        device: &wgpu::Device,
+        composite_layout: &wgpu::BindGroupLayout,
+        params_buf: &wgpu::Buffer,
+        allocated_px: [u32; 2],
+        msaa_samples: u32,
+    ) -> Self {
+        let extent = wgpu::Extent3d {
+            width: allocated_px[0].max(1),
+            height: allocated_px[1].max(1),
+            depth_or_array_layers: 1,
+        };
+        let mask_resolved_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("iletki-3d hidden edge mask resolved"),
+            size: extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: HIDDEN_MASK_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let mask_resolved = mask_resolved_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let mask_msaa = (msaa_samples > 1).then(|| {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("iletki-3d hidden edge mask msaa"),
+                size: extent,
+                mip_level_count: 1,
+                sample_count: msaa_samples,
+                dimension: wgpu::TextureDimension::D2,
+                format: HIDDEN_MASK_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+            tex.create_view(&wgpu::TextureViewDescriptor::default())
+        });
+        let composite_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("iletki-3d hidden edge composite bg"),
+            layout: composite_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: params_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&mask_resolved),
+                },
+            ],
+        });
+        Self {
+            allocated_px,
+            msaa_samples,
+            mask_msaa,
+            mask_resolved,
+            composite_bg,
+        }
+    }
+
+    pub(crate) fn mask_views(&self) -> (&wgpu::TextureView, Option<&wgpu::TextureView>) {
+        match &self.mask_msaa {
+            Some(msaa) => (msaa, Some(&self.mask_resolved)),
+            None => (&self.mask_resolved, None),
+        }
+    }
+
+    pub(crate) fn composite_bind_group(&self) -> &wgpu::BindGroup {
+        &self.composite_bg
+    }
+}
+
 /// Returns whether `device` can run wide / hidden quad edges via vertex-stage storage reads.
 #[must_use]
 pub(crate) fn supports(device: &wgpu::Device) -> bool {
@@ -106,6 +261,8 @@ pub(crate) struct WideEdgeDemand {
     pub(crate) has_clips: bool,
     pub(crate) need_visible: bool,
     pub(crate) need_hidden: bool,
+    /// Render hidden edges through the offscreen `R8Unorm` Max-coverage mask + composite pass.
+    pub(crate) hidden_mask: bool,
     pub(crate) has_direct: bool,
     pub(crate) has_clip_exempt_direct: bool,
     pub(crate) has_pages: bool,
@@ -118,8 +275,12 @@ pub(crate) struct WideEdgePipelines {
     storage_parts: Option<(wgpu::ShaderModule, wgpu::PipelineLayout)>,
     pub(crate) plain: WideEdgeTargets,
     pub(crate) select: WideEdgeTargets,
-    /// Hidden edges ([`crate::HiddenEdgeStyle`]), lazily populated when hidden edges are enabled.
+    /// Inline hidden edges (used only by `DrawOrder::Over` overlay layers).
     pub(crate) hidden: (WideEdgeTargets, WideEdgeTargets),
+    /// Offscreen `R8Unorm` Max-blending hidden-edge coverage mask pipelines.
+    pub(crate) hidden_mask: WideEdgeTargets,
+    /// Single fullscreen composite pass applying `hidden_color * max_cov` before visible edges.
+    pub(crate) hidden_composite: Option<wgpu::RenderPipeline>,
 }
 
 /// What the pipelines were built for.
@@ -136,6 +297,7 @@ struct PipelineKey {
 /// `@group(2)` bind groups of its edge buffers and pipelines, all made on first use.
 pub(crate) struct WideEdges {
     layout: wgpu::BindGroupLayout,
+    composite_layout: wgpu::BindGroupLayout,
     params: wgpu::Buffer,
     params_value: Option<WideEdgeParamsGpu>,
     pattern_indices: wgpu::Buffer,
@@ -209,6 +371,33 @@ impl WideEdges {
                 },
             ],
         });
+        let composite_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("iletki-3d hidden edge composite layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(
+                            size_of::<WideEdgeParamsGpu>() as u64
+                        ),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
         let params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("iletki-3d wide edge params"),
             size: size_of::<WideEdgeParamsGpu>() as u64,
@@ -219,6 +408,7 @@ impl WideEdges {
             build_pattern_indices(device, INITIAL_PATTERN_SEGMENTS);
         Self {
             layout,
+            composite_layout,
             params,
             params_value: None,
             pattern_indices,
@@ -228,6 +418,14 @@ impl WideEdges {
             pages: HashMap::new(),
             direct: HashMap::new(),
         }
+    }
+
+    pub(crate) fn composite_layout(&self) -> &wgpu::BindGroupLayout {
+        &self.composite_layout
+    }
+
+    pub(crate) fn params_buffer(&self) -> &wgpu::Buffer {
+        &self.params
     }
 
     /// Grows the shared quad pattern index buffer to cover at least `segments` per draw,
@@ -316,6 +514,8 @@ impl WideEdges {
                     plain: WideEdgeTargets::default(),
                     select: WideEdgeTargets::default(),
                     hidden: (WideEdgeTargets::default(), WideEdgeTargets::default()),
+                    hidden_mask: WideEdgeTargets::default(),
+                    hidden_composite: None,
                 },
             ));
         }
@@ -400,11 +600,17 @@ impl WideEdges {
             wgpu::PipelineLayout,
         )>,
                               select: bool,
-                              hidden: bool| {
-            let (kind, compare) = if hidden {
-                ("hidden", wgpu::CompareFunction::Less)
-            } else {
-                ("edge", wgpu::CompareFunction::GreaterEqual)
+                              mode: EdgePassMode| {
+            let (kind, frag, compare) = match mode {
+                EdgePassMode::Visible => {
+                    ("edge", "fs_wide_edge", wgpu::CompareFunction::GreaterEqual)
+                }
+                EdgePassMode::HiddenInline => {
+                    ("hidden", "fs_wide_hidden", wgpu::CompareFunction::Less)
+                }
+                EdgePassMode::HiddenMask => {
+                    ("hidden", "fs_wide_hidden_mask", wgpu::CompareFunction::Less)
+                }
             };
             let build = |shader, layout, vertex: &str, buffers: &[_]| {
                 pipeline(
@@ -412,10 +618,11 @@ impl WideEdges {
                     shader,
                     layout,
                     &format!("vs_wide_{kind}_{vertex}"),
-                    &format!("fs_wide_{kind}"),
+                    frag,
                     buffers,
                     select,
                     compare,
+                    matches!(mode, EdgePassMode::HiddenMask),
                 )
             };
             if demand.has_direct
@@ -459,15 +666,41 @@ impl WideEdges {
             } else {
                 &mut pl.plain
             };
-            ensure_targets(dst, direct_ref, storage_ref, demand.select, false);
+            ensure_targets(
+                dst,
+                direct_ref,
+                storage_ref,
+                demand.select,
+                EdgePassMode::Visible,
+            );
         }
         if demand.need_hidden {
-            let dst = if demand.select {
-                &mut pl.hidden.1
+            if demand.hidden_mask {
+                ensure_targets(
+                    &mut pl.hidden_mask,
+                    direct_ref,
+                    storage_ref,
+                    false,
+                    EdgePassMode::HiddenMask,
+                );
+                if pl.hidden_composite.is_none() {
+                    pl.hidden_composite =
+                        Some(build_hidden_composite_pipeline(ctx, &self.composite_layout));
+                }
             } else {
-                &mut pl.hidden.0
-            };
-            ensure_targets(dst, direct_ref, storage_ref, demand.select, true);
+                let dst = if demand.select {
+                    &mut pl.hidden.1
+                } else {
+                    &mut pl.hidden.0
+                };
+                ensure_targets(
+                    dst,
+                    direct_ref,
+                    storage_ref,
+                    demand.select,
+                    EdgePassMode::HiddenInline,
+                );
+            }
         }
     }
 
@@ -553,6 +786,13 @@ impl WideEdges {
     }
 }
 
+#[derive(Clone, Copy)]
+enum EdgePassMode {
+    Visible,
+    HiddenInline,
+    HiddenMask,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn pipeline<W>(
     ctx: &PrepareCtx<'_, W>,
@@ -563,12 +803,32 @@ fn pipeline<W>(
     buffers: &[Option<wgpu::VertexBufferLayout<'_>>],
     select: bool,
     compare: wgpu::CompareFunction,
+    hidden_mask: bool,
 ) -> wgpu::RenderPipeline {
-    let color = Some(wgpu::ColorTargetState {
-        format: ctx.color_format,
-        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-        write_mask: wgpu::ColorWrites::ALL,
-    });
+    let color = if hidden_mask {
+        Some(wgpu::ColorTargetState {
+            format: HIDDEN_MASK_FORMAT,
+            blend: Some(wgpu::BlendState {
+                color: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::One,
+                    dst_factor: wgpu::BlendFactor::One,
+                    operation: wgpu::BlendOperation::Max,
+                },
+                alpha: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::One,
+                    dst_factor: wgpu::BlendFactor::One,
+                    operation: wgpu::BlendOperation::Max,
+                },
+            }),
+            write_mask: wgpu::ColorWrites::RED,
+        })
+    } else {
+        Some(wgpu::ColorTargetState {
+            format: ctx.color_format,
+            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+            write_mask: wgpu::ColorWrites::ALL,
+        })
+    };
     // Edges never write the selection-ID attachment, as hardware-line edges do not.
     let selection = Some(wgpu::ColorTargetState {
         format: SELECTION_ID_FORMAT,
@@ -579,7 +839,11 @@ fn pipeline<W>(
     let only_color = [color];
     ctx.device
         .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("iletki-3d wide edges"),
+            label: Some(if hidden_mask {
+                "iletki-3d hidden edge mask"
+            } else {
+                "iletki-3d wide edges"
+            }),
             layout: Some(layout),
             vertex: wgpu::VertexState {
                 module: shader,
@@ -591,7 +855,11 @@ fn pipeline<W>(
                 module: shader,
                 entry_point: Some(fragment),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: if select { &with_selection } else { &only_color },
+                targets: if select && !hidden_mask {
+                    &with_selection
+                } else {
+                    &only_color
+                },
             }),
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
@@ -602,6 +870,63 @@ fn pipeline<W>(
                 format: ctx.depth_format,
                 depth_write_enabled: Some(false),
                 depth_compare: Some(compare),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState {
+                count: ctx.msaa_samples,
+                ..wgpu::MultisampleState::default()
+            },
+            multiview_mask: None,
+            cache: ctx.pipeline_cache(),
+        })
+}
+
+fn build_hidden_composite_pipeline<W>(
+    ctx: &PrepareCtx<'_, W>,
+    composite_layout: &wgpu::BindGroupLayout,
+) -> wgpu::RenderPipeline {
+    let shader = ctx
+        .device
+        .create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("iletki-3d hidden edge composite shader"),
+            source: wgpu::ShaderSource::Wgsl(
+                format!("{CAMERA_WGSL}\n{HIDDEN_COMPOSITE_WGSL}").into(),
+            ),
+        });
+    let layout = ctx
+        .device
+        .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("iletki-3d hidden edge composite layout"),
+            bind_group_layouts: &[Some(ctx.camera_bind_group_layout), Some(composite_layout)],
+            immediate_size: 0,
+        });
+    ctx.device
+        .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("iletki-3d hidden edge composite"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_hidden_composite"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_hidden_composite"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: ctx.color_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            // Runs inside the same render pass right before visible edges, so depth attachment matches.
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: ctx.depth_format,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Always),
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
             }),

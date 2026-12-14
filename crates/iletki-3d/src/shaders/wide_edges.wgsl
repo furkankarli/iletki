@@ -306,3 +306,20 @@ fn fs_wide_hidden(in: WideHiddenOut) -> @location(0) vec4<f32> {
     let c = wide_params.hidden_color;
     return vec4<f32>(iletki_color_to_target(c.rgb), c.a * coverage);
 }
+
+// Hidden edge coverage mask (`R8Unorm` with Max blending): writes scalar coverage so arbitrary
+// overlapping occluded edges saturate at single-layer opacity instead of washing out the scene.
+@fragment
+fn fs_wide_hidden_mask(in: WideHiddenOut) -> @location(0) vec4<f32> {
+    var coverage = wide_edge_coverage(in.local, wide_params.hidden_width_px);
+    if (wide_params.dash_px > 0.0) {
+        let dash = wide_params.dash_px * iletki_camera.dpi_scale;
+        let period = dash + wide_params.gap_px * iletki_camera.dpi_scale;
+        let t = in.local.x - floor(in.local.x / period) * period;
+        coverage = select(0.0, coverage, t < dash);
+    }
+    if (coverage <= 0.0) {
+        discard;
+    }
+    return vec4<f32>(coverage, 0.0, 0.0, 1.0);
+}

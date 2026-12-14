@@ -2139,6 +2139,12 @@ impl Scene3DLayer {
         self.edge_style.hidden.is_some() && self.wide_edges_active()
     }
 
+    /// Whether hidden and visible edges defer into [`PassHookStage::PostOpaque`] so hidden edges
+    /// accumulate through an `R8Unorm` Max-coverage mask and composite before visible edges.
+    fn defer_edges_to_post_opaque(&self) -> bool {
+        self.draws_edges() && self.hidden_edges_active() && self.draw_order != DrawOrder::Over
+    }
+
     /// Whether visible edges draw wide this frame, prepared for the current geometry.
     fn wide_visible_ready(&self) -> bool {
         self.edge_style.is_wide() && self.wide_edges_ready()
@@ -2156,6 +2162,11 @@ impl Scene3DLayer {
 
     /// Makes the wide-edge pipelines, parameters and bind groups for this frame's edges.
     fn prepare_wide_edges<W>(&mut self, ctx: &PrepareCtx<'_, W>) {
+        if !self.hidden_edges_active() {
+            for view in &mut self.views {
+                view.hidden_edges = None;
+            }
+        }
         if !self.wide_edges_active() {
             return;
         }
@@ -2164,6 +2175,7 @@ impl Scene3DLayer {
         };
         #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
         let _wide_profile = iletki_wgpu::profiling::scope("scene.wide_edge_prepare");
+        let defer_edges = self.defer_edges_to_post_opaque();
         let fresh_wide = self.wide_edges.is_none();
         let wide = self.wide_edges.get_or_insert_with(|| {
             WideEdges::new(
@@ -2217,10 +2229,11 @@ impl Scene3DLayer {
         }
         wide.write_params(ctx.queue, &self.edge_style);
         let demand = crate::wide_edges::WideEdgeDemand {
-            select: ctx.selection_id_attachment(),
+            select: ctx.selection_id_attachment() && !defer_edges,
             has_clips: !ctx.camera.clip_planes().is_empty(),
             need_visible: self.edge_style.is_wide(),
             need_hidden: self.edge_style.hidden.is_some(),
+            hidden_mask: self.draw_order != DrawOrder::Over,
             has_direct: wide.has_direct_groups(),
             has_clip_exempt_direct: self.clip_exempt_chunks > 0,
             has_pages: self.has_packed_edges,
@@ -2237,9 +2250,11 @@ impl Scene3DLayer {
     }
 
     /// Draws `view`'s edges as quads in the opaque pass: the visible edges wide, or with
-    /// `hidden` the parts behind faces ([`crate::HiddenEdgeStyle`]). Returns `false`, drawing
-    /// nothing, when they cannot (no pipelines yet, or packed pages without storage transforms).
-    fn paint_wide_edges(
+    /// `hidden` selects hidden-edge targets (`false`: visible, `true`: hidden inline or mask).
+    /// Returns `false`, drawing nothing, when they cannot (no pipelines yet, or packed pages
+    /// without storage transforms).
+    #[allow(clippy::too_many_arguments)]
+    fn paint_wide_edges_mode(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
         view: &ViewObjects,
@@ -2247,6 +2262,7 @@ impl Scene3DLayer {
         use_select: bool,
         has_clip_planes: bool,
         hidden: bool,
+        hidden_mask: bool,
     ) -> bool {
         if !self.wide_edges_ready() {
             return false;
@@ -2258,7 +2274,9 @@ impl Scene3DLayer {
             return false;
         };
         let targets = if hidden {
-            if use_select {
+            if hidden_mask {
+                &pipelines.hidden_mask
+            } else if use_select {
                 &pipelines.hidden.1
             } else {
                 &pipelines.hidden.0
@@ -2354,8 +2372,20 @@ impl Scene3DLayer {
         true
     }
 
-    /// Hidden edges of a GPU-culled view, after every face (Phase 1 and 2) and visible edge, as
-    /// the CPU path draws them: the culled list, then those of extra (hybrid) chunks.
+    fn paint_wide_edges(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        view: &ViewObjects,
+        p: &ScenePipelines,
+        use_select: bool,
+        has_clip_planes: bool,
+        hidden: bool,
+    ) -> bool {
+        self.paint_wide_edges_mode(pass, view, p, use_select, has_clip_planes, hidden, false)
+    }
+
+    /// Hidden edges of a GPU-culled view: the culled list, then those of extra (hybrid) chunks.
+    #[allow(clippy::too_many_arguments)]
     fn paint_gpu_cull_hidden_edges(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
@@ -2364,6 +2394,7 @@ impl Scene3DLayer {
         gpu_view: &GpuCullView,
         use_select: bool,
         has_clip_planes: bool,
+        hidden_mask: bool,
     ) {
         if !self.draws_edges() || !view.has_edges || !self.hidden_edges_active() {
             return;
@@ -2376,8 +2407,14 @@ impl Scene3DLayer {
             .as_ref()
             .filter(|_| self.wide_edges_ready())
             .and_then(|w| {
-                let (plain, select) = &w.pipelines()?.hidden;
-                let targets = if use_select { select } else { plain };
+                let pl = w.pipelines()?;
+                let targets = if hidden_mask {
+                    &pl.hidden_mask
+                } else if use_select {
+                    &pl.hidden.1
+                } else {
+                    &pl.hidden.0
+                };
                 let plain_bg = view
                     .storage_binding
                     .as_ref()
@@ -2410,7 +2447,182 @@ impl Scene3DLayer {
             });
         }
         if view.storage_edges.has_packed() || !view.draws.is_empty() {
-            self.paint_wide_edges(pass, view, p, use_select, has_clip_planes, true);
+            self.paint_wide_edges_mode(
+                pass,
+                view,
+                p,
+                use_select,
+                has_clip_planes,
+                true,
+                hidden_mask,
+            );
+        }
+    }
+
+    /// Draws all visible edges (wide quads or 1 px hardware lines, GPU-culled or CPU-culled) into
+    /// the active single-colour-attachment render pass inside `PostOpaque`, right after the
+    /// hidden-edge coverage composite.
+    fn paint_deferred_visible_edges(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        view: &ViewObjects,
+        p: &ScenePipelines,
+        has_clip_planes: bool,
+    ) {
+        if !self.draws_edges() || !view.has_edges {
+            return;
+        }
+        let aa = self.use_antialiased_section;
+        // 1. GPU-culled path.
+        if view.gpu_cull_active
+            && let (Some(gpu_scene), Some(gpu_view), Some(plain_bg)) = (
+                self.gpu_cull_scene.as_ref(),
+                view.gpu_cull.as_ref(),
+                view.storage_binding
+                    .as_ref()
+                    .and_then(StorageViewBinding::bind_group),
+            )
+        {
+            if self.wide_visible_ready()
+                && let Some(w) = self.wide_edges.as_ref()
+                && let Some(pl) = w.pipelines()
+            {
+                let targets = &pl.plain;
+                let page_pl = if has_clip_planes {
+                    targets.page.as_ref()
+                } else {
+                    targets.page_unclipped.as_ref().or(targets.page.as_ref())
+                };
+                let rep_pl = if has_clip_planes {
+                    targets.repeated.as_ref()
+                } else {
+                    targets
+                        .repeated_unclipped
+                        .as_ref()
+                        .or(targets.repeated.as_ref())
+                };
+                if page_pl.is_some() || rep_pl.is_some() {
+                    crate::trace::in_pass(pass, "iletki-3d wide edges gpu cull", |pass| {
+                        gpu_scene.paint_wide_edges(
+                            pass,
+                            gpu_view,
+                            plain_bg,
+                            w.index_buffer(),
+                            (page_pl, rep_pl),
+                            |pg| w.page_group(pg),
+                        );
+                    });
+                }
+                if view.storage_edges.has_packed() || !view.draws.is_empty() {
+                    self.paint_wide_edges(pass, view, p, false, has_clip_planes, false);
+                }
+                return;
+            }
+            // GPU-culled 1 px hardware visible edges.
+            if let Some(st) = p.storage.as_ref() {
+                let (color, _) = st.select_color(has_clip_planes, aa);
+                let rep = st.select_repeated(has_clip_planes, aa);
+                let edge_pipelines = PaintPipelines {
+                    smooth: color.and_then(|c| c.edges.as_ref()),
+                    flat: None,
+                    repeated_smooth: rep.and_then(|(c, _, _)| c.and_then(|c| c.edges.as_ref())),
+                    repeated_flat: None,
+                    repeated_slots: None,
+                    cull: None,
+                };
+                gpu_scene.paint_phase2_edges(pass, gpu_view, plain_bg, &edge_pipelines);
+                if view.storage_edges.has_packed() || !view.draws.is_empty() {
+                    self.paint_thin_visible_edges(pass, view, p, has_clip_planes, aa);
+                }
+            }
+            return;
+        }
+        // 2. CPU-culled / retained path.
+        if self.wide_visible_ready()
+            && self.paint_wide_edges(pass, view, p, false, has_clip_planes, false)
+        {
+            return;
+        }
+        self.paint_thin_visible_edges(pass, view, p, has_clip_planes, aa);
+    }
+
+    fn paint_thin_visible_edges(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        view: &ViewObjects,
+        p: &ScenePipelines,
+        has_clip_planes: bool,
+        aa: bool,
+    ) {
+        let edge_direct = if !has_clip_planes {
+            p.edge_unclipped.as_ref()
+        } else {
+            p.section
+                .as_ref()
+                .filter(|_| aa)
+                .and_then(|s| s.edge.as_ref())
+                .or(p.edge.as_ref())
+        };
+        let edge_unclipped = p.edge_unclipped.as_ref();
+        let gpu_cull_only_direct = view.gpu_cull_active;
+        let draw_direct = |pass: &mut wgpu::RenderPass<'_>, index: usize| {
+            let Some(direct_pl) = edge_direct else {
+                return;
+            };
+            if let Some(object) = view.draws.get(index)
+                && !object.section_culled
+                && let Some(Some(chunk)) = self.chunks.get(object.chunk)
+                && chunk.visible
+                && let Some(buffer) = &chunk.edge_buf
+                && (!gpu_cull_only_direct || buffer.is_direct())
+                && view.bind(pass, index, p.dynamic_uniforms)
+            {
+                let pl = if has_clip_planes && chunk.clip_exempt {
+                    edge_unclipped.unwrap_or(direct_pl)
+                } else {
+                    direct_pl
+                };
+                pass.set_pipeline(pl);
+                buffer.draw_direct(pass, chunk.edge_count);
+            }
+        };
+        if let Some(st) = p.storage.as_ref()
+            && let Some(storage_bg) = view
+                .storage_binding
+                .as_ref()
+                .and_then(StorageViewBinding::bind_group)
+            && view.storage_edges.has_packed()
+        {
+            let (color, _) = st.select_color(has_clip_planes, aa);
+            let rep = st.select_repeated(has_clip_planes, aa);
+            let edge_pipes = PaintPipelines {
+                smooth: color.and_then(|c| c.edges.as_ref()),
+                flat: None,
+                repeated_smooth: rep.and_then(|(c, _, _)| c.and_then(|c| c.edges.as_ref())),
+                repeated_flat: None,
+                repeated_slots: None,
+                cull: None,
+            };
+            view.storage_edges
+                .paint(pass, storage_bg, &edge_pipes, false, draw_direct);
+        } else if view.edges.has_packed()
+            && let Some(pk) = p.packed.as_ref()
+        {
+            let packed = pk.select_color(has_clip_planes, aa);
+            let repeated = pk.select_repeated(has_clip_planes, aa);
+            let edge_pipes = PaintPipelines {
+                smooth: packed.0.and_then(|c| c.edges.as_ref()),
+                flat: None,
+                repeated_smooth: repeated.and_then(|(c, _, _)| c.and_then(|c| c.edges.as_ref())),
+                repeated_flat: None,
+                repeated_slots: repeated.map(|(_, _, slots)| slots),
+                cull: None,
+            };
+            view.edges.paint(pass, &edge_pipes, false, draw_direct);
+        } else {
+            for index in 0..view.draws.len() {
+                draw_direct(pass, index);
+            }
         }
     }
 
@@ -4081,11 +4293,17 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                 .views
                 .iter()
                 .any(|view| view.id == viewport_id && !view.picking && view.contact_shadow_active);
+        let hidden_edges_active = self.defer_edges_to_post_opaque()
+            && self.wide_edges_ready()
+            && self
+                .views
+                .iter()
+                .any(|view| view.id == viewport_id && !view.picking && view.has_edges);
         let mut mask = PassHookMask::NONE;
         if self.ground_shadow_active() && self.ground_shadows.needs_rebuild() {
             mask = mask.union(PassHookMask::PRE_SCENE);
         }
-        if caps_active || oit_active {
+        if caps_active || hidden_edges_active || oit_active {
             mask = mask.union(PassHookMask::POST_OPAQUE);
         }
         if gtao_active || contact_shadow_active || tech_edges_active || silhouette_active {
@@ -4444,6 +4662,159 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                     pass.set_bind_group(0, ctx.camera_bind_group, &[]);
                     pass.set_bind_group(1, quad_bg, &[]);
                     pass.draw(0..6, 0..1);
+                }
+            }
+        }
+
+        // 1.5. Hidden edges via R8Unorm Max-coverage mask -> single composite -> visible edges on top.
+        if self.defer_edges_to_post_opaque()
+            && self.wide_edges_ready()
+            && self.views.get(view_idx).is_some_and(|view| view.has_edges)
+        {
+            if let Some(wide) = self.wide_edges.as_ref()
+                && let Some(view) = self.views.get_mut(view_idx)
+            {
+                let _ = crate::wide_edges::ViewHiddenEdgeTargets::ensure(
+                    &mut view.hidden_edges,
+                    ctx.device,
+                    wide.composite_layout(),
+                    wide.params_buffer(),
+                    ctx.allocated_px,
+                    ctx.msaa_samples,
+                );
+            }
+            if let (Some(p), Some(wide), Some(view)) = (
+                self.pipelines.as_ref(),
+                self.wide_edges.as_ref(),
+                self.views.get(view_idx),
+            ) && let (Some(wide_pl), Some(mask_targets)) =
+                (wide.pipelines(), view.hidden_edges.as_ref())
+            {
+                let has_clip_planes = !ctx.camera.clip_planes().is_empty();
+                let (mask_view, mask_resolve) = mask_targets.mask_views();
+
+                // Pass A: Rasterize all occluded edges into R8Unorm with Max blending so arbitrary
+                // overdraw saturates at single-layer opacity without washing out the scene.
+                {
+                    #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+                    let gpu_timer = iletki_wgpu::profiling::pass("iletki-3d hidden edge mask");
+                    #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+                    let timestamp_writes = gpu_timer.as_ref().and_then(|t| t.render_writes());
+                    #[cfg(not(all(feature = "profiling", not(target_arch = "wasm32"))))]
+                    let timestamp_writes = None;
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("iletki-3d hidden edge mask"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: mask_view,
+                            depth_slice: None,
+                            resolve_target: mask_resolve,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                store: if mask_resolve.is_some() {
+                                    wgpu::StoreOp::Discard
+                                } else {
+                                    wgpu::StoreOp::Store
+                                },
+                            },
+                        })],
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                            view: ctx.depth_stencil_view,
+                            depth_ops: Some(wgpu::Operations {
+                                load: wgpu::LoadOp::Load,
+                                store: wgpu::StoreOp::Store,
+                            }),
+                            stencil_ops: ctx.depth_format.has_stencil_aspect().then_some(
+                                wgpu::Operations {
+                                    load: wgpu::LoadOp::Load,
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            ),
+                        }),
+                        timestamp_writes,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    pass.set_viewport(0.0, 0.0, aw as f32, ah as f32, 0.0, 1.0);
+                    pass.set_scissor_rect(0, 0, aw, ah);
+                    pass.set_bind_group(0, ctx.camera_bind_group, &[]);
+                    if let Some(globals) = self.globals.as_ref() {
+                        pass.set_bind_group(3, globals.bind_group(), &[]);
+                    }
+                    if view.gpu_cull_active
+                        && let (Some(gpu_scene), Some(gpu_view)) =
+                            (self.gpu_cull_scene.as_ref(), view.gpu_cull.as_ref())
+                    {
+                        self.paint_gpu_cull_hidden_edges(
+                            &mut pass,
+                            view,
+                            gpu_scene,
+                            gpu_view,
+                            false,
+                            has_clip_planes,
+                            true,
+                        );
+                    } else {
+                        self.paint_wide_edges_mode(
+                            &mut pass,
+                            view,
+                            p,
+                            false,
+                            has_clip_planes,
+                            true,
+                            true,
+                        );
+                    }
+                }
+
+                // Pass B: Composite the single-layer hidden-edge mask onto the scene color target,
+                // then immediately draw all visible edges on top in the same render pass.
+                {
+                    #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+                    let gpu_timer = iletki_wgpu::profiling::pass("iletki-3d hidden composite");
+                    #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+                    let timestamp_writes = gpu_timer.as_ref().and_then(|t| t.render_writes());
+                    #[cfg(not(all(feature = "profiling", not(target_arch = "wasm32"))))]
+                    let timestamp_writes = None;
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("iletki-3d hidden composite and visible edges"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: ctx.color_attachment_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Load,
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                            view: ctx.depth_stencil_view,
+                            depth_ops: Some(wgpu::Operations {
+                                load: wgpu::LoadOp::Load,
+                                store: wgpu::StoreOp::Store,
+                            }),
+                            stencil_ops: ctx.depth_format.has_stencil_aspect().then_some(
+                                wgpu::Operations {
+                                    load: wgpu::LoadOp::Load,
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            ),
+                        }),
+                        timestamp_writes,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    pass.set_viewport(0.0, 0.0, aw as f32, ah as f32, 0.0, 1.0);
+                    pass.set_scissor_rect(0, 0, aw, ah);
+                    pass.set_bind_group(0, ctx.camera_bind_group, &[]);
+                    if let Some(composite_pl) = wide_pl.hidden_composite.as_ref() {
+                        pass.set_pipeline(composite_pl);
+                        pass.set_bind_group(1, mask_targets.composite_bind_group(), &[]);
+                        pass.draw(0..3, 0..1);
+                    }
+                    if let Some(globals) = self.globals.as_ref() {
+                        pass.set_bind_group(3, globals.bind_group(), &[]);
+                    }
+                    self.paint_deferred_visible_edges(&mut pass, view, p, has_clip_planes);
                 }
             }
         }
@@ -5712,6 +6083,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
         let is_xray = self.is_xray_active();
         let draws_edges = self.draws_edges();
         let wide_visible_ready = self.wide_visible_ready();
+        let defer_edges_post_opaque = self.defer_edges_to_post_opaque();
         if let Some(pipelines) = self.pipelines.as_mut() {
             let has_clip_planes = !ctx.camera.clip_planes().is_empty();
             let is_picking = picking.is_some();
@@ -5823,6 +6195,12 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
             #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
             let _profile = iletki_wgpu::profiling::scope("scene.pipelines");
             pipelines.ensure_for_demand(ctx, demand);
+            if !is_picking && defer_edges_post_opaque && use_select && need_color_edges {
+                let mut plain_edge_demand = demand;
+                plain_edge_demand.use_select = false;
+                plain_edge_demand.need_color_faces = false;
+                pipelines.ensure_for_demand(ctx, plain_edge_demand);
+            }
         }
         if use_storage {
             self.transform_table.sync(ctx.device, ctx.queue);
@@ -6025,8 +6403,9 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
         }
         let draws_edges = self.draws_edges();
         let hidden_edges = self.hidden_edges_active();
-        // Wide edges draw after the bundle, which then holds only faces.
-        let bundle_edges = draws_edges && !self.wide_visible_ready();
+        // Wide edges and deferred hidden+visible edges draw outside the face render bundle.
+        let bundle_edges =
+            draws_edges && !self.wide_visible_ready() && !self.defer_edges_to_post_opaque();
         let edge_vertex_scale = if self.wide_visible_ready() {
             crate::wide_edges::VERTEX_SCALE
         } else {
@@ -7779,6 +8158,10 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
             repeated_slots: None,
             cull: None,
         };
+        if self.defer_edges_to_post_opaque() && self.wide_edges_ready() {
+            gpu_scene.paint_phase2(pass, gpu_view, storage_bg, &face_pipelines, None);
+            return;
+        }
         let wide = self
             .wide_edges
             .as_ref()
@@ -7829,6 +8212,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                 gpu_view,
                 use_select,
                 has_clip_planes,
+                false,
             );
             return;
         }
@@ -7918,6 +8302,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
             gpu_view,
             use_select,
             has_clip_planes,
+            false,
         );
     }
 
@@ -8242,13 +8627,20 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                     && bundle_key.has_clip_planes == has_clip_planes
                     && bundle_key.section_aa == aa
                     && bundle_key.backface_cull == all_closed_cull
-                    && bundle_key.draws_edges == (draws_edges && !self.wide_visible_ready())
+                    && bundle_key.draws_edges
+                        == (draws_edges
+                            && !self.wide_visible_ready()
+                            && !self.defer_edges_to_post_opaque())
                     && bundle_key.oit_active == oit_active
                 {
                     pass.execute_bundles(std::iter::once(bundle));
                     // Restore @group(0) so subsequent layers in the same pass keep camera bindings.
                     pass.set_bind_group(0, ctx.camera_bind_group, &[]);
-                    if draws_edges && view.has_edges && self.wide_edges_ready() {
+                    if !self.defer_edges_to_post_opaque()
+                        && draws_edges
+                        && view.has_edges
+                        && self.wide_edges_ready()
+                    {
                         if let Some(globals) = self.globals.as_ref() {
                             pass.set_bind_group(3, globals.bind_group(), &[]);
                         }
@@ -8321,7 +8713,11 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                     edges,
                 ) in passes
                 {
-                    if edges && (!view.has_edges || !draws_edges) {
+                    if edges
+                        && (!view.has_edges
+                            || !draws_edges
+                            || (self.defer_edges_to_post_opaque() && self.wide_edges_ready()))
+                    {
                         continue;
                     }
                     if edges
@@ -8506,8 +8902,12 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                         }
                     }
                 }
-                // Hidden edges after every face of the layer, against their depth.
-                if draws_edges && view.has_edges && self.hidden_edges_active() {
+                // Inline hidden edges (only when not deferred to the PostOpaque Max-coverage mask).
+                if !self.defer_edges_to_post_opaque()
+                    && draws_edges
+                    && view.has_edges
+                    && self.hidden_edges_active()
+                {
                     self.paint_wide_edges(pass, view, p, use_select, has_clip_planes, true);
                 }
             }
