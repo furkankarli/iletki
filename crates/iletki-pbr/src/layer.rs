@@ -28,7 +28,7 @@ use crate::page::{PbrBlockRef, PbrGeometryPage, PbrPageBatcher};
 use bytemuck::{Pod, Zeroable};
 use iletki_core::{Bounds3, DrawPhase, DrawPhaseMask, Frustum, Vec3, ViewportId};
 use iletki_wgpu::cull::{DRAW_INDEXED_INDIRECT_STRIDE, Q32_SUB_WGSL, supports_vertex_storage};
-use iletki_wgpu::provoking::{FlatSupport, adapt_flat_sampling, detect_flat_support};
+use iletki_wgpu::provoking::{FlatSupport, adapt_flat_sampling, detect_flat_support_with_cache};
 use iletki_wgpu::{
     CAMERA_WGSL, DEPTH_FORMAT, GpuCullCtx, LayerRevision, PICK_ID_FORMAT, PaintCtx, PassHookCtx,
     PassHookMask, PassHookStage, PrepareCtx, SELECTION_ID_FORMAT, ViewportLayer, ViewportLifetime,
@@ -1143,7 +1143,7 @@ impl Pipelines {
     fn build<W>(ctx: &PrepareCtx<'_, W>) -> Self {
         let device = ctx.device;
         let queue = ctx.queue;
-        let flat_support = detect_flat_support(device, queue);
+        let flat_support = detect_flat_support_with_cache(device, queue, ctx.pipeline_cache());
         let use_storage = supports_vertex_storage(device);
 
         let env_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {

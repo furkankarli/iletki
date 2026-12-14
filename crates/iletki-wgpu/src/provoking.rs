@@ -30,6 +30,17 @@ pub struct FlatSupport {
 /// provoking corner cannot be verified.
 #[must_use]
 pub fn detect_flat_support(device: &wgpu::Device, queue: &wgpu::Queue) -> Option<FlatSupport> {
+    detect_flat_support_with_cache(device, queue, None)
+}
+
+/// Same as [`detect_flat_support`], passing an optional [`wgpu::PipelineCache`] when compiling the
+/// OpenGL provoking-corner self-test pipeline.
+#[must_use]
+pub fn detect_flat_support_with_cache(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    cache: Option<&wgpu::PipelineCache>,
+) -> Option<FlatSupport> {
     match device.adapter_info().backend {
         wgpu::Backend::Vulkan
         | wgpu::Backend::Dx12
@@ -41,14 +52,14 @@ pub fn detect_flat_support(device: &wgpu::Device, queue: &wgpu::Queue) -> Option
         wgpu::Backend::Gl => {
             #[cfg(not(target_arch = "wasm32"))]
             {
-                detect_gl_provoking_corner(device, queue).map(|corner| FlatSupport {
+                detect_gl_provoking_corner(device, queue, cache).map(|corner| FlatSupport {
                     corner,
                     use_either: true,
                 })
             }
             #[cfg(target_arch = "wasm32")]
             {
-                let _ = queue;
+                let _ = (queue, cache);
                 // OpenGL ES 3.0 / WebGL2 fixes the provoking vertex to the last corner.
                 Some(FlatSupport {
                     corner: ProvokingCorner::Last,
@@ -64,6 +75,7 @@ pub fn detect_flat_support(device: &wgpu::Device, queue: &wgpu::Queue) -> Option
 fn detect_gl_provoking_corner(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
+    cache: Option<&wgpu::PipelineCache>,
 ) -> Option<ProvokingCorner> {
     const SELF_TEST_WGSL: &str = r#"
 struct Out {
@@ -113,7 +125,7 @@ fn fs(in: Out) -> @location(0) vec4<f32> {
         depth_stencil: None,
         multisample: wgpu::MultisampleState::default(),
         multiview_mask: None,
-        cache: None,
+        cache,
     });
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("iletki-wgpu provoking self-test target"),

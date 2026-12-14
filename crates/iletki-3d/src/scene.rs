@@ -5523,10 +5523,6 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
         let mut uploaded_edges = Vec::new();
         let mut uploaded_any = false;
 
-        #[cfg_attr(
-            not(all(feature = "threaded", not(target_arch = "wasm32"))),
-            allow(unused_mut)
-        )]
         let mut dirty_slots = if self.pending_meshes == 0 {
             self.pending_upload_slots.clear();
             Vec::new()
@@ -5538,10 +5534,15 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
             }
             slots
         };
-        #[cfg(all(feature = "threaded", not(target_arch = "wasm32")))]
-        let mut threaded_handled = false;
-        #[cfg(all(feature = "threaded", not(target_arch = "wasm32")))]
+        let mut batch_handled = false;
         if self.pending_meshes >= 4 {
+            #[derive(Clone, Copy)]
+            enum FacePackStream {
+                None,
+                Flat,
+                Smooth,
+                Unindexed,
+            }
             struct PendingJob {
                 chunk_index: usize,
                 local_bounds: Bounds3,
@@ -5567,10 +5568,13 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                 dedup_verts: Vec<crate::Vertex3D>,
                 dedup_indices: Vec<u32>,
                 dedup_picks: Vec<[u32; 2]>,
+                face_stream: FacePackStream,
+                pack_edge_stream: bool,
                 #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
                 preprocess_us: usize,
             }
             let mut jobs: Vec<PendingJob> = Vec::new();
+            #[cfg(all(feature = "threaded", not(target_arch = "wasm32")))]
             let mut total_verts = 0usize;
             for chunk_index in dirty_slots.drain(..) {
                 let Some(Some(chunk)) = self.chunks.get_mut(chunk_index) else {
@@ -5617,7 +5621,10 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                     continue;
                 }
                 if let Some(mesh) = chunk.pending_mesh.take() {
-                    total_verts = total_verts.saturating_add(mesh.vertices.len());
+                    #[cfg(all(feature = "threaded", not(target_arch = "wasm32")))]
+                    {
+                        total_verts = total_verts.saturating_add(mesh.vertices.len());
+                    }
                     self.pending_meshes -= 1;
                     jobs.push(PendingJob {
                         chunk_index,
@@ -5631,13 +5638,15 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                 }
             }
             if !jobs.is_empty() {
-                threaded_handled = true;
+                batch_handled = true;
                 #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
                 let _prep_profile = iletki_wgpu::profiling::scope("scene.upload_preprocess");
+                #[cfg(all(feature = "threaded", not(target_arch = "wasm32")))]
                 let workers = std::thread::available_parallelism()
                     .map_or(1, std::num::NonZeroUsize::get)
                     .min(jobs.len());
-                let use_threads = jobs.len() >= 4 && total_verts >= 8192 && workers > 1;
+                #[cfg(not(all(feature = "threaded", not(target_arch = "wasm32"))))]
+                let workers = 1usize;
                 let preprocess_one = |mut job: PendingJob,
                                       scratch: &mut DedupScratch|
                  -> PreprocessedJob {
@@ -5743,6 +5752,8 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                         dedup_verts,
                         dedup_indices,
                         dedup_picks,
+                        face_stream: FacePackStream::None,
+                        pack_edge_stream: false,
                         #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
                         preprocess_us,
                     }
@@ -5752,6 +5763,9 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                 {
                     #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
                     let _workers_profile = iletki_wgpu::profiling::scope("upload.workers");
+                    #[cfg(all(feature = "threaded", not(target_arch = "wasm32")))]
+                    let use_threads = jobs.len() >= 4 && total_verts >= 8192 && workers > 1;
+                    #[cfg(all(feature = "threaded", not(target_arch = "wasm32")))]
                     if use_threads {
                         // Longest-job-first dynamic work-stealing avoids tail stalls from large chunks
                         // while writing each result back into its original chunk slot so page layouts
@@ -5808,46 +5822,16 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                             *slot_out = Some(preprocess_one(job, &mut self.dedup_scratch));
                         }
                     }
+                    #[cfg(not(all(feature = "threaded", not(target_arch = "wasm32"))))]
+                    {
+                        for (job, slot_out) in jobs.into_iter().zip(results.iter_mut()) {
+                            *slot_out = Some(preprocess_one(job, &mut self.dedup_scratch));
+                        }
+                    }
                 }
                 #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
                 let _pack_profile = iletki_wgpu::profiling::scope("upload.pack_push");
-                {
-                    let (mut fv, mut fi, mut fp) = (0usize, 0usize, 0usize);
-                    let (mut sv, mut si, mut sp) = (0usize, 0usize, 0usize);
-                    let (mut uv, mut up) = (0usize, 0usize);
-                    let mut ev = 0usize;
-                    for done in results.iter().flatten() {
-                        if done.orig_vertex_len != 0 {
-                            match done.indexed_mode {
-                                Some(true) if pack_geometry => {
-                                    fv = fv.saturating_add(done.dedup_verts.len());
-                                    fi = fi.saturating_add(done.dedup_indices.len());
-                                    fp = fp.saturating_add(done.dedup_picks.len());
-                                }
-                                Some(false) if pack_geometry => {
-                                    sv = sv.saturating_add(done.dedup_verts.len());
-                                    si = si.saturating_add(done.dedup_indices.len());
-                                    sp = sp.saturating_add(done.dedup_picks.len());
-                                }
-                                None if done.pack => {
-                                    uv = uv.saturating_add(done.orig_vertex_len);
-                                    if done.orig_has_picks {
-                                        up = up.saturating_add(done.orig_vertex_len);
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                        if done.pack_edges {
-                            ev = ev.saturating_add(done.mesh.edges.len());
-                        }
-                    }
-                    flat_builder.reserve_for_batch(fv, fi, fp);
-                    smooth_idx_builder.reserve_for_batch(sv, si, sp);
-                    builder.reserve_for_batch(uv, 0, up);
-                    edge_builder.reserve_for_batch(ev, 0, 0);
-                }
-                for done in results.into_iter().flatten() {
+                for done in results.iter_mut().flatten() {
                     let chunk_index = done.chunk_index;
                     let Some(Some(chunk)) = self.chunks.get_mut(chunk_index) else {
                         continue;
@@ -5860,7 +5844,6 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                     {
                         *group = None;
                     }
-                    let mesh = done.mesh;
                     let orig_vertex_len = done.orig_vertex_len;
                     let pack = done.pack;
                     let pack_edges = done.pack_edges;
@@ -5869,8 +5852,8 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                     chunk.section_bounds_trusted =
                         done.face_bounds && done.edge_bounds && !chunk.clip_exempt;
                     chunk.small_packed = (pack || orig_vertex_len == 0)
-                        && (pack_edges || mesh.edges.is_empty())
-                        && orig_vertex_len.saturating_add(mesh.edges.len())
+                        && (pack_edges || done.mesh.edges.is_empty())
+                        && orig_vertex_len.saturating_add(done.mesh.edges.len())
                             <= MAX_DEFERRED_SECTION_VERTICES;
                     let old_has_picks = chunk.has_picks;
                     let old_has_verts = chunk.vertex_count != 0;
@@ -5885,9 +5868,9 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                         chunk.has_picks = false;
                     } else {
                         chunk.vertex_count = u32::try_from(orig_vertex_len).unwrap_or(0);
-                        let picks = (mesh.pick_ids.len() == mesh.vertices.len()
-                            && !mesh.pick_ids.is_empty())
-                        .then_some(mesh.pick_ids.as_slice());
+                        let picks = (done.mesh.pick_ids.len() == done.mesh.vertices.len()
+                            && !done.mesh.pick_ids.is_empty())
+                        .then_some(done.mesh.pick_ids.as_slice());
                         #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
                         {
                             self.uploaded_chunks = self.uploaded_chunks.saturating_add(1);
@@ -5918,7 +5901,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                                 }
                             }
                         }
-                        let face_ranges = done.face_ranges;
+                        let face_ranges = done.face_ranges.take();
                         if let Some(is_flat) = done.indexed_mode {
                             let idx_verts = done.dedup_verts.as_slice();
                             let idx_indices = done.dedup_indices.as_slice();
@@ -5929,20 +5912,12 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                                 && idx_verts.len() <= face_batch::MAX_VERTICES
                             {
                                 chunk.face_ranges = face_ranges;
-                                let target_builder = if is_flat {
-                                    &mut flat_builder
-                                } else {
-                                    &mut smooth_idx_builder
-                                };
-                                target_builder.push_indexed(
-                                    chunk_index,
-                                    idx_verts,
-                                    idx_indices,
-                                    idx_picks,
-                                    ctx.device,
-                                    &mut uploaded_faces,
-                                );
                                 chunk.pick_buf = None;
+                                done.face_stream = if is_flat {
+                                    FacePackStream::Flat
+                                } else {
+                                    FacePackStream::Smooth
+                                };
                             } else {
                                 chunk.face_ranges = None;
                                 self.has_direct_faces = true;
@@ -5978,21 +5953,18 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                             }
                         } else if pack {
                             chunk.face_ranges = face_ranges;
-                            builder.push(
-                                chunk_index,
-                                &mesh.vertices,
-                                picks,
-                                ctx.device,
-                                &mut uploaded_faces,
-                            );
                             chunk.pick_buf = None;
+                            done.face_stream = FacePackStream::Unindexed;
                         } else {
                             chunk.face_ranges = None;
                             self.has_direct_faces = true;
                             self.has_smooth_faces = true;
-                            chunk.vertex_buf = Some(VertexRange::Direct(Box::new(
-                                VertexBuffers::upload(ctx.device, vertex_layout, &mesh.vertices),
-                            )));
+                            chunk.vertex_buf =
+                                Some(VertexRange::Direct(Box::new(VertexBuffers::upload(
+                                    ctx.device,
+                                    vertex_layout,
+                                    &done.mesh.vertices,
+                                ))));
                             chunk.pick_buf = picks.map(|ids| {
                                 Box::new(ctx.device.create_buffer_init(
                                     &wgpu::util::BufferInitDescriptor {
@@ -6037,7 +6009,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                         }
                     }
                     let had_edges = chunk.edge_buf.is_some();
-                    if mesh.edges.is_empty() {
+                    if done.mesh.edges.is_empty() {
                         if had_edges {
                             self.wide_edges_full_rescan = true;
                         }
@@ -6047,22 +6019,16 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                         if had_edges {
                             self.wide_edges_full_rescan = true;
                         }
-                        chunk.edge_count = u32::try_from(mesh.edges.len()).unwrap_or(0);
+                        chunk.edge_count = u32::try_from(done.mesh.edges.len()).unwrap_or(0);
                         if pack_edges {
-                            edge_builder.push(
-                                chunk_index,
-                                &mesh.edges,
-                                None,
-                                ctx.device,
-                                &mut uploaded_edges,
-                            );
+                            done.pack_edge_stream = true;
                         } else {
                             self.has_direct_edges = true;
                             chunk.edge_buf =
                                 Some(VertexRange::Direct(Box::new(VertexBuffers::upload_with(
                                     ctx.device,
                                     vertex_layout,
-                                    &mesh.edges,
+                                    &done.mesh.edges,
                                     edge_usage,
                                 ))));
                             if !self.wide_edges_full_rescan {
@@ -6071,11 +6037,116 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                         }
                     }
                 }
+                let mut flat_inputs = Vec::new();
+                let mut smooth_inputs = Vec::new();
+                let mut unindexed_inputs = Vec::new();
+                let mut edge_inputs = Vec::new();
+                for done in results.iter().flatten() {
+                    match done.face_stream {
+                        FacePackStream::Flat => flat_inputs.push(face_batch::PackChunkInput {
+                            chunk: done.chunk_index,
+                            vertices: done.dedup_verts.as_slice(),
+                            indices: Some(done.dedup_indices.as_slice()),
+                            picks: (!done.dedup_picks.is_empty())
+                                .then_some(done.dedup_picks.as_slice()),
+                        }),
+                        FacePackStream::Smooth => smooth_inputs.push(face_batch::PackChunkInput {
+                            chunk: done.chunk_index,
+                            vertices: done.dedup_verts.as_slice(),
+                            indices: Some(done.dedup_indices.as_slice()),
+                            picks: (!done.dedup_picks.is_empty())
+                                .then_some(done.dedup_picks.as_slice()),
+                        }),
+                        FacePackStream::Unindexed => {
+                            let picks = (done.mesh.pick_ids.len() == done.mesh.vertices.len()
+                                && !done.mesh.pick_ids.is_empty())
+                            .then_some(done.mesh.pick_ids.as_slice());
+                            unindexed_inputs.push(face_batch::PackChunkInput {
+                                chunk: done.chunk_index,
+                                vertices: done.mesh.vertices.as_slice(),
+                                indices: None,
+                                picks,
+                            });
+                        }
+                        FacePackStream::None => {}
+                    }
+                    if done.pack_edge_stream {
+                        edge_inputs.push(face_batch::PackChunkInput {
+                            chunk: done.chunk_index,
+                            vertices: done.mesh.edges.as_slice(),
+                            indices: None,
+                            picks: None,
+                        });
+                    }
+                }
+                if !flat_inputs.is_empty() {
+                    face_batch::pack_and_upload_stream(
+                        ctx.device,
+                        face_batch::PackStreamConfig {
+                            layout: vertex_layout,
+                            kind: PageKind::IndexedFlat,
+                            repeatable: repeat_pages,
+                            global_slots: use_storage,
+                            max_buffer_size,
+                            extra_usage: wgpu::BufferUsages::empty(),
+                        },
+                        &flat_inputs,
+                        workers,
+                        &mut uploaded_faces,
+                    );
+                }
+                if !smooth_inputs.is_empty() {
+                    face_batch::pack_and_upload_stream(
+                        ctx.device,
+                        face_batch::PackStreamConfig {
+                            layout: vertex_layout,
+                            kind: PageKind::IndexedSmooth,
+                            repeatable: repeat_pages,
+                            global_slots: use_storage,
+                            max_buffer_size,
+                            extra_usage: wgpu::BufferUsages::empty(),
+                        },
+                        &smooth_inputs,
+                        workers,
+                        &mut uploaded_faces,
+                    );
+                }
+                if !unindexed_inputs.is_empty() {
+                    face_batch::pack_and_upload_stream(
+                        ctx.device,
+                        face_batch::PackStreamConfig {
+                            layout: vertex_layout,
+                            kind: PageKind::Unindexed,
+                            repeatable: repeat_pages,
+                            global_slots: use_storage,
+                            max_buffer_size,
+                            extra_usage: wgpu::BufferUsages::empty(),
+                        },
+                        &unindexed_inputs,
+                        workers,
+                        &mut uploaded_faces,
+                    );
+                }
+                if !edge_inputs.is_empty() {
+                    face_batch::pack_and_upload_stream(
+                        ctx.device,
+                        face_batch::PackStreamConfig {
+                            layout: vertex_layout,
+                            kind: PageKind::Unindexed,
+                            repeatable: repeat_pages,
+                            global_slots: use_storage,
+                            max_buffer_size: edge_max_buffer_size,
+                            extra_usage: edge_usage,
+                        },
+                        &edge_inputs,
+                        workers,
+                        &mut uploaded_edges,
+                    );
+                }
                 ctx.uploads.finish_upload();
             }
         }
-        #[cfg(all(feature = "threaded", not(target_arch = "wasm32")))]
-        if threaded_handled {
+        if batch_handled {
             dirty_slots.clear();
         }
         for chunk_index in dirty_slots {

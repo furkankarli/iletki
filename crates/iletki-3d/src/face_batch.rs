@@ -612,44 +612,6 @@ impl PageBuilder {
         self.objects = Vec::new();
     }
 
-    /// Pre-reserves scratch capacity for an incoming upload batch (capped to one page's limit)
-    /// to avoid repeated `Vec` reallocations on large `UNLIMITED` uploads.
-    #[cfg(all(feature = "threaded", not(target_arch = "wasm32")))]
-    pub(crate) fn reserve_for_batch(&mut self, verts: usize, indices: usize, picks: usize) {
-        let v_cap = verts.min(self.max_page_vertices);
-        if v_cap > 0 {
-            match self.layout {
-                VertexLayout::Interleaved => {
-                    if self.vertices.capacity() < v_cap {
-                        self.vertices
-                            .reserve(v_cap.saturating_sub(self.vertices.len()));
-                    }
-                }
-                VertexLayout::Separate => {
-                    if self.positions.capacity() < v_cap {
-                        self.positions
-                            .reserve(v_cap.saturating_sub(self.positions.len()));
-                    }
-                    if self.attrs.capacity() < v_cap {
-                        self.attrs.reserve(v_cap.saturating_sub(self.attrs.len()));
-                    }
-                }
-            }
-            if self.slots.capacity() < v_cap {
-                self.slots.reserve(v_cap.saturating_sub(self.slots.len()));
-            }
-        }
-        let i_cap = indices.min(self.max_page_indices);
-        if i_cap > 0 && self.indices.capacity() < i_cap {
-            self.indices
-                .reserve(i_cap.saturating_sub(self.indices.len()));
-        }
-        let p_cap = picks.min(self.max_page_vertices);
-        if p_cap > 0 && self.picks.capacity() < p_cap {
-            self.picks.reserve(p_cap.saturating_sub(self.picks.len()));
-        }
-    }
-
     #[inline]
     fn vertex_len(&self) -> usize {
         match self.layout {
@@ -953,6 +915,615 @@ impl PageBuilder {
         self.current_base_vertex = 0;
         self.all_identical = false;
     }
+}
+
+/// Borrowed per-chunk slice descriptor fed to [`pack_and_upload_stream`].
+pub(crate) struct PackChunkInput<'a> {
+    pub(crate) chunk: usize,
+    pub(crate) vertices: &'a [Vertex3D],
+    pub(crate) indices: Option<&'a [u32]>,
+    pub(crate) picks: Option<&'a [[u32; 2]]>,
+}
+
+/// Configuration for one zero-copy batch page stream (faces or edges).
+#[derive(Clone, Copy)]
+pub(crate) struct PackStreamConfig {
+    pub(crate) layout: VertexLayout,
+    pub(crate) kind: PageKind,
+    pub(crate) repeatable: bool,
+    pub(crate) global_slots: bool,
+    pub(crate) max_buffer_size: u64,
+    pub(crate) extra_usage: wgpu::BufferUsages,
+}
+
+struct PlannedChunk {
+    input_idx: usize,
+    chunk: usize,
+    elements: Range<u32>,
+    base_vertex: i32,
+    local_vert_start: u32,
+    vert_len: usize,
+    idx_len: usize,
+    slot_id: u32,
+}
+
+struct PlannedPage {
+    entries: Vec<PlannedChunk>,
+    total_verts: usize,
+    total_indices: usize,
+    has_picks: bool,
+    repeated_elements: u32,
+}
+
+fn plan_stream_pages(cfg: PackStreamConfig, inputs: &[PackChunkInput<'_>]) -> Vec<PlannedPage> {
+    if inputs.is_empty() {
+        return Vec::new();
+    }
+    let (max_page_vertices, max_page_indices) =
+        PageBuilder::compute_limits(cfg.kind, cfg.global_slots, cfg.max_buffer_size);
+    let max_objects = if cfg.global_slots {
+        usize::MAX
+    } else {
+        OBJECTS
+    };
+    let is_indexed = cfg.kind != PageKind::Unindexed;
+
+    let mut pages = Vec::new();
+    let mut entries: Vec<PlannedChunk> = Vec::new();
+    let mut cur_verts: usize = 0;
+    let mut cur_indices: usize = 0;
+    let mut current_base_vertex: u32 = 0;
+    let mut all_identical = false;
+    let mut first_input_idx: usize = 0;
+    let mut has_picks = false;
+
+    let finish_page = |entries: &mut Vec<PlannedChunk>,
+                       cur_verts: &mut usize,
+                       cur_indices: &mut usize,
+                       current_base_vertex: &mut u32,
+                       all_identical: &mut bool,
+                       has_picks: &mut bool,
+                       pages: &mut Vec<PlannedPage>| {
+        if entries.is_empty() {
+            return;
+        }
+        let repeated_elements = if *all_identical
+            && *current_base_vertex == 0
+            && entries.len() >= 8
+            && let Some(first) = entries.first()
+        {
+            first.elements.end
+        } else {
+            0
+        };
+        pages.push(PlannedPage {
+            entries: std::mem::take(entries),
+            total_verts: *cur_verts,
+            total_indices: *cur_indices,
+            has_picks: *has_picks,
+            repeated_elements,
+        });
+        *cur_verts = 0;
+        *cur_indices = 0;
+        *current_base_vertex = 0;
+        *all_identical = false;
+        *has_picks = false;
+    };
+
+    for (input_idx, input) in inputs.iter().enumerate() {
+        let vlen = input.vertices.len();
+        let ilen = if is_indexed {
+            input.indices.map_or(0, <[u32]>::len)
+        } else {
+            0
+        };
+        if vlen == 0 || (is_indexed && ilen == 0) {
+            continue;
+        }
+        let keep_repeatable_64k = all_identical
+            && current_base_vertex == 0
+            && cur_verts.saturating_add(vlen) > MAX_VERTICES;
+        if entries.len() == max_objects
+            || keep_repeatable_64k
+            || cur_verts.saturating_add(vlen) > max_page_vertices
+            || (is_indexed && cur_indices.saturating_add(ilen) > max_page_indices)
+        {
+            finish_page(
+                &mut entries,
+                &mut cur_verts,
+                &mut cur_indices,
+                &mut current_base_vertex,
+                &mut all_identical,
+                &mut has_picks,
+                &mut pages,
+            );
+        }
+        if is_indexed
+            && cur_verts
+                .saturating_sub(current_base_vertex as usize)
+                .saturating_add(vlen)
+                > MAX_VERTICES
+        {
+            current_base_vertex = cur_verts as u32;
+            all_identical = false;
+        }
+        let vert_start = cur_verts as u32;
+        let local_vert_start = vert_start.saturating_sub(current_base_vertex);
+        let idx_start = cur_indices as u32;
+        let slot_id = if cfg.global_slots {
+            input.chunk as u32
+        } else {
+            entries.len() as u32
+        };
+        has_picks |= input.picks.is_some();
+
+        let elem_range = if is_indexed {
+            idx_start..idx_start.saturating_add(ilen as u32)
+        } else {
+            vert_start..vert_start.saturating_add(vlen as u32)
+        };
+        if entries.is_empty() {
+            first_input_idx = input_idx;
+            all_identical =
+                cfg.repeatable && current_base_vertex == 0 && (1..=64).contains(&elem_range.end);
+        } else if all_identical {
+            let matches = inputs.get(first_input_idx).is_some_and(|proto| {
+                bytemuck::cast_slice::<_, u8>(proto.vertices)
+                    == bytemuck::cast_slice::<_, u8>(input.vertices)
+                    && (!is_indexed
+                        || proto.indices.is_some_and(|pi| {
+                            input.indices.is_some_and(|ci| {
+                                pi.len() == ci.len()
+                                    && u16::try_from(vert_start).is_ok()
+                                    && pi == ci
+                            })
+                        }))
+            });
+            all_identical = matches;
+        }
+
+        cur_verts = cur_verts.saturating_add(vlen);
+        cur_indices = cur_indices.saturating_add(ilen);
+        entries.push(PlannedChunk {
+            input_idx,
+            chunk: input.chunk,
+            elements: elem_range,
+            base_vertex: if is_indexed {
+                current_base_vertex as i32
+            } else {
+                0
+            },
+            local_vert_start,
+            vert_len: vlen,
+            idx_len: ilen,
+            slot_id,
+        });
+    }
+    finish_page(
+        &mut entries,
+        &mut cur_verts,
+        &mut cur_indices,
+        &mut current_base_vertex,
+        &mut all_identical,
+        &mut has_picks,
+        &mut pages,
+    );
+    pages
+}
+
+struct StripSlices<'a> {
+    entries: &'a [PlannedChunk],
+    interleaved: Option<wgpu::WriteOnly<'a, [u8]>>,
+    positions: Option<wgpu::WriteOnly<'a, [[u8; 12]]>>,
+    attrs: Option<wgpu::WriteOnly<'a, [[u8; 16]]>>,
+    indices: Option<wgpu::WriteOnly<'a, [[u8; 2]]>>,
+    slots: wgpu::WriteOnly<'a, [[u8; 4]]>,
+    picks: Option<wgpu::WriteOnly<'a, [u8]>>,
+}
+
+fn fill_strip(inputs: &[PackChunkInput<'_>], mut strip: StripSlices<'_>) {
+    for entry in strip.entries {
+        let Some(input) = inputs.get(entry.input_idx) else {
+            continue;
+        };
+        let vlen = entry.vert_len;
+        if let Some(dst_all) = strip.interleaved.take()
+            && let Ok((mut dst, rest)) =
+                dst_all.split_at_checked(vlen.saturating_mul(size_of::<Vertex3D>()))
+        {
+            let src_bytes = bytemuck::cast_slice::<Vertex3D, u8>(input.vertices);
+            if dst.len() == src_bytes.len() {
+                dst.copy_from_slice(src_bytes);
+            }
+            strip.interleaved = Some(rest);
+        }
+        if let Some(pos_all) = strip.positions.take()
+            && let Ok((pos_dst, pos_rest)) = pos_all.split_at_checked(vlen)
+        {
+            if input.vertices.len() == pos_dst.len() {
+                pos_dst.write_iter(
+                    input
+                        .vertices
+                        .iter()
+                        .map(|v| bytemuck::cast::<[f32; 3], [u8; 12]>(v.position)),
+                );
+            }
+            strip.positions = Some(pos_rest);
+        }
+        if let Some(attr_all) = strip.attrs.take()
+            && let Ok((attr_dst, attr_rest)) = attr_all.split_at_checked(vlen)
+        {
+            if input.vertices.len() == attr_dst.len() {
+                attr_dst.write_iter(input.vertices.iter().map(|v| {
+                    bytemuck::cast::<ShadeAttributes, [u8; 16]>(ShadeAttributes {
+                        normal: v.normal,
+                        color: v.color,
+                    })
+                }));
+            }
+            strip.attrs = Some(attr_rest);
+        }
+        let slots_all = std::mem::take(&mut strip.slots);
+        if let Ok((mut slot_dst, slot_rest)) = slots_all.split_at_checked(vlen) {
+            slot_dst.fill(entry.slot_id.to_ne_bytes());
+            strip.slots = slot_rest;
+        }
+        if let Some(pick_all) = strip.picks.take()
+            && let Ok((mut pick_dst, pick_rest)) =
+                pick_all.split_at_checked(vlen.saturating_mul(size_of::<[u32; 2]>()))
+        {
+            match input.picks {
+                Some(src) if src.len() == vlen => {
+                    let src_bytes = bytemuck::cast_slice::<[u32; 2], u8>(src);
+                    if src_bytes.len() == pick_dst.len() {
+                        pick_dst.copy_from_slice(src_bytes);
+                    }
+                }
+                _ => pick_dst.fill(0),
+            }
+            strip.picks = Some(pick_rest);
+        }
+        if entry.idx_len > 0
+            && let Some(idx_all) = strip.indices.take()
+            && let Ok((idx_dst, idx_rest)) = idx_all.split_at_checked(entry.idx_len)
+        {
+            if let Some(src) = input.indices
+                && src.len() == idx_dst.len()
+            {
+                let base = entry.local_vert_start;
+                idx_dst.write_iter(src.iter().map(|&idx| {
+                    (base.saturating_add(idx).min(u32::from(u16::MAX)) as u16).to_ne_bytes()
+                }));
+            }
+            strip.indices = Some(idx_rest);
+        }
+    }
+}
+
+struct StripPlan<'a> {
+    entries: &'a [PlannedChunk],
+    vert_start: usize,
+    vert_len: usize,
+    idx_start: usize,
+    idx_len: usize,
+    pad_trailing_index: bool,
+}
+
+/// Plans deterministic pages and writes vertices, indices, object slots and pick IDs directly
+/// into `mapped_at_creation` GPU buffers (in parallel across `workers` using disjoint
+/// `MAP_ALIGNMENT`-aligned mapped ranges when `feature = "threaded"` is enabled and the page is
+/// large enough to benefit), eliminating intermediate CPU staging copies.
+pub(crate) fn pack_and_upload_stream(
+    device: &wgpu::Device,
+    cfg: PackStreamConfig,
+    inputs: &[PackChunkInput<'_>],
+    workers: usize,
+    uploaded: &mut Vec<(usize, VertexRange)>,
+) {
+    let pages = plan_stream_pages(cfg, inputs);
+    if pages.is_empty() {
+        return;
+    }
+    #[cfg(not(all(feature = "threaded", not(target_arch = "wasm32"))))]
+    let _ = workers;
+
+    let is_indexed = cfg.kind != PageKind::Unindexed;
+    let vert_usage = wgpu::BufferUsages::VERTEX | cfg.extra_usage;
+
+    let upload_page = |page: PlannedPage| -> (Arc<GeometryPage>, Vec<PlannedChunk>) {
+        let n_verts = page.total_verts;
+        let padded_indices = if is_indexed {
+            page.total_indices + (page.total_indices & 1)
+        } else {
+            0
+        };
+        let make_mapped = |label: &'static str, bytes: usize, usage: wgpu::BufferUsages| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: (bytes as u64).max(4),
+                usage,
+                mapped_at_creation: true,
+            })
+        };
+
+        let (interleaved_buf, pos_buf, attr_buf) = match cfg.layout {
+            VertexLayout::Interleaved => (
+                Some(make_mapped(
+                    "iletki-3d mesh vertices",
+                    n_verts.saturating_mul(size_of::<Vertex3D>()),
+                    vert_usage,
+                )),
+                None,
+                None,
+            ),
+            VertexLayout::Separate => (
+                None,
+                Some(make_mapped(
+                    "iletki-3d positions",
+                    n_verts.saturating_mul(size_of::<[f32; 3]>()),
+                    vert_usage,
+                )),
+                Some(make_mapped(
+                    "iletki-3d shade attrs",
+                    n_verts.saturating_mul(size_of::<ShadeAttributes>()),
+                    vert_usage,
+                )),
+            ),
+        };
+        let idx_buf = is_indexed.then(|| {
+            make_mapped(
+                "iletki-3d geometry indices",
+                padded_indices.saturating_mul(size_of::<u16>()),
+                wgpu::BufferUsages::INDEX,
+            )
+        });
+        let slots_buf = make_mapped(
+            "iletki-3d geometry slots",
+            n_verts.saturating_mul(size_of::<u32>()),
+            vert_usage,
+        );
+        let picks_buf = page.has_picks.then(|| {
+            make_mapped(
+                "iletki-3d geometry pick IDs",
+                n_verts.saturating_mul(size_of::<[u32; 2]>()),
+                wgpu::BufferUsages::VERTEX,
+            )
+        });
+        let repeated_chunk_ids = (cfg.global_slots && page.repeated_elements != 0).then(|| {
+            let buf = make_mapped(
+                "iletki-3d repeated chunk IDs",
+                page.entries.len().saturating_mul(size_of::<u32>()),
+                wgpu::BufferUsages::VERTEX,
+            );
+            if let Ok(mut view) = buf.slice(..).get_mapped_range_mut() {
+                let (dst, _) = view.slice(..).into_chunks::<4>();
+                if dst.len() == page.entries.len() {
+                    dst.write_iter(page.entries.iter().map(|e| (e.chunk as u32).to_ne_bytes()));
+                }
+            }
+            buf.unmap();
+            buf
+        });
+
+        let write_strip_plan = |plan: StripPlan<'_>| {
+            let v_range = |elem_size: usize| -> Range<u64> {
+                let s = plan.vert_start.saturating_mul(elem_size) as u64;
+                let e = plan
+                    .vert_start
+                    .saturating_add(plan.vert_len)
+                    .saturating_mul(elem_size) as u64;
+                s..e
+            };
+            let idx_byte_range = || -> Range<u64> {
+                let s = plan.idx_start.saturating_mul(size_of::<u16>()) as u64;
+                let end_elems = plan
+                    .idx_start
+                    .saturating_add(plan.idx_len)
+                    .saturating_add(usize::from(plan.pad_trailing_index));
+                let e = end_elems.saturating_mul(size_of::<u16>()) as u64;
+                s..e
+            };
+
+            let mut inter_view = interleaved_buf.as_ref().and_then(|b| {
+                b.slice(v_range(size_of::<Vertex3D>()))
+                    .get_mapped_range_mut()
+                    .ok()
+            });
+            let mut pos_view = pos_buf.as_ref().and_then(|b| {
+                b.slice(v_range(size_of::<[f32; 3]>()))
+                    .get_mapped_range_mut()
+                    .ok()
+            });
+            let mut attr_view = attr_buf.as_ref().and_then(|b| {
+                b.slice(v_range(size_of::<ShadeAttributes>()))
+                    .get_mapped_range_mut()
+                    .ok()
+            });
+            let mut idx_view = idx_buf.as_ref().and_then(|b| {
+                let r = idx_byte_range();
+                if r.end > r.start {
+                    b.slice(r).get_mapped_range_mut().ok()
+                } else {
+                    None
+                }
+            });
+            let mut slots_view = slots_buf
+                .slice(v_range(size_of::<u32>()))
+                .get_mapped_range_mut()
+                .ok();
+            let mut picks_view = picks_buf.as_ref().and_then(|b| {
+                b.slice(v_range(size_of::<[u32; 2]>()))
+                    .get_mapped_range_mut()
+                    .ok()
+            });
+
+            let inter_wo = inter_view.as_mut().map(|v| v.slice(..));
+            let pos_wo = pos_view.as_mut().map(|v| v.slice(..).into_chunks::<12>().0);
+            let attr_wo = attr_view
+                .as_mut()
+                .map(|v| v.slice(..).into_chunks::<16>().0);
+            let idx_wo = idx_view.as_mut().map(|v| {
+                let (mut chunks, _) = v.slice(..).into_chunks::<2>();
+                if plan.pad_trailing_index
+                    && let Some(last) = chunks.split_off_last()
+                {
+                    last.write([0, 0]);
+                }
+                chunks
+            });
+            let picks_wo = picks_view.as_mut().map(|v| v.slice(..));
+
+            if let Some(slots_v) = slots_view.as_mut() {
+                let (slots_wo, _) = slots_v.slice(..).into_chunks::<4>();
+                fill_strip(
+                    inputs,
+                    StripSlices {
+                        entries: plan.entries,
+                        interleaved: inter_wo,
+                        positions: pos_wo,
+                        attrs: attr_wo,
+                        indices: idx_wo,
+                        slots: slots_wo,
+                        picks: picks_wo,
+                    },
+                );
+            }
+        };
+
+        #[cfg(all(feature = "threaded", not(target_arch = "wasm32")))]
+        let use_parallel = workers > 1 && n_verts >= 8_192 && page.entries.len() >= 8;
+        #[cfg(not(all(feature = "threaded", not(target_arch = "wasm32"))))]
+        let use_parallel = false;
+
+        if use_parallel {
+            #[cfg(all(feature = "threaded", not(target_arch = "wasm32")))]
+            {
+                let n_strips = workers.min(page.entries.len().div_ceil(8).max(1));
+                let target_verts = n_verts.div_ceil(n_strips).max(1);
+                let mut plans: Vec<StripPlan<'_>> = Vec::with_capacity(n_strips);
+                let mut rem_entries = page.entries.as_slice();
+                let mut cur_v = 0usize;
+                let mut cur_i = 0usize;
+                while !rem_entries.is_empty() {
+                    let is_last_target = plans.len() + 1 >= n_strips;
+                    let mut take = 0usize;
+                    let mut strip_v = 0usize;
+                    let mut strip_i = 0usize;
+                    for e in rem_entries {
+                        take += 1;
+                        strip_v = strip_v.saturating_add(e.vert_len);
+                        strip_i = strip_i.saturating_add(e.idx_len);
+                        // Keep interior split boundaries aligned to MAP_ALIGNMENT (8 B) across
+                        // every buffer: even vertex count (4/8/12/16/28 B -> 8 B) and multiple-of-4
+                        // index count (2 B -> 8 B).
+                        let aligned_split =
+                            strip_v.is_multiple_of(2) && (!is_indexed || strip_i.is_multiple_of(4));
+                        if !is_last_target && strip_v >= target_verts && aligned_split {
+                            break;
+                        }
+                    }
+                    let Some((head_e, tail_e)) = rem_entries.split_at_checked(take) else {
+                        break;
+                    };
+                    let is_final = tail_e.is_empty();
+                    plans.push(StripPlan {
+                        entries: head_e,
+                        vert_start: cur_v,
+                        vert_len: strip_v,
+                        idx_start: cur_i,
+                        idx_len: strip_i,
+                        pad_trailing_index: is_final && padded_indices > page.total_indices,
+                    });
+                    cur_v = cur_v.saturating_add(strip_v);
+                    cur_i = cur_i.saturating_add(strip_i);
+                    rem_entries = tail_e;
+                }
+                if plans.len() > 1 {
+                    std::thread::scope(|scope| {
+                        let mut iter = plans.into_iter();
+                        let first = iter.next();
+                        let runner = &write_strip_plan;
+                        for plan in iter {
+                            let _ = std::thread::Builder::new()
+                                .spawn_scoped(scope, move || runner(plan));
+                        }
+                        if let Some(plan) = first {
+                            runner(plan);
+                        }
+                    });
+                } else if let Some(plan) = plans.into_iter().next() {
+                    write_strip_plan(plan);
+                }
+            }
+        } else {
+            write_strip_plan(StripPlan {
+                entries: &page.entries,
+                vert_start: 0,
+                vert_len: n_verts,
+                idx_start: 0,
+                idx_len: page.total_indices,
+                pad_trailing_index: padded_indices > page.total_indices,
+            });
+        }
+
+        let vertices = match (interleaved_buf, pos_buf, attr_buf) {
+            (Some(buf), _, _) => {
+                buf.unmap();
+                VertexBuffers::Interleaved(buf)
+            }
+            (_, Some(p), Some(a)) => {
+                p.unmap();
+                a.unmap();
+                VertexBuffers::Separate([p, a])
+            }
+            _ => unreachable_fallback_empty_buffers(device, vert_usage),
+        };
+        if let Some(ref b) = idx_buf {
+            b.unmap();
+        }
+        slots_buf.unmap();
+        if let Some(ref b) = picks_buf {
+            b.unmap();
+        }
+        let gpu_page = Arc::new(GeometryPage {
+            vertices,
+            indices: idx_buf,
+            slots: slots_buf,
+            picks: picks_buf,
+            kind: cfg.kind,
+            repeated_elements: page.repeated_elements,
+            repeated_chunk_ids,
+        });
+        (gpu_page, page.entries)
+    };
+
+    for page in pages {
+        let (gpu_page, entries) = upload_page(page);
+        for (slot, entry) in entries.into_iter().enumerate() {
+            uploaded.push((
+                entry.chunk,
+                VertexRange::Packed {
+                    page: gpu_page.clone(),
+                    elements: entry.elements,
+                    base_vertex: entry.base_vertex,
+                    slot,
+                },
+            ));
+        }
+    }
+}
+
+fn unreachable_fallback_empty_buffers(
+    device: &wgpu::Device,
+    usage: wgpu::BufferUsages,
+) -> VertexBuffers {
+    let empty = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("iletki-3d empty vertex fallback"),
+        size: 4,
+        usage,
+        mapped_at_creation: false,
+    });
+    VertexBuffers::Interleaved(empty)
 }
 
 fn dynamic_offsets(limits: &wgpu::Limits) -> bool {
@@ -1558,5 +2129,337 @@ mod tests {
             Arc::ptr_eq(&mega_first, &mega_last),
             "heterogeneous chunks exceeding 64K must stay in one storage mega-page"
         );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+    fn pack_and_upload_stream_matches_page_builder_for_serial_and_parallel_strips() {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::task::{Context, Poll, Waker};
+
+        fn block_on<F: Future>(fut: F) -> F::Output {
+            let mut boxed: Pin<Box<F>> = Box::pin(fut);
+            let mut cx = Context::from_waker(Waker::noop());
+            loop {
+                if let Poll::Ready(v) = boxed.as_mut().poll(&mut cx) {
+                    return v;
+                }
+                std::thread::yield_now();
+            }
+        }
+
+        fn read_gpu_bytes(
+            device: &wgpu::Device,
+            queue: &wgpu::Queue,
+            src: &wgpu::Buffer,
+        ) -> Vec<u8> {
+            let size = src.size();
+            let dst = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("face_batch test readback"),
+                size,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            enc.copy_buffer_to_buffer(src, 0, &dst, 0, size);
+            queue.submit(Some(enc.finish()));
+            let slice = dst.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |res| {
+                let _ = tx.send(res);
+            });
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            rx.recv().unwrap().unwrap();
+            let data = slice.get_mapped_range().unwrap().to_vec();
+            dst.unmap();
+            data
+        }
+
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let Ok(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            ..Default::default()
+        })) else {
+            return;
+        };
+        let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("face_batch pack_and_upload_stream test"),
+            required_limits: adapter.limits(),
+            ..Default::default()
+        })) else {
+            return;
+        };
+
+        let max_buf = device.limits().max_buffer_size;
+
+        // 1. Repeated 64K split parity (8,500 identical 8-vertex boxes -> 2 repeated pages).
+        let proto_verts: Vec<Vertex3D> = (0..8)
+            .map(|i| {
+                Vertex3D::new(
+                    [i as f32, (i % 3) as f32, 0.0],
+                    [0.0, 0.0, 1.0],
+                    [200, 100, 50, 255],
+                )
+            })
+            .collect();
+        let proto_idx: Vec<u32> = (0..36).map(|i| i % 8).collect();
+        let rep_inputs: Vec<PackChunkInput<'_>> = (0..8_500usize)
+            .map(|chunk| PackChunkInput {
+                chunk,
+                vertices: &proto_verts,
+                indices: Some(&proto_idx),
+                picks: None,
+            })
+            .collect();
+        let rep_cfg = PackStreamConfig {
+            layout: VertexLayout::Separate,
+            kind: PageKind::IndexedFlat,
+            repeatable: true,
+            global_slots: true,
+            max_buffer_size: max_buf,
+            extra_usage: wgpu::BufferUsages::COPY_SRC,
+        };
+        let mut ref_rep = Vec::new();
+        let mut pb = PageBuilder::new(
+            rep_cfg.layout,
+            rep_cfg.kind,
+            rep_cfg.repeatable,
+            rep_cfg.global_slots,
+            rep_cfg.max_buffer_size,
+        );
+        pb.reset(
+            rep_cfg.layout,
+            rep_cfg.kind,
+            rep_cfg.repeatable,
+            rep_cfg.global_slots,
+            rep_cfg.max_buffer_size,
+            rep_cfg.extra_usage,
+        );
+        for inp in &rep_inputs {
+            pb.push_indexed(
+                inp.chunk,
+                inp.vertices,
+                inp.indices.unwrap(),
+                inp.picks,
+                &device,
+                &mut ref_rep,
+            );
+        }
+        pb.flush(&device, &mut ref_rep);
+
+        for workers in [1usize, 4usize] {
+            let mut got = Vec::new();
+            pack_and_upload_stream(&device, rep_cfg, &rep_inputs, workers, &mut got);
+            assert_eq!(got.len(), ref_rep.len());
+            for ((rc, rv), (gc, gv)) in ref_rep.iter().zip(&got) {
+                assert_eq!(rc, gc);
+                let (
+                    VertexRange::Packed {
+                        page: rp,
+                        elements: re,
+                        base_vertex: rb,
+                        slot: rs,
+                    },
+                    VertexRange::Packed {
+                        page: gp,
+                        elements: ge,
+                        base_vertex: gb,
+                        slot: gs,
+                    },
+                ) = (rv, gv)
+                else {
+                    panic!("expected packed range");
+                };
+                assert_eq!(re, ge);
+                assert_eq!(rb, gb);
+                assert_eq!(rs, gs);
+                assert_eq!(rp.repeated_elements(), gp.repeated_elements());
+            }
+        }
+
+        // 2. Heterogeneous mega-page (>64K vertices, mixed picks, odd index counts) on both
+        //    Separate indexed and Interleaved unindexed layouts: verify byte-for-byte GPU match.
+        let mut hetero_verts: Vec<Vec<Vertex3D>> = Vec::new();
+        let mut hetero_idx: Vec<Vec<u32>> = Vec::new();
+        let mut hetero_picks: Vec<Option<Vec<[u32; 2]>>> = Vec::new();
+        for c in 0..24usize {
+            let n = if c == 0 { 8 } else { 3_600 + (c % 5) * 123 };
+            let verts: Vec<Vertex3D> = (0..n)
+                .map(|i| {
+                    Vertex3D::new(
+                        [(c * 1000 + i) as f32, (i % 7) as f32, (c % 3) as f32],
+                        [0.0, 1.0, 0.0],
+                        [(c * 11) as u8, (i * 3) as u8, 180, 255],
+                    )
+                })
+                .collect();
+            let idx_len = if c % 2 == 0 { 9 } else { n };
+            let idx: Vec<u32> = (0..idx_len).map(|i| (i % n) as u32).collect();
+            let picks = (c % 3 == 1).then(|| {
+                (0..n)
+                    .map(|i| [c as u32 + 1, i as u32 + 7])
+                    .collect::<Vec<_>>()
+            });
+            hetero_verts.push(verts);
+            hetero_idx.push(idx);
+            hetero_picks.push(picks);
+        }
+
+        for (layout, kind) in [
+            (VertexLayout::Separate, PageKind::IndexedSmooth),
+            (VertexLayout::Interleaved, PageKind::Unindexed),
+        ] {
+            let cfg = PackStreamConfig {
+                layout,
+                kind,
+                repeatable: true,
+                global_slots: true,
+                max_buffer_size: max_buf,
+                extra_usage: wgpu::BufferUsages::COPY_SRC,
+            };
+            let inputs: Vec<PackChunkInput<'_>> = (0..hetero_verts.len())
+                .map(|c| PackChunkInput {
+                    chunk: c * 3 + 2,
+                    vertices: &hetero_verts[c],
+                    indices: (kind != PageKind::Unindexed).then_some(hetero_idx[c].as_slice()),
+                    picks: hetero_picks[c].as_deref(),
+                })
+                .collect();
+            let mut ref_out = Vec::new();
+            let mut builder = PageBuilder::new(
+                cfg.layout,
+                cfg.kind,
+                cfg.repeatable,
+                cfg.global_slots,
+                cfg.max_buffer_size,
+            );
+            builder.reset(
+                cfg.layout,
+                cfg.kind,
+                cfg.repeatable,
+                cfg.global_slots,
+                cfg.max_buffer_size,
+                cfg.extra_usage,
+            );
+            for inp in &inputs {
+                if kind == PageKind::Unindexed {
+                    builder.push(inp.chunk, inp.vertices, inp.picks, &device, &mut ref_out);
+                } else {
+                    builder.push_indexed(
+                        inp.chunk,
+                        inp.vertices,
+                        inp.indices.unwrap(),
+                        inp.picks,
+                        &device,
+                        &mut ref_out,
+                    );
+                }
+            }
+            builder.flush(&device, &mut ref_out);
+
+            let ref_page = match &ref_out[0].1 {
+                VertexRange::Packed { page, .. } => page.clone(),
+                _ => panic!("expected packed range"),
+            };
+            let ref_slots = read_gpu_bytes(&device, &queue, &ref_page.slots);
+
+            for workers in [1usize, 4usize] {
+                let mut got = Vec::new();
+                pack_and_upload_stream(&device, cfg, &inputs, workers, &mut got);
+                assert_eq!(got.len(), ref_out.len());
+                for ((rc, rv), (gc, gv)) in ref_out.iter().zip(&got) {
+                    assert_eq!(rc, gc);
+                    let (
+                        VertexRange::Packed {
+                            elements: re,
+                            base_vertex: rb,
+                            slot: rs,
+                            ..
+                        },
+                        VertexRange::Packed {
+                            elements: ge,
+                            base_vertex: gb,
+                            slot: gs,
+                            ..
+                        },
+                    ) = (rv, gv)
+                    else {
+                        panic!("expected packed range");
+                    };
+                    assert_eq!(re, ge);
+                    assert_eq!(rb, gb);
+                    assert_eq!(rs, gs);
+                }
+                let got_page = match &got[0].1 {
+                    VertexRange::Packed { page, .. } => page.clone(),
+                    _ => panic!("expected packed range"),
+                };
+                assert_eq!(got_page.picks.is_some(), ref_page.picks.is_some());
+                assert_eq!(
+                    read_gpu_bytes(&device, &queue, &got_page.slots),
+                    ref_slots,
+                    "slot buffers must match byte-for-byte (workers={workers})"
+                );
+                match (&ref_page.vertices, &got_page.vertices) {
+                    (VertexBuffers::Interleaved(rb), VertexBuffers::Interleaved(gb)) => {
+                        assert_eq!(
+                            read_gpu_bytes(&device, &queue, gb),
+                            read_gpu_bytes(&device, &queue, rb),
+                            "interleaved vertex buffers must match (workers={workers})"
+                        );
+                    }
+                    (VertexBuffers::Separate([rp, ra]), VertexBuffers::Separate([gp, ga])) => {
+                        assert_eq!(
+                            read_gpu_bytes(&device, &queue, gp),
+                            read_gpu_bytes(&device, &queue, rp),
+                            "position buffers must match (workers={workers})"
+                        );
+                        assert_eq!(
+                            read_gpu_bytes(&device, &queue, ga),
+                            read_gpu_bytes(&device, &queue, ra),
+                            "attribute buffers must match (workers={workers})"
+                        );
+                    }
+                    _ => panic!("mismatched vertex layouts"),
+                }
+            }
+
+            // Also verify CPU `fill_strip` indices and picks against `PageBuilder`'s contract.
+            let planned = plan_stream_pages(cfg, &inputs);
+            assert_eq!(planned.len(), 1);
+            let page = &planned[0];
+            let mut pos = vec![[0u8; 12]; page.total_verts];
+            let mut attrs = vec![[0u8; 16]; page.total_verts];
+            let mut indices = vec![[0u8; 2]; page.total_indices];
+            let mut slots = vec![[0u8; 4]; page.total_verts];
+            let mut picks = vec![[0u32; 2]; page.total_verts];
+            fill_strip(
+                &inputs,
+                StripSlices {
+                    entries: &page.entries,
+                    interleaved: None,
+                    positions: Some(wgpu::WriteOnly::from_mut(pos.as_mut_slice())),
+                    attrs: Some(wgpu::WriteOnly::from_mut(attrs.as_mut_slice())),
+                    indices: (kind != PageKind::Unindexed)
+                        .then_some(wgpu::WriteOnly::from_mut(indices.as_mut_slice())),
+                    slots: wgpu::WriteOnly::from_mut(slots.as_mut_slice()),
+                    picks: page.has_picks.then_some(wgpu::WriteOnly::from_mut(
+                        bytemuck::cast_slice_mut(picks.as_mut_slice()),
+                    )),
+                },
+            );
+            // Spot-check a chunk with picks (chunk index 1 -> c=1) and one without (c=0).
+            assert_eq!(&picks[0..8], &[[0, 0]; 8]);
+            assert_eq!(picks[8], [2, 7]);
+            if kind != PageKind::Unindexed {
+                assert_eq!(u16::from_ne_bytes(indices[0]), 0);
+                assert_eq!(u16::from_ne_bytes(indices[8]), 0); // 8 % 8 == 0
+            }
+        }
     }
 }

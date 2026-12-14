@@ -2009,9 +2009,9 @@ impl<W> ViewportLayer<W> for InstancedMesh3DLayer {
             self.prepared_origin = Some(self.origin);
             self.revision.mark_static();
         }
-        let flat_support = *self
-            .flat_support
-            .get_or_insert_with(|| provoking::detect_flat_support(ctx.device, ctx.queue));
+        let flat_support = *self.flat_support.get_or_insert_with(|| {
+            provoking::detect_flat_support_with_cache(ctx.device, ctx.queue, ctx.pipeline_cache())
+        });
         let has_clip_planes = !ctx.camera.clip_planes().is_empty();
         let use_antialiased_section = ctx.supports_section_antialiasing() && has_clip_planes;
         let has_storage_cull = supports_gpu_cull(ctx.device);

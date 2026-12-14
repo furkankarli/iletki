@@ -2636,7 +2636,8 @@ impl ScenePipelines {
         face_bias: u32,
     ) -> Self {
         let section_aa = SectionAa::for_viewport(ctx);
-        let flat_support = provoking::detect_flat_support(ctx.device, ctx.queue);
+        let flat_support =
+            provoking::detect_flat_support_with_cache(ctx.device, ctx.queue, ctx.pipeline_cache());
         let use_either = flat_support.is_some_and(|s| s.use_either)
             || ctx.device.adapter_info().backend == wgpu::Backend::Gl;
         let dynamic_uniforms = ctx

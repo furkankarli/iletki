@@ -7,7 +7,7 @@
 use crate::Vertex3D;
 
 pub(crate) use iletki_wgpu::provoking::{
-    FlatSupport, ProvokingCorner, adapt_flat_sampling, detect_flat_support,
+    FlatSupport, ProvokingCorner, adapt_flat_sampling, detect_flat_support_with_cache,
 };
 
 /// Transforms inter-stage color output structs in `mesh3d` WGSL to use flat normal and color
