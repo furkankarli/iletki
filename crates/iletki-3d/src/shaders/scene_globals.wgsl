@@ -18,7 +18,7 @@ struct SceneLighting {
     up: vec4<f32>,
     // x: 1 = custom lighting. y: palette length. z: palette texture width.
     // w: bit 0 = display-space shading (light scales stored sRGB values); bit 1 = headlight
-    // and highlight along the view axis.
+    // and highlight along the view axis; bit 2 = view-space light directions.
     params: vec4<u32>,
 };
 

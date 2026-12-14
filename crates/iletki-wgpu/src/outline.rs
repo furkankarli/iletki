@@ -28,6 +28,7 @@ struct JfaParams {
 
 /// Lazily initialized GPU resources for the Jump-Flood selection outline pass.
 pub(crate) struct OutlineEngine {
+    layout: wgpu::BindGroupLayout,
     seed_pipe: wgpu::RenderPipeline,
     step_pipe: wgpu::RenderPipeline,
     composite_pipe: wgpu::RenderPipeline,
@@ -76,17 +77,101 @@ impl OutlineEngine {
         desc: OutlineTargetsDesc,
         cache: Option<&wgpu::PipelineCache>,
     ) -> &'a mut Self {
-        let needs_rebuild = slot.as_ref().is_none_or(|e| {
-            e.extent != desc.allocated_px
-                || e.composite_format != desc.composite_format
-                || e.composite_msaa != desc.composite_msaa
-                || e.depth_format != desc.depth_format
-                || e.multisampled_mask_view.is_some() != desc.multisampled_mask
-        });
-        if needs_rebuild {
+        if let Some(engine) = slot.as_mut()
+            && engine.composite_format == desc.composite_format
+            && engine.composite_msaa == desc.composite_msaa
+            && engine.depth_format == desc.depth_format
+            && engine.multisampled_mask_view.is_some() == desc.multisampled_mask
+        {
+            if engine.extent != desc.allocated_px {
+                engine.resize_targets(device, desc.allocated_px, desc.multisampled_mask);
+            }
+        } else {
             *slot = Some(Self::new(device, desc, cache));
         }
         slot.get_or_insert_with(|| Self::new(device, desc, cache))
+    }
+
+    fn resize_targets(
+        &mut self,
+        device: &wgpu::Device,
+        allocated_px: [u32; 2],
+        multisampled_mask: bool,
+    ) {
+        let [width, height] = allocated_px;
+        let size = wgpu::Extent3d {
+            width: width.max(1),
+            height: height.max(1),
+            depth_or_array_layers: 1,
+        };
+        let mk_tex = |label: &'static str, format: wgpu::TextureFormat| {
+            let t = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            t.create_view(&wgpu::TextureViewDescriptor::default())
+        };
+        let mask_view = mk_tex("iletki outline mask", OUTLINE_MASK_FORMAT);
+        let multisampled_mask_view = multisampled_mask.then(|| {
+            device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some("iletki multisampled outline mask"),
+                    size,
+                    mip_level_count: 1,
+                    sample_count: 4,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: OUTLINE_MASK_FORMAT,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default())
+        });
+        let ping_view = mk_tex("iletki jfa ping", wgpu::TextureFormat::Rg16Float);
+        let pong_view = mk_tex("iletki jfa pong", wgpu::TextureFormat::Rg16Float);
+        let layout = &self.layout;
+        let mk_bg = |src: &wgpu::TextureView, buf: &wgpu::Buffer| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("iletki jfa bg"),
+                layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(src),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&mask_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: buf.as_entire_binding(),
+                    },
+                ],
+            })
+        };
+        self.extent = allocated_px;
+        self.seed_ping_bg = mk_bg(&pong_view, &self.composite_buffer);
+        self.seed_pong_bg = mk_bg(&ping_view, &self.composite_buffer);
+        self.step_ping_to_pong_bgs = self
+            .step_buffers
+            .each_ref()
+            .map(|buf| mk_bg(&ping_view, buf));
+        self.step_pong_to_ping_bgs = self
+            .step_buffers
+            .each_ref()
+            .map(|buf| mk_bg(&pong_view, buf));
+        self.composite_bg = mk_bg(&ping_view, &self.composite_buffer);
+        self.mask_view = mask_view;
+        self.multisampled_mask_view = multisampled_mask_view;
+        self.ping_view = ping_view;
+        self.pong_view = pong_view;
     }
 
     fn new(
@@ -312,6 +397,7 @@ impl OutlineEngine {
         let composite_bg = mk_bg(&ping_view, &composite_buffer);
 
         Self {
+            layout,
             seed_pipe,
             step_pipe,
             composite_pipe,

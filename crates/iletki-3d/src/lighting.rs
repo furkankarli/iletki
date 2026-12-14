@@ -7,12 +7,27 @@
 //! non-default value is set. Leaving or returning to the default recompiles the layer's colour
 //! pipelines once; changes between custom lightings only update a uniform.
 
+/// Coordinate frame in which [`SceneLighting`] directions (`key_direction`, `fill_direction`,
+/// `up_direction`) are interpreted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum LightingFrame {
+    /// World-space coordinates (default): light directions remain fixed in world space as the
+    /// camera orbits.
+    #[default]
+    World,
+    /// Right-handed view-space coordinates (`+X` right, `+Y` up, `+Z` toward the camera): light
+    /// directions follow each viewport's camera automatically on the GPU with zero per-frame CPU
+    /// lighting updates and full multi-viewport isolation.
+    View,
+}
+
 /// Lighting parameters for the default shaded style, materials and order-independent
 /// transparency of a [`crate::Scene3DLayer`].
 ///
-/// Directions are world-space vectors pointing toward the light (normalized on upload). Colours
-/// are linear RGB multipliers (`[1.0, 1.0, 1.0]` is white). Non-finite values, zero directions
-/// and negative intensities fall back to the default value of that field.
+/// Directions are unit vectors pointing toward the light (normalized on upload) expressed in
+/// [`Self::frame`] (`World` by default, or right-handed `View` space). Colours are linear RGB
+/// multipliers (`[1.0, 1.0, 1.0]` is white). Non-finite values, zero directions and negative
+/// intensities fall back to the default value of that field.
 ///
 /// The diffuse shade of a surface with normal `n` is
 /// `min(mix(ground, sky, dot(n, up) * 0.5 + 0.5) + key + fill + headlight, max_diffuse)`,
@@ -67,6 +82,9 @@ pub struct SceneLighting {
     /// the camera's direction do. The per-fragment form varies across the view in perspective,
     /// and in orthographic views by the camera's distance.
     pub headlight_from_view_axis: bool,
+    /// Coordinate frame for [`Self::key_direction`], [`Self::fill_direction`] and
+    /// [`Self::up_direction`] ([`LightingFrame::World`] by default).
+    pub frame: LightingFrame,
 }
 
 impl Default for SceneLighting {
@@ -96,6 +114,7 @@ impl SceneLighting {
         backface_tint: 0.72,
         display_space: false,
         headlight_from_view_axis: false,
+        frame: LightingFrame::World,
     };
 
     /// Returns a copy with every invalid field replaced by its default value.
@@ -155,6 +174,7 @@ impl SceneLighting {
             },
             display_space: self.display_space,
             headlight_from_view_axis: self.headlight_from_view_axis,
+            frame: self.frame,
         }
     }
 }
@@ -215,7 +235,9 @@ impl LightingGpu {
                 u32::from(custom),
                 palette_len,
                 palette_width.max(1),
-                u32::from(l.display_space) | (u32::from(l.headlight_from_view_axis) << 1),
+                u32::from(l.display_space)
+                    | (u32::from(l.headlight_from_view_axis) << 1)
+                    | (u32::from(l.frame == LightingFrame::View) << 2),
             ],
         }
     }

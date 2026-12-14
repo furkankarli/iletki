@@ -8,7 +8,7 @@ use crate::contact_shadow::{ContactShadowConfig, ContactShadows};
 use crate::face_batch::{
     self, GeometryPage, PageBuilder, PageKind, PaintPipelines, VertexBuffers, VertexRange,
 };
-use crate::globals::{SceneGlobalsGpu, ScenePalette};
+use crate::globals::{SceneGlobalsGpu, ScenePalette, ViewGlobalsGpu};
 use crate::gpu_cull::{
     self, CullChunkInput, CullViewUniforms, GpuCullPipelines, GpuCullScene, GpuCullView,
 };
@@ -31,7 +31,7 @@ use crate::pick_bvh::{
 use crate::provoking::{self, DedupScratch};
 use crate::section::SectionAa;
 use crate::section_cap::{
-    SectionCapColors, SectionCapConfig, SectionCapPipelines, ViewSectionCaps,
+    SectionCapCacheKey, SectionCapColors, SectionCapConfig, SectionCapPipelines, ViewSectionCaps,
     compute_visible_cap_planes, plane_crosses_bounds,
 };
 use crate::shading::ScenePipelines;
@@ -482,6 +482,20 @@ fn gpu_quat(rotation: Quat) -> Option<[f32; 4]> {
     ])
 }
 
+/// Maximum number of alternate per-viewport pipeline bundles kept warm alongside the active set
+/// (covers heterogeneous multi-viewport hosts mixing DPI scales, MSAA counts, or surface formats
+/// without recompiling shaders or dropping view caches every frame).
+const MAX_STASHED_PIPELINES: usize = 4;
+
+struct StashedPipelines {
+    id: u64,
+    pipelines: ScenePipelines,
+    section_caps: Option<SectionCapPipelines>,
+    style: Option<StylePipelines>,
+    style_unclipped: Option<StylePipelines>,
+    oit: Option<OitPipelines>,
+}
+
 struct SceneEnvelope {
     bounds: SectionGroup,
     all_trusted: bool,
@@ -501,7 +515,9 @@ pub struct Scene3DLayer {
     revision: LayerRevision,
     geometry_revision: u64,
     pipelines_generation: u64,
+    active_pipelines_id: u64,
     pipelines: Option<ScenePipelines>,
+    stashed_pipelines: Vec<StashedPipelines>,
     backface_culling: bool,
     materials: MaterialTable,
     visual_style: VisualStyle,
@@ -526,7 +542,7 @@ pub struct Scene3DLayer {
     gtao: GtaoConfig,
     gtao_pipelines: Option<GtaoPipelines>,
     cap_bounds_cache: (Option<LayerRevision>, Option<Bounds3>, bool),
-    use_antialiased_section: bool,
+    gpu_cull_bounds_dirty: bool,
     chunks: Vec<Option<ChunkEntry>>,
     /// Compact per-slot generation (`0` = vacant) for cache-hot `chunk_id_at_slot` / `set_selected`.
     chunk_generations: Vec<u64>,
@@ -652,7 +668,9 @@ impl Scene3DLayer {
             revision: LayerRevision::new(),
             geometry_revision: 1,
             pipelines_generation: 0,
+            active_pipelines_id: 0,
             pipelines: None,
+            stashed_pipelines: Vec::new(),
             backface_culling: false,
             materials: MaterialTable::new(),
             visual_style: VisualStyle::default(),
@@ -674,7 +692,7 @@ impl Scene3DLayer {
             gtao: GtaoConfig::default(),
             gtao_pipelines: None,
             cap_bounds_cache: (None, None, false),
-            use_antialiased_section: false,
+            gpu_cull_bounds_dirty: false,
             chunks: Vec::new(),
             chunk_generations: Vec::new(),
             chunk_select_meta: Vec::new(),
@@ -1083,6 +1101,8 @@ impl Scene3DLayer {
 
     fn place_chunk(&mut self, id: Chunk3DId, origin: Vec3, rotation: Quat) {
         if let Some(entry) = self.chunk_mut(id) {
+            let old_origin = entry.origin;
+            let old_placed = entry.placed_bounds();
             let rotation_changed = entry.rotation() != rotation;
             if rotation_changed {
                 if rotation == Quat::IDENTITY && entry.palette_used().is_empty() {
@@ -1150,18 +1170,53 @@ impl Scene3DLayer {
                     }
                 }
             }
-            // Conservatively expand the group and scene envelopes in O(1) if chunk moves outside.
+            // Invalidate only this chunk's 32-chunk section group in O(1) so moving an outlier
+            // away and back always tightens the group AABB instead of inflating monotonically.
+            if let Some(group) = self.section_groups.get_mut(id.index / SECTION_GROUP_SIZE) {
+                *group = None;
+            }
             if trusted {
-                if let Some(Some(group)) =
-                    self.section_groups.get_mut(id.index / SECTION_GROUP_SIZE)
-                    && !group.contains_chunk(origin, local_bounds)
-                {
-                    group.include(origin, local_bounds);
+                let mut envelope_shrunk = false;
+                if let Some(env) = self.scene_envelope.as_mut() {
+                    if env.bounds.touches_boundary(old_origin, old_placed)
+                        && env.bounds.contains_chunk(origin, local_bounds)
+                    {
+                        envelope_shrunk = true;
+                    } else if !env.bounds.contains_chunk(origin, local_bounds) {
+                        env.bounds.include(origin, local_bounds);
+                    }
                 }
-                if let Some(env) = self.scene_envelope.as_mut()
-                    && !env.bounds.contains_chunk(origin, local_bounds)
+                if envelope_shrunk {
+                    self.scene_envelope = None;
+                    self.gpu_cull_bounds_dirty = true;
+                }
+                if let Some(gpu_scene) = self.gpu_cull_scene.as_mut()
+                    && !local_bounds.is_empty()
                 {
-                    env.bounds.include(origin, local_bounds);
+                    let old_min = old_origin + old_placed.min;
+                    let old_max = old_origin + old_placed.max;
+                    let new_min = origin + local_bounds.min;
+                    let new_max = origin + local_bounds.max;
+                    let wb = gpu_scene.world_bounds;
+                    let touched_edge = !wb.is_empty()
+                        && (old_min.x <= wb.min.x
+                            || old_min.y <= wb.min.y
+                            || old_min.z <= wb.min.z
+                            || old_max.x >= wb.max.x
+                            || old_max.y >= wb.max.y
+                            || old_max.z >= wb.max.z);
+                    let strictly_inside = !wb.is_empty()
+                        && new_min.x > wb.min.x
+                        && new_min.y > wb.min.y
+                        && new_min.z > wb.min.z
+                        && new_max.x < wb.max.x
+                        && new_max.y < wb.max.y
+                        && new_max.z < wb.max.z;
+                    if touched_edge && strictly_inside {
+                        self.gpu_cull_bounds_dirty = true;
+                    } else {
+                        gpu_scene.include_world_bounds(new_min, new_max);
+                    }
                 }
             }
             if let Some(bvh) = self.cpu_bvh.as_mut() {
@@ -1175,14 +1230,15 @@ impl Scene3DLayer {
     /// lighting bit for bit. Invalid fields fall back to their defaults
     /// ([`SceneLighting::sanitized`]).
     ///
-    /// Changing between two custom lightings uploads only a small uniform. Changing between
-    /// the default and a custom lighting recompiles this layer's colour pipelines once, because
+    /// Changing between two custom lightings uploads only a small per-viewport uniform without
+    /// invalidating static scene visibility, outline bounds, or section caps. Changing between
+    /// the default and a custom lighting switches this layer's colour pipelines once, because
     /// the default lighting is compiled as fixed shader code.
     pub fn set_lighting(&mut self, lighting: SceneLighting) {
         let lighting = lighting.sanitized();
         if self.lighting != lighting {
             self.lighting = lighting;
-            self.revision.mark_static();
+            self.revision.mark_shading();
         }
     }
 
@@ -1244,8 +1300,10 @@ impl Scene3DLayer {
         }
         if rerouted {
             self.geometry_revision = self.geometry_revision.wrapping_add(1);
+            self.revision.mark_static();
+        } else {
+            self.revision.mark_shading();
         }
-        self.revision.mark_static();
     }
 
     /// Toggles visibility of a chunk.
@@ -1663,8 +1721,10 @@ impl Scene3DLayer {
         };
         if translucency_changed {
             self.geometry_revision = self.geometry_revision.wrapping_add(1);
+            self.revision.mark_static();
+        } else {
+            self.revision.mark_shading();
         }
-        self.revision.mark_static();
         true
     }
 
@@ -1804,7 +1864,7 @@ impl Scene3DLayer {
     pub fn set_silhouette(&mut self, silhouette: Option<SilhouetteConfig>) {
         if self.silhouette != silhouette {
             self.silhouette = silhouette;
-            self.revision.mark_static();
+            self.revision.mark_shading();
         }
     }
 
@@ -1849,7 +1909,7 @@ impl Scene3DLayer {
             if clean.is_none() {
                 self.contact_shadow_pass.clear();
             }
-            self.revision.mark_static();
+            self.revision.mark_shading();
         }
     }
 
@@ -1971,6 +2031,11 @@ impl Scene3DLayer {
         self.visual_style = style;
         if !self.uses_style_pipelines() {
             self.style_pipelines = None;
+            self.style_pipelines_unclipped = None;
+            for stashed in &mut self.stashed_pipelines {
+                stashed.style = None;
+                stashed.style_unclipped = None;
+            }
             for view in &mut self.views {
                 view.style_uniform = None;
             }
@@ -1993,6 +2058,11 @@ impl Scene3DLayer {
         self.diagnostic_view = view;
         if !self.uses_style_pipelines() {
             self.style_pipelines = None;
+            self.style_pipelines_unclipped = None;
+            for stashed in &mut self.stashed_pipelines {
+                stashed.style = None;
+                stashed.style_unclipped = None;
+            }
             for v in &mut self.views {
                 v.style_uniform = None;
             }
@@ -2038,7 +2108,7 @@ impl Scene3DLayer {
         if (self.xray_opacity - clean).abs() > 1e-6 {
             self.xray_opacity = clean;
             if self.is_xray_active() {
-                self.revision.mark_static();
+                self.revision.mark_shading();
             }
         }
     }
@@ -2399,7 +2469,7 @@ impl Scene3DLayer {
         if !self.draws_edges() || !view.has_edges || !self.hidden_edges_active() {
             return;
         }
-        let Some(p) = self.pipelines.as_ref() else {
+        let Some(p) = self.pipelines_for_view(view) else {
             return;
         };
         let hidden = self
@@ -2472,7 +2542,7 @@ impl Scene3DLayer {
         if !self.draws_edges() || !view.has_edges {
             return;
         }
-        let aa = self.use_antialiased_section;
+        let aa = view.use_antialiased_section;
         // 1. GPU-culled path.
         if view.gpu_cull_active
             && let (Some(gpu_scene), Some(gpu_view), Some(plain_bg)) = (
@@ -2696,8 +2766,8 @@ impl Scene3DLayer {
         pass.set_scissor_rect(0, 0, aw, ah);
         pass.set_bind_group(0, ctx.camera_bind_group, &[]);
         pass.set_bind_group(2, view_oit.global_bind_group(), &[]);
-        if let Some(globals) = self.globals.as_ref() {
-            pass.set_bind_group(3, globals.bind_group(), &[]);
+        if let Some(globals_bg) = self.view_globals_bg(view) {
+            pass.set_bind_group(3, globals_bg, &[]);
         }
         if !view_oit.direct_chunks.is_empty() {
             let mut active_unclipped: Option<bool> = None;
@@ -2773,7 +2843,7 @@ impl Scene3DLayer {
                 view.gtao = None;
             }
         }
-        self.revision.mark_static();
+        self.revision.mark_shading();
     }
 
     /// Returns the active [`GtaoConfig`].
@@ -2830,6 +2900,9 @@ impl Scene3DLayer {
         self.section_caps = config;
         if !config.enabled {
             self.section_cap_pipelines = None;
+            for stashed in &mut self.stashed_pipelines {
+                stashed.section_caps = None;
+            }
             for view in &mut self.views {
                 view.section_caps = None;
             }
@@ -2877,6 +2950,75 @@ impl Scene3DLayer {
         previous - self.views.len()
     }
 
+    #[inline]
+    fn view_globals_bg<'a>(&'a self, view: &'a ViewObjects) -> Option<&'a wgpu::BindGroup> {
+        view.globals
+            .as_ref()
+            .map(ViewGlobalsGpu::bind_group)
+            .or_else(|| self.globals.as_ref().map(SceneGlobalsGpu::bind_group))
+    }
+
+    #[inline]
+    fn pipelines_for_view(&self, view: &ViewObjects) -> Option<&ScenePipelines> {
+        if view.pipelines_id == self.active_pipelines_id {
+            self.pipelines.as_ref()
+        } else {
+            self.stashed_pipelines
+                .iter()
+                .find(|entry| entry.id == view.pipelines_id)
+                .map(|entry| &entry.pipelines)
+                .or(self.pipelines.as_ref())
+        }
+    }
+
+    #[inline]
+    fn section_cap_pipelines_for_view(&self, view: &ViewObjects) -> Option<&SectionCapPipelines> {
+        if view.pipelines_id == self.active_pipelines_id {
+            self.section_cap_pipelines.as_ref()
+        } else {
+            self.stashed_pipelines
+                .iter()
+                .find(|entry| entry.id == view.pipelines_id)
+                .and_then(|entry| entry.section_caps.as_ref())
+        }
+    }
+
+    #[inline]
+    fn style_pipelines_for_view(&self, view: &ViewObjects) -> Option<&StylePipelines> {
+        if view.pipelines_id == self.active_pipelines_id {
+            self.style_pipelines.as_ref()
+        } else {
+            self.stashed_pipelines
+                .iter()
+                .find(|entry| entry.id == view.pipelines_id)
+                .and_then(|entry| entry.style.as_ref())
+        }
+    }
+
+    #[inline]
+    fn style_pipelines_unclipped_for_view(&self, view: &ViewObjects) -> Option<&StylePipelines> {
+        if view.pipelines_id == self.active_pipelines_id {
+            self.style_pipelines_unclipped.as_ref()
+        } else {
+            self.stashed_pipelines
+                .iter()
+                .find(|entry| entry.id == view.pipelines_id)
+                .and_then(|entry| entry.style_unclipped.as_ref())
+        }
+    }
+
+    #[inline]
+    fn oit_pipelines_for_view(&self, view: &ViewObjects) -> Option<&OitPipelines> {
+        if view.pipelines_id == self.active_pipelines_id {
+            self.oit_pipelines.as_ref()
+        } else {
+            self.stashed_pipelines
+                .iter()
+                .find(|entry| entry.id == view.pipelines_id)
+                .and_then(|entry| entry.oit.as_ref())
+        }
+    }
+
     fn ensure_pipelines<W>(&mut self, ctx: &PrepareCtx<'_, W>) {
         let want_storage = storage_batch::supports(ctx.device);
         #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
@@ -2911,20 +3053,63 @@ impl Scene3DLayer {
             } else {
                 0
             };
-        if self.pipelines.as_ref().is_some_and(|p| {
+        let matches = |p: &ScenePipelines| {
             p.matches(ctx, want_storage, custom_lighting)
                 && p.depth_write == depth_write
                 && p.face_bias == face_bias
-        }) {
+        };
+        if self.pipelines.as_ref().is_some_and(matches) {
+            return;
+        }
+        // Swap from the warm stash when alternating heterogeneous viewports (e.g., 1x vs 2x DPI
+        // or 1x vs 4x MSAA) — zero shader recompiles and zero view-cache invalidations.
+        if let Some(stash_idx) = self
+            .stashed_pipelines
+            .iter()
+            .position(|entry| matches(&entry.pipelines))
+        {
+            let matched = self.stashed_pipelines.swap_remove(stash_idx);
+            if let Some(current) = self.pipelines.replace(matched.pipelines) {
+                self.stashed_pipelines.push(StashedPipelines {
+                    id: self.active_pipelines_id,
+                    pipelines: current,
+                    section_caps: self.section_cap_pipelines.take(),
+                    style: self.style_pipelines.take(),
+                    style_unclipped: self.style_pipelines_unclipped.take(),
+                    oit: self.oit_pipelines.take(),
+                });
+            }
+            self.active_pipelines_id = matched.id;
+            self.section_cap_pipelines = matched.section_caps;
+            self.style_pipelines = matched.style;
+            self.style_pipelines_unclipped = matched.style_unclipped;
+            self.oit_pipelines = matched.oit;
             return;
         }
         #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
         let _profile = iletki_wgpu::profiling::scope("scene.pipelines");
-        self.views.clear();
-        self.section_cap_pipelines = None;
-        self.style_pipelines = None;
-        self.oit_pipelines = None;
+        #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+        iletki_wgpu::profiling::count("scene.pipelines_built", 1);
+        if let Some(current) = self.pipelines.take() {
+            if self.stashed_pipelines.len() >= MAX_STASHED_PIPELINES {
+                self.stashed_pipelines.remove(0);
+            }
+            self.stashed_pipelines.push(StashedPipelines {
+                id: self.active_pipelines_id,
+                pipelines: current,
+                section_caps: self.section_cap_pipelines.take(),
+                style: self.style_pipelines.take(),
+                style_unclipped: self.style_pipelines_unclipped.take(),
+                oit: self.oit_pipelines.take(),
+            });
+        } else {
+            self.section_cap_pipelines = None;
+            self.style_pipelines = None;
+            self.style_pipelines_unclipped = None;
+            self.oit_pipelines = None;
+        }
         self.pipelines_generation = self.pipelines_generation.wrapping_add(1);
+        self.active_pipelines_id = self.pipelines_generation;
         let globals = self
             .globals
             .get_or_insert_with(|| SceneGlobalsGpu::new(ctx.device));
@@ -2939,7 +3124,7 @@ impl Scene3DLayer {
     }
 
     fn cap_scene_bounds(&mut self) -> (Option<Bounds3>, bool) {
-        let rev = self.revision.static_only();
+        let rev = self.revision.geometry_only();
         if self.cap_bounds_cache.0 == Some(rev) {
             return (self.cap_bounds_cache.1, self.cap_bounds_cache.2);
         }
@@ -3001,30 +3186,12 @@ impl Scene3DLayer {
             return;
         }
 
-        let (bounds, untrusted) = self.cap_scene_bounds();
-        let mut visible_planes = compute_visible_cap_planes(
-            ctx.camera,
-            bounds,
-            untrusted,
-            ctx.dpi_scale,
-            self.section_caps,
-        );
-        if visible_planes.is_empty() {
-            if let Some(caps) = self
-                .views
-                .get_mut(view_index)
-                .and_then(|v| v.section_caps.as_mut())
-            {
-                caps.clear_active();
-            }
-            return;
-        }
-
         let Some(p) = self.pipelines.as_ref() else {
             return;
         };
         let has_storage = p.storage.is_some();
         let has_packed = p.packed.is_some();
+        let active_id = self.active_pipelines_id;
         if !self
             .section_cap_pipelines
             .as_ref()
@@ -3042,7 +3209,9 @@ impl Scene3DLayer {
                 use_either,
             ));
             for v in &mut self.views {
-                v.section_caps = None;
+                if v.pipelines_id == active_id {
+                    v.section_caps = None;
+                }
             }
         }
         if let Some(cap_pl) = self.section_cap_pipelines.as_mut() {
@@ -3086,6 +3255,45 @@ impl Scene3DLayer {
                 },
             );
         }
+        let cache_key = SectionCapCacheKey {
+            camera: ctx.camera.clone(),
+            logical_size: ctx.logical_size,
+            dpi_scale_bits: ctx.dpi_scale.to_bits(),
+            geometry_rev: self.revision.geometry_only(),
+            use_storage,
+            config: self.section_caps,
+            colors: self.section_cap_colors,
+        };
+        if self
+            .views
+            .get(view_index)
+            .and_then(|v| v.section_caps.as_ref())
+            .is_some_and(|vc| vc.cache_key.as_ref() == Some(&cache_key))
+        {
+            return;
+        }
+
+        let (bounds, untrusted) = self.cap_scene_bounds();
+        let mut visible_planes = compute_visible_cap_planes(
+            ctx.camera,
+            bounds,
+            untrusted,
+            ctx.dpi_scale,
+            self.section_caps,
+        );
+        if visible_planes.is_empty() {
+            if let Some(caps) = self
+                .views
+                .get_mut(view_index)
+                .and_then(|v| v.section_caps.as_mut())
+            {
+                caps.clear_active();
+            }
+            return;
+        }
+        let Some(p) = self.pipelines.as_ref() else {
+            return;
+        };
         let Some(cap_pl) = self.section_cap_pipelines.as_ref() else {
             return;
         };
@@ -3256,6 +3464,7 @@ impl Scene3DLayer {
             view_caps.set_plane_direct_range(slot, direct_start..direct_end);
         }
         view_caps.upload_direct_uniforms(ctx.device, ctx.queue, &p.object_layout);
+        view_caps.cache_key = Some(cache_key);
     }
 
     fn prepare_style<W>(&mut self, ctx: &PrepareCtx<'_, W>, view_index: usize) {
@@ -3289,8 +3498,11 @@ impl Scene3DLayer {
                 true,
             ));
             self.style_pipelines_unclipped = None;
+            let active_id = self.active_pipelines_id;
             for v in &mut self.views {
-                v.style_uniform = None;
+                if v.pipelines_id == active_id {
+                    v.style_uniform = None;
+                }
             }
         }
         let has_clip_planes = !ctx.camera.clip_planes().is_empty();
@@ -3353,8 +3565,13 @@ impl Scene3DLayer {
         oit_active: bool,
     ) {
         if !oit_active {
-            if self.oit_pipelines.is_some() {
+            let had_any = self.oit_pipelines.is_some()
+                || self.stashed_pipelines.iter().any(|s| s.oit.is_some());
+            if had_any {
                 self.oit_pipelines = None;
+                for stashed in &mut self.stashed_pipelines {
+                    stashed.oit = None;
+                }
                 self.shared_oit_draws.clear();
                 self.shared_oit_direct.clear();
                 self.shared_oit_rev = 0;
@@ -3403,8 +3620,11 @@ impl Scene3DLayer {
                 p.flat_support.is_some(),
                 use_either,
             ));
+            let active_id = self.active_pipelines_id;
             for v in &mut self.views {
-                v.oit = None;
+                if v.pipelines_id == active_id {
+                    v.oit = None;
+                }
             }
         }
         let defer_composite = self
@@ -3774,7 +3994,12 @@ impl Scene3DLayer {
                     multiview: None,
                 });
         enc.set_bind_group(0, ctx.camera_bind_group, &[]);
-        if let Some(globals_bg) = globals_bg {
+        if let Some(globals_bg) = view
+            .globals
+            .as_ref()
+            .map(ViewGlobalsGpu::bind_group)
+            .or(globals_bg)
+        {
             enc.set_bind_group(3, globals_bg, &[]);
         }
         if view.storage_faces.has_packed() {
@@ -4052,14 +4277,14 @@ impl Scene3DLayer {
         pass: &mut wgpu::RenderPass<'_>,
         ctx: &PaintCtx<'_, W>,
     ) {
-        let Some(p) = &self.pipelines else {
-            return;
-        };
         let Some(view) = self
             .views
             .iter()
             .find(|view| view.id == ctx.viewport_id && !view.picking)
         else {
+            return;
+        };
+        let Some(p) = self.pipelines_for_view(view) else {
             return;
         };
         let draw_direct = |pass: &mut wgpu::RenderPass<'_>, index: usize| {
@@ -4137,13 +4362,14 @@ impl Scene3DLayer {
         view: &ViewObjects,
         pass: &mut wgpu::RenderPass<'_>,
     ) {
-        let Some(sp) = &self.style_pipelines else {
+        let Some(sp) = self.style_pipelines_for_view(view) else {
             return;
         };
         let Some(style_u) = &view.style_uniform else {
             return;
         };
-        let aa = self.use_antialiased_section;
+        let aa = view.use_antialiased_section;
+        let sp_unclipped = self.style_pipelines_unclipped_for_view(view);
         let direct_set = sp.direct.variant(aa);
         let packed_set = sp.packed.as_ref().map(|set| set.variant(aa));
         let storage_set = sp.storage.as_ref().map(|set| set.variant(aa));
@@ -4180,10 +4406,8 @@ impl Scene3DLayer {
             }
             // Chunks sections never cut use the unclipped direct set, compiled while clip planes
             // are active and such chunks exist.
-            let unclipped_faces = self
-                .style_pipelines_unclipped
-                .as_ref()
-                .and_then(|u| pick_style_face(&u.direct, is_overdraw, is_wireframe));
+            let unclipped_faces =
+                sp_unclipped.and_then(|u| pick_style_face(&u.direct, is_overdraw, is_wireframe));
             if let Some((direct_smooth, direct_flat)) =
                 pick_style_face(direct_set, is_overdraw, is_wireframe)
             {
@@ -4288,9 +4512,9 @@ impl Scene3DLayer {
                         pass.set_bind_group(2, edge_bg, &[]);
                         bound_direct_edge = true;
                     }
-                    let unclipped = chunk.clip_exempt && self.style_pipelines_unclipped.is_some();
+                    let unclipped = chunk.clip_exempt && sp_unclipped.is_some();
                     if edge_pipeline_unclipped != Some(unclipped) {
-                        pass.set_pipeline(match (unclipped, &self.style_pipelines_unclipped) {
+                        pass.set_pipeline(match (unclipped, sp_unclipped) {
                             (true, Some(u)) => &u.direct.edge,
                             _ => &direct_set.edge,
                         });
@@ -4374,63 +4598,43 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
         if self.draw_order == DrawOrder::Over {
             return PassHookMask::default();
         }
+        let view = self
+            .views
+            .iter()
+            .find(|view| view.id == viewport_id && !view.picking);
         let caps_active = self.section_caps.enabled
             && !self.caps_suppressed()
-            && self.section_cap_pipelines.is_some()
-            && self.views.iter().any(|view| {
-                view.id == viewport_id
-                    && !view.picking
-                    && view
-                        .section_caps
+            && view.is_some_and(|v| {
+                self.section_cap_pipelines_for_view(v).is_some()
+                    && v.section_caps
                         .as_ref()
                         .is_some_and(ViewSectionCaps::is_active)
             });
-        let oit_active = self.oit_pipelines.is_some()
-            && self.views.iter().any(|view| {
-                view.id == viewport_id
-                    && !view.picking
-                    && view.oit.as_ref().is_some_and(|o| o.active)
-            });
+        let oit_active = view.is_some_and(|v| {
+            self.oit_pipelines_for_view(v).is_some() && v.oit.as_ref().is_some_and(|o| o.active)
+        });
         let gtao_active = self.gtao.enabled
             && !self.gtao_suppressed()
             && self.gtao_pipelines.is_some()
-            && self.views.iter().any(|view| {
-                view.id == viewport_id
-                    && !view.picking
-                    && view.gtao.as_ref().is_some_and(|g| g.active)
-            });
+            && view.is_some_and(|v| v.gtao.as_ref().is_some_and(|g| g.active));
         let tech_edges_active = self.visual_style == VisualStyle::Technical
             && !self.diagnostic_view.is_active()
-            && self
-                .style_pipelines
-                .as_ref()
-                .is_some_and(|sp| sp.tech_edges.is_some())
-            && self.views.iter().any(|view| {
-                view.id == viewport_id
-                    && !view.picking
-                    && view
-                        .style_uniform
+            && view.is_some_and(|v| {
+                self.style_pipelines_for_view(v)
+                    .is_some_and(|sp| sp.tech_edges.is_some())
+                    && v.style_uniform
                         .as_ref()
                         .is_some_and(ViewStyleUniform::tech_edges_active)
             });
-        let silhouette_active = self.silhouette.is_some()
-            && self
-                .views
-                .iter()
-                .any(|view| view.id == viewport_id && !view.picking && view.silhouette_active);
+        let silhouette_active =
+            self.silhouette.is_some() && view.is_some_and(|v| v.silhouette_active);
         let contact_shadow_active = self.contact_shadows.is_some()
             && self.draw_order == DrawOrder::Normal
             && !self.gtao_suppressed()
-            && self
-                .views
-                .iter()
-                .any(|view| view.id == viewport_id && !view.picking && view.contact_shadow_active);
+            && view.is_some_and(|v| v.contact_shadow_active);
         let hidden_edges_active = self.defer_edges_to_post_opaque()
             && self.wide_edges_ready()
-            && self
-                .views
-                .iter()
-                .any(|view| view.id == viewport_id && !view.picking && view.has_edges);
+            && view.is_some_and(|v| v.has_edges);
         let mut mask = PassHookMask::NONE;
         if self.ground_shadow_active() && self.ground_shadows.needs_rebuild() {
             mask = mask.union(PassHookMask::PRE_SCENE);
@@ -4498,25 +4702,31 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
             if let Some(cfg) = self.contact_shadows
                 && self.draw_order == DrawOrder::Normal
                 && !self.gtao_suppressed()
-                && self
+                && let Some(view) = self
                     .views
                     .get(view_idx)
-                    .is_some_and(|view| view.contact_shadow_active)
+                    .filter(|view| view.contact_shadow_active)
             {
-                let key_dir = self.lighting.sanitized().key_direction;
+                let light = view
+                    .globals
+                    .as_ref()
+                    .map(ViewGlobalsGpu::lighting)
+                    .unwrap_or(&self.lighting)
+                    .sanitized();
                 self.contact_shadow_pass.encode(
                     encoder,
                     ctx,
                     &cfg,
-                    key_dir,
+                    light.key_direction,
+                    light.frame,
                     depth_sample,
                     resolved_color,
                 );
             }
             // When GTAO or contact shadows are active, composite WBOIT onto the AO-shaded opaque
             // scene here so opaque screen-space occlusion never darkens transparent surfaces.
-            if let (Some(oit_pl), Some(view)) =
-                (self.oit_pipelines.as_ref(), self.views.get(view_idx))
+            if let Some(view) = self.views.get(view_idx)
+                && let Some(oit_pl) = self.oit_pipelines_for_view(view)
                 && self.defer_oit_composite_for_view(view)
                 && let Some(view_oit) = view.oit.as_ref().filter(|o| o.active)
                 && let Some(targets) = view_oit.targets.as_ref()
@@ -4552,17 +4762,27 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
             }
             if self.visual_style == VisualStyle::Technical
                 && !self.diagnostic_view.is_active()
-                && let Some(tech_pl) = self
-                    .style_pipelines
-                    .as_ref()
-                    .and_then(|sp| sp.tech_edges.as_ref())
                 && let Some(view) = self.views.get_mut(view_idx)
                 && let Some(style_u) = view
                     .style_uniform
                     .as_mut()
                     .filter(|s| s.tech_edges_active())
             {
-                style_u.encode_tech_edges(encoder, ctx, tech_pl, depth_sample, resolved_color);
+                let pl_id = view.pipelines_id;
+                let tech_pl = if pl_id == self.active_pipelines_id {
+                    self.style_pipelines
+                        .as_ref()
+                        .and_then(|sp| sp.tech_edges.as_ref())
+                } else {
+                    self.stashed_pipelines
+                        .iter()
+                        .find(|s| s.id == pl_id)
+                        .and_then(|s| s.style.as_ref())
+                        .and_then(|sp| sp.tech_edges.as_ref())
+                };
+                if let Some(tech_pl) = tech_pl {
+                    style_u.encode_tech_edges(encoder, ctx, tech_pl, depth_sample, resolved_color);
+                }
             }
             if let Some(cfg) = self.silhouette
                 && self
@@ -4582,31 +4802,39 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
 
         // Colour-pass targets for chunk-coloured caps, sized to this frame.
         if matches!(self.section_cap_colors, SectionCapColors::FromChunk { .. })
-            && let Some(colors) = self
-                .section_cap_pipelines
-                .as_ref()
-                .and_then(|cap_pl| cap_pl.colors.as_ref())
-            && let Some(view_caps) = self
-                .views
-                .get_mut(view_idx)
-                .and_then(|view| view.section_caps.as_mut())
+            && let Some(view) = self.views.get_mut(view_idx)
+            && let Some(view_caps) = view.section_caps.as_mut()
         {
-            let _ = crate::section_cap_colors::CapColorTargets::ensure(
-                &mut view_caps.color_targets,
-                ctx.device,
-                &colors.texture_layout,
-                ctx.allocated_px,
-            );
+            let pl_id = view.pipelines_id;
+            let colors = if pl_id == self.active_pipelines_id {
+                self.section_cap_pipelines
+                    .as_ref()
+                    .and_then(|cap_pl| cap_pl.colors.as_ref())
+            } else {
+                self.stashed_pipelines
+                    .iter()
+                    .find(|s| s.id == pl_id)
+                    .and_then(|s| s.section_caps.as_ref())
+                    .and_then(|cap_pl| cap_pl.colors.as_ref())
+            };
+            if let Some(colors) = colors {
+                let _ = crate::section_cap_colors::CapColorTargets::ensure(
+                    &mut view_caps.color_targets,
+                    ctx.device,
+                    &colors.texture_layout,
+                    ctx.allocated_px,
+                );
+            }
         }
 
         // 1. GPU Stencil Section Caps (writes opaque cap color + depth before WBOIT depth testing).
         if self.section_caps.enabled
             && !self.caps_suppressed()
             && ctx.depth_format.has_stencil_aspect()
-            && let (Some(p), Some(cap_pl), Some(view)) = (
-                &self.pipelines,
-                &self.section_cap_pipelines,
-                self.views.get(view_idx),
+            && let Some(view) = self.views.get(view_idx)
+            && let (Some(p), Some(cap_pl)) = (
+                self.pipelines_for_view(view),
+                self.section_cap_pipelines_for_view(view),
             )
             && let Some(view_caps) = view.section_caps.as_ref()
         {
@@ -4709,7 +4937,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                         matches!(self.section_cap_colors, SectionCapColors::FromChunk { .. })
                     });
                 if let Some((colors, targets)) = face_colors
-                    && let Some(globals) = self.globals.as_ref()
+                    && let Some(globals_bg) = self.view_globals_bg(view)
                 {
                     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("iletki-3d section cap face colour"),
@@ -4738,7 +4966,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                     pass.set_scissor_rect(0, 0, aw, ah);
                     pass.set_bind_group(0, ctx.camera_bind_group, &[]);
                     pass.set_bind_group(2, plane_bg, &[]);
-                    pass.set_bind_group(3, globals.bind_group(), &[]);
+                    pass.set_bind_group(3, globals_bg, &[]);
 
                     let direct_range = view_caps.plane_direct_range(slot);
                     if !direct_range.is_empty() {
@@ -4852,12 +5080,12 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                     ctx.msaa_samples,
                 );
             }
-            if let (Some(p), Some(wide), Some(view)) = (
-                self.pipelines.as_ref(),
-                self.wide_edges.as_ref(),
-                self.views.get(view_idx),
-            ) && let (Some(wide_pl), Some(mask_targets)) =
-                (wide.pipelines(), view.hidden_edges.as_ref())
+            if let (Some(wide), Some(view)) = (self.wide_edges.as_ref(), self.views.get(view_idx))
+                && let (Some(p), Some(wide_pl), Some(mask_targets)) = (
+                    self.pipelines_for_view(view),
+                    wide.pipelines(),
+                    view.hidden_edges.as_ref(),
+                )
             {
                 let has_clip_planes = !ctx.camera.clip_planes().is_empty();
                 let (mask_view, mask_resolve) = mask_targets.mask_views();
@@ -4906,8 +5134,8 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                     pass.set_viewport(0.0, 0.0, aw as f32, ah as f32, 0.0, 1.0);
                     pass.set_scissor_rect(0, 0, aw, ah);
                     pass.set_bind_group(0, ctx.camera_bind_group, &[]);
-                    if let Some(globals) = self.globals.as_ref() {
-                        pass.set_bind_group(3, globals.bind_group(), &[]);
+                    if let Some(globals_bg) = self.view_globals_bg(view) {
+                        pass.set_bind_group(3, globals_bg, &[]);
                     }
                     if view.gpu_cull_active
                         && let (Some(gpu_scene), Some(gpu_view)) =
@@ -4980,8 +5208,8 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                         pass.set_bind_group(1, mask_targets.composite_bind_group(), &[]);
                         pass.draw(0..3, 0..1);
                     }
-                    if let Some(globals) = self.globals.as_ref() {
-                        pass.set_bind_group(3, globals.bind_group(), &[]);
+                    if let Some(globals_bg) = self.view_globals_bg(view) {
+                        pass.set_bind_group(3, globals_bg, &[]);
                     }
                     self.paint_deferred_visible_edges(&mut pass, view, p, has_clip_planes);
                 }
@@ -4989,24 +5217,35 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
         }
 
         // 2. MSAA-Compatible Weighted Blended OIT (accum -> MSAA resolve -> fullscreen composite).
-        let Some(p) = &self.pipelines else {
-            return;
-        };
-        let Some(oit_pl) = &self.oit_pipelines else {
-            return;
-        };
         if let Some(view) = self.views.get_mut(view_idx)
             && let Some(view_oit) = view.oit.as_mut().filter(|o| o.active)
         {
-            let _ = ViewOitTargets::ensure(
-                &mut view_oit.targets,
-                ctx.device,
-                &oit_pl.composite_layout,
-                ctx.allocated_px,
-                ctx.msaa_samples,
-            );
+            let pl_id = view.pipelines_id;
+            let oit_pl = if pl_id == self.active_pipelines_id {
+                self.oit_pipelines.as_ref()
+            } else {
+                self.stashed_pipelines
+                    .iter()
+                    .find(|s| s.id == pl_id)
+                    .and_then(|s| s.oit.as_ref())
+            };
+            if let Some(oit_pl) = oit_pl {
+                let _ = ViewOitTargets::ensure(
+                    &mut view_oit.targets,
+                    ctx.device,
+                    &oit_pl.composite_layout,
+                    ctx.allocated_px,
+                    ctx.msaa_samples,
+                );
+            }
         }
         let Some(view) = self.views.get(view_idx) else {
+            return;
+        };
+        let Some(p) = self.pipelines_for_view(view) else {
+            return;
+        };
+        let Some(oit_pl) = self.oit_pipelines_for_view(view) else {
             return;
         };
         let Some(view_oit) = view.oit.as_ref().filter(|o| o.active) else {
@@ -5084,8 +5323,8 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
             pass.set_viewport(0.0, 0.0, aw as f32, ah as f32, 0.0, 1.0);
             pass.set_scissor_rect(0, 0, aw, ah);
             pass.set_bind_group(0, ctx.camera_bind_group, &[]);
-            if let Some(globals) = self.globals.as_ref() {
-                pass.set_bind_group(3, globals.bind_group(), &[]);
+            if let Some(globals_bg) = self.view_globals_bg(view) {
+                pass.set_bind_group(3, globals_bg, &[]);
             }
 
             if !view_oit.direct_chunks.is_empty() {
@@ -5208,7 +5447,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
             }
         }
         let section = SectionAa::for_viewport(ctx).filter(|_| !ctx.camera.clip_planes().is_empty());
-        self.use_antialiased_section = section.is_some();
+        let view_section_aa = section.is_some();
         let Some(p) = &self.pipelines else {
             return false;
         };
@@ -6346,7 +6585,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
 
             let demand = crate::shading::PipelineDemand {
                 has_clip_planes,
-                antialiased_section: self.use_antialiased_section,
+                antialiased_section: view_section_aa,
                 picking: is_picking,
                 use_select,
                 has_selection,
@@ -6466,6 +6705,14 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                         }),
                 );
                 self.gpu_cull_built_key = cull_key;
+                self.gpu_cull_bounds_dirty = false;
+            }
+            if self.gpu_cull_bounds_dirty && self.gpu_cull_scene.is_some() {
+                let bounds = self.world_bounds();
+                if let Some(gpu_scene) = self.gpu_cull_scene.as_mut() {
+                    gpu_scene.update_world_bounds(bounds);
+                }
+                self.gpu_cull_bounds_dirty = false;
             }
         }
         if picking.is_none() {
@@ -6483,13 +6730,26 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
             .position(|view| view.id == ctx.viewport_id && view.picking == picking.is_some())
             .unwrap_or_else(|| {
                 let index = self.views.len();
-                self.views
-                    .push(ViewObjects::new(ctx, batch, picking.is_some()));
+                let mut view = ViewObjects::new(ctx, batch, picking.is_some());
+                view.pipelines_id = self.active_pipelines_id;
+                self.views.push(view);
                 index
             });
         let Some(view) = self.views.get_mut(index) else {
             return pending;
         };
+        if view.pipelines_id != self.active_pipelines_id {
+            view.reset_pipeline_bindings(self.active_pipelines_id);
+        }
+        view.use_antialiased_section = view_section_aa;
+        if let Some(globals) = self.globals.as_ref() {
+            let view_globals = view
+                .globals
+                .get_or_insert_with(|| ViewGlobalsGpu::new(ctx.device, globals));
+            if view_globals.sync(ctx.device, ctx.queue, globals, &self.lighting) {
+                view.opaque_bundle = None;
+            }
+        }
         if use_storage && let Some(storage_pl) = &p.storage {
             let binding = view
                 .storage_binding
@@ -7026,17 +7286,19 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                         && ctx.camera.clip_planes().is_empty()
                         && self.open_solid_chunks == 0
                         && (oit_active || !self.has_translucent_faces);
+                    let view_pl_id = view.pipelines_id;
+                    let view_aa = view.use_antialiased_section;
                     Self::refresh_opaque_bundle(
                         ctx,
                         p,
                         view,
                         self.geometry_revision,
-                        self.pipelines_generation,
+                        view_pl_id,
                         self.transform_table.generation(),
                         self.materials.ssbo_generation(),
                         has_custom_materials,
                         !ctx.camera.clip_planes().is_empty(),
-                        self.use_antialiased_section,
+                        view_aa,
                         bundle_backface_cull,
                         bundle_edges,
                         oit_active,
@@ -8093,37 +8355,45 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
         pass: &mut wgpu::RenderPass<'_>,
         ctx: &PaintCtx<'_, W>,
     ) {
-        let Some(p) = &self.pipelines else {
+        let Some(view) = self
+            .views
+            .iter()
+            .find(|view| view.id == ctx.viewport_id && !view.picking)
+        else {
             return;
         };
-        if let Some(globals) = self.globals.as_ref() {
-            pass.set_bind_group(3, globals.bind_group(), &[]);
+        let Some(p) = self.pipelines_for_view(view) else {
+            return;
+        };
+        if let Some(globals_bg) = self.view_globals_bg(view) {
+            pass.set_bind_group(3, globals_bg, &[]);
         }
+        let aa = view.use_antialiased_section;
         let mask = p
             .section
             .as_ref()
-            .filter(|_| self.use_antialiased_section)
+            .filter(|_| aa)
             .and_then(|section| section.multisampled_mask.as_ref())
             .or(p.multisampled_mask.as_ref());
         let packed = p.packed.as_ref().and_then(|packed| {
             packed
                 .section_mask
                 .as_ref()
-                .filter(|_| self.use_antialiased_section)
+                .filter(|_| aa)
                 .or(packed.multisampled_mask.as_ref())
         });
         let storage = p.storage.as_ref().and_then(|storage| {
             storage
                 .section_mask
                 .as_ref()
-                .filter(|_| self.use_antialiased_section)
+                .filter(|_| aa)
                 .or(storage.multisampled_mask.as_ref())
         });
         let repeated_storage = p.storage.as_ref().and_then(|storage| {
             let rep = storage.repeated.as_ref()?;
             rep.section_mask
                 .as_ref()
-                .filter(|_| self.use_antialiased_section)
+                .filter(|_| aa)
                 .or(rep.multisampled_mask.as_ref())
         });
         if mask.is_some() || packed.is_some() || storage.is_some() || repeated_storage.is_some() {
@@ -8229,12 +8499,6 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
         if phase != DrawPhase::Opaque {
             return;
         }
-        let Some(p) = &self.pipelines else {
-            return;
-        };
-        if let Some(globals) = self.globals.as_ref() {
-            pass.set_bind_group(3, globals.bind_group(), &[]);
-        }
         let Some(gpu_scene) = &self.gpu_cull_scene else {
             return;
         };
@@ -8245,11 +8509,17 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
         else {
             return;
         };
+        let Some(p) = self.pipelines_for_view(view) else {
+            return;
+        };
+        if let Some(globals_bg) = self.view_globals_bg(view) {
+            pass.set_bind_group(3, globals_bg, &[]);
+        }
         let Some(gpu_view) = &view.gpu_cull else {
             return;
         };
         let has_clip_planes = !ctx.camera.clip_planes().is_empty();
-        let aa = self.use_antialiased_section;
+        let aa = view.use_antialiased_section;
         let use_select = ctx.selection_id_attachment();
         let use_materials = self.materials.has_custom_materials();
         let bf_cull = self.backface_culling;
@@ -8492,25 +8762,26 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
             }
             return;
         }
-        let Some(p) = &self.pipelines else {
-            return;
-        };
         // An overlay layer paints its opaque work in the gizmo pass.
         let phase = if phase == DrawPhase::Gizmo && self.draw_order == DrawOrder::Over {
             DrawPhase::Opaque
         } else {
             phase
         };
-        if let Some(globals) = self.globals.as_ref() {
-            pass.set_bind_group(3, globals.bind_group(), &[]);
-        }
         let Some(view) = self.views.iter().find(|view| {
             view.id == ctx.viewport_id && view.picking == (phase == DrawPhase::Picking)
         }) else {
             return;
         };
+        let Some(p) = self.pipelines_for_view(view) else {
+            return;
+        };
+        if let Some(globals_bg) = self.view_globals_bg(view) {
+            pass.set_bind_group(3, globals_bg, &[]);
+        }
 
         let has_clip_planes = !ctx.camera.clip_planes().is_empty();
+        let aa = view.use_antialiased_section;
         let use_select = phase == DrawPhase::Opaque && ctx.selection_id_attachment();
         let (lit, lit_flat, lit_cull, lit_flat_cull, edge) = if use_select {
             let Some(sel) = &p.select else {
@@ -8524,7 +8795,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                     sel.lit_flat_unclipped_cull.as_ref(),
                     sel.edge_unclipped.as_ref(),
                 )
-            } else if self.use_antialiased_section && p.section_aa.is_some() {
+            } else if aa && p.section_aa.is_some() {
                 sel.section
                     .as_ref()
                     .map_or((None, None, None, None, None), |section| {
@@ -8553,7 +8824,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                 p.lit_flat_unclipped_cull.as_ref(),
                 p.edge_unclipped.as_ref(),
             )
-        } else if self.use_antialiased_section && p.section_aa.is_some() {
+        } else if aa && p.section_aa.is_some() {
             p.section
                 .as_ref()
                 .map_or((None, None, None, None, None), |section| {
@@ -8600,7 +8871,6 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                     self.paint_style_opaque(p, view, pass);
                     return;
                 }
-                let aa = self.use_antialiased_section;
                 let draws_edges = self.draws_edges();
                 let oit_active = self.oit_active_cached();
                 let is_xray = self.is_xray_active();
@@ -8799,7 +9069,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                 if !is_xray
                     && let Some((bundle_key, bundle)) = &view.opaque_bundle
                     && bundle_key.geometry_rev == self.geometry_revision
-                    && bundle_key.pipelines_gen == self.pipelines_generation
+                    && bundle_key.pipelines_gen == view.pipelines_id
                     && bundle_key.transforms_gen == self.transform_table.generation()
                     && bundle_key.materials_gen == self.materials.ssbo_generation()
                     && bundle_key.use_materials == use_materials
@@ -8821,8 +9091,8 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                         && view.has_edges
                         && self.wide_edges_ready()
                     {
-                        if let Some(globals) = self.globals.as_ref() {
-                            pass.set_bind_group(3, globals.bind_group(), &[]);
+                        if let Some(globals_bg) = self.view_globals_bg(view) {
+                            pass.set_bind_group(3, globals_bg, &[]);
                         }
                         if self.wide_visible_ready() {
                             self.paint_wide_edges(

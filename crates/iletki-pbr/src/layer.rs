@@ -1816,8 +1816,13 @@ impl PbrScene3DLayer {
                 }
             }
         }
+        let shadows_toggled = self.environment.shadows.enabled != clean.shadows.enabled;
         self.environment = clean;
-        self.revision.mark_static();
+        if shadows_toggled {
+            self.revision.mark_static();
+        } else {
+            self.revision.mark_shading();
+        }
     }
 
     /// Returns the active [`PbrEnvironment`].
@@ -2960,7 +2965,7 @@ impl<W> ViewportLayer<W> for PbrScene3DLayer {
                     d.base_vertex.hash(&mut hasher);
                 }
                 let key = BundleKey {
-                    static_rev: self.revision.static_only(),
+                    static_rev: self.revision.geometry_only(),
                     has_clips,
                     select_mrt,
                     backface_culling: self.backface_culling,

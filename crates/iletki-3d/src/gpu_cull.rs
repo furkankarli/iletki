@@ -892,6 +892,17 @@ impl GpuCullScene {
         self.repeated_indexed_count != 0 || self.repeated_non_indexed_count != 0
     }
 
+    pub(crate) fn include_world_bounds(&mut self, min: Vec3, max: Vec3) {
+        if min.is_finite() && max.is_finite() {
+            self.world_bounds.include(min);
+            self.world_bounds.include(max);
+        }
+    }
+
+    pub(crate) fn update_world_bounds(&mut self, bounds: Bounds3) {
+        self.world_bounds = bounds;
+    }
+
     pub(crate) fn build<'a>(
         device: &wgpu::Device,
         generation: u64,

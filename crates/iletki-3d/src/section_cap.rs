@@ -878,7 +878,20 @@ struct DirectCapUniformPage {
 ///
 /// Stored per [`iletki_core::ViewportId`] inside `ViewObjects` so multiple viewports sharing one
 /// [`crate::Scene3DLayer`] in a single `CommandEncoder` never clobber each other's cap planes.
+/// Cache key avoiding redundant O(N×P) section-cap culling and upload on static frames.
+#[derive(Clone, PartialEq)]
+pub(crate) struct SectionCapCacheKey {
+    pub(crate) camera: iletki_core::Camera,
+    pub(crate) logical_size: iletki_core::Vec2,
+    pub(crate) dpi_scale_bits: u32,
+    pub(crate) geometry_rev: iletki_wgpu::LayerRevision,
+    pub(crate) use_storage: bool,
+    pub(crate) config: SectionCapConfig,
+    pub(crate) colors: SectionCapColors,
+}
+
 pub(crate) struct ViewSectionCaps {
+    pub(crate) cache_key: Option<SectionCapCacheKey>,
     plane_bufs: [wgpu::Buffer; MAX_CLIP_PLANES],
     /// Colour-pass targets ([`SectionCapColors::FromChunk`]), allocated on first use.
     pub(crate) color_targets: Option<crate::section_cap_colors::CapColorTargets>,
@@ -953,6 +966,7 @@ impl ViewSectionCaps {
         });
 
         Self {
+            cache_key: None,
             plane_bufs,
             plane_bgs,
             quad_bufs,
@@ -973,6 +987,7 @@ impl ViewSectionCaps {
     }
 
     pub(crate) fn clear_active(&mut self) {
+        self.cache_key = None;
         self.visible_count = 0;
         self.clear_draws();
     }

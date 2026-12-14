@@ -211,27 +211,43 @@ pub(crate) struct HiZPyramid {
     size: [u32; 2],
     mip_count: u32,
     full_view: wgpu::TextureView,
+    depth_layout: wgpu::BindGroupLayout,
+    downsample_layout: wgpu::BindGroupLayout,
     depth_pipeline: wgpu::ComputePipeline,
     downsample_pipeline: wgpu::ComputePipeline,
+    depth_params_buf: Option<wgpu::Buffer>,
     passes: Vec<HizDispatch>,
 }
 
 impl HiZPyramid {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn ensure<'a>(
         slot: &'a mut Option<Self>,
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         depth_view: &wgpu::TextureView,
         active_px: [u32; 2],
         msaa_samples: u32,
         target_generation: u64,
         cache: Option<&wgpu::PipelineCache>,
     ) -> &'a Self {
-        let needs_rebuild = slot.as_ref().is_none_or(|hiz| {
-            hiz.active_px != active_px
-                || hiz.msaa_samples != msaa_samples
-                || hiz.target_generation != target_generation
-        });
-        if needs_rebuild {
+        let max_dim = device.limits().max_texture_dimension_2d.max(1);
+        let aw = active_px[0].max(1).min(max_dim);
+        let ah = active_px[1].max(1).min(max_dim);
+        let w0 = aw.next_power_of_two().min(max_dim);
+        let h0 = ah.next_power_of_two().min(max_dim);
+
+        if let Some(hiz) = slot.as_mut()
+            && hiz.msaa_samples == msaa_samples
+        {
+            if hiz.size == [w0, h0] && hiz.target_generation == target_generation {
+                if hiz.active_px != active_px {
+                    hiz.update_active_px(queue, active_px, [aw, ah]);
+                }
+            } else {
+                hiz.rebuild_targets(device, depth_view, active_px, target_generation);
+            }
+        } else {
             *slot = Some(Self::new(
                 device,
                 depth_view,
@@ -253,14 +269,52 @@ impl HiZPyramid {
         })
     }
 
-    fn new(
+    fn update_active_px(&mut self, queue: &wgpu::Queue, active_px: [u32; 2], clamped: [u32; 2]) {
+        self.active_px = active_px;
+        let Some(buf) = self.depth_params_buf.as_ref() else {
+            return;
+        };
+        let [w0, h0] = self.size;
+        let mip_dims = |mip: u32| -> [u32; 2] { [(w0 >> mip).max(1), (h0 >> mip).max(1)] };
+        let write_count = self.mip_count.min(4);
+        let dst0 = mip_dims(0);
+        let dst1 = if write_count >= 2 {
+            mip_dims(1)
+        } else {
+            [1, 1]
+        };
+        let dst2 = if write_count >= 3 {
+            mip_dims(2)
+        } else {
+            [1, 1]
+        };
+        let dst3 = if write_count >= 4 {
+            mip_dims(3)
+        } else {
+            [1, 1]
+        };
+        let params = HizParams {
+            src_and_dst0: [clamped[0], clamped[1], dst0[0], dst0[1]],
+            dst1_and_dst2: [dst1[0], dst1[1], dst2[0], dst2[1]],
+            dst3_and_meta: [dst3[0], dst3[1], write_count, self.msaa_samples],
+        };
+        queue.write_buffer(buf, 0, bytemuck::bytes_of(&params));
+    }
+
+    fn build_targets(
         device: &wgpu::Device,
         depth_view: &wgpu::TextureView,
         active_px: [u32; 2],
         msaa_samples: u32,
-        target_generation: u64,
-        cache: Option<&wgpu::PipelineCache>,
-    ) -> Self {
+        depth_layout: &wgpu::BindGroupLayout,
+        downsample_layout: &wgpu::BindGroupLayout,
+    ) -> (
+        [u32; 2],
+        u32,
+        wgpu::TextureView,
+        Option<wgpu::Buffer>,
+        Vec<HizDispatch>,
+    ) {
         let max_dim = device.limits().max_texture_dimension_2d.max(1);
         let aw = active_px[0].max(1).min(max_dim);
         let ah = active_px[1].max(1).min(max_dim);
@@ -318,38 +372,10 @@ impl HiZPyramid {
             tex.create_view(&wgpu::TextureViewDescriptor::default())
         });
 
-        let multisampled = msaa_samples > 1;
-        let depth_layout = create_layout(
-            device,
-            "iletki hiz depth layout",
-            wgpu::TextureSampleType::Depth,
-            multisampled,
-        );
-        let downsample_layout = create_layout(
-            device,
-            "iletki hiz downsample layout",
-            wgpu::TextureSampleType::Float { filterable: false },
-            false,
-        );
-        let depth_suffix = build_depth_suffix(msaa_samples);
-        let depth_pipeline = create_pipeline(
-            device,
-            "iletki hiz depth pipeline",
-            &depth_layout,
-            &depth_suffix,
-            cache,
-        );
-        let downsample_pipeline = create_pipeline(
-            device,
-            "iletki hiz downsample pipeline",
-            &downsample_layout,
-            DOWNSAMPLE_SUFFIX,
-            cache,
-        );
-
         let mip_dims = |mip: u32| -> [u32; 2] { [(w0 >> mip).max(1), (h0 >> mip).max(1)] };
 
         let mut passes = Vec::new();
+        let mut depth_params_buf = None;
         let mut base_mip = 0u32;
         while base_mip < mip_count {
             let is_depth = base_mip == 0;
@@ -384,7 +410,11 @@ impl HiZPyramid {
             let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("iletki hiz params"),
                 contents: bytemuck::bytes_of(&params),
-                usage: wgpu::BufferUsages::UNIFORM,
+                usage: if is_depth {
+                    wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST
+                } else {
+                    wgpu::BufferUsages::UNIFORM
+                },
             });
             let src_view = if is_depth {
                 depth_view
@@ -406,9 +436,9 @@ impl HiZPyramid {
             let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("iletki hiz pass bind group"),
                 layout: if is_depth {
-                    &depth_layout
+                    depth_layout
                 } else {
-                    &downsample_layout
+                    downsample_layout
                 },
                 entries: &[
                     wgpu::BindGroupEntry {
@@ -437,6 +467,9 @@ impl HiZPyramid {
                     },
                 ],
             });
+            if is_depth {
+                depth_params_buf = Some(params_buf);
+            }
             let tile_per_wg = if is_depth { 16u32 } else { 8u32 };
             passes.push(HizDispatch {
                 is_depth,
@@ -446,16 +479,92 @@ impl HiZPyramid {
             base_mip = base_mip.saturating_add(step_mips);
         }
 
+        ([w0, h0], mip_count, full_view, depth_params_buf, passes)
+    }
+
+    fn rebuild_targets(
+        &mut self,
+        device: &wgpu::Device,
+        depth_view: &wgpu::TextureView,
+        active_px: [u32; 2],
+        target_generation: u64,
+    ) {
+        let (size, mip_count, full_view, depth_params_buf, passes) = Self::build_targets(
+            device,
+            depth_view,
+            active_px,
+            self.msaa_samples,
+            &self.depth_layout,
+            &self.downsample_layout,
+        );
+        self.generation = NEXT_HIZ_GENERATION.fetch_add(1, Ordering::Relaxed);
+        self.active_px = active_px;
+        self.target_generation = target_generation;
+        self.size = size;
+        self.mip_count = mip_count;
+        self.full_view = full_view;
+        self.depth_params_buf = depth_params_buf;
+        self.passes = passes;
+    }
+
+    fn new(
+        device: &wgpu::Device,
+        depth_view: &wgpu::TextureView,
+        active_px: [u32; 2],
+        msaa_samples: u32,
+        target_generation: u64,
+        cache: Option<&wgpu::PipelineCache>,
+    ) -> Self {
+        let multisampled = msaa_samples > 1;
+        let depth_layout = create_layout(
+            device,
+            "iletki hiz depth layout",
+            wgpu::TextureSampleType::Depth,
+            multisampled,
+        );
+        let downsample_layout = create_layout(
+            device,
+            "iletki hiz downsample layout",
+            wgpu::TextureSampleType::Float { filterable: false },
+            false,
+        );
+        let depth_suffix = build_depth_suffix(msaa_samples);
+        let depth_pipeline = create_pipeline(
+            device,
+            "iletki hiz depth pipeline",
+            &depth_layout,
+            &depth_suffix,
+            cache,
+        );
+        let downsample_pipeline = create_pipeline(
+            device,
+            "iletki hiz downsample pipeline",
+            &downsample_layout,
+            DOWNSAMPLE_SUFFIX,
+            cache,
+        );
+        let (size, mip_count, full_view, depth_params_buf, passes) = Self::build_targets(
+            device,
+            depth_view,
+            active_px,
+            msaa_samples,
+            &depth_layout,
+            &downsample_layout,
+        );
+
         Self {
             generation: NEXT_HIZ_GENERATION.fetch_add(1, Ordering::Relaxed),
             active_px,
             msaa_samples,
             target_generation,
-            size: [w0, h0],
+            size,
             mip_count,
             full_view,
+            depth_layout,
+            downsample_layout,
             depth_pipeline,
             downsample_pipeline,
+            depth_params_buf,
             passes,
         }
     }

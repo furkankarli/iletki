@@ -130,15 +130,86 @@ impl ScenePalette {
     }
 }
 
-/// GPU side of the scene globals for one device.
+/// GPU side of the scene globals for one device (shared palette + layout).
 pub(crate) struct SceneGlobalsGpu {
     pub(crate) layout: wgpu::BindGroupLayout,
     lighting_buf: wgpu::Buffer,
     palette_tex: wgpu::Texture,
     /// Allocated `[width, height]` of the palette texture.
     palette_dims: [u32; 2],
+    palette_len: u32,
+    palette_gen: u64,
     bind_group: wgpu::BindGroup,
     uploaded_lighting: Option<LightingGpu>,
+}
+
+/// Per-viewport `@group(3)` binding with an isolated 128 B lighting uniform sharing the scene's
+/// palette texture, preventing multi-viewport clobbering in a single command encoder.
+pub(crate) struct ViewGlobalsGpu {
+    lighting_buf: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+    palette_gen: u64,
+    uploaded_lighting: Option<LightingGpu>,
+    lighting: SceneLighting,
+}
+
+impl ViewGlobalsGpu {
+    pub(crate) fn new(device: &wgpu::Device, globals: &SceneGlobalsGpu) -> Self {
+        let lighting_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("iletki-3d view lighting"),
+            size: size_of::<LightingGpu>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bind_group = SceneGlobalsGpu::create_bind_group(
+            device,
+            &globals.layout,
+            &lighting_buf,
+            &globals.palette_tex,
+        );
+        Self {
+            lighting_buf,
+            bind_group,
+            palette_gen: globals.palette_gen,
+            uploaded_lighting: None,
+            lighting: SceneLighting::DEFAULT,
+        }
+    }
+
+    pub(crate) fn sync(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        globals: &SceneGlobalsGpu,
+        lighting: &SceneLighting,
+    ) -> bool {
+        let mut rebound = false;
+        if self.palette_gen != globals.palette_gen {
+            self.bind_group = SceneGlobalsGpu::create_bind_group(
+                device,
+                &globals.layout,
+                &self.lighting_buf,
+                &globals.palette_tex,
+            );
+            self.palette_gen = globals.palette_gen;
+            rebound = true;
+        }
+        let gpu = LightingGpu::new(lighting, globals.palette_len, globals.palette_dims[0]);
+        if self.uploaded_lighting != Some(gpu) {
+            queue.write_buffer(&self.lighting_buf, 0, bytemuck::bytes_of(&gpu));
+            self.uploaded_lighting = Some(gpu);
+        }
+        self.lighting = *lighting;
+        rebound
+    }
+
+    pub(crate) fn bind_group(&self) -> &wgpu::BindGroup {
+        &self.bind_group
+    }
+
+    pub(crate) const fn lighting(&self) -> &SceneLighting {
+        &self.lighting
+    }
 }
 
 fn palette_dims(device: &wgpu::Device, len: usize) -> [u32; 2] {
@@ -195,6 +266,8 @@ impl SceneGlobalsGpu {
             lighting_buf,
             palette_tex,
             palette_dims: dims,
+            palette_len: 0,
+            palette_gen: 1,
             bind_group,
             uploaded_lighting: None,
         }
@@ -257,6 +330,7 @@ impl SceneGlobalsGpu {
         if needed[0] != self.palette_dims[0] || needed[1] > self.palette_dims[1] {
             self.palette_tex = Self::create_palette(device, needed);
             self.palette_dims = needed;
+            self.palette_gen = self.palette_gen.wrapping_add(1);
             self.bind_group = Self::create_bind_group(
                 device,
                 &self.layout,
@@ -307,6 +381,7 @@ impl SceneGlobalsGpu {
             }
         }
         let len = u32::try_from(palette.len().min(capacity)).unwrap_or(u32::MAX);
+        self.palette_len = len;
         let gpu = LightingGpu::new(lighting, len, self.palette_dims[0]);
         if self.uploaded_lighting != Some(gpu) {
             queue.write_buffer(&self.lighting_buf, 0, bytemuck::bytes_of(&gpu));

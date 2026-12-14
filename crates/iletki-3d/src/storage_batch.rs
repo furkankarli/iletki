@@ -24,7 +24,7 @@ pub(crate) use iletki_wgpu::cull::ViewCameraOrigin;
 const MIN_TRANSFORM_CAPACITY: usize = 256;
 // Bound the extra vertex work bridged across clipped gaps in raster section mode.
 const MAX_SECTION_GAP_ELEMENTS: u32 = 256;
-// Merge nearby dirty transform writes (up to 16 entries = 512 B) to avoid many tiny queue writes
+// Merge nearby dirty transform writes (up to 16 entries = 768 B) to avoid many tiny queue writes
 // without turning sparse strided edits into multi-megabyte uploads.
 const DIRTY_SPAN_GAP: usize = 16;
 // Threshold at which unordered masks pack into per-page multi-draw indirect buffers.

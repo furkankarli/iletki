@@ -78,13 +78,17 @@ fn shade_mesh_material_custom(
     let n_raw = normalize(normal);
     let n = select(-n_raw, n_raw, is_front);
     let view_dir = iletki_light_view_dir(pos_rel, (l.params.w & 2u) != 0u);
-    let ambient = mix(l.ground.rgb, l.sky.rgb, dot(n, l.up.xyz) * 0.5 + 0.5);
-    let key = max(dot(n, l.key.xyz), 0.0) * l.key_color.rgb * l.key_color.w;
-    let fill = max(dot(n, l.fill.xyz), 0.0) * l.fill_color.rgb * l.fill_color.w;
+    let view_frame = (l.params.w & 4u) != 0u;
+    let key_dir = iletki_light_dir(l.key.xyz, view_frame);
+    let fill_dir = iletki_light_dir(l.fill.xyz, view_frame);
+    let up_dir = iletki_light_dir(l.up.xyz, view_frame);
+    let ambient = mix(l.ground.rgb, l.sky.rgb, dot(n, up_dir) * 0.5 + 0.5);
+    let key = max(dot(n, key_dir), 0.0) * l.key_color.rgb * l.key_color.w;
+    let fill = max(dot(n, fill_dir), 0.0) * l.fill_color.rgb * l.fill_color.w;
     let head = max(dot(n, view_dir), 0.0) * l.key.w;
     let rough = clamp(mat.emissive_roughness.w, 0.04, 1.0);
     let shininess = exp2(mix(8.0, 2.0, rough));
-    let half_v = normalize(l.key.xyz + view_dir);
+    let half_v = normalize(key_dir + view_dir);
     let spec_term = pow(max(dot(n, half_v), 0.0), shininess);
     let metallic = clamp(mat.metallic, 0.0, 1.0);
     // The default specular intensity is 0.07; scale the material's specular model with it.

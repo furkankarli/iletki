@@ -8,9 +8,9 @@
 
 use iletki_3d::{
     ContactShadowConfig, EdgeDash, EdgeStyle, GroundShadowConfig, HiddenEdgeStyle, Mesh3D,
-    Scene3DLayer, SilhouetteConfig,
+    Scene3DLayer, SceneLighting, SectionCapConfig, SilhouetteConfig,
 };
-use iletki_core::{Camera, PickId, Vec3};
+use iletki_core::{Camera, PickId, Plane, Vec3};
 use iletki_wgpu::{RgbaImage, ViewportConfig, ViewportHost, profiling, wgpu};
 use std::future::Future;
 use std::pin::Pin;
@@ -346,4 +346,107 @@ fn gpu_culled_hidden_edges_report_their_list_and_timings() {
     scene.set_edge_style(EdgeStyle::new(2.0));
     let again = capture(&mut scene, &mut host);
     assert_eq!(counter(&again, "scene.gpu_cull_hidden_list_bytes"), Some(0));
+}
+
+#[test]
+fn shading_updates_and_heterogeneous_dpi_skip_visibility_and_pipeline_rebuilds() {
+    let Some((adapter, device, queue)) = timing_device() else {
+        return;
+    };
+    let mut scene = Scene3DLayer::new(1);
+    let mut first_id = None;
+    for i in 0..48u32 {
+        let mut m =
+            Mesh3D::at_origin(ORIGIN + Vec3::new((i % 8) as f64 * 2.0, (i / 8) as f64 * 2.0, 0.0));
+        m.push_box_with_edges(
+            Vec3::new(-0.6, -0.6, -0.6),
+            Vec3::new(0.6, 0.6, 0.6),
+            [160, 180, 200, 255],
+            [20, 20, 20, 255],
+            PickId::new(1, i + 1, 0),
+            true,
+        );
+        let id = scene.insert(m);
+        if first_id.is_none() {
+            first_id = Some(id);
+        }
+    }
+    scene.set_selected(first_id.unwrap(), true);
+    scene.set_edge_style(EdgeStyle::new(2.0));
+    scene.set_section_caps(SectionCapConfig::solid([0.8, 0.3, 0.2, 1.0]));
+
+    let mut l1 = SceneLighting::default();
+    l1.key_intensity = 0.8;
+    let mut l2 = SceneLighting::default();
+    l2.key_intensity = 0.3;
+    scene.set_lighting(l1);
+
+    let mut host_1x = host(&device, &adapter);
+    let mut cam = Camera::perspective_3d(
+        ORIGIN + Vec3::new(7.0, -18.0, 10.0),
+        ORIGIN + Vec3::new(7.0, 5.0, 0.0),
+        Vec3::Z,
+        50_f64.to_radians(),
+        0.05,
+    );
+    cam.set_clip_planes(&[Plane::from_normal_point(-Vec3::Z, ORIGIN).unwrap()]);
+    *host_1x.camera_mut() = cam.clone();
+    let _ = settle(&device, &queue, &mut host_1x, &mut scene);
+
+    // 1. Custom lighting change on stationary camera must NOT rebuild visibility or pipelines,
+    // while still updating the rendered color pixels.
+    let before_img = host_1x.readback_rgba_blocking(&device, &queue).unwrap();
+    scene.set_lighting(l2);
+    profiling::begin(&device);
+    frame(&device, &queue, &mut host_1x, &mut scene);
+    let cap = profiling::finish(&device, &queue).unwrap();
+    let after_img = host_1x.readback_rgba_blocking(&device, &queue).unwrap();
+    assert_ne!(
+        before_img.pixels, after_img.pixels,
+        "set_lighting must still redraw updated shading"
+    );
+    let cpu_labels: Vec<&str> = cap.cpu.iter().map(|(label, _)| *label).collect();
+    assert!(
+        !cpu_labels.contains(&"scene.visibility"),
+        "set_lighting must not trigger scene.visibility rebuild: {cpu_labels:?}"
+    );
+    assert!(
+        !cap.counters
+            .iter()
+            .any(|(k, _)| *k == "scene.pipelines_built"),
+        "custom-to-custom set_lighting must not recompile ScenePipelines: {:?}",
+        cap.counters
+    );
+    assert!(
+        !cpu_labels.contains(&"scene.section_cap_pipelines"),
+        "set_lighting must not rebuild section cap pipelines: {cpu_labels:?}"
+    );
+
+    // 2. Alternating 1x DPI and 2x DPI viewports sharing one Scene3DLayer with wide edges must
+    // warm-swap stashed pipelines with zero `ScenePipelines::build` recompilations after warmup.
+    let mut host_2x = host(&device, &adapter);
+    host_2x.resize(&device, [96, 96], 2.0);
+    *host_2x.camera_mut() = cam;
+    // Warm up both DPI pipeline sets.
+    for _ in 0..2 {
+        frame(&device, &queue, &mut host_1x, &mut scene);
+        frame(&device, &queue, &mut host_2x, &mut scene);
+    }
+    // Now alternate 1x -> 2x -> 1x with camera touches and verify ZERO pipeline recompilations.
+    let _ = host_1x.camera_mut();
+    let _ = host_2x.camera_mut();
+    profiling::begin(&device);
+    frame(&device, &queue, &mut host_1x, &mut scene);
+    frame(&device, &queue, &mut host_2x, &mut scene);
+    let _ = host_1x.camera_mut();
+    frame(&device, &queue, &mut host_1x, &mut scene);
+    let cap_dpi = profiling::finish(&device, &queue).unwrap();
+    assert!(
+        !cap_dpi
+            .counters
+            .iter()
+            .any(|(k, _)| *k == "scene.pipelines_built"),
+        "alternating 1x/2x DPI viewports must swap stashed pipelines without recompiling: {:?}",
+        cap_dpi.counters
+    );
 }

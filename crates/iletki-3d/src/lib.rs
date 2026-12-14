@@ -54,7 +54,7 @@ pub use grid::{Grid3DConfig, GridPlane, InfiniteGrid3DLayer};
 pub use ground_shadow::GroundShadowConfig;
 pub use gtao::GtaoConfig;
 pub use instanced::{Instance3D, InstancedMesh3DLayer};
-pub use lighting::SceneLighting;
+pub use lighting::{LightingFrame, SceneLighting};
 pub use material::{Material3D, MaterialFlags, MaterialId};
 pub use scene::{Chunk3DId, ChunkOptions, Scene3DLayer};
 pub use section_cap::{SectionCapColors, SectionCapConfig, SectionCapPattern};

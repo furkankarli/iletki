@@ -6,6 +6,7 @@
 //! active [`crate::SceneLighting::key_direction`]. Zero GPU resources are allocated until enabled
 //! and backends without sampleable depth (OpenGL / WebGL2) automatically degrade to a no-op.
 
+use crate::lighting::LightingFrame;
 use bytemuck::{Pod, Zeroable};
 use iletki_core::{Camera, Projection, Vec2, Vec3, ViewportId};
 use iletki_wgpu::{PassHookCtx, wgpu};
@@ -151,7 +152,8 @@ struct ContactShadowUniform {
 impl ContactShadowUniform {
     fn from_params(
         cfg: &ContactShadowConfig,
-        key_direction_world: [f32; 3],
+        key_direction: [f32; 3],
+        frame: LightingFrame,
         camera: &Camera,
         logical_size: Vec2,
         active_px: [u32; 2],
@@ -223,18 +225,23 @@ impl ContactShadowUniform {
             return None;
         }
 
-        let light_world = Vec3::new(
-            f64::from(key_direction_world[0]),
-            f64::from(key_direction_world[1]),
-            f64::from(key_direction_world[2]),
+        let light_dir = Vec3::new(
+            f64::from(key_direction[0]),
+            f64::from(key_direction[1]),
+            f64::from(key_direction[2]),
         )
         .normalized()
         .unwrap_or_else(|| Vec3::new(0.45, 0.35, 0.82).normalized().unwrap_or(Vec3::Z));
 
-        let lx = light_world.dot(camera.right_3d());
-        let ly = light_world.dot(camera.up_3d());
-        let lz = -light_world.dot(camera.forward_3d());
-        let light_view = Vec3::new(lx, ly, lz).normalized().unwrap_or(Vec3::Z);
+        let light_view = match frame {
+            LightingFrame::World => {
+                let lx = light_dir.dot(camera.right_3d());
+                let ly = light_dir.dot(camera.up_3d());
+                let lz = -light_dir.dot(camera.forward_3d());
+                Vec3::new(lx, ly, lz).normalized().unwrap_or(Vec3::Z)
+            }
+            LightingFrame::View => light_dir,
+        };
         let lv = light_view.to_f32();
         if !lv.iter().all(|c| c.is_finite()) {
             return None;
@@ -394,18 +401,21 @@ impl ContactShadows {
         self.views.retain(|id, _| keep(*id));
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode<W>(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
         ctx: &PassHookCtx<'_, W>,
         cfg: &ContactShadowConfig,
-        key_direction_world: [f32; 3],
+        key_direction: [f32; 3],
+        frame: LightingFrame,
         depth_sample: &wgpu::TextureView,
         resolved_color: &wgpu::TextureView,
     ) {
         let Some(uniform) = ContactShadowUniform::from_params(
             cfg,
-            key_direction_world,
+            key_direction,
+            frame,
             ctx.camera,
             ctx.logical_size,
             ctx.active_px,
@@ -546,6 +556,7 @@ mod tests {
         let u_right = ContactShadowUniform::from_params(
             &cfg,
             [1.0, 0.0, 0.0],
+            LightingFrame::World,
             &cam,
             Vec2::new(160.0, 120.0),
             [160, 120],
@@ -559,6 +570,7 @@ mod tests {
         let u_fwd = ContactShadowUniform::from_params(
             &cfg,
             [0.0, 1.0, 0.0],
+            LightingFrame::World,
             &cam,
             Vec2::new(160.0, 120.0),
             [160, 120],
@@ -566,12 +578,25 @@ mod tests {
         .unwrap();
         assert!((u_fwd.light_dir_view[2] + 1.0).abs() < 1e-5);
 
+        // View-space light direction passes through directly in right-handed view space.
+        let u_view = ContactShadowUniform::from_params(
+            &cfg,
+            [0.0, 1.0, 0.0],
+            LightingFrame::View,
+            &cam,
+            Vec2::new(160.0, 120.0),
+            [160, 120],
+        )
+        .unwrap();
+        assert!((u_view.light_dir_view[1] - 1.0).abs() < 1e-5);
+
         // Ortho2D returns None cleanly.
         let cam_2d = Camera::ortho_2d(Vec2::ZERO, 1.0);
         assert!(
             ContactShadowUniform::from_params(
                 &cfg,
                 [1.0, 0.0, 0.0],
+                LightingFrame::World,
                 &cam_2d,
                 Vec2::new(160.0, 120.0),
                 [160, 120]

@@ -10,6 +10,7 @@ static NEXT_LAYER_REVISION: AtomicU64 = AtomicU64::new(1);
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LayerRevision {
     pub(crate) static_scene: u64,
+    pub(crate) shading: u64,
     pub(crate) dynamic: u64,
 }
 
@@ -20,13 +21,22 @@ impl LayerRevision {
         let revision = NEXT_LAYER_REVISION.fetch_add(1, Ordering::Relaxed);
         Self {
             static_scene: revision,
+            shading: revision,
             dynamic: revision,
         }
     }
 
-    /// Invalidates opaque and transparent scene content.
+    /// Invalidates opaque and transparent scene content (geometry, transforms, visibility,
+    /// visibility-affecting materials or clipping state).
     pub fn mark_static(&mut self) {
         self.static_scene = NEXT_LAYER_REVISION.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Invalidates shading-only static scene state (lighting, exposure, environment uniforms or
+    /// opaque palette recolors) without invalidating geometry, visibility, outline bounds,
+    /// section-cap bounds, render bundles or selection-preview snapshots.
+    pub fn mark_shading(&mut self) {
+        self.shading = NEXT_LAYER_REVISION.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Invalidates outline, gizmo and overlay content.
@@ -34,12 +44,37 @@ impl LayerRevision {
         self.dynamic = NEXT_LAYER_REVISION.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Returns the revision without its dynamic component.
-    /// Compare this only for work known to ignore dynamic scene content.
+    /// Returns the revision without its dynamic component (retains both geometry and shading).
+    /// Compare this for work that redraws static scene colour while ignoring dynamic overlays.
     #[must_use]
     pub const fn static_only(self) -> Self {
         Self {
             static_scene: self.static_scene,
+            shading: self.shading,
+            dynamic: 0,
+        }
+    }
+
+    /// Returns the revision without its shading component (retains geometry and dynamic state).
+    /// Compare this for work such as outline bounds that depends on geometry and selection but
+    /// not on lighting or exposure.
+    #[must_use]
+    pub const fn without_shading(self) -> Self {
+        Self {
+            static_scene: self.static_scene,
+            shading: 0,
+            dynamic: self.dynamic,
+        }
+    }
+
+    /// Returns only the static geometry/visibility component (ignoring both shading and dynamic
+    /// state). Compare this for caches such as section-cap bounds, render bundles, and selection
+    /// preview snapshots.
+    #[must_use]
+    pub const fn geometry_only(self) -> Self {
+        Self {
+            static_scene: self.static_scene,
+            shading: 0,
             dynamic: 0,
         }
     }

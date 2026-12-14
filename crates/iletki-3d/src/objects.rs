@@ -144,6 +144,9 @@ pub(crate) struct ViewObjects {
     pub(crate) id: ViewportId,
     pub(crate) picking: bool,
     pub(crate) lifetime: ViewportLifetime,
+    pub(crate) pipelines_id: u64,
+    pub(crate) use_antialiased_section: bool,
+    pub(crate) globals: Option<crate::globals::ViewGlobalsGpu>,
     pub(crate) draws: Vec<PreparedObject>,
     pub(crate) has_edges: bool,
     pub(crate) faces: PackedDraws,
@@ -189,6 +192,9 @@ impl ViewObjects {
             id: ctx.viewport_id,
             picking,
             lifetime: ctx.viewport_lifetime(),
+            pipelines_id: 0,
+            use_antialiased_section: false,
+            globals: None,
             draws: Vec::new(),
             has_edges: false,
             faces: PackedDraws::default(),
@@ -217,6 +223,24 @@ impl ViewObjects {
             stride,
             slots_per_page,
         }
+    }
+
+    /// Releases bind groups and caches tied to a superseded [`crate::shading::ScenePipelines`]
+    /// layout so switching pipeline configurations never forces a full `views.clear()`.
+    pub(crate) fn reset_pipeline_bindings(&mut self, pipelines_id: u64) {
+        self.pipelines_id = pipelines_id;
+        self.storage_binding = None;
+        self.section_caps = None;
+        self.oit = None;
+        self.style_uniform = None;
+        self.opaque_bundle = None;
+        self.outline_bounds = OutlineBounds::default();
+        self.gpu_cull_active = false;
+        self.faces.clear();
+        self.edges.clear();
+        self.mask.clear();
+        self.pages.clear();
+        self.retained_full_scene = false;
     }
 
     pub(crate) fn upload(
@@ -428,6 +452,32 @@ impl SectionGroup {
             && wmax.is_finite()
             && wmin.min(self.world.min) == self.world.min
             && wmax.max(self.world.max) == self.world.max
+    }
+
+    pub(crate) fn touches_boundary(&self, origin: Vec3, local: Bounds3) -> bool {
+        if self.invalid_origin || self.world.is_empty() {
+            return false;
+        }
+        let origin_edge = origin.x <= self.origins.min.x
+            || origin.y <= self.origins.min.y
+            || origin.z <= self.origins.min.z
+            || origin.x >= self.origins.max.x
+            || origin.y >= self.origins.max.y
+            || origin.z >= self.origins.max.z;
+        if origin_edge {
+            return true;
+        }
+        if local.is_empty() {
+            return false;
+        }
+        let wmin = origin + local.min;
+        let wmax = origin + local.max;
+        wmin.x <= self.world.min.x
+            || wmin.y <= self.world.min.y
+            || wmin.z <= self.world.min.z
+            || wmax.x >= self.world.max.x
+            || wmax.y >= self.world.max.y
+            || wmax.z >= self.world.max.z
     }
 
     pub(crate) fn section_relation(&self, volume: &SectionVolume, camera: Vec3) -> SectionRelation {

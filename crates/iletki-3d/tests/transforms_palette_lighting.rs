@@ -11,8 +11,8 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 use iletki_3d::{
-    DiagnosticView, Material3D, Mesh3D, Scene3DLayer, SceneLighting, SectionCapConfig, Vertex3D,
-    palette_index_color,
+    DiagnosticView, EdgeStyle, LightingFrame, Material3D, Mesh3D, Scene3DLayer, SceneLighting,
+    SectionCapConfig, Vertex3D, palette_index_color,
 };
 use iletki_core::{
     Bounds3, Camera, PickId, Plane, Quat, RigidTransform3, SpatialQuery, Vec2, Vec3,
@@ -1292,4 +1292,230 @@ fn zero_normals_are_drawn_unlit_under_custom_lighting() {
         translucent[2] > translucent[0],
         "the translucent quad is drawn ({translucent:?})"
     );
+}
+
+#[test]
+fn view_frame_lighting_tracks_orbit_and_isolates_multi_viewport_state_in_one_encoder() {
+    let Some(adapter) = adapter() else {
+        return;
+    };
+    let Some((device, queue)) = device_with(&adapter, wgpu::Features::empty()) else {
+        return;
+    };
+    let mut mesh = Mesh3D::at_origin(ORIGIN);
+    mesh.push_box_with_edges(
+        Vec3::new(-1.5, -1.5, -1.5),
+        Vec3::new(1.5, 1.5, 1.5),
+        [200, 200, 200, 255],
+        [20, 20, 20, 255],
+        PickId::new(1, 1, 0),
+        true,
+    );
+    let mut scene = Scene3DLayer::new(1);
+    scene.insert(mesh);
+    scene.set_edge_style(EdgeStyle::new(2.0));
+
+    let cam_front = Camera::perspective_3d(
+        ORIGIN + Vec3::new(0.0, 0.0, 7.0),
+        ORIGIN,
+        Vec3::Y,
+        45.0_f64.to_radians(),
+        0.05,
+    );
+    let cam_back = Camera::perspective_3d(
+        ORIGIN + Vec3::new(0.0, 0.0, -7.0),
+        ORIGIN,
+        Vec3::Y,
+        45.0_f64.to_radians(),
+        0.05,
+    );
+    let cam_ortho_back = Camera::ortho_3d(
+        ORIGIN + Vec3::new(0.0, 0.0, -7.0),
+        ORIGIN,
+        Vec3::Y,
+        5.0,
+        0.05,
+        50.0,
+    );
+
+    let center_luma = |img: &RgbaImage| -> u32 {
+        let i = (((img.height / 2) * img.width + (img.width / 2)) * 4) as usize;
+        u32::from(img.pixels[i]) + u32::from(img.pixels[i + 1]) + u32::from(img.pixels[i + 2])
+    };
+
+    // Part A: LightingFrame::View follows camera orbit without calling set_lighting again.
+    let mut view_key = SceneLighting::default();
+    view_key.frame = LightingFrame::View;
+    view_key.key_direction = [0.0, 0.0, 1.0];
+    view_key.key_intensity = 0.9;
+    view_key.fill_intensity = 0.0;
+    view_key.headlight_intensity = 0.0;
+    view_key.sky_intensity = 0.05;
+    view_key.ground_intensity = 0.05;
+    view_key.specular_intensity = 0.0;
+    scene.set_lighting(view_key);
+
+    let mut h_front = host(&device, &adapter, 96, 1);
+    let mut h_back = host(&device, &adapter, 96, 1);
+    let mut h_ortho = host(&device, &adapter, 96, 1);
+    *h_front.camera_mut() = cam_front.clone();
+    *h_back.camera_mut() = cam_back.clone();
+    *h_ortho.camera_mut() = cam_ortho_back;
+
+    let img_front = render(&device, &queue, &mut h_front, &mut scene);
+    let img_back = render(&device, &queue, &mut h_back, &mut scene);
+    let img_ortho = render(&device, &queue, &mut h_ortho, &mut scene);
+    let l_front = center_luma(&img_front);
+    let l_back = center_luma(&img_back);
+    let l_ortho = center_luma(&img_ortho);
+    assert!(
+        l_front > 350,
+        "front view-frame face must be lit ({l_front})"
+    );
+    assert!(
+        l_front.abs_diff(l_back) <= 3,
+        "opposite orbit must stay identically lit under LightingFrame::View: {l_front} vs {l_back}"
+    );
+    assert!(
+        l_front.abs_diff(l_ortho) <= 3,
+        "ortho view must match perspective under LightingFrame::View: {l_front} vs {l_ortho}"
+    );
+
+    // Sanity check: the same key in LightingFrame::World leaves the -Z face dark.
+    let mut world_key = view_key;
+    world_key.frame = LightingFrame::World;
+    scene.set_lighting(world_key);
+    let img_world_back = render(&device, &queue, &mut h_back, &mut scene);
+    let l_world_back = center_luma(&img_world_back);
+    assert!(
+        l_world_back + 120 < l_back,
+        "world-frame +Z light must leave -Z face dark ({l_world_back} vs {l_back})"
+    );
+
+    // Part B: Two viewports sharing one Scene3DLayer with DIFFERENT World lightings submitted in
+    // ONE CommandEncoder must never clobber each other's lighting uniform (COR-001).
+    let mut dim_world = world_key;
+    dim_world.key_intensity = 0.05;
+    let mut h_a = host(&device, &adapter, 96, 1);
+    let mut h_b = host(&device, &adapter, 96, 1);
+    *h_a.camera_mut() = cam_front.clone();
+    *h_b.camera_mut() = cam_front.clone();
+    // Warm up both viewports first.
+    scene.set_lighting(world_key);
+    let _ = render(&device, &queue, &mut h_a, &mut scene);
+    scene.set_lighting(dim_world);
+    let _ = render(&device, &queue, &mut h_b, &mut scene);
+
+    // Now record BOTH into ONE CommandEncoder and submit once.
+    let mut enc = device.create_command_encoder(&Default::default());
+    scene.set_lighting(world_key);
+    h_a.render_to_texture(&device, &queue, &mut enc, &(), &mut [&mut scene]);
+    scene.set_lighting(dim_world);
+    h_b.render_to_texture(&device, &queue, &mut enc, &(), &mut [&mut scene]);
+    queue.submit([enc.finish()]);
+    let out_a = h_a.readback_rgba_blocking(&device, &queue).unwrap();
+    let out_b = h_b.readback_rgba_blocking(&device, &queue).unwrap();
+    let la = center_luma(&out_a);
+    let lb = center_luma(&out_b);
+    assert!(
+        la > lb + 150,
+        "single-encoder multi-view lighting must stay isolated: bright={la}, dim={lb}"
+    );
+
+    // Part C: Per-viewport section AA + heterogeneous 1x vs 2x DPI sharing one Scene3DLayer in
+    // ONE CommandEncoder (COR-001 & PERF-005).
+    let mut h_cut = host(&device, &adapter, 96, 4);
+    let mut h_whole = host(&device, &adapter, 96, 4);
+    h_whole.resize(&device, [96, 96], 2.0);
+    let mut cam_cut = cam_front.clone();
+    // Plane cuts away the cube (keeps z <= ORIGIN.z - 2.0) so the center shows background.
+    cam_cut.set_clip_planes(&[Plane::from_normal_point(
+        -Vec3::Z,
+        ORIGIN + Vec3::new(0.0, 0.0, -2.0),
+    )
+    .unwrap()]);
+    *h_cut.camera_mut() = cam_cut;
+    *h_whole.camera_mut() = cam_front;
+    scene.set_lighting(view_key);
+    for _ in 0..3 {
+        let mut enc = device.create_command_encoder(&Default::default());
+        h_cut.render_to_texture(&device, &queue, &mut enc, &(), &mut [&mut scene]);
+        h_whole.render_to_texture(&device, &queue, &mut enc, &(), &mut [&mut scene]);
+        queue.submit([enc.finish()]);
+    }
+    let img_cut = h_cut.readback_rgba_blocking(&device, &queue).unwrap();
+    let img_whole = h_whole.readback_rgba_blocking(&device, &queue).unwrap();
+    let bg_luma =
+        u32::from(img_cut.pixels[0]) + u32::from(img_cut.pixels[1]) + u32::from(img_cut.pixels[2]);
+    assert!(
+        center_luma(&img_cut).abs_diff(bg_luma) <= 2,
+        "clipped viewport must clip the cube to background (center={}, bg={bg_luma})",
+        center_luma(&img_cut)
+    );
+    assert!(
+        center_luma(&img_whole) > 350,
+        "unclipped 2x DPI sibling viewport must remain intact (got {})",
+        center_luma(&img_whole)
+    );
+}
+
+#[test]
+fn place_chunk_outlier_roundtrip_tightens_bounds_and_keeps_section_accurate() {
+    let Some(adapter) = adapter() else {
+        return;
+    };
+    let Some((device, queue)) = device_with(&adapter, wgpu::Features::empty()) else {
+        return;
+    };
+    let mut scene = Scene3DLayer::new(1);
+    let mut ids = Vec::new();
+    for i in 0..64 {
+        let mut m =
+            Mesh3D::at_origin(ORIGIN + Vec3::new((i % 8) as f64 * 2.0, (i / 8) as f64 * 2.0, 0.0));
+        m.push_box_with_edges(
+            Vec3::new(-0.5, -0.5, -0.5),
+            Vec3::new(0.5, 0.5, 0.5),
+            [180, 140, 120, 255],
+            [15, 15, 15, 255],
+            PickId::new(1, i + 1, 0),
+            true,
+        );
+        ids.push(scene.insert(m));
+    }
+    scene.set_section_caps(SectionCapConfig::solid([
+        220.0 / 255.0,
+        80.0 / 255.0,
+        60.0 / 255.0,
+        1.0,
+    ]));
+
+    let mut h = host(&device, &adapter, 96, 1);
+    let mut cam = Camera::perspective_3d(
+        ORIGIN + Vec3::new(7.0, -18.0, 12.0),
+        ORIGIN + Vec3::new(7.0, 7.0, 0.0),
+        Vec3::Z,
+        50.0_f64.to_radians(),
+        0.05,
+    );
+    cam.set_clip_planes(&[
+        Plane::from_normal_point(-Vec3::Z, ORIGIN + Vec3::new(0.0, 0.0, 0.0)).unwrap(),
+    ]);
+    *h.camera_mut() = cam;
+
+    let baseline = render(&device, &queue, &mut h, &mut scene);
+    let base_bounds = scene.world_bounds();
+
+    // Move chunk 0 far away, render, then return it to its original origin.
+    scene.set_origin(ids[0], ORIGIN + Vec3::new(10_000.0, 0.0, 0.0));
+    let _ = render(&device, &queue, &mut h, &mut scene);
+    assert!(scene.world_bounds().max.x > ORIGIN.x + 9_999.0);
+
+    scene.set_origin(ids[0], ORIGIN);
+    let restored = render(&device, &queue, &mut h, &mut scene);
+    let restored_bounds = scene.world_bounds();
+    assert!(
+        (restored_bounds.max.x - base_bounds.max.x).abs() < 1e-6,
+        "world bounds must tighten after returning outlier chunk: {restored_bounds:?} vs {base_bounds:?}"
+    );
+    assert_identical("outlier roundtrip image", &baseline, &restored);
 }

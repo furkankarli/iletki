@@ -872,6 +872,7 @@ struct ViewportBinding {
     color_cull_mode: ColorCullMode,
     color_split_mirrored: bool,
     color_has_clips: bool,
+    use_antialiased_section: bool,
     pick_cull_requested: bool,
     pick_cull_encoded: bool,
     pick_has_clips: bool,
@@ -920,7 +921,6 @@ pub struct InstancedMesh3DLayer {
     all_opaque: bool,
     instance_generation: u64,
     pipelines: Option<InstPipelines>,
-    use_antialiased_section: bool,
     per_viewport: Vec<ViewportBinding>,
 }
 
@@ -980,7 +980,6 @@ impl InstancedMesh3DLayer {
             all_opaque: true,
             instance_generation: 0,
             pipelines: None,
-            use_antialiased_section: false,
             per_viewport: Vec::new(),
         }
     }
@@ -1761,7 +1760,7 @@ impl InstancedMesh3DLayer {
             variants
                 .section_lit
                 .as_ref()
-                .filter(|_| self.use_antialiased_section)
+                .filter(|_| binding.use_antialiased_section)
                 .unwrap_or(&variants.lit)
         } else if self.closed_solid {
             if self.mirrored_count == 0 {
@@ -2014,7 +2013,7 @@ impl<W> ViewportLayer<W> for InstancedMesh3DLayer {
             .flat_support
             .get_or_insert_with(|| provoking::detect_flat_support(ctx.device, ctx.queue));
         let has_clip_planes = !ctx.camera.clip_planes().is_empty();
-        self.use_antialiased_section = ctx.supports_section_antialiasing() && has_clip_planes;
+        let use_antialiased_section = ctx.supports_section_antialiasing() && has_clip_planes;
         let has_storage_cull = supports_gpu_cull(ctx.device);
 
         if let Some(proto) = &self.prototype
@@ -2415,6 +2414,7 @@ impl<W> ViewportLayer<W> for InstancedMesh3DLayer {
                 color_cull_mode: ColorCullMode::Direct,
                 color_split_mirrored: false,
                 color_has_clips: false,
+                use_antialiased_section: false,
                 pick_cull_requested: false,
                 pick_cull_encoded: false,
                 pick_has_clips: false,
@@ -2560,6 +2560,7 @@ impl<W> ViewportLayer<W> for InstancedMesh3DLayer {
                         }
                         binding.color_split_mirrored = split_mirrored;
                         binding.color_has_clips = has_clip_planes;
+                        binding.use_antialiased_section = use_antialiased_section;
 
                         // Whole-batch axis-aligned outward face-bucket culling for positive-scaled
                         // closed solids without clip planes (zero extra draw calls, 100% general).
@@ -2627,6 +2628,7 @@ impl<W> ViewportLayer<W> for InstancedMesh3DLayer {
                 binding.color_cull_mode = ColorCullMode::Direct;
                 binding.color_split_mirrored = false;
                 binding.color_has_clips = has_clip_planes;
+                binding.use_antialiased_section = use_antialiased_section;
             }
         }
         pending
@@ -2663,7 +2665,7 @@ impl<W> ViewportLayer<W> for InstancedMesh3DLayer {
                     variants
                         .section_lit
                         .as_ref()
-                        .filter(|_| self.use_antialiased_section)
+                        .filter(|_| binding.use_antialiased_section)
                         .unwrap_or(&variants.lit)
                 } else if self.closed_solid {
                     if self.mirrored_count == 0 {

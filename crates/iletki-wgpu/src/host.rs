@@ -460,6 +460,20 @@ impl ViewportHost {
         &mut self.camera
     }
 
+    /// Replaces the active camera only when it differs from the current camera, marking
+    /// [`DirtyFlags::CAMERA`] and returning `true` when changed.
+    ///
+    /// Prefer this over [`Self::camera_mut`] in [`ViewportMode::OnDemand`] hosts that synchronize
+    /// external camera state every tick so unchanged cameras preserve static caches.
+    pub fn set_camera(&mut self, camera: Camera) -> bool {
+        if self.camera == camera {
+            return false;
+        }
+        self.camera = camera;
+        self.dirty.insert(DirtyFlags::CAMERA);
+        true
+    }
+
     /// Internal mutable camera access without eagerly marking `DirtyFlags::CAMERA` (used by
     /// [`crate::Viewport`] so non-mutating hover passes keep `OnDemand` static caches clean).
     pub(crate) fn camera_raw_mut(&mut self) -> &mut Camera {
@@ -738,6 +752,7 @@ impl ViewportHost {
             HiZPyramid::ensure(
                 &mut self.hiz_pyramid,
                 device,
+                queue,
                 self.targets.depth_sample_view(),
                 size.active_px,
                 self.targets.msaa_samples(),
@@ -1033,7 +1048,7 @@ impl ViewportHost {
         };
         let scene_revisions = layers
             .iter()
-            .map(|layer| (layer.id(), layer.revision().static_only()))
+            .map(|layer| (layer.id(), layer.revision().geometry_only()))
             .collect();
         let snapshot = SelectionPreviewSnapshot {
             viewport_id: self.id,
@@ -1132,6 +1147,7 @@ impl ViewportHost {
                 state.id,
                 phases,
                 state.revision.static_scene,
+                state.revision.shading,
             ))
         };
         let dynamic_layer = |state: &LayerState| {
