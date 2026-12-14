@@ -361,12 +361,19 @@ impl ContactShadowPipeline {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ContactShadowBindKey {
+    target_generation: u64,
+    allocated_px: [u32; 2],
+    depth_format: wgpu::TextureFormat,
+    msaa_samples: u32,
+}
+
 struct ViewState {
     uniform_buf: wgpu::Buffer,
     last: Option<ContactShadowUniform>,
     bind_group: Option<wgpu::BindGroup>,
-    bound_depth: usize,
-    bound_multisampled: bool,
+    bind_key: Option<ContactShadowBindKey>,
 }
 
 /// Lazy pipeline and per-viewport uniforms for [`ContactShadowConfig`].
@@ -422,7 +429,12 @@ impl ContactShadows {
         let Some(pl) = self.pipeline.as_ref() else {
             return;
         };
-        let depth_key = std::ptr::from_ref(depth_sample) as usize;
+        let bind_key = ContactShadowBindKey {
+            target_generation: ctx.target_generation,
+            allocated_px: ctx.allocated_px,
+            depth_format: ctx.depth_format,
+            msaa_samples: ctx.msaa_samples,
+        };
         let view = self.views.entry(ctx.viewport_id).or_insert_with(|| {
             let uniform_buf = ctx.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("iletki-3d contact shadow uniform"),
@@ -434,8 +446,7 @@ impl ContactShadows {
                 uniform_buf,
                 last: None,
                 bind_group: None,
-                bound_depth: 0,
-                bound_multisampled: multisampled,
+                bind_key: None,
             }
         });
         if view.last != Some(uniform) {
@@ -443,10 +454,7 @@ impl ContactShadows {
                 .write_buffer(&view.uniform_buf, 0, bytemuck::bytes_of(&uniform));
             view.last = Some(uniform);
         }
-        if view.bind_group.is_none()
-            || view.bound_depth != depth_key
-            || view.bound_multisampled != multisampled
-        {
+        if view.bind_group.is_none() || view.bind_key != Some(bind_key) {
             view.bind_group = Some(ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("iletki-3d contact shadow bg"),
                 layout: &pl.layout,
@@ -461,8 +469,7 @@ impl ContactShadows {
                     },
                 ],
             }));
-            view.bound_depth = depth_key;
-            view.bound_multisampled = multisampled;
+            view.bind_key = Some(bind_key);
         }
         let Some(bg) = view.bind_group.as_ref() else {
             return;

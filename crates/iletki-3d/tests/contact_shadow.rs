@@ -3,8 +3,10 @@
 //! degradation and pick preservation.
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
-use iletki_3d::{ContactShadowConfig, GtaoConfig, Mesh3D, Scene3DLayer, SceneLighting};
-use iletki_core::{Camera, PickId, UploadBudget, Vec3, ViewportMode};
+use iletki_3d::{
+    ContactShadowConfig, GtaoConfig, Mesh3D, Scene3DLayer, SceneLighting, SectionCapConfig,
+};
+use iletki_core::{Camera, PickId, Plane, UploadBudget, Vec3, ViewportMode};
 use iletki_wgpu::{RgbaImage, ViewportConfig, ViewportHost, ViewportLayer, wgpu};
 use std::future::Future;
 use std::pin::Pin;
@@ -402,4 +404,74 @@ fn contact_shadows_are_monotonic_coexist_with_gtao_and_handle_ortho_and_hostile_
             .bias(f32::NEG_INFINITY),
     ));
     let _ = render(&device, &queue, &mut host, &mut scene);
+}
+
+#[test]
+fn contact_shadows_rebind_after_resize_and_stencil_upgrade() {
+    let Some((adapter, device, queue)) = gpu_device() else {
+        return;
+    };
+    if !depth_sampleable(&adapter) {
+        return;
+    }
+
+    let cam = Camera::perspective_3d(
+        Vec3::new(0.0, -4.6, 2.8),
+        Vec3::new(0.0, 0.0, 0.4),
+        Vec3::Z,
+        45.0_f64.to_radians(),
+        0.1,
+    );
+    let mut host = make_host(&adapter, &device, 4, cam);
+    let mut scene = box_on_floor_scene();
+    let mut light_right = SceneLighting::DEFAULT;
+    light_right.key_direction = [1.0, 0.0, 0.45];
+    scene.set_lighting(light_right);
+
+    let cfg = ContactShadowConfig::new(1.2)
+        .strength(0.75)
+        .steps(16)
+        .thickness(0.8)
+        .bias(0.005);
+    scene.set_contact_shadows(Some(cfg));
+    let gen0 = host.target_generation();
+    let _initial = render(&device, &queue, &mut host, &mut scene);
+
+    // Resize across a 256 px block boundary so ViewportTargets reallocates depth_sample_view in-place.
+    let big_w = 320u32;
+    let big_h = 280u32;
+    host.resize(&device, [big_w, big_h], 1.0);
+    assert!(
+        host.target_generation() > gen0,
+        "resizing past 256 px must increment target_generation"
+    );
+    let gen1 = host.target_generation();
+
+    let resized_cs = render(&device, &queue, &mut host, &mut scene);
+    scene.set_contact_shadows(None);
+    let resized_plain = render(&device, &queue, &mut host, &mut scene);
+    let resized_dark = total_darkening_in_x_range(&resized_plain, &resized_cs, 0, big_w / 2);
+    assert!(
+        resized_dark > 5_000,
+        "contact shadows must rebind to resized depth view (dark={resized_dark})"
+    );
+
+    // Upgrade depth target from Depth32Float to Depth32FloatStencil8 via an active section cap.
+    scene.set_contact_shadows(Some(cfg));
+    scene.set_section_caps(SectionCapConfig::solid([0.82, 0.55, 0.43, 1.0]));
+    // Plane far behind the scene so nothing is clipped, while still triggering the stencil upgrade.
+    host.camera_mut()
+        .set_clip_planes(&[Plane::from_normal_point(Vec3::Z, Vec3::new(0.0, 0.0, -5.0)).unwrap()]);
+    let stencil_cs = render(&device, &queue, &mut host, &mut scene);
+    assert!(
+        host.target_generation() > gen1,
+        "enabling section caps must increment target_generation on stencil upgrade"
+    );
+    scene.set_contact_shadows(None);
+    let stencil_plain = render(&device, &queue, &mut host, &mut scene);
+    let stencil_dark = total_darkening_in_x_range(&stencil_plain, &stencil_cs, 0, big_w / 2);
+    assert!(
+        stencil_dark > 5_000,
+        "contact shadows must rebind after Depth32FloatStencil8 upgrade (dark={stencil_dark})"
+    );
 }
