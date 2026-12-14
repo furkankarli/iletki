@@ -26,17 +26,17 @@ fn unpack_chunk_opacity(flags: u32) -> f32 {
     return f32(code - 1u) / 30.0;
 }
 
-// Reversed-Z depth weighting tuned to keep fp16 accumulation overflow-free across 16+ layers
+// Reversed-Z depth weighting tuned to keep fp16 accumulation overflow-free across 20+ layers
 // while strongly prioritizing front translucent surfaces over distant ones.
 fn oit_weight(z_rev: f32, alpha: f32) -> f32 {
     let z = clamp(z_rev, 1e-4, 1.0);
     let is_persp = (iletki_camera.flags & 1u) != 0u;
     let depth_w = select(
-        exp2(z * 12.0 - 6.0),
-        clamp(1e4 * z * z, 1e-4, 2e3),
+        exp2(z * 14.0 - 7.0),
+        clamp(1e6 * z * z * z, 1e-4, 3e3),
         is_persp,
     );
-    return clamp(max(alpha, 1e-3) * depth_w, 1e-4, 2e3);
+    return clamp(max(alpha, 1e-3) * depth_w, 1e-4, 3e3);
 }
 
 fn evaluate_oit(

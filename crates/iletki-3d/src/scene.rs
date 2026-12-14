@@ -591,7 +591,7 @@ pub struct Scene3DLayer {
     transform_table: ChunkTransformTable,
     gpu_cull_pipelines: Option<GpuCullPipelines>,
     gpu_cull_scene: Option<GpuCullScene>,
-    gpu_cull_built_rev: u64,
+    gpu_cull_built_key: (u64, bool, bool, bool),
     views: Vec<ViewObjects>,
     dedup_scratch: DedupScratch,
     page_builders: [PageBuilder; 4],
@@ -728,7 +728,7 @@ impl Scene3DLayer {
             transform_table: ChunkTransformTable::default(),
             gpu_cull_pipelines: None,
             gpu_cull_scene: None,
-            gpu_cull_built_rev: 0,
+            gpu_cull_built_key: (0, false, false, false),
             views: Vec::new(),
             dedup_scratch: DedupScratch::default(),
             page_builders: [
@@ -2632,6 +2632,117 @@ impl Scene3DLayer {
     }
 
     #[inline]
+    fn defer_oit_composite_for_view(&self, view: &ViewObjects) -> bool {
+        let gtao_active = view.gtao.as_ref().is_some_and(|g| g.active);
+        let contact_active = self.contact_shadows.is_some()
+            && self.draw_order == DrawOrder::Normal
+            && !self.gtao_suppressed()
+            && view.contact_shadow_active;
+        gtao_active || contact_active
+    }
+
+    /// Writes `SELECTION_ID_FORMAT` slot IDs for translucent/X-Ray chunks into `sel_view` so
+    /// color-frame marquee previews include translucent geometry.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_oit_select<W>(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        ctx: &PassHookCtx<'_, W>,
+        sel_view: &wgpu::TextureView,
+        view: &ViewObjects,
+        view_oit: &ViewOitState,
+        oit_pl: &OitPipelines,
+        p: &ScenePipelines,
+    ) {
+        let Some(sel_pl) = oit_pl.select.as_ref() else {
+            return;
+        };
+        let [aw, ah] = ctx.active_px;
+        let has_clip_planes = !ctx.camera.clip_planes().is_empty();
+        let storage_bg = view
+            .storage_binding
+            .as_ref()
+            .and_then(StorageViewBinding::bind_group);
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("iletki-3d oit selection ids"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: sel_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: ctx.depth_stencil_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: ctx
+                    .depth_format
+                    .has_stencil_aspect()
+                    .then_some(wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Discard,
+                    }),
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_viewport(0.0, 0.0, aw as f32, ah as f32, 0.0, 1.0);
+        pass.set_scissor_rect(0, 0, aw, ah);
+        pass.set_bind_group(0, ctx.camera_bind_group, &[]);
+        pass.set_bind_group(2, view_oit.global_bind_group(), &[]);
+        if let Some(globals) = self.globals.as_ref() {
+            pass.set_bind_group(3, globals.bind_group(), &[]);
+        }
+        if !view_oit.direct_chunks.is_empty() {
+            let mut active_unclipped: Option<bool> = None;
+            for (direct_idx, &chunk_idx) in view_oit.direct_chunks.iter().enumerate() {
+                if let Some(Some(chunk)) = self.chunks.get(chunk_idx)
+                    && chunk.visible
+                    && chunk.vertex_count != 0
+                    && chunk.has_picks
+                    && let Some(geometry) = chunk.vertex_buf.as_ref()
+                    && view_oit.bind_direct_object(&mut pass, direct_idx, p.dynamic_uniforms)
+                {
+                    let unclipped = !has_clip_planes || chunk.clip_exempt;
+                    if active_unclipped != Some(unclipped) {
+                        pass.set_pipeline(if unclipped {
+                            &sel_pl.direct_unclipped
+                        } else {
+                            &sel_pl.direct
+                        });
+                        active_unclipped = Some(unclipped);
+                    }
+                    let slot_id = u32::try_from(chunk_idx)
+                        .unwrap_or(u32::MAX - 1)
+                        .saturating_add(1);
+                    geometry.draw_direct_instance(&mut pass, chunk.vertex_count, slot_id);
+                }
+            }
+        }
+        if view_oit.use_storage
+            && self.shared_oit_draws.has_packed()
+            && let (Some(st_bg), Some(st_pl)) = (storage_bg, sel_pl.storage.as_ref())
+        {
+            let pipes = PaintPipelines {
+                smooth: Some(st_pl),
+                flat: None,
+                repeated_smooth: sel_pl.repeated.as_ref(),
+                repeated_flat: None,
+                repeated_slots: None,
+                cull: None,
+            };
+            self.shared_oit_draws
+                .paint(&mut pass, st_bg, &pipes, false, |_, _| {});
+        }
+    }
+
+    #[inline]
     fn caps_suppressed(&self) -> bool {
         self.diagnostic_view.is_active()
             || matches!(
@@ -3296,6 +3407,24 @@ impl Scene3DLayer {
                 v.oit = None;
             }
         }
+        let defer_composite = self
+            .views
+            .get(view_index)
+            .is_some_and(|v| self.defer_oit_composite_for_view(v));
+        if let Some(oit_pl) = self.oit_pipelines.as_mut() {
+            if defer_composite {
+                oit_pl.ensure_composite_resolved(ctx);
+            }
+            if ctx.selection_id_attachment() {
+                oit_pl.ensure_select(
+                    ctx,
+                    p.vertex_layout,
+                    &p.object_layout,
+                    p.storage.as_ref().map(|st| &st.layout),
+                    &p.globals_layout,
+                );
+            }
+        }
         let Some(oit_pl) = self.oit_pipelines.as_ref() else {
             return;
         };
@@ -3394,7 +3523,9 @@ impl Scene3DLayer {
         } else {
             let projection = ctx.camera.view_proj_relative(ctx.logical_size);
             let frustum = iletki_core::Frustum::from_view_proj_reverse_z(projection);
-            let packed_layout = p.packed.as_ref().map(|pk| &pk.layout);
+            let packed_layout = (!ctx.selection_id_attachment())
+                .then(|| p.packed.as_ref().map(|pk| &pk.layout))
+                .flatten();
             view_oit.update_packed_meta(
                 ctx.queue,
                 OitDirectUniform {
@@ -3427,7 +3558,8 @@ impl Scene3DLayer {
                 let uniforms = chunk.object_uniforms((chunk.origin - cam_pos).to_f32());
                 let needs_per_chunk_meta = chunk.material_id != MaterialId::DEFAULT
                     || chunk.ghost
-                    || chunk.opacity < 0.999;
+                    || chunk.opacity < 0.999
+                    || chunk.clip_exempt;
                 if packed_layout.is_some() && !geometry.is_direct() && !needs_per_chunk_meta {
                     view_oit.fallback_packed.push(geometry, uniforms, chunk_idx);
                 } else {
@@ -4381,6 +4513,43 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                     resolved_color,
                 );
             }
+            // When GTAO or contact shadows are active, composite WBOIT onto the AO-shaded opaque
+            // scene here so opaque screen-space occlusion never darkens transparent surfaces.
+            if let (Some(oit_pl), Some(view)) =
+                (self.oit_pipelines.as_ref(), self.views.get(view_idx))
+                && self.defer_oit_composite_for_view(view)
+                && let Some(view_oit) = view.oit.as_ref().filter(|o| o.active)
+                && let Some(targets) = view_oit.targets.as_ref()
+                && let Some(comp_pl) = oit_pl.composite_resolved.as_ref()
+            {
+                #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+                let gpu_timer = iletki_wgpu::profiling::pass("iletki-3d oit composite");
+                #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+                let timestamp_writes = gpu_timer.as_ref().and_then(|t| t.render_writes());
+                #[cfg(not(all(feature = "profiling", not(target_arch = "wasm32"))))]
+                let timestamp_writes = None;
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("iletki-3d oit composite resolved"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: resolved_color,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_viewport(0.0, 0.0, aw as f32, ah as f32, 0.0, 1.0);
+                pass.set_scissor_rect(0, 0, aw, ah);
+                pass.set_pipeline(comp_pl);
+                pass.set_bind_group(0, targets.composite_bind_group(), &[]);
+                pass.draw(0..3, 0..1);
+            }
             if self.visual_style == VisualStyle::Technical
                 && !self.diagnostic_view.is_active()
                 && let Some(tech_pl) = self
@@ -4924,6 +5093,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                 for (direct_idx, &chunk_idx) in view_oit.direct_chunks.iter().enumerate() {
                     if let Some(Some(chunk)) = self.chunks.get(chunk_idx)
                         && chunk.visible
+                        && chunk.vertex_count != 0
                         && let Some(geometry) = chunk.vertex_buf.as_ref()
                         && view_oit.bind_direct(&mut pass, direct_idx, p.dynamic_uniforms)
                     {
@@ -4981,8 +5151,15 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
             }
         }
 
+        // Pass 1.5: Write translucent slot IDs for color-frame marquee selection preview.
+        if let Some(sel_view) = ctx.selection_id_view {
+            self.paint_oit_select(encoder, ctx, sel_view, view, view_oit, oit_pl, p);
+        }
+
         // Pass 2: Fullscreen composite of resolved WBOIT buffers onto the scene color attachment.
-        {
+        // Deferred to `PostSceneResolved` when GTAO or contact shadows run so opaque AO never
+        // darkens transparent surfaces.
+        if !self.defer_oit_composite_for_view(view) {
             #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
             let gpu_timer = iletki_wgpu::profiling::pass("iletki-3d oit composite");
             #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
@@ -6059,6 +6236,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
         }
 
         let picking = ctx.picking_rect_px();
+        let oit_active = picking.is_none() && self.oit_active();
         if picking.is_none() {
             self.prepare_wide_edges(ctx);
         }
@@ -6220,7 +6398,6 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                 p.dynamic_uniforms,
             );
         }
-        let oit_active = picking.is_none() && self.oit_active();
         // Hidden edges need every chunk's edges, also of chunks GPU occlusion culling drops: they
         // get their own list, culled by the frustum and sections only.
         // `Under` and `Over` layers do not use two-phase Hi-Z occlusion culling: `Over` paints in
@@ -6249,7 +6426,8 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                 let _profile = iletki_wgpu::profiling::scope("scene.gpu_cull_pipelines");
                 pipelines.ensure_hidden(ctx.device, ctx.pipeline_cache());
             }
-            if self.gpu_cull_built_rev != self.geometry_revision {
+            let cull_key = (self.geometry_revision, oit_active, draws_edges, false);
+            if self.gpu_cull_built_key != cull_key {
                 #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
                 let _profile = iletki_wgpu::profiling::scope("scene.gpu_cull_scene");
                 let materials = &self.materials;
@@ -6270,10 +6448,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                             } else {
                                 chunk.vertex_buf.as_ref()
                             };
-                            let edge_buf = self
-                                .draws_edges()
-                                .then_some(chunk.edge_buf.as_ref())
-                                .flatten();
+                            let edge_buf = draws_edges.then_some(chunk.edge_buf.as_ref()).flatten();
                             if vertex_buf.is_none() && edge_buf.is_none() {
                                 return None;
                             }
@@ -6290,7 +6465,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                             })
                         }),
                 );
-                self.gpu_cull_built_rev = self.geometry_revision;
+                self.gpu_cull_built_key = cull_key;
             }
         }
         if picking.is_none() {
@@ -6338,7 +6513,6 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
         if picking.is_none() {
             self.prepare_section_caps(ctx, index, use_storage);
             self.prepare_style(ctx, index);
-            self.prepare_oit(ctx, index, use_storage, oit_active);
             self.prepare_gtao(ctx, index);
             let depth_sampleable =
                 !matches!(
@@ -6354,6 +6528,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                 view.silhouette_active = sil_active;
                 view.contact_shadow_active = cs_active;
             }
+            self.prepare_oit(ctx, index, use_storage, oit_active);
             if let Some(cfg) = self.ground_shadow
                 && self.draw_order == DrawOrder::Normal
                 && !self.gtao_suppressed()
@@ -6784,9 +6959,9 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                                 && (is_xray || Self::chunk_is_translucent(chunk, &self.materials));
                             let face_buf =
                                 (!skip_face).then_some(chunk.vertex_buf.as_ref()).flatten();
+                            let edge_buf = chunk.edge_buf.as_ref();
                             let face_direct = face_buf.is_some_and(VertexRange::is_direct);
-                            let edge_direct =
-                                chunk.edge_buf.as_ref().is_some_and(VertexRange::is_direct);
+                            let edge_direct = edge_buf.is_some_and(VertexRange::is_direct);
                             if face_direct || edge_direct {
                                 if !chunk.visible {
                                     continue;
@@ -6806,7 +6981,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                                     view.storage_faces
                                         .push_color(geometry, draw_index, false, false, true);
                                 }
-                                if let Some(geometry) = &chunk.edge_buf {
+                                if let Some(geometry) = edge_buf {
                                     has_edges = true;
                                     view.storage_edges
                                         .push_color(geometry, draw_index, false, false, true);
@@ -6816,7 +6991,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                                     view.storage_faces
                                         .push_color(geometry, 0, false, false, true);
                                 }
-                                if let Some(geometry) = &chunk.edge_buf {
+                                if let Some(geometry) = edge_buf {
                                     has_edges = true;
                                     view.storage_edges
                                         .push_color(geometry, 0, false, false, true);
@@ -6836,7 +7011,8 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                             view.direct_uniforms.clear();
                             for object in &mut view.draws {
                                 if let Some(Some(chunk)) = self.chunks.get(object.chunk) {
-                                    object.uniforms.offset_rel = (chunk.origin - cam_pos).to_f32();
+                                    object.uniforms =
+                                        chunk.object_uniforms((chunk.origin - cam_pos).to_f32());
                                     object.direct_slot = Some(view.direct_uniforms.len());
                                     view.direct_uniforms.push(object.uniforms);
                                 }
@@ -6848,7 +7024,8 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                     }
                     let bundle_backface_cull = self.backface_culling
                         && ctx.camera.clip_planes().is_empty()
-                        && self.open_solid_chunks == 0;
+                        && self.open_solid_chunks == 0
+                        && (oit_active || !self.has_translucent_faces);
                     Self::refresh_opaque_bundle(
                         ctx,
                         p,
@@ -7014,13 +7191,13 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                                 opaque_triangles += triangles;
                             }
                         }
-                        view.has_edges |= chunk.edge_count != 0 && !section_culled;
                         let skip_face = oit_active
                             && (is_xray || Self::chunk_is_translucent(chunk, &self.materials));
+                        view.has_edges |= chunk.edge_count != 0 && !section_culled;
                         let face_buf = (!skip_face).then_some(chunk.vertex_buf.as_ref()).flatten();
+                        let edge_buf = chunk.edge_buf.as_ref();
                         let face_direct = face_buf.is_some_and(VertexRange::is_direct);
-                        let edge_direct =
-                            chunk.edge_buf.as_ref().is_some_and(VertexRange::is_direct);
+                        let edge_direct = edge_buf.is_some_and(VertexRange::is_direct);
                         let chunk_slot = group_index * SECTION_GROUP_SIZE + slot;
                         let draw_index = if (face_direct
                             && (!section_culled || self.selected_slots.contains(chunk_slot)))
@@ -7053,7 +7230,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                                     .then_some(&viewport_volume);
                                 let cull_backfaces = self.backface_culling
                                     && chunk.closed_solid
-                                    && !chunk.has_translucent
+                                    && !Self::chunk_is_translucent(chunk, &self.materials)
                                     && ctx.camera.clip_planes().is_empty();
                                 if volume.is_some() || section_ref.is_some() || cull_backfaces {
                                     let offset = offset_rel();
@@ -7115,7 +7292,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                                 );
                             }
                         }
-                        if let Some(geometry) = &chunk.edge_buf {
+                        if let Some(geometry) = edge_buf {
                             view.storage_edges.push_color(
                                 geometry,
                                 draw_index,
@@ -7756,7 +7933,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                             let cull_backfaces = picking.is_none()
                                 && self.backface_culling
                                 && chunk.closed_solid
-                                && !chunk.has_translucent
+                                && !Self::chunk_is_translucent(chunk, &self.materials)
                                 && ctx.camera.clip_planes().is_empty();
                             if volume.is_some() || section.is_some() || cull_backfaces {
                                 let cam_fwd = ctx.camera.forward_3d().to_f32();
@@ -8429,7 +8606,9 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                 let is_xray = self.is_xray_active();
                 let use_materials = self.materials.has_custom_materials();
                 let bf_cull = self.backface_culling && !has_clip_planes;
-                let all_closed_cull = bf_cull && self.open_solid_chunks == 0;
+                let all_closed_cull = bf_cull
+                    && self.open_solid_chunks == 0
+                    && (oit_active || !self.has_translucent_faces);
                 let direct_mat = use_materials
                     .then(|| {
                         let mats = p.materials.as_ref()?;
@@ -8536,8 +8715,9 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                                 && buffer.is_direct()
                                 && view.bind(pass, index, p.dynamic_uniforms)
                             {
-                                let chunk_cull =
-                                    bf_cull && chunk.closed_solid && !chunk.has_translucent;
+                                let chunk_cull = bf_cull
+                                    && chunk.closed_solid
+                                    && !Self::chunk_is_translucent(chunk, &self.materials);
                                 let exempt = has_clip_planes && chunk.clip_exempt;
                                 let custom_mat = chunk.material_id != MaterialId::DEFAULT;
                                 let (smooth_pl, flat_pl) = if custom_mat
@@ -8762,7 +8942,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                                 let chunk_cull = !edges
                                     && bf_cull
                                     && chunk.closed_solid
-                                    && !chunk.has_translucent;
+                                    && !Self::chunk_is_translucent(chunk, &self.materials);
                                 let use_mat = !edges
                                     && chunk.material_id != MaterialId::DEFAULT
                                     && direct_mat.is_some()

@@ -4360,3 +4360,237 @@ fn pick_bvh_matches_linear_scan_across_sections_transforms_visibility_and_async(
         "removing a chunk must invalidate PickBvh"
     );
 }
+
+#[test]
+fn wboit_cubic_depth_order_post_gtao_composite_and_marquee_selection() {
+    let Some((device, queue)) = create_headless_device() else {
+        return;
+    };
+    let is_gl = device.adapter_info().backend == wgpu::Backend::Gl;
+    let px = 192u32;
+
+    let mut scene = Scene3DLayer::new(1);
+    scene.set_oit_enabled(true);
+
+    // Distant blue translucent sheet behind a closer red translucent sheet.
+    let mut back_blue = Mesh3D::at_origin(Vec3::new(0.0, 2.5, 0.2));
+    back_blue.push_box(
+        Vec3::new(-1.8, -0.1, -1.2),
+        Vec3::new(1.8, 0.1, 1.2),
+        [40, 80, 240, 140],
+        PickId::new(1, 901, 0),
+        false,
+    );
+    let _back_id = scene.insert(back_blue);
+
+    let mut front_red = Mesh3D::at_origin(Vec3::new(0.0, -0.5, 0.2));
+    front_red.push_box(
+        Vec3::new(-1.2, -0.1, -0.8),
+        Vec3::new(1.2, 0.1, 0.8),
+        [240, 60, 50, 140],
+        PickId::new(1, 903, 0),
+        false,
+    );
+    let glass_id = scene.insert(front_red);
+
+    let mut host = ViewportHost::new(
+        &device,
+        ViewportConfig {
+            color_format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            msaa_samples: 4,
+            clear_color: [0.92, 0.94, 0.96, 1.0],
+            upload_budget: iletki_core::UploadBudget::UNLIMITED,
+            initial_px: [px, px],
+            ..ViewportConfig::default()
+        },
+    )
+    .unwrap();
+    *host.camera_mut() = Camera::perspective_3d(
+        Vec3::new(0.0, -5.5, 0.9),
+        Vec3::new(0.0, 0.0, 0.2),
+        Vec3::Z,
+        45.0_f64.to_radians(),
+        0.1,
+    );
+
+    let render = |host: &mut ViewportHost, scene: &mut Scene3DLayer| {
+        let mut enc = device.create_command_encoder(&Default::default());
+        host.render_to_texture(&device, &queue, &mut enc, &(), &mut [scene]);
+        queue.submit([enc.finish()]);
+        host.readback_rgba_blocking(&device, &queue).unwrap()
+    };
+
+    // 1. Cubic Reversed-Z WBOIT strongly prioritizes the closer red glass over the distant blue glass.
+    let img_oit = render(&mut host, &mut scene);
+    let center = img_oit.pixel(px / 2, px / 2).unwrap();
+    assert!(
+        center[0] > center[2].saturating_add(50),
+        "closer red WBOIT sheet must strongly dominate distant blue sheet (center={center:?})"
+    );
+
+    // 2. Color-frame marquee selection preview includes WBOIT translucent chunks.
+    if host.supports_color_frame_selection(&device) {
+        host.set_color_frame_selection_rect(Some([px / 3, px / 3, px * 2 / 3, px * 2 / 3]));
+        let mut enc = device.create_command_encoder(&Default::default());
+        host.render_to_texture(&device, &queue, &mut enc, &(), &mut [&mut scene]);
+        queue.submit([enc.finish()]);
+        let mut pending = host.take_color_frame_selection_preview(&device).unwrap();
+        let slots = loop {
+            match pending.try_read() {
+                std::task::Poll::Ready(s) => break s.unwrap(),
+                std::task::Poll::Pending => {
+                    let _ = device.poll(wgpu::PollType::Poll);
+                    std::thread::yield_now();
+                }
+            }
+        };
+        host.set_color_frame_selection_rect(None);
+        assert!(
+            slots
+                .iter()
+                .any(|&s| scene.chunk_id_at_slot(s as usize) == Some(glass_id)),
+            "WBOIT marquee preview must include translucent chunk {glass_id:?}; got {slots:?}"
+        );
+    }
+
+    // 3. With GTAO active, WBOIT composites after GTAO so opaque AO never darkens glass.
+    if !is_gl {
+        let mut gtao_scene = Scene3DLayer::new(1);
+        gtao_scene.set_oit_enabled(true);
+        let mut plate = Mesh3D::at_origin(Vec3::new(0.0, -1.0, 0.0));
+        plate.push_box(
+            Vec3::new(-1.5, -0.1, -1.5),
+            Vec3::new(1.5, 0.1, 1.5),
+            [220, 80, 80, 140],
+            PickId::new(1, 910, 0),
+            false,
+        );
+        gtao_scene.insert(plate);
+        let mut cavity = Mesh3D::at_origin(Vec3::new(0.0, 2.0, -1.5));
+        cavity.push_box(
+            Vec3::new(-3.0, -1.0, -0.2),
+            Vec3::new(3.0, 1.0, 0.0),
+            [200, 200, 200, 255],
+            PickId::new(1, 911, 0),
+            false,
+        );
+        cavity.push_box(
+            Vec3::new(-3.0, 0.8, 0.0),
+            Vec3::new(3.0, 1.0, 3.0),
+            [200, 200, 200, 255],
+            PickId::new(1, 912, 0),
+            false,
+        );
+        gtao_scene.insert(cavity);
+
+        let before = render(&mut host, &mut gtao_scene);
+        gtao_scene.set_gtao(GtaoConfig::with_radius(2.5));
+        let after = render(&mut host, &mut gtao_scene);
+        let pb = before.pixel(px / 2, px / 2).unwrap();
+        let pa = after.pixel(px / 2, px / 2).unwrap();
+        assert!(
+            pa[0] > 140 && pa[0] > pa[1].saturating_add(40),
+            "translucent glass must remain visibly tinted red after deferred GTAO+WBOIT composite (before={pb:?}, after={pa:?})"
+        );
+    }
+}
+
+#[test]
+fn retained_direct_chunk_rotation_and_non_oit_translucent_backface_parity() {
+    let Some((device, queue)) = create_headless_device() else {
+        return;
+    };
+    let px = 128u32;
+
+    // 1. Direct chunk (clip_exempt) rotated after first retained render must update its orientation.
+    let cam = Camera::perspective_3d(
+        Vec3::new(0.0, 0.0, 8.0),
+        Vec3::ZERO,
+        Vec3::Y,
+        45.0_f64.to_radians(),
+        0.1,
+    );
+    let mut bar = Mesh3D::at_origin(Vec3::ZERO);
+    bar.push_box(
+        Vec3::new(-2.2, -0.25, -0.25),
+        Vec3::new(2.2, 0.25, 0.25),
+        [230, 70, 50, 255],
+        PickId::new(1, 1, 0),
+        false,
+    );
+    let mut host = ViewportHost::new(
+        &device,
+        ViewportConfig {
+            color_format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            msaa_samples: 1,
+            clear_color: [0.05, 0.05, 0.08, 1.0],
+            upload_budget: iletki_core::UploadBudget::UNLIMITED,
+            initial_px: [px, px],
+            ..ViewportConfig::default()
+        },
+    )
+    .unwrap();
+    *host.camera_mut() = cam;
+
+    let mut scene = Scene3DLayer::new(1);
+    let bar_id = scene.insert_with_options(bar, iletki_3d::ChunkOptions::new().clipped(false));
+    let mut enc = device.create_command_encoder(&Default::default());
+    host.render_to_texture(&device, &queue, &mut enc, &(), &mut [&mut scene]);
+    queue.submit([enc.finish()]);
+    let horizontal = host.readback_rgba_blocking(&device, &queue).unwrap();
+
+    scene.set_transform(
+        bar_id,
+        iletki_core::RigidTransform3::new(
+            iletki_core::Quat::from_axis_angle(Vec3::Z, std::f64::consts::FRAC_PI_2),
+            Vec3::ZERO,
+        ),
+    );
+    let mut enc = device.create_command_encoder(&Default::default());
+    host.render_to_texture(&device, &queue, &mut enc, &(), &mut [&mut scene]);
+    queue.submit([enc.finish()]);
+    let vertical = host.readback_rgba_blocking(&device, &queue).unwrap();
+
+    assert!(
+        horizontal.pixel(px / 4, px / 2).unwrap()[0] > 120
+            && vertical.pixel(px / 4, px / 2).unwrap()[0] < 40,
+        "retained direct chunk must clear old horizontal footprint after 90-deg rotation"
+    );
+    assert!(
+        horizontal.pixel(px / 2, px / 4).unwrap()[0] < 40
+            && vertical.pixel(px / 2, px / 4).unwrap()[0] > 120,
+        "retained direct chunk must render at new vertical footprint after 90-deg rotation"
+    );
+
+    // 2. Non-OIT closed_solid translucent chunk must remain double-sided even with backface_culling=true.
+    let mut bf_scene = Scene3DLayer::new(1);
+    bf_scene.set_backface_culling(true);
+    bf_scene.set_oit_enabled(false);
+    let mut tr_box = Mesh3D::at_origin(Vec3::ZERO);
+    tr_box.push_box(
+        Vec3::new(-4.0, -4.0, -4.0),
+        Vec3::new(4.0, 4.0, 4.0),
+        [50, 210, 90, 140],
+        PickId::new(1, 2, 0),
+        false,
+    );
+    tr_box.set_closed_solid(true);
+    bf_scene.insert(tr_box);
+
+    *host.camera_mut() = Camera::perspective_3d(
+        Vec3::ZERO,
+        Vec3::new(0.0, 3.0, 0.0),
+        Vec3::Z,
+        60.0_f64.to_radians(),
+        0.1,
+    );
+    let mut enc = device.create_command_encoder(&Default::default());
+    host.render_to_texture(&device, &queue, &mut enc, &(), &mut [&mut bf_scene]);
+    queue.submit([enc.finish()]);
+    let inside = host.readback_rgba_blocking(&device, &queue).unwrap();
+    let center = inside.pixel(px / 2, px / 2).unwrap();
+    assert!(
+        center[1] > 100 && center[1] > center[0].saturating_add(40),
+        "non-OIT translucent closed solid must keep interior backfaces visible (center={center:?})"
+    );
+}
