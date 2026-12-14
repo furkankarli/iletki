@@ -1161,3 +1161,84 @@ fn pbr_lazy_pipeline_transitions_match_fresh_layer() {
         );
     }
 }
+
+#[test]
+fn pbr_gpu_cull_activates_on_four_storage_buffer_downlevel_device() {
+    let instance =
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    let Ok(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::LowPower,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+        ..wgpu::RequestAdapterOptions::default()
+    })) else {
+        return;
+    };
+    if !adapter
+        .features()
+        .contains(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT)
+        || adapter.get_info().backend == wgpu::Backend::Gl
+        || adapter.limits().max_storage_buffers_per_shader_stage < 4
+    {
+        return;
+    }
+    let mut limits = wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits());
+    limits.max_storage_buffers_per_shader_stage = 4;
+    let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("iletki-pbr 4-ssbo gpu cull test"),
+        required_features: wgpu::Features::MULTI_DRAW_INDIRECT_COUNT,
+        required_limits: limits,
+        ..wgpu::DeviceDescriptor::default()
+    })) else {
+        return;
+    };
+    assert_eq!(device.limits().max_storage_buffers_per_shader_stage, 4);
+
+    let mut layer = PbrScene3DLayer::new(7);
+    let mat = layer.insert_material(PbrMaterial::metallic_roughness(
+        [0.7, 0.75, 0.85, 1.0],
+        0.2,
+        0.5,
+    ));
+    for i in 0..600u32 {
+        let mut mesh = PbrMesh::at_origin(Vec3::new(
+            (i % 25) as f64 * 1.5 - 18.0,
+            (i / 25) as f64 * 1.5,
+            0.0,
+        ))
+        .with_material(mat);
+        mesh.push_box(
+            Vec3::new(-0.4, -0.4, -0.4),
+            Vec3::new(0.4, 0.4, 0.4),
+            PickId::new(7, i + 1, 0),
+        );
+        layer.insert_mesh(mesh);
+    }
+    let mut host = ViewportHost::new_with_adapter(
+        &device,
+        &adapter,
+        ViewportConfig {
+            initial_px: [96, 96],
+            msaa_samples: 1,
+            upload_budget: UploadBudget::UNLIMITED,
+            ..ViewportConfig::default()
+        },
+    )
+    .unwrap();
+    *host.camera_mut() = Camera::perspective_3d(
+        Vec3::new(0.0, -24.0, 8.0),
+        Vec3::new(0.0, 14.0, 0.0),
+        Vec3::Z,
+        55.0_f64.to_radians(),
+        0.05,
+    );
+    for _ in 0..3 {
+        let mut enc = device.create_command_encoder(&Default::default());
+        host.render_to_texture(&device, &queue, &mut enc, &(), &mut [&mut layer]);
+        queue.submit([enc.finish()]);
+    }
+    assert!(
+        ViewportLayer::<()>::uses_gpu_culling(&layer, host.viewport_id()),
+        "PbrScene3DLayer GPU culling must activate on max_storage_buffers_per_shader_stage == 4"
+    );
+}

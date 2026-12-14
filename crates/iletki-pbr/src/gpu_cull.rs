@@ -47,7 +47,7 @@ struct PbrCullUniforms {
     bucket_count: u32,
     cull_flags: u32,
     dispatch_x_threads: u32,
-    _pad0: u32,
+    out_indexed_off: u32,
     _pad1: u32,
 };
 
@@ -61,13 +61,26 @@ var<storage, read> objects: array<PbrObjectGpu>;
 var<storage, read> items: array<PbrCullItem>;
 
 @group(0) @binding(3)
-var<storage, read_write> vis_state: array<u32>;
+var<storage, read_write> bucket_counts: array<atomic<u32>>;
 
 @group(0) @binding(4)
-var<storage, read_write> indexed_args: array<DrawIndexedArgs>;
+var<storage, read_write> out_u32: array<u32>;
 
-@group(0) @binding(5)
-var<storage, read_write> bucket_counts: array<atomic<u32>>;
+fn write_indexed_arg(
+    dst: u32,
+    index_count: u32,
+    instance_count: u32,
+    first_index: u32,
+    base_vertex: i32,
+    first_instance: u32,
+) {
+    let o = u.out_indexed_off + dst * 5u;
+    out_u32[o] = index_count;
+    out_u32[o + 1u] = instance_count;
+    out_u32[o + 2u] = first_index;
+    out_u32[o + 3u] = bitcast<u32>(base_vertex);
+    out_u32[o + 4u] = first_instance;
+}
 "#;
 
 const MAIN_PHASE1_SUFFIX: &str = r#"
@@ -124,16 +137,16 @@ fn cull_pbr_p1_count(
         let item = items[idx];
         let obj = objects[item.object_index];
         if ((obj.flags & 1u) == 0u) {
-            vis_state[idx] = 0u;
+            out_u32[idx] = 0u;
         } else {
             let bounds = item_world_rel_bounds(item, obj, u.cam_whole, u.cam_frac);
             let bmin = bounds[0];
             let bmax = bounds[1];
             let trusted = (item.flags & ITEM_FLAG_TRUSTED) != 0u && cull_bounds_finite(bmin, bmax);
             if (trusted && !test_visible_phase1(item, bmin, bmax, obj.scale)) {
-                vis_state[idx] = 0u;
+                out_u32[idx] = 0u;
             } else {
-                let prev_vis = (vis_state[idx] & CULL_VIS_PREV) != 0u;
+                let prev_vis = (out_u32[idx] & CULL_VIS_PREV) != 0u;
                 if (prev_vis) {
                     var band: u32 = 0u;
                     if (trusted) {
@@ -146,10 +159,10 @@ fn cull_pbr_p1_count(
                     is_active = true;
                     my_bucket = item.bucket;
                     my_band = band;
-                    vis_state[idx] =
+                    out_u32[idx] =
                         CULL_VIS_PREV | CULL_VIS_DRAWN_P1 | CULL_VIS_PASSED_FS | (band << 8u);
                 } else {
-                    vis_state[idx] = CULL_VIS_PASSED_FS;
+                    out_u32[idx] = CULL_VIS_PASSED_FS;
                 }
             }
         }
@@ -222,7 +235,7 @@ fn cull_pbr_p1_scatter(
     var my_band: u32 = 0u;
     var item: PbrCullItem;
     if (idx < u.item_count) {
-        let state = vis_state[idx];
+        let state = out_u32[idx];
         if ((state & CULL_VIS_DRAWN_P1) != 0u) {
             is_active = true;
             my_band = (state >> 8u) & 3u;
@@ -277,8 +290,7 @@ fn cull_pbr_p1_scatter(
             slot = atomicAdd(&bucket_counts[u.bucket_count + item.bucket * 4u + my_band], 1u);
         }
         let dst = item.indirect_base + slot;
-        indexed_args[dst] =
-            DrawIndexedArgs(item.index_count, 1u, item.first_index, item.base_vertex, 0u);
+        write_indexed_arg(dst, item.index_count, 1u, item.first_index, item.base_vertex, 0u);
     }
 }
 "#;
@@ -302,7 +314,7 @@ fn cull_pbr_p2(
     var my_bucket: u32 = 0xffffffffu;
     var item: PbrCullItem;
     if (idx < u.item_count) {
-        let state = vis_state[idx];
+        let state = out_u32[idx];
         if ((state & CULL_VIS_PASSED_FS) != 0u) {
             item = items[idx];
             let obj = objects[item.object_index];
@@ -322,7 +334,7 @@ fn cull_pbr_p2(
                     );
                 }
             }
-            vis_state[idx] = select(0u, CULL_VIS_PREV, vis);
+            out_u32[idx] = select(0u, CULL_VIS_PREV, vis);
             if (vis && (state & CULL_VIS_DRAWN_P1) == 0u) {
                 emit = true;
                 my_bucket = item.bucket;
@@ -373,8 +385,7 @@ fn cull_pbr_p2(
             slot = atomicAdd(&bucket_counts[item.bucket], 1u);
         }
         let dst = item.indirect_base + slot;
-        indexed_args[dst] =
-            DrawIndexedArgs(item.index_count, 1u, item.first_index, item.base_vertex, 0u);
+        write_indexed_arg(dst, item.index_count, 1u, item.first_index, item.base_vertex, 0u);
     }
 }
 "#;
@@ -677,7 +688,7 @@ pub(crate) struct PbrCullUniforms {
     bucket_count: u32,
     cull_flags: u32,
     dispatch_x_threads: u32,
-    _pad0: u32,
+    out_indexed_off: u32,
     _pad1: u32,
 }
 
@@ -714,6 +725,7 @@ impl PbrCullUniforms {
         }
         let (_, _, dispatch_x_threads) =
             dispatch_grid_2d(scene.item_count, WORKGROUP_SIZE, max_wg_x);
+        let out_indexed_off = scene.out_indexed_off().unwrap_or(4);
         Self {
             view_proj: cam_data.view_proj_rel,
             frustum,
@@ -730,7 +742,7 @@ impl PbrCullUniforms {
             bucket_count: scene.bucket_count,
             cull_flags,
             dispatch_x_threads,
-            _pad0: 0,
+            out_indexed_off,
             _pad1: 0,
         }
     }
@@ -830,8 +842,11 @@ pub(crate) struct PbrShadowBucket {
 }
 
 /// Returns whether `device` supports PBR two-phase Hi-Z and GPU CSM indirect-count culling.
+///
+/// Both main and CSM compute passes use four storage buffers per shader stage, fitting
+/// `wgpu::Limits::downlevel_defaults()`.
 pub(crate) fn supports(device: &wgpu::Device) -> bool {
-    supports_indirect_count_cull(device, 5)
+    supports_indirect_count_cull(device, 4)
 }
 
 /// Shared compute pipelines for PBR two-phase Hi-Z and 3-cascade CSM culling.
@@ -876,8 +891,7 @@ impl PbrCullPipelines {
                     storage_entry(1, true, size_of::<PbrObjectGpu>() as u64),
                     storage_entry(2, true, size_of::<PbrCullItem>() as u64),
                     storage_entry(3, false, 4),
-                    storage_entry(4, false, DRAW_INDEXED_INDIRECT_STRIDE),
-                    storage_entry(5, false, 4),
+                    storage_entry(4, false, 4),
                 ],
             });
         let hiz_layout = create_hiz_sample_layout(device, "iletki-pbr gpu cull hiz layout");
@@ -1177,6 +1191,18 @@ impl PbrCullScene {
             items_buf,
         })
     }
+
+    fn out_indexed_off(&self) -> Option<u32> {
+        self.item_count.max(1).checked_add(3).map(|v| v & !3)
+    }
+
+    fn out_layout(&self) -> Option<(u32, u64)> {
+        let indexed_off = self.out_indexed_off()?;
+        let args_words = self.total_draws.max(1).checked_mul(5)?;
+        let total_words = indexed_off.checked_add(args_words)?;
+        let total_bytes = u64::from(total_words).checked_mul(4)?;
+        Some((indexed_off, total_bytes))
+    }
 }
 
 /// Per-viewport persistent GPU culling buffers for PBR main pass and 3-cascade CSM pass.
@@ -1184,8 +1210,9 @@ pub(crate) struct PbrCullView {
     scene_generation: u64,
     objects_generation: u64,
     uniform_buf: wgpu::Buffer,
-    vis_state_buf: wgpu::Buffer,
-    pub(crate) indexed_args_buf: wgpu::Buffer,
+    /// Packed `u32` buffer holding `vis_state | indexed_args`.
+    pub(crate) out_buf: wgpu::Buffer,
+    pub(crate) out_indexed_off: u32,
     pub(crate) bucket_counts_buf: wgpu::Buffer,
     main_bg: wgpu::BindGroup,
     cached_hiz: Option<(u64, wgpu::BindGroup)>,
@@ -1215,31 +1242,36 @@ impl PbrCullView {
             .as_ref()
             .is_none_or(|v| v.scene_generation != scene.generation);
         if rebuild {
+            let (out_indexed_off, out_bytes) = scene.out_layout()?;
+            let limits = device.limits();
+            let max_ssbo = limits
+                .max_storage_buffer_binding_size
+                .min(limits.max_buffer_size);
+            let count_words =
+                u64::from(scene.bucket_count.max(1)).saturating_mul(u64::from(1 + P1_DEPTH_BANDS));
+            let counts_bytes = count_words.saturating_mul(4);
+            if out_bytes > max_ssbo || counts_bytes > max_ssbo {
+                *slot = None;
+                return None;
+            }
             let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("iletki-pbr gpu cull uniforms"),
                 contents: bytemuck::bytes_of(uniforms),
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             });
-            let init_vis = vec![1u32; (scene.item_count as usize).max(1)];
-            let vis_state_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("iletki-pbr gpu cull vis state"),
-                contents: bytemuck::cast_slice(&init_vis),
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            });
-            let indexed_args_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("iletki-pbr gpu cull indexed args"),
-                size: u64::from(scene.total_draws.max(1))
-                    .saturating_mul(DRAW_INDEXED_INDIRECT_STRIDE),
+            let out_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("iletki-pbr gpu cull packed output"),
+                size: out_bytes,
                 usage: wgpu::BufferUsages::STORAGE
                     | wgpu::BufferUsages::INDIRECT
                     | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            let count_words =
-                u64::from(scene.bucket_count.max(1)).saturating_mul(u64::from(1 + P1_DEPTH_BANDS));
+            let init_vis = vec![1u32; (scene.item_count as usize).max(1)];
+            queue.write_buffer(&out_buf, 0, bytemuck::cast_slice(&init_vis));
             let bucket_counts_buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("iletki-pbr gpu cull bucket counts"),
-                size: count_words.saturating_mul(4),
+                size: counts_bytes,
                 usage: wgpu::BufferUsages::STORAGE
                     | wgpu::BufferUsages::INDIRECT
                     | wgpu::BufferUsages::COPY_DST,
@@ -1251,9 +1283,8 @@ impl PbrCullView {
                 &uniform_buf,
                 obj_buf,
                 &scene.items_buf,
-                &vis_state_buf,
-                &indexed_args_buf,
                 &bucket_counts_buf,
+                &out_buf,
             );
             let mut bucket_order: Vec<usize> = (0..scene.buckets.len()).collect();
             let mut sort_scratch = Vec::with_capacity(bucket_order.len());
@@ -1267,8 +1298,8 @@ impl PbrCullView {
                 scene_generation: scene.generation,
                 objects_generation: objects.generation(),
                 uniform_buf,
-                vis_state_buf,
-                indexed_args_buf,
+                out_buf,
+                out_indexed_off,
                 bucket_counts_buf,
                 main_bg,
                 cached_hiz: None,
@@ -1297,9 +1328,8 @@ impl PbrCullView {
                 &view.uniform_buf,
                 obj_buf,
                 &scene.items_buf,
-                &view.vis_state_buf,
-                &view.indexed_args_buf,
                 &view.bucket_counts_buf,
+                &view.out_buf,
             );
             view.csm_bg = None;
             view.objects_generation = objects.generation();
@@ -1542,16 +1572,14 @@ fn sort_buckets(
     order.extend(scratch.iter().map(|&(_, _, idx)| idx));
 }
 
-#[allow(clippy::too_many_arguments)]
 fn make_main_bg(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
     uniform_buf: &wgpu::Buffer,
     obj_buf: &wgpu::Buffer,
     items_buf: &wgpu::Buffer,
-    vis_state_buf: &wgpu::Buffer,
-    indexed_args_buf: &wgpu::Buffer,
     bucket_counts_buf: &wgpu::Buffer,
+    out_buf: &wgpu::Buffer,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("iletki-pbr gpu cull group0 bg"),
@@ -1571,15 +1599,11 @@ fn make_main_bg(
             },
             wgpu::BindGroupEntry {
                 binding: 3,
-                resource: vis_state_buf.as_entire_binding(),
+                resource: bucket_counts_buf.as_entire_binding(),
             },
             wgpu::BindGroupEntry {
                 binding: 4,
-                resource: indexed_args_buf.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 5,
-                resource: bucket_counts_buf.as_entire_binding(),
+                resource: out_buf.as_entire_binding(),
             },
         ],
     })

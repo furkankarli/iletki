@@ -969,3 +969,50 @@ fn set_camera_dedup_shading_revision_and_resize_preserve_caches() {
         assert_eq!((img.width, img.height), (px[0], px[1]));
     }
 }
+
+#[test]
+fn recommended_features_and_limits_create_valid_device_and_host() {
+    let instance =
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    let Ok(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::LowPower,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+        ..wgpu::RequestAdapterOptions::default()
+    })) else {
+        return;
+    };
+    let required_features = ViewportHost::recommended_features(&adapter);
+    let required_limits = ViewportHost::recommended_limits(&adapter);
+    assert!(adapter.features().contains(required_features));
+    let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("iletki recommended limits test"),
+        required_features,
+        required_limits,
+        ..wgpu::DeviceDescriptor::default()
+    })) else {
+        panic!(
+            "ViewportHost::recommended_features/recommended_limits must never fail request_device"
+        );
+    };
+    let mut host = ViewportHost::new_with_adapter(
+        &device,
+        &adapter,
+        ViewportConfig {
+            color_format: wgpu::TextureFormat::Rgba8Unorm,
+            msaa_samples: 1,
+            initial_px: [64, 64],
+            ..ViewportConfig::default()
+        },
+    )
+    .unwrap();
+    let mut probe = HookProbeLayer::new();
+    let mut enc = device.create_command_encoder(&Default::default());
+    {
+        let mut layers: [&mut dyn ViewportLayer<()>; 1] = [&mut probe];
+        host.render_to_texture(&device, &queue, &mut enc, &(), &mut layers);
+    }
+    queue.submit([enc.finish()]);
+    let img = host.readback_rgba_blocking(&device, &queue).unwrap();
+    assert_eq!((img.width, img.height), (64, 64));
+}

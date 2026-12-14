@@ -2404,11 +2404,14 @@ impl PbrScene3DLayer {
                 pass.set_index_buffer(bk.page.indices().slice(..), wgpu::IndexFormat::Uint16);
                 active_page = Some(page_ptr);
             }
-            let indirect_offset =
-                u64::from(bk.indirect_base).saturating_mul(DRAW_INDEXED_INDIRECT_STRIDE);
+            let indirect_offset = u64::from(gcv.out_indexed_off)
+                .saturating_mul(4)
+                .saturating_add(
+                    u64::from(bk.indirect_base).saturating_mul(DRAW_INDEXED_INDIRECT_STRIDE),
+                );
             let count_offset = (bucket_idx as u64).saturating_mul(4);
             pass.multi_draw_indexed_indirect_count(
-                &gcv.indexed_args_buf,
+                &gcv.out_buf,
                 indirect_offset,
                 &gcv.bucket_counts_buf,
                 count_offset,

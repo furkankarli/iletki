@@ -450,3 +450,99 @@ fn shading_updates_and_heterogeneous_dpi_skip_visibility_and_pipeline_rebuilds()
         cap_dpi.counters
     );
 }
+
+#[test]
+fn downlevel_four_storage_buffers_activates_gpu_culling_and_hidden_edges() {
+    let instance =
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    let Ok(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::LowPower,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+        ..wgpu::RequestAdapterOptions::default()
+    })) else {
+        return;
+    };
+    let wanted = wgpu::Features::MULTI_DRAW_INDIRECT_COUNT
+        | wgpu::Features::TIMESTAMP_QUERY
+        | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES;
+    if !adapter.features().contains(wanted)
+        || adapter.get_info().backend == wgpu::Backend::Gl
+        || adapter.limits().max_storage_buffers_per_shader_stage < 4
+    {
+        return;
+    }
+    let mut limits = wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits());
+    limits.max_storage_buffers_per_shader_stage = 4;
+    let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("iletki-3d 4-ssbo gpu cull test"),
+        required_features: wanted,
+        required_limits: limits,
+        ..wgpu::DeviceDescriptor::default()
+    })) else {
+        return;
+    };
+    assert_eq!(device.limits().max_storage_buffers_per_shader_stage, 4);
+
+    let mut scene = Scene3DLayer::new(1);
+    for batch in 0..2u32 {
+        for i in 0..600u32 {
+            let x = (i % 25) as f64 * 1.4 - 17.0;
+            let y = (i / 25) as f64 * 1.4 + f64::from(batch) * 0.3;
+            let mut m = Mesh3D::at_origin(ORIGIN + Vec3::new(x, y, f64::from(batch) * 2.0));
+            let face = if batch == 0 {
+                [140, 170, 200, 255]
+            } else {
+                [(i % 200) as u8 + 40, 130, 180, 255]
+            };
+            m.push_box_with_edges(
+                Vec3::new(-0.5, -0.5, -0.5),
+                Vec3::new(0.5, 0.5, 0.5),
+                face,
+                [20, 20, 20, 255],
+                PickId::new(1, batch * 600 + i + 1, 0),
+                true,
+            );
+            scene.insert(m);
+        }
+    }
+    scene.set_edge_style(EdgeStyle::new(2.0).hidden(Some(HiddenEdgeStyle::new([80, 80, 80, 255]))));
+    let mut h = host(&device, &adapter);
+    *h.camera_mut() = Camera::perspective_3d(
+        ORIGIN + Vec3::new(0.0, -30.0, 6.0),
+        ORIGIN + Vec3::new(0.0, 16.0, 1.0),
+        Vec3::Z,
+        60.0_f64.to_radians(),
+        0.05,
+    );
+    let _ = settle(&device, &queue, &mut h, &mut scene);
+    *h.camera_mut() = Camera::perspective_3d(
+        ORIGIN + Vec3::new(0.25, -30.0, 6.0),
+        ORIGIN + Vec3::new(0.0, 16.0, 1.0),
+        Vec3::Z,
+        60.0_f64.to_radians(),
+        0.05,
+    );
+    profiling::begin(&device);
+    frame(&device, &queue, &mut h, &mut scene);
+    let cap = profiling::finish(&device, &queue).unwrap();
+    assert!(
+        iletki_wgpu::ViewportLayer::<()>::uses_gpu_culling(&scene, h.viewport_id()),
+        "uses_gpu_culling must be true on max_storage_buffers_per_shader_stage == 4"
+    );
+    let active = cap
+        .counters
+        .iter()
+        .find(|(k, _)| *k == "scene.gpu_cull_active")
+        .map(|(_, v)| *v);
+    assert_eq!(
+        active,
+        Some(1),
+        "GPU culling must activate with max_storage_buffers_per_shader_stage == 4"
+    );
+    let gpu_labels: Vec<&str> = cap.gpu.iter().map(|(label, _)| *label).collect();
+    assert!(
+        gpu_labels.contains(&"iletki gpu cull hidden edges"),
+        "hidden-edge GPU cull must run on 4-SSBO device: {gpu_labels:?}"
+    );
+}

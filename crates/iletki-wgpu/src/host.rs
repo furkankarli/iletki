@@ -187,6 +187,71 @@ impl std::fmt::Debug for ViewportHost {
 }
 
 impl ViewportHost {
+    /// Returns the optional [`wgpu::Features`] that [`ViewportHost`] and built-in layers take
+    /// advantage of on `adapter`, intersected with [`wgpu::Adapter::features`] so device creation
+    /// never fails on restricted backends.
+    ///
+    /// Pass this (or union it with your application's own features) as
+    /// `DeviceDescriptor::required_features` when creating a `wgpu::Device`.
+    #[must_use]
+    pub fn recommended_features(adapter: &wgpu::Adapter) -> wgpu::Features {
+        let desired = wgpu::Features::MULTI_DRAW_INDIRECT_COUNT
+            | wgpu::Features::INDIRECT_FIRST_INSTANCE
+            | wgpu::Features::DEPTH32FLOAT_STENCIL8
+            | wgpu::Features::CLIP_DISTANCES
+            | wgpu::Features::PIPELINE_CACHE
+            | wgpu::Features::POLYGON_MODE_LINE;
+        adapter.features() & desired
+    }
+
+    /// Returns [`wgpu::Limits`] clamped to `adapter.limits()` that unlock GPU-driven culling,
+    /// storage megapages, Hi-Z pyramids, wide edges, and large CAD/BIM buffers whenever the
+    /// adapter supports them, while remaining valid on OpenGL and WebGL2 adapters.
+    ///
+    /// Pass this as `DeviceDescriptor::required_limits` when creating a `wgpu::Device` (for
+    /// example in custom `egui-wgpu` / `eframe` setups that otherwise default to downlevel limits).
+    #[must_use]
+    pub fn recommended_limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
+        let avail = adapter.limits();
+        let mut limits = wgpu::Limits::downlevel_webgl2_defaults().using_resolution(avail.clone());
+        limits.max_bind_groups = avail.max_bind_groups.min(4);
+        limits.max_dynamic_uniform_buffers_per_pipeline_layout =
+            avail.max_dynamic_uniform_buffers_per_pipeline_layout.min(8);
+        limits.max_dynamic_storage_buffers_per_pipeline_layout =
+            avail.max_dynamic_storage_buffers_per_pipeline_layout.min(4);
+        limits.max_sampled_textures_per_shader_stage =
+            avail.max_sampled_textures_per_shader_stage.min(16);
+        limits.max_samplers_per_shader_stage = avail.max_samplers_per_shader_stage.min(16);
+        limits.max_storage_buffers_per_shader_stage =
+            avail.max_storage_buffers_per_shader_stage.min(8);
+        limits.max_storage_textures_per_shader_stage =
+            avail.max_storage_textures_per_shader_stage.min(4);
+        limits.max_uniform_buffers_per_shader_stage =
+            avail.max_uniform_buffers_per_shader_stage.min(12);
+        limits.max_uniform_buffer_binding_size = avail.max_uniform_buffer_binding_size.min(65_536);
+        limits.max_storage_buffer_binding_size =
+            avail.max_storage_buffer_binding_size.min(256 * 1024 * 1024);
+        limits.max_buffer_size = avail.max_buffer_size.min(512 * 1024 * 1024);
+        limits.max_vertex_buffers = avail.max_vertex_buffers.min(8);
+        limits.max_vertex_attributes = avail.max_vertex_attributes.min(16);
+        limits.max_vertex_buffer_array_stride = avail.max_vertex_buffer_array_stride.min(2048);
+        limits.max_inter_stage_shader_variables = avail.max_inter_stage_shader_variables.min(16);
+        limits.max_color_attachments = avail.max_color_attachments.min(8);
+        limits.max_color_attachment_bytes_per_sample =
+            avail.max_color_attachment_bytes_per_sample.min(64);
+        limits.max_compute_workgroup_storage_size =
+            avail.max_compute_workgroup_storage_size.min(16_384);
+        limits.max_compute_invocations_per_workgroup =
+            avail.max_compute_invocations_per_workgroup.min(256);
+        limits.max_compute_workgroup_size_x = avail.max_compute_workgroup_size_x.min(256);
+        limits.max_compute_workgroup_size_y = avail.max_compute_workgroup_size_y.min(256);
+        limits.max_compute_workgroup_size_z = avail.max_compute_workgroup_size_z.min(64);
+        limits.max_compute_workgroups_per_dimension =
+            avail.max_compute_workgroups_per_dimension.min(65_535);
+        limits.max_texture_array_layers = avail.max_texture_array_layers.min(256);
+        limits
+    }
+
     /// Creates a new viewport host on an existing `wgpu::Device`.
     /// Returns an error for unsupported color, depth or multisample attachments.
     pub fn new(device: &wgpu::Device, config: ViewportConfig) -> Result<Self, ViewportError> {
