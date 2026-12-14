@@ -4306,34 +4306,34 @@ impl ScenePipelines {
 /// [`ScenePipelines`] builders run inside [`depth_write::scope`] with the layer's setting, so a
 /// [`iletki_wgpu::DrawOrder::Under`] layer gets the same pipelines without depth writes and the
 /// default build is unchanged.
-/// Face pipelines built inside [`face_bias::scope`] push faces back by their own slope over that
-/// many pixels: wide edges ([`crate::EdgeStyle`]) are drawn at their centre line's depth, and a
-/// face sloping away beside an edge would otherwise cover its sides. `0` (the default) builds
-/// faces without depth bias.
+/// Face pipelines built inside [`face_bias::scope`] push faces back by their own slope over
+/// `quarter_px * 0.25` pixels plus a small constant depth ULP offset: wide edges
+/// ([`crate::EdgeStyle`]) are drawn at their centre line's depth, and a face sloping away beside
+/// an edge would otherwise cover its sides. `0` (the default) builds faces without depth bias.
 pub(crate) mod face_bias {
     use iletki_wgpu::wgpu;
     use std::cell::Cell;
 
     thread_local! {
-        static PIXELS: Cell<u32> = const { Cell::new(0) };
+        static QUARTER_PIXELS: Cell<u32> = const { Cell::new(0) };
     }
 
     /// The depth bias of face pipelines built now (Reversed-Z: toward the far plane).
     pub(crate) fn state() -> wgpu::DepthBiasState {
-        let pixels = PIXELS.with(Cell::get);
-        if pixels == 0 {
+        let quarter_px = QUARTER_PIXELS.with(Cell::get);
+        if quarter_px == 0 {
             return wgpu::DepthBiasState::default();
         }
         wgpu::DepthBiasState {
             constant: 0,
-            slope_scale: -(pixels as f32),
+            slope_scale: -(quarter_px as f32) * 0.25,
             clamp: 0.0,
         }
     }
 
-    /// Sets the bias in pixels until the returned guard drops.
-    pub(crate) fn scope(pixels: u32) -> Guard {
-        Guard(PIXELS.with(|p| p.replace(pixels)))
+    /// Sets the bias in quarter-pixels (`4 == 1.0 px`) until the returned guard drops.
+    pub(crate) fn scope(quarter_px: u32) -> Guard {
+        Guard(QUARTER_PIXELS.with(|p| p.replace(quarter_px)))
     }
 
     pub(crate) struct Guard(u32);
@@ -4341,7 +4341,7 @@ pub(crate) mod face_bias {
     impl Drop for Guard {
         fn drop(&mut self) {
             let previous = self.0;
-            PIXELS.with(|p| p.set(previous));
+            QUARTER_PIXELS.with(|p| p.set(previous));
         }
     }
 }

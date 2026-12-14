@@ -135,18 +135,31 @@ fn wide_quad_geom(
     if (ca.w <= 0.0 || cb.w <= 0.0) {
         return g;
     }
-    // The same depth pull-in as hardware-line edges (`edge_vertex_with_object`).
-    ca.z = min(ca.z * 1.0008 + 1e-5, ca.w);
-    cb.z = min(cb.z * 1.0008 + 1e-5, cb.w);
+    // Tiny precision-safe pull-in; faces are already pushed back by `face_bias` so buried
+    // edges behind thin slabs never bleed through at long distances.
+    let is_persp = (iletki_camera.flags & 1u) != 0u;
+    let pull_a = select(1e-6, ca.z * 2e-5, is_persp);
+    let pull_b = select(1e-6, cb.z * 2e-5, is_persp);
+    ca.z = min(ca.z + pull_a, ca.w);
+    cb.z = min(cb.z + pull_b, cb.w);
     let sa = ca.xy / ca.w * half_vp;
     let sb = cb.xy / cb.w * half_vp;
     let delta = sb - sa;
     let len = length(delta);
-    let dir = select(vec2<f32>(1.0, 0.0), delta / len, len > 1e-6);
+    if (len <= 1e-6) {
+        return g;
+    }
+    let dir = delta / len;
     let normal = vec2<f32>(-dir.y, dir.x);
-    let half_width = max(width_px * iletki_camera.dpi_scale, 0.0) * 0.5;
-    // Room for the coverage ramp (antialiased) or for the hard side's pixel centres.
-    let reach = half_width + select(0.5, 1.0, wide_params.antialiased > 0.5);
+    let raw_w = max(width_px * iletki_camera.dpi_scale, 0.0);
+    if (raw_w <= 0.0) {
+        return g;
+    }
+    let draw_w = max(raw_w, 1.0);
+    let half_width = draw_w * 0.5;
+    // Antialiased mode pads the quad for the analytic SDF ramp; hard-sided mode extrudes the
+    // exact edge width so hardware MSAA resolves sub-pixel coverage cleanly.
+    let reach = select(half_width, half_width + 1.0, wide_params.antialiased > 0.5);
     let at_end = corner.x > 0.5;
 
     var u_min = 0.0;
@@ -249,15 +262,20 @@ fn wide_hidden_vertex(
     return out;
 }
 
-// Coverage of the capsule `width_px` logical pixels wide around the segment, at this fragment.
+// Coverage of the wide edge `width_px` logical pixels wide around the segment, at this fragment.
 fn wide_edge_coverage(local: vec3<f32>, width_px: f32) -> f32 {
-    let half_width = max(width_px * iletki_camera.dpi_scale, 0.0) * 0.5;
-    let beyond = max(max(-local.x, local.x - local.z), 0.0);
-    let d = length(vec2<f32>(beyond, local.y));
-    if (wide_params.antialiased > 0.5) {
-        return clamp(half_width + 0.5 - d, 0.0, 1.0);
+    let raw_w = max(width_px * iletki_camera.dpi_scale, 0.0);
+    if (raw_w <= 0.0) {
+        return 0.0;
     }
-    return select(0.0, 1.0, d <= half_width);
+    let subpixel = min(raw_w, 1.0);
+    if (wide_params.antialiased > 0.5) {
+        let half_width = max(raw_w, 1.0) * 0.5;
+        let beyond = max(max(-local.x, local.x - local.z), 0.0);
+        let d = length(vec2<f32>(beyond, local.y));
+        return clamp(half_width + 0.5 - d, 0.0, 1.0) * subpixel;
+    }
+    return subpixel;
 }
 
 // The edge's colour and coverage at the depth of its centre line. The layer's faces are pushed

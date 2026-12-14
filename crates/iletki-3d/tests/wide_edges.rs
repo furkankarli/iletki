@@ -1595,3 +1595,123 @@ fn wide_and_hidden_edges_handle_rotated_mirrored_and_degenerate_geometry() {
         bad_fraction(&a, &c)
     );
 }
+
+#[test]
+fn buried_subfloor_edges_do_not_bleed_through_thin_slabs_at_distance() {
+    let Some(adapter) = adapter() else {
+        return;
+    };
+    let Some((device, queue)) = device_with(&adapter, wgpu::Features::empty()) else {
+        return;
+    };
+    if !wide_capable(&adapter) {
+        return;
+    }
+    // 256 px with 12 deg vertical FOV matches 1080p at 45 deg (~7 cm/px at 87 m, ~12 cm/px along
+    // a 30 deg grazing slab). The old `ca.z * 1.0008 + 1e-5` pull-in + `slope_scale = -2.0`
+    // penetrated ~30 cm of slab depth.
+    let px = 256;
+    let mut h = host(&device, &adapter, px, 4);
+    *h.camera_mut() = Camera::perspective_3d(
+        ORIGIN + Vec3::new(0.0, -75.0, 44.0),
+        ORIGIN,
+        Vec3::Z,
+        12.0_f64.to_radians(),
+        0.1,
+    );
+
+    let mut scene = Scene3DLayer::new(1);
+    // Solid grey floor slab spanning [-15, 15] x [-15, 15], top surface at z = 0.0, 20 cm thick.
+    let mut slab = Mesh3D::at_origin(ORIGIN);
+    slab.push_box(
+        Vec3::new(-15.0, -15.0, -0.20),
+        Vec3::new(15.0, 15.0, 0.0),
+        [170, 170, 170, 255],
+        PickId::new(1, 1, 0),
+        false,
+    );
+    scene.insert(slab);
+
+    // Bright red beam edges buried 20 cm underneath the floor slab: must NEVER bleed through.
+    let mut buried = Mesh3D::at_origin(ORIGIN);
+    for i in -3..=3 {
+        let y = f64::from(i) * 3.0;
+        buried.push_edge_line(
+            Vec3::new(-12.0, y, -0.20),
+            Vec3::new(12.0, y, -0.20),
+            [255, 0, 0, 255],
+        );
+    }
+    scene.insert(buried);
+
+    // A bright green edge lying directly on the top surface of the slab: must stay visible.
+    let mut top_edge = Mesh3D::at_origin(ORIGIN);
+    top_edge.push_edge_line(
+        Vec3::new(-12.0, 0.0, 0.0),
+        Vec3::new(12.0, 0.0, 0.0),
+        [0, 255, 0, 255],
+    );
+    scene.insert(top_edge);
+
+    for antialiased in [false, true] {
+        scene.set_edge_style(EdgeStyle::new(1.3).antialiased(antialiased));
+        let img = render(&device, &queue, &mut h, &mut scene);
+        let mut red_bleed = 0usize;
+        let mut green_visible = 0usize;
+        for chunk in img.pixels.as_chunks::<4>().0 {
+            if chunk[0] > chunk[1].saturating_add(30) && chunk[0] > chunk[2].saturating_add(30) {
+                red_bleed += 1;
+            }
+            if chunk[1] > chunk[0].saturating_add(30) && chunk[1] > chunk[2].saturating_add(30) {
+                green_visible += 1;
+            }
+        }
+        assert_eq!(
+            red_bleed, 0,
+            "antialiased={antialiased}: buried sub-floor edges bled through slab ({red_bleed} px)"
+        );
+        assert!(
+            green_visible > 100,
+            "antialiased={antialiased}: coplanar top edge must remain visible ({green_visible} px)"
+        );
+    }
+}
+
+#[test]
+fn msaa_hard_edges_produce_partial_subpixel_coverage() {
+    let Some(adapter) = adapter() else {
+        return;
+    };
+    let Some((device, queue)) = device_with(&adapter, wgpu::Features::empty()) else {
+        return;
+    };
+    if !wide_capable(&adapter) {
+        return;
+    }
+    let px = 96;
+    let mut h = host(&device, &adapter, px, 4);
+    *h.camera_mut() = top_down(false);
+    // Diagonal red line across black: 4x MSAA on an exact-width quad must yield partial-coverage
+    // edge pixels rather than all-or-nothing 0/255 staircase values.
+    let mut mesh = Mesh3D::at_origin(ORIGIN);
+    mesh.push_edge_line(
+        Vec3::new(-30.0, -12.0, 0.0),
+        Vec3::new(30.0, 12.0, 0.0),
+        [255, 0, 0, 255],
+    );
+    let mut scene = Scene3DLayer::new(1);
+    scene.insert(mesh);
+    scene.set_edge_style(EdgeStyle::new(1.3).antialiased(false));
+    let img = render(&device, &queue, &mut h, &mut scene);
+    let partial = img
+        .pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|p| p[0] > 15 && p[0] < 240)
+        .count();
+    assert!(
+        partial > 20,
+        "4x MSAA hard-sided wide edges must yield partial hardware MSAA coverage (partial={partial})"
+    );
+}

@@ -2576,10 +2576,15 @@ impl Scene3DLayer {
             1.0
         };
         let want_wide = want_storage && crate::wide_edges::supports(ctx.device);
+        let aa_margin = if self.edge_style.antialiased {
+            0.65
+        } else {
+            0.15
+        };
         let face_bias =
             if want_wide && reach > 0.0 && self.draws_edges() && !self.uses_style_pipelines() {
-                let half = reach * dpi * 0.5;
-                ((half + 1.0).ceil() as u32).min(256)
+                let half = (reach * dpi).max(1.0) * 0.5;
+                (((half + aa_margin) * 4.0).ceil() as u32).clamp(3, 1024)
             } else {
                 0
             };
