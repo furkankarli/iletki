@@ -324,6 +324,23 @@ fn color_select_pipeline<W>(
     color_select_pipeline_with_cull(ctx, shader, vertex, fragment, layout, buffers, edges, None)
 }
 
+/// Converts a face vertex buffer layout slice into the compact 16 B/vertex edge layout,
+/// preserving an optional trailing `@location(3)` object-slot stream.
+fn edge_vertex_buffers<'a>(
+    buffers: &[Option<wgpu::VertexBufferLayout<'a>>],
+) -> Vec<Option<wgpu::VertexBufferLayout<'a>>> {
+    let mut out = VertexLayout::CompactEdge.buffers();
+    if let Some(Some(slot)) = buffers.last()
+        && slot
+            .attributes
+            .first()
+            .is_some_and(|attr| attr.shader_location == 3)
+    {
+        out.push(Some(slot.clone()));
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn color_select_pipeline_with_cull<W>(
     ctx: &PrepareCtx<'_, W>,
@@ -335,6 +352,8 @@ fn color_select_pipeline_with_cull<W>(
     edges: bool,
     cull_mode: Option<wgpu::Face>,
 ) -> wgpu::RenderPipeline {
+    let edge_bufs = edges.then(|| edge_vertex_buffers(buffers));
+    let vertex_buffers = edge_bufs.as_deref().unwrap_or(buffers);
     ctx.device
         .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(if edges {
@@ -347,7 +366,7 @@ fn color_select_pipeline_with_cull<W>(
                 module: shader,
                 entry_point: Some(vertex),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers,
+                buffers: vertex_buffers,
             },
             fragment: Some(wgpu::FragmentState {
                 module: shader,
@@ -422,6 +441,8 @@ fn color_pipeline_with_cull<W>(
     edges: bool,
     cull_mode: Option<wgpu::Face>,
 ) -> wgpu::RenderPipeline {
+    let edge_bufs = edges.then(|| edge_vertex_buffers(buffers));
+    let vertex_buffers = edge_bufs.as_deref().unwrap_or(buffers);
     ctx.device
         .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(if edges {
@@ -434,7 +455,7 @@ fn color_pipeline_with_cull<W>(
                 module: shader,
                 entry_point: Some(vertex),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers,
+                buffers: vertex_buffers,
             },
             fragment: Some(wgpu::FragmentState {
                 module: shader,

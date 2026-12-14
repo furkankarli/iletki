@@ -2247,15 +2247,9 @@ impl Scene3DLayer {
         let _wide_profile = iletki_wgpu::profiling::scope("scene.wide_edge_prepare");
         let defer_edges = self.defer_edges_to_post_opaque();
         let fresh_wide = self.wide_edges.is_none();
-        let wide = self.wide_edges.get_or_insert_with(|| {
-            WideEdges::new(
-                ctx.device,
-                matches!(
-                    p.vertex_layout,
-                    crate::face_batch::VertexLayout::Interleaved
-                ),
-            )
-        });
+        let wide = self
+            .wide_edges
+            .get_or_insert_with(|| WideEdges::new(ctx.device));
         if fresh_wide {
             self.wide_edges_full_rescan = true;
         }
@@ -2298,12 +2292,20 @@ impl Scene3DLayer {
             self.wide_edges_rev = Some(self.geometry_revision);
         }
         wide.write_params(ctx.queue, &self.edge_style);
+        let hidden_dashed = self
+            .edge_style
+            .hidden
+            .and_then(|h| h.dash)
+            .and_then(|d| d.lengths())
+            .is_some();
         let demand = crate::wide_edges::WideEdgeDemand {
             select: ctx.selection_id_attachment() && !defer_edges,
             has_clips: !ctx.camera.clip_planes().is_empty(),
             need_visible: self.edge_style.is_wide(),
             need_hidden: self.edge_style.hidden.is_some(),
             hidden_mask: self.draw_order != DrawOrder::Over,
+            hard_visible: !self.edge_style.antialiased,
+            solid_hidden: !self.edge_style.antialiased && !hidden_dashed,
             has_direct: wide.has_direct_groups(),
             has_clip_exempt_direct: self.clip_exempt_chunks > 0,
             has_pages: self.has_packed_edges,
@@ -5512,7 +5514,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
             wgpu::BufferUsages::empty(),
         );
         edge_builder.reset(
-            vertex_layout,
+            face_batch::VertexLayout::CompactEdge,
             PageKind::Unindexed,
             repeat_pages,
             use_storage,
@@ -6027,7 +6029,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                             chunk.edge_buf =
                                 Some(VertexRange::Direct(Box::new(VertexBuffers::upload_with(
                                     ctx.device,
-                                    vertex_layout,
+                                    face_batch::VertexLayout::CompactEdge,
                                     &done.mesh.edges,
                                     edge_usage,
                                 ))));
@@ -6131,7 +6133,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                     face_batch::pack_and_upload_stream(
                         ctx.device,
                         face_batch::PackStreamConfig {
-                            layout: vertex_layout,
+                            layout: face_batch::VertexLayout::CompactEdge,
                             kind: PageKind::Unindexed,
                             repeatable: repeat_pages,
                             global_slots: use_storage,
@@ -6459,7 +6461,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                         chunk.edge_buf =
                             Some(VertexRange::Direct(Box::new(VertexBuffers::upload_with(
                                 ctx.device,
-                                vertex_layout,
+                                face_batch::VertexLayout::CompactEdge,
                                 &mesh.edges,
                                 edge_usage,
                             ))));

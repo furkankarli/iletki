@@ -8,8 +8,7 @@ struct WideEdgeParams {
     width_px: f32,
     // 1.0: analytic coverage at the sides; 0.0: hard sides.
     antialiased: f32,
-    // 1: interleaved `Vertex3D` words (7 per vertex); 0: separate position and shade buffers.
-    interleaved: u32,
+    _pad0: u32,
     _pad: u32,
     // Hidden edges (`HiddenEdgeStyle`): sRGB colour with straight alpha, width in logical
     // pixels, and dash and gap lengths in logical pixels (0: solid).
@@ -20,16 +19,14 @@ struct WideEdgeParams {
     _pad2: u32,
 };
 
+// Compact 16-byte edge vertices (3 × f32 position + packed RGBA8 colour; 32 B/segment).
 @group(2) @binding(0)
-var<storage, read> wide_positions: array<f32>;
+var<storage, read> wide_edge_verts: array<vec4<u32>>;
 
 @group(2) @binding(1)
-var<storage, read> wide_attrs: array<u32>;
-
-@group(2) @binding(2)
 var<storage, read> wide_slots: array<u32>;
 
-@group(2) @binding(3)
+@group(2) @binding(2)
 var<uniform> wide_params: WideEdgeParams;
 
 struct WideEdgeOut {
@@ -44,14 +41,8 @@ struct WideHiddenOut {
     @location(0) @interpolate(linear) local: vec3<f32>,
 };
 
-fn wide_vertex_position(i: u32) -> vec3<f32> {
-    let base = select(i * 3u, i * 7u, wide_params.interleaved != 0u);
-    return vec3<f32>(wide_positions[base], wide_positions[base + 1u], wide_positions[base + 2u]);
-}
-
-fn wide_vertex_color(i: u32) -> vec4<f32> {
-    let word = select(i * 4u + 3u, i * 7u + 6u, wide_params.interleaved != 0u);
-    return unpack4x8unorm(wide_attrs[word]);
+fn wide_unpack_position(v: vec4<u32>) -> vec3<f32> {
+    return vec3<f32>(bitcast<f32>(v.x), bitcast<f32>(v.y), bitcast<f32>(v.z));
 }
 
 // The first line-list vertex of the segment `vertex_index` belongs to (4 unique vertices/segment).
@@ -93,11 +84,12 @@ struct WideQuadGeom {
     valid: bool,
 };
 
-// Expands the segment `start`..`start + 1` (line-list vertices) under `placement` into corner
+// Expands the segment `pa_local`..`pb_local` under `placement` into corner
 // `vertex_index & 3u` of its screen-space quad, `width_px` logical pixels wide.
 fn wide_quad_geom(
     vertex_index: u32,
-    start: u32,
+    pa_local: vec3<f32>,
+    pb_local: vec3<f32>,
     placement: ObjectUniforms,
     width_px: f32,
     apply_clip_planes: bool,
@@ -109,8 +101,8 @@ fn wide_quad_geom(
         return g;
     }
     let corner = wide_corner(vertex_index);
-    var pa = object_position(placement, wide_vertex_position(start));
-    var pb = object_position(placement, wide_vertex_position(start + 1u));
+    var pa = object_position(placement, pa_local);
+    var pb = object_position(placement, pb_local);
     var ca = iletki_project_3d(pa);
     var cb = iletki_project_3d(pb);
     // Keep the part in front of the near plane (Reversed-Z: `z <= w`).
@@ -226,17 +218,26 @@ fn wide_edge_vertex(
     width_px: f32,
     apply_clip_planes: bool,
 ) -> WideEdgeOut {
-    let g = wide_quad_geom(vertex_index, start, placement, width_px, apply_clip_planes);
+    let va = wide_edge_verts[start];
+    let vb = wide_edge_verts[start + 1u];
+    let g = wide_quad_geom(
+        vertex_index,
+        wide_unpack_position(va),
+        wide_unpack_position(vb),
+        placement,
+        width_px,
+        apply_clip_planes,
+    );
     if (!g.valid) {
         return wide_offscreen();
     }
     var raw_color: vec4<f32>;
-    if (g.u <= 0.0) {
-        raw_color = wide_vertex_color(start);
+    if (va.w == vb.w || g.u <= 0.0) {
+        raw_color = unpack4x8unorm(va.w);
     } else if (g.u >= 1.0) {
-        raw_color = wide_vertex_color(start + 1u);
+        raw_color = unpack4x8unorm(vb.w);
     } else {
-        raw_color = mix(wide_vertex_color(start), wide_vertex_color(start + 1u), g.u);
+        raw_color = mix(unpack4x8unorm(va.w), unpack4x8unorm(vb.w), g.u);
     }
     var out: WideEdgeOut;
     out.clip_pos = g.clip_pos;
@@ -252,7 +253,16 @@ fn wide_hidden_vertex(
     width_px: f32,
     apply_clip_planes: bool,
 ) -> WideHiddenOut {
-    let g = wide_quad_geom(vertex_index, start, placement, width_px, apply_clip_planes);
+    let va = wide_edge_verts[start];
+    let vb = wide_edge_verts[start + 1u];
+    let g = wide_quad_geom(
+        vertex_index,
+        wide_unpack_position(va),
+        wide_unpack_position(vb),
+        placement,
+        width_px,
+        apply_clip_planes,
+    );
     if (!g.valid) {
         return wide_hidden_offscreen();
     }
@@ -290,6 +300,13 @@ fn fs_wide_edge(in: WideEdgeOut) -> @location(0) vec4<f32> {
     return vec4<f32>(iletki_color_to_target(in.color.rgb), in.color.a * coverage);
 }
 
+// Hard-sided MSAA wide-edge path: zero `discard` preserves full hardware Early-Z rejection.
+@fragment
+fn fs_wide_edge_hard(in: WideEdgeOut) -> @location(0) vec4<f32> {
+    let subpixel = min(max(wide_params.width_px * iletki_camera.dpi_scale, 0.0), 1.0);
+    return vec4<f32>(iletki_color_to_target(in.color.rgb), in.color.a * subpixel);
+}
+
 // Hidden edges: the style's colour and width, dashed from each segment's start.
 @fragment
 fn fs_wide_hidden(in: WideHiddenOut) -> @location(0) vec4<f32> {
@@ -322,4 +339,11 @@ fn fs_wide_hidden_mask(in: WideHiddenOut) -> @location(0) vec4<f32> {
         discard;
     }
     return vec4<f32>(coverage, 0.0, 0.0, 1.0);
+}
+
+// Solid hard-sided hidden-edge mask path: zero `discard` preserves full hardware Early-Z.
+@fragment
+fn fs_wide_hidden_mask_solid(in: WideHiddenOut) -> @location(0) vec4<f32> {
+    let subpixel = min(max(wide_params.hidden_width_px * iletki_camera.dpi_scale, 0.0), 1.0);
+    return vec4<f32>(subpixel, 0.0, 0.0, 1.0);
 }

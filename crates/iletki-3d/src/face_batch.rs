@@ -12,6 +12,15 @@ struct ShadeAttributes {
     color: [u8; 4],
 }
 
+/// Compact 16-byte edge vertex (position + RGBA8 colour, omitting unused normals).
+/// Two vertices form one cache-aligned 32-byte segment read in a single storage fetch.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct CompactEdgeVertex {
+    position: [f32; 3],
+    color: [u8; 4],
+}
+
 // The matching WGSL uniform array is 4 KiB, within the WebGPU uniform binding limit.
 pub(crate) const OBJECTS: usize = 256;
 pub(crate) const MAX_VERTICES: usize = 65_536;
@@ -38,6 +47,8 @@ pub(crate) enum PageKind {
 pub(crate) enum VertexLayout {
     Interleaved,
     Separate,
+    /// Compact 16-byte edge vertex (`[f32; 3]` position + `[u8; 4]` colour, no normal).
+    CompactEdge,
 }
 
 impl VertexLayout {
@@ -56,6 +67,8 @@ impl VertexLayout {
             wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Unorm8x4];
         const SHADE_ATTRS: [wgpu::VertexAttribute; 2] =
             wgpu::vertex_attr_array![1 => Float32x3, 2 => Unorm8x4];
+        const COMPACT_EDGE: [wgpu::VertexAttribute; 2] =
+            wgpu::vertex_attr_array![0 => Float32x3, 2 => Unorm8x4];
         match self {
             Self::Interleaved => vec![Some(VertexBufferLayout {
                 array_stride: size_of::<Vertex3D>() as u64,
@@ -74,6 +87,11 @@ impl VertexLayout {
                     attributes: &SHADE_ATTRS,
                 }),
             ],
+            Self::CompactEdge => vec![Some(VertexBufferLayout {
+                array_stride: size_of::<CompactEdgeVertex>() as u64,
+                step_mode: Vertex,
+                attributes: &COMPACT_EDGE,
+            })],
         }
     }
 
@@ -89,6 +107,7 @@ impl VertexLayout {
         match self {
             Self::Interleaved => size_of::<Vertex3D>() as u64,
             Self::Separate => size_of::<[f32; 3]>() as u64,
+            Self::CompactEdge => size_of::<CompactEdgeVertex>() as u64,
         }
     }
 }
@@ -96,6 +115,7 @@ impl VertexLayout {
 pub(crate) enum VertexBuffers {
     Interleaved(wgpu::Buffer),
     Separate([wgpu::Buffer; 2]),
+    CompactEdge(wgpu::Buffer),
 }
 
 impl VertexBuffers {
@@ -138,6 +158,19 @@ impl VertexBuffers {
                 }
                 Self::upload_separate_slices(device, &positions, &attrs, extra)
             }
+            VertexLayout::CompactEdge => {
+                let mut compact = Vec::with_capacity(vertices.len());
+                for vertex in vertices {
+                    compact.push(CompactEdgeVertex {
+                        position: vertex.position,
+                        color: vertex.color,
+                    });
+                }
+                Self::CompactEdge(buffer(
+                    "iletki-3d compact edges",
+                    bytemuck::cast_slice(&compact),
+                ))
+            }
         }
     }
 
@@ -164,12 +197,11 @@ impl VertexBuffers {
         ])
     }
 
-    /// The position buffer and the buffer holding colours (the same buffer when interleaved),
-    /// and whether they are interleaved [`Vertex3D`]s.
-    pub(crate) fn storage_views(&self) -> (&wgpu::Buffer, &wgpu::Buffer, bool) {
+    /// The primary vertex storage buffer (16 B/vert for [`Self::CompactEdge`]).
+    pub(crate) fn storage_edge_buffer(&self) -> &wgpu::Buffer {
         match self {
-            Self::Interleaved(buffer) => (buffer, buffer, true),
-            Self::Separate([positions, attrs]) => (positions, attrs, false),
+            Self::CompactEdge(buffer) | Self::Interleaved(buffer) => buffer,
+            Self::Separate([positions, _]) => positions,
         }
     }
 
@@ -180,6 +212,7 @@ impl VertexBuffers {
                 let [positions, _] = buffers;
                 (positions, VertexLayout::Separate)
             }
+            Self::CompactEdge(buffer) => (buffer, VertexLayout::CompactEdge),
         };
         bind_vertices(pass, 0, buffer, layout.position_stride(), vertices);
     }
@@ -188,7 +221,7 @@ impl VertexBuffers {
     fn bind(&self, pass: &mut wgpu::RenderPass<'_>, vertices: Option<&Range<u32>>) -> u32 {
         self.bind_position(pass, vertices);
         match self {
-            Self::Interleaved(_) => 1,
+            Self::Interleaved(_) | Self::CompactEdge(_) => 1,
             Self::Separate(buffers) => {
                 let [_, attrs] = buffers;
                 bind_vertices(
@@ -207,7 +240,7 @@ impl VertexBuffers {
     /// vertex buffer slot.
     fn bind_bundle<'a>(&'a self, enc: &mut wgpu::RenderBundleEncoder<'a>) -> u32 {
         match self {
-            Self::Interleaved(buffer) => {
+            Self::Interleaved(buffer) | Self::CompactEdge(buffer) => {
                 enc.set_vertex_buffer(0, buffer.slice(..));
                 1
             }
@@ -501,6 +534,7 @@ pub(crate) struct PageBuilder {
     vertices: Vec<Vertex3D>,
     positions: Vec<[f32; 3]>,
     attrs: Vec<ShadeAttributes>,
+    compact_edges: Vec<CompactEdgeVertex>,
     indices: Vec<u16>,
     slots: Vec<u32>,
     picks: Vec<[u32; 2]>,
@@ -555,6 +589,7 @@ impl PageBuilder {
             vertices: Vec::new(),
             positions: Vec::new(),
             attrs: Vec::new(),
+            compact_edges: Vec::new(),
             indices: Vec::new(),
             slots: Vec::new(),
             picks: Vec::new(),
@@ -586,6 +621,7 @@ impl PageBuilder {
         self.vertices.clear();
         self.positions.clear();
         self.attrs.clear();
+        self.compact_edges.clear();
         self.indices.clear();
         self.slots.clear();
         self.picks.clear();
@@ -606,6 +642,7 @@ impl PageBuilder {
         self.vertices = Vec::new();
         self.positions = Vec::new();
         self.attrs = Vec::new();
+        self.compact_edges = Vec::new();
         self.indices = Vec::new();
         self.slots = Vec::new();
         self.picks = Vec::new();
@@ -617,6 +654,7 @@ impl PageBuilder {
         match self.layout {
             VertexLayout::Interleaved => self.vertices.len(),
             VertexLayout::Separate => self.positions.len(),
+            VertexLayout::CompactEdge => self.compact_edges.len(),
         }
     }
 
@@ -630,6 +668,13 @@ impl PageBuilder {
                     normal: v.normal,
                     color: v.color,
                 }));
+            }
+            VertexLayout::CompactEdge => {
+                self.compact_edges
+                    .extend(vertices.iter().map(|v| CompactEdgeVertex {
+                        position: v.position,
+                        color: v.color,
+                    }));
             }
         }
     }
@@ -669,6 +714,13 @@ impl PageBuilder {
                         .attrs
                         .get(s..e)
                         .is_some_and(|a| bytemuck::cast_slice::<_, u8>(a) == a_bytes)
+            }
+            VertexLayout::CompactEdge => {
+                let proto = self.compact_edges.get(..proto_end).unwrap_or_default();
+                let proto_bytes = bytemuck::cast_slice::<_, u8>(proto);
+                self.compact_edges
+                    .get(s..e)
+                    .is_some_and(|v| bytemuck::cast_slice::<_, u8>(v) == proto_bytes)
             }
         }
     }
@@ -875,6 +927,11 @@ impl PageBuilder {
                 &self.attrs,
                 self.extra_usage,
             ),
+            VertexLayout::CompactEdge => VertexBuffers::CompactEdge(make_buffer(
+                "iletki-3d compact edges",
+                bytemuck::cast_slice(&self.compact_edges),
+                wgpu::BufferUsages::VERTEX | self.extra_usage,
+            )),
         };
         let page = Arc::new(GeometryPage {
             vertices: vertex_buffers,
@@ -909,6 +966,7 @@ impl PageBuilder {
         self.vertices.clear();
         self.positions.clear();
         self.attrs.clear();
+        self.compact_edges.clear();
         self.indices.clear();
         self.slots.clear();
         self.picks.clear();
@@ -1116,6 +1174,7 @@ struct StripSlices<'a> {
     interleaved: Option<wgpu::WriteOnly<'a, [u8]>>,
     positions: Option<wgpu::WriteOnly<'a, [[u8; 12]]>>,
     attrs: Option<wgpu::WriteOnly<'a, [[u8; 16]]>>,
+    compact_edges: Option<wgpu::WriteOnly<'a, [[u8; 16]]>>,
     indices: Option<wgpu::WriteOnly<'a, [[u8; 2]]>>,
     slots: wgpu::WriteOnly<'a, [[u8; 4]]>,
     picks: Option<wgpu::WriteOnly<'a, [u8]>>,
@@ -1162,6 +1221,19 @@ fn fill_strip(inputs: &[PackChunkInput<'_>], mut strip: StripSlices<'_>) {
                 }));
             }
             strip.attrs = Some(attr_rest);
+        }
+        if let Some(edge_all) = strip.compact_edges.take()
+            && let Ok((edge_dst, edge_rest)) = edge_all.split_at_checked(vlen)
+        {
+            if input.vertices.len() == edge_dst.len() {
+                edge_dst.write_iter(input.vertices.iter().map(|v| {
+                    bytemuck::cast::<CompactEdgeVertex, [u8; 16]>(CompactEdgeVertex {
+                        position: v.position,
+                        color: v.color,
+                    })
+                }));
+            }
+            strip.compact_edges = Some(edge_rest);
         }
         let slots_all = std::mem::take(&mut strip.slots);
         if let Ok((mut slot_dst, slot_rest)) = slots_all.split_at_checked(vlen) {
@@ -1246,13 +1318,14 @@ pub(crate) fn pack_and_upload_stream(
             })
         };
 
-        let (interleaved_buf, pos_buf, attr_buf) = match cfg.layout {
+        let (interleaved_buf, pos_buf, attr_buf, compact_edge_buf) = match cfg.layout {
             VertexLayout::Interleaved => (
                 Some(make_mapped(
                     "iletki-3d mesh vertices",
                     n_verts.saturating_mul(size_of::<Vertex3D>()),
                     vert_usage,
                 )),
+                None,
                 None,
                 None,
             ),
@@ -1266,6 +1339,17 @@ pub(crate) fn pack_and_upload_stream(
                 Some(make_mapped(
                     "iletki-3d shade attrs",
                     n_verts.saturating_mul(size_of::<ShadeAttributes>()),
+                    vert_usage,
+                )),
+                None,
+            ),
+            VertexLayout::CompactEdge => (
+                None,
+                None,
+                None,
+                Some(make_mapped(
+                    "iletki-3d compact edges",
+                    n_verts.saturating_mul(size_of::<CompactEdgeVertex>()),
                     vert_usage,
                 )),
             ),
@@ -1339,6 +1423,11 @@ pub(crate) fn pack_and_upload_stream(
                     .get_mapped_range_mut()
                     .ok()
             });
+            let mut edge_view = compact_edge_buf.as_ref().and_then(|b| {
+                b.slice(v_range(size_of::<CompactEdgeVertex>()))
+                    .get_mapped_range_mut()
+                    .ok()
+            });
             let mut idx_view = idx_buf.as_ref().and_then(|b| {
                 let r = idx_byte_range();
                 if r.end > r.start {
@@ -1362,6 +1451,9 @@ pub(crate) fn pack_and_upload_stream(
             let attr_wo = attr_view
                 .as_mut()
                 .map(|v| v.slice(..).into_chunks::<16>().0);
+            let edge_wo = edge_view
+                .as_mut()
+                .map(|v| v.slice(..).into_chunks::<16>().0);
             let idx_wo = idx_view.as_mut().map(|v| {
                 let (mut chunks, _) = v.slice(..).into_chunks::<2>();
                 if plan.pad_trailing_index
@@ -1382,6 +1474,7 @@ pub(crate) fn pack_and_upload_stream(
                         interleaved: inter_wo,
                         positions: pos_wo,
                         attrs: attr_wo,
+                        compact_edges: edge_wo,
                         indices: idx_wo,
                         slots: slots_wo,
                         picks: picks_wo,
@@ -1466,15 +1559,19 @@ pub(crate) fn pack_and_upload_stream(
             });
         }
 
-        let vertices = match (interleaved_buf, pos_buf, attr_buf) {
-            (Some(buf), _, _) => {
+        let vertices = match (interleaved_buf, pos_buf, attr_buf, compact_edge_buf) {
+            (Some(buf), _, _, _) => {
                 buf.unmap();
                 VertexBuffers::Interleaved(buf)
             }
-            (_, Some(p), Some(a)) => {
+            (_, Some(p), Some(a), _) => {
                 p.unmap();
                 a.unmap();
                 VertexBuffers::Separate([p, a])
+            }
+            (_, _, _, Some(edge_buf)) => {
+                edge_buf.unmap();
+                VertexBuffers::CompactEdge(edge_buf)
             }
             _ => unreachable_fallback_empty_buffers(device, vert_usage),
         };
@@ -2313,6 +2410,7 @@ mod tests {
         for (layout, kind) in [
             (VertexLayout::Separate, PageKind::IndexedSmooth),
             (VertexLayout::Interleaved, PageKind::Unindexed),
+            (VertexLayout::CompactEdge, PageKind::Unindexed),
         ] {
             let cfg = PackStreamConfig {
                 layout,
@@ -2425,6 +2523,13 @@ mod tests {
                             "attribute buffers must match (workers={workers})"
                         );
                     }
+                    (VertexBuffers::CompactEdge(rb), VertexBuffers::CompactEdge(gb)) => {
+                        assert_eq!(
+                            read_gpu_bytes(&device, &queue, gb),
+                            read_gpu_bytes(&device, &queue, rb),
+                            "compact edge buffers must match (workers={workers})"
+                        );
+                    }
                     _ => panic!("mismatched vertex layouts"),
                 }
             }
@@ -2445,6 +2550,7 @@ mod tests {
                     interleaved: None,
                     positions: Some(wgpu::WriteOnly::from_mut(pos.as_mut_slice())),
                     attrs: Some(wgpu::WriteOnly::from_mut(attrs.as_mut_slice())),
+                    compact_edges: None,
                     indices: (kind != PageKind::Unindexed)
                         .then_some(wgpu::WriteOnly::from_mut(indices.as_mut_slice())),
                     slots: wgpu::WriteOnly::from_mut(slots.as_mut_slice()),

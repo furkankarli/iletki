@@ -52,7 +52,7 @@ fn vs_mesh_storage(v: VertIn, @location(3) slot: u32) -> ColorOut {
 }
 
 @vertex
-fn vs_edge_storage(v: VertIn, @location(3) slot: u32) -> ColorOut {
+fn vs_edge_storage(v: EdgeVertIn, @location(3) slot: u32) -> ColorOut {
     let st = load_storage_transform(slot);
     var out = edge_vertex_with_object(v, st.placement);
     if (!st.visible) {

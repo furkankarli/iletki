@@ -26,7 +26,7 @@ fn vs_mesh_select_raster(v: VertIn, @builtin(instance_index) slot_id: u32) -> Ra
 }
 
 @vertex
-fn vs_edge_select_raster(v: VertIn) -> RasterClippedColorSelectOut {
+fn vs_edge_select_raster(v: EdgeVertIn) -> RasterClippedColorSelectOut {
     return raster_clipped_color_select(edge_vertex(v), 0u);
 }
 

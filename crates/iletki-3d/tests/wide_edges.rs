@@ -1822,3 +1822,88 @@ fn stacked_hidden_edges_never_saturate_or_erase_visible_edges() {
         );
     }
 }
+
+#[test]
+fn gpu_cull_phase2_and_hidden_compaction_match_cpu_for_hard_and_solid_edges() {
+    let Some(adapter) = adapter() else {
+        return;
+    };
+    if !adapter
+        .features()
+        .contains(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT)
+    {
+        return;
+    }
+    let Some((gpu_device, gpu_queue)) =
+        device_with(&adapter, wgpu::Features::MULTI_DRAW_INDIRECT_COUNT)
+    else {
+        return;
+    };
+    let Some((cpu_device, cpu_queue)) = device_with(&adapter, wgpu::Features::empty()) else {
+        return;
+    };
+    if !wide_capable(&adapter) {
+        return;
+    }
+    let build = || {
+        let mut scene = Scene3DLayer::new(1);
+        for i in 0..1200u32 {
+            let (x, y) = (
+                f64::from(i % 40) * 1.5 - 30.0,
+                f64::from(i / 40) * 1.5 - 22.0,
+            );
+            let mut m = Mesh3D::at_origin(ORIGIN + Vec3::new(x, y, 0.0));
+            let color = if i % 5 == 0 {
+                [190, 90, 70, 255]
+            } else {
+                [70, 120, (i % 200) as u8, 255]
+            };
+            m.push_box_with_edges(
+                Vec3::new(-0.5, -0.5, -0.5),
+                Vec3::new(0.5, 0.5, 0.5),
+                color,
+                [240, 240, 240, 255],
+                PickId::new(1, i + 1, 0),
+                false,
+            );
+            m.set_closed_solid(true);
+            scene.insert(m);
+        }
+        scene
+    };
+    let camera = Camera::perspective_3d(
+        ORIGIN + Vec3::new(4.0, -38.0, 22.0),
+        ORIGIN,
+        Vec3::Z,
+        60.0_f64.to_radians(),
+        0.05,
+    );
+    let mut gh = host(&gpu_device, &adapter, 160, 4);
+    *gh.camera_mut() = camera.clone();
+    let mut ch = host(&cpu_device, &adapter, 160, 4);
+    *ch.camera_mut() = camera;
+    let mut gs = build();
+    let mut cs = build();
+    let styles = [
+        EdgeStyle::new(2.0)
+            .antialiased(false)
+            .hidden(Some(HiddenEdgeStyle::new([210, 210, 210, 96]).width(1.5))),
+        EdgeStyle::new(2.0).antialiased(true).hidden(Some(
+            HiddenEdgeStyle::new([210, 210, 210, 96])
+                .width(1.5)
+                .dash(Some(EdgeDash::new(4.0, 3.0))),
+        )),
+    ];
+    for style in styles {
+        gs.set_edge_style(style);
+        cs.set_edge_style(style);
+        let g = render(&gpu_device, &gpu_queue, &mut gh, &mut gs);
+        let c = render(&cpu_device, &cpu_queue, &mut ch, &mut cs);
+        let bad = bad_fraction(&g, &c);
+        assert!(
+            bad < 0.004,
+            "aa={} GPU vs CPU culling mismatch (bad={bad})",
+            style.antialiased
+        );
+    }
+}

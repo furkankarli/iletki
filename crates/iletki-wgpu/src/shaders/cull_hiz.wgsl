@@ -108,8 +108,9 @@ fn cull_test_hiz_aabb(
     return obj_z >= hiz_min;
 }
 
-// Conservative dual face + depth-biased edge Reversed-Z Hi-Z visibility test in a single pass.
-fn cull_test_hiz_aabb_dual(
+// Conservative dual face + depth-biased edge Reversed-Z Hi-Z visibility test with explicit
+// edge depth pull-in (`edge_pull_mul`, `edge_pull_add`) matching the active edge shader.
+fn cull_test_hiz_aabb_dual_pull(
     hiz_tex: texture_2d<f32>,
     view_proj: mat4x4<f32>,
     bmin: vec3<f32>,
@@ -117,6 +118,8 @@ fn cull_test_hiz_aabb_dual(
     active_w: u32,
     active_h: u32,
     has_edges: bool,
+    edge_pull_mul: f32,
+    edge_pull_add: f32,
 ) -> CullHizDual {
     var min_x = 1e30;
     var max_x = -1e30;
@@ -139,7 +142,7 @@ fn cull_test_hiz_aabb_dual(
         let nx = clip.x * inv_w;
         let ny = clip.y * inv_w;
         let nz = clip.z * inv_w;
-        let edge_nz = min((clip.z * 1.0008 + 1e-5) * inv_w, 1.0);
+        let edge_nz = min((clip.z * edge_pull_mul + edge_pull_add) * inv_w, 1.0);
         min_x = min(min_x, nx);
         max_x = max(max_x, nx);
         min_y = min(min_y, ny);
@@ -165,4 +168,27 @@ fn cull_test_hiz_aabb_dual(
         stop_z,
     );
     return CullHizDual(face_z >= hiz_min, edge_z >= hiz_min);
+}
+
+// Conservative dual face + depth-biased edge Reversed-Z Hi-Z visibility test in a single pass.
+fn cull_test_hiz_aabb_dual(
+    hiz_tex: texture_2d<f32>,
+    view_proj: mat4x4<f32>,
+    bmin: vec3<f32>,
+    bmax: vec3<f32>,
+    active_w: u32,
+    active_h: u32,
+    has_edges: bool,
+) -> CullHizDual {
+    return cull_test_hiz_aabb_dual_pull(
+        hiz_tex,
+        view_proj,
+        bmin,
+        bmax,
+        active_w,
+        active_h,
+        has_edges,
+        1.0008,
+        1e-5,
+    );
 }

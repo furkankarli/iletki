@@ -28,8 +28,8 @@ const MAX_PATTERN_SEGMENTS: u32 = 1_048_576;
 /// Bytes in the shared `u32` index buffer per edge segment (6 indices × 4 bytes).
 const PATTERN_BYTES_PER_SEGMENT: u64 = 24;
 
-/// Read-only storage buffers bound in the vertex stage (1 transform table + 3 edge buffers).
-const VERTEX_STORAGE_BINDINGS: u32 = 4;
+/// Read-only storage buffers bound in the vertex stage (1 transform table + 2 edge buffers).
+const VERTEX_STORAGE_BINDINGS: u32 = 3;
 
 /// Offscreen coverage mask format for hidden-edge Max-blending compositing (`1 B/px`).
 pub(crate) const HIDDEN_MASK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
@@ -229,7 +229,7 @@ pub(crate) fn draw_indexed_quads(
 struct WideEdgeParamsGpu {
     width_px: f32,
     antialiased: f32,
-    interleaved: u32,
+    _pad0: u32,
     _pad: u32,
     hidden_color: [f32; 4],
     hidden_width_px: f32,
@@ -263,6 +263,10 @@ pub(crate) struct WideEdgeDemand {
     pub(crate) need_hidden: bool,
     /// Render hidden edges through the offscreen `R8Unorm` Max-coverage mask + composite pass.
     pub(crate) hidden_mask: bool,
+    /// Hard-sided visible edges (`!style.antialiased`): use discard-free Early-Z fragment shader.
+    pub(crate) hard_visible: bool,
+    /// Solid hard-sided hidden edges (`!style.antialiased && dash == None`): discard-free mask shader.
+    pub(crate) solid_hidden: bool,
     pub(crate) has_direct: bool,
     pub(crate) has_clip_exempt_direct: bool,
     pub(crate) has_pages: bool,
@@ -291,6 +295,8 @@ struct PipelineKey {
     msaa: u32,
     custom_lighting: bool,
     storage: bool,
+    hard_visible: bool,
+    solid_hidden: bool,
 }
 
 /// A layer's wide-edge state: the parameter uniform, shared quad pattern index buffer,
@@ -302,7 +308,6 @@ pub(crate) struct WideEdges {
     params_value: Option<WideEdgeParamsGpu>,
     pattern_indices: wgpu::Buffer,
     pattern_segments: u32,
-    interleaved: bool,
     pipelines: Option<(PipelineKey, WideEdgePipelines)>,
     /// Bind groups of packed pages, by page address (the page is kept alive with its group).
     pages: HashMap<usize, (Arc<GeometryPage>, wgpu::BindGroup)>,
@@ -340,7 +345,7 @@ fn build_pattern_indices(device: &wgpu::Device, segments: u32) -> (wgpu::Buffer,
 }
 
 impl WideEdges {
-    pub(crate) fn new(device: &wgpu::Device, interleaved: bool) -> Self {
+    pub(crate) fn new(device: &wgpu::Device) -> Self {
         let storage = |binding| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::VERTEX,
@@ -356,9 +361,8 @@ impl WideEdges {
             entries: &[
                 storage(0),
                 storage(1),
-                storage(2),
                 wgpu::BindGroupLayoutEntry {
-                    binding: 3,
+                    binding: 2,
                     visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
@@ -413,7 +417,6 @@ impl WideEdges {
             params_value: None,
             pattern_indices,
             pattern_segments,
-            interleaved,
             pipelines: None,
             pages: HashMap::new(),
             direct: HashMap::new(),
@@ -467,7 +470,7 @@ impl WideEdges {
         let value = WideEdgeParamsGpu {
             width_px: style.effective_width(),
             antialiased: if style.antialiased { 1.0 } else { 0.0 },
-            interleaved: u32::from(self.interleaved),
+            _pad0: 0,
             _pad: 0,
             hidden_color: color,
             hidden_width_px: hidden_width,
@@ -498,6 +501,8 @@ impl WideEdges {
             msaa: ctx.msaa_samples,
             custom_lighting,
             storage,
+            hard_visible: demand.hard_visible,
+            solid_hidden: demand.solid_hidden,
         };
         if !self.pipelines.as_ref().is_some_and(|(k, _)| *k == key) {
             let base_wgsl = format!(
@@ -602,15 +607,27 @@ impl WideEdges {
                               select: bool,
                               mode: EdgePassMode| {
             let (kind, frag, compare) = match mode {
-                EdgePassMode::Visible => {
-                    ("edge", "fs_wide_edge", wgpu::CompareFunction::GreaterEqual)
-                }
+                EdgePassMode::Visible => (
+                    "edge",
+                    if demand.hard_visible {
+                        "fs_wide_edge_hard"
+                    } else {
+                        "fs_wide_edge"
+                    },
+                    wgpu::CompareFunction::GreaterEqual,
+                ),
                 EdgePassMode::HiddenInline => {
                     ("hidden", "fs_wide_hidden", wgpu::CompareFunction::Less)
                 }
-                EdgePassMode::HiddenMask => {
-                    ("hidden", "fs_wide_hidden_mask", wgpu::CompareFunction::Less)
-                }
+                EdgePassMode::HiddenMask => (
+                    "hidden",
+                    if demand.solid_hidden {
+                        "fs_wide_hidden_mask_solid"
+                    } else {
+                        "fs_wide_hidden_mask"
+                    },
+                    wgpu::CompareFunction::Less,
+                ),
             };
             let build = |shader, layout, vertex: &str, buffers: &[_]| {
                 pipeline(
@@ -738,9 +755,9 @@ impl WideEdges {
         if self.direct.contains_key(&chunk) {
             return;
         }
-        // No slot buffer: the position buffer stands in for the unused binding.
-        let (positions, _, _) = buffers.storage_views();
-        let group = self.group(device, buffers, positions);
+        // No slot buffer: the edge vertex buffer stands in for the unused binding.
+        let edge_buf = buffers.storage_edge_buffer();
+        let group = self.group(device, buffers, edge_buf);
         self.direct.insert(chunk, group);
     }
 
@@ -750,25 +767,21 @@ impl WideEdges {
         buffers: &VertexBuffers,
         slots: &wgpu::Buffer,
     ) -> wgpu::BindGroup {
-        let (positions, attrs, _) = buffers.storage_views();
+        let edge_buf = buffers.storage_edge_buffer();
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("iletki-3d wide edge group"),
             layout: &self.layout,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: positions.as_entire_binding(),
+                    resource: edge_buf.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: attrs.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
                     resource: slots.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
-                    binding: 3,
+                    binding: 2,
                     resource: self.params.as_entire_binding(),
                 },
             ],

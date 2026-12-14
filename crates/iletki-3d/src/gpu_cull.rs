@@ -86,38 +86,87 @@ fn write_hidden_arg(
     hidden_out_u32[o + 4u] = first_instance;
 }
 
+var<workgroup> wg_hidden_bucket: atomic<u32>;
+var<workgroup> wg_hidden_uniform: atomic<u32>;
+var<workgroup> wg_hidden_count: atomic<u32>;
+var<workgroup> wg_hidden_base: u32;
+
 @compute @workgroup_size(64, 1, 1)
-fn cull_hidden_edges(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn cull_hidden_edges(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
     let idx = gid.x;
-    if (idx >= u.item_count || (vis_u32[idx] & CULL_VIS_PASSED_FS) == 0u) {
-        return;
-    }
-    let item = items[idx];
-    // Edge pages are never indexed; an indexed one would have no wide-edge pipeline.
-    if ((item.flags & FLAG_HAS_EDGES) == 0u || (item.flags & FLAG_EDGE_INDEXED) != 0u) {
-        return;
-    }
-    let idx_count = (item.edge_count >> 1u) * 6u;
-    if (idx_count == 0u) {
-        return;
-    }
-    let slot = atomicAdd(&hidden_counts[item.edge_bucket], 1u);
-    if ((item.flags & FLAG_EDGE_REPEATED) != 0u) {
-        hidden_out_u32[hidden_params.instances_off + item.hidden_edge_instance_base + slot] =
-            item.chunk_index;
-        if (slot == 0u) {
-            // `first_instance` names the count until `cull_hidden_finalize`.
-            write_hidden_arg(item.hidden_edge_base, idx_count, 0u, 0u, 0, item.edge_bucket);
+    var is_active = false;
+    var item: ChunkCullItem;
+    var idx_count: u32 = 0u;
+    if (idx < u.item_count && (vis_u32[idx] & CULL_VIS_PASSED_FS) != 0u) {
+        item = items[idx];
+        // Edge pages are never indexed; an indexed one would have no wide-edge pipeline.
+        if ((item.flags & FLAG_HAS_EDGES) != 0u && (item.flags & FLAG_EDGE_INDEXED) == 0u) {
+            idx_count = (item.edge_count >> 1u) * 6u;
+            is_active = idx_count != 0u;
         }
-    } else {
-        write_hidden_arg(
-            item.hidden_edge_base + slot,
-            idx_count,
-            1u,
-            0u,
-            i32((item.edge_first >> 1u) * 4u),
-            0u,
-        );
+    }
+
+    if (lid.x == 0u) {
+        atomicStore(&wg_hidden_bucket, 0xffffffffu);
+        atomicStore(&wg_hidden_uniform, 1u);
+        atomicStore(&wg_hidden_count, 0u);
+        wg_hidden_base = 0u;
+    }
+    workgroupBarrier();
+
+    if (is_active) {
+        atomicMin(&wg_hidden_bucket, item.edge_bucket);
+    }
+    workgroupBarrier();
+
+    let shared_bucket = atomicLoad(&wg_hidden_bucket);
+    if (is_active && item.edge_bucket != shared_bucket) {
+        atomicStore(&wg_hidden_uniform, 0u);
+    }
+    workgroupBarrier();
+
+    let is_uniform = atomicLoad(&wg_hidden_uniform) != 0u && shared_bucket != 0xffffffffu;
+    var local_slot: u32 = 0u;
+    if (is_uniform && is_active) {
+        local_slot = atomicAdd(&wg_hidden_count, 1u);
+    }
+    workgroupBarrier();
+
+    if (is_uniform && lid.x == 0u) {
+        let c = atomicLoad(&wg_hidden_count);
+        if (c > 0u) {
+            wg_hidden_base = atomicAdd(&hidden_counts[shared_bucket], c);
+        }
+    }
+    workgroupBarrier();
+
+    if (is_active) {
+        var slot: u32 = 0u;
+        if (is_uniform) {
+            slot = wg_hidden_base + local_slot;
+        } else {
+            slot = atomicAdd(&hidden_counts[item.edge_bucket], 1u);
+        }
+        if ((item.flags & FLAG_EDGE_REPEATED) != 0u) {
+            hidden_out_u32[hidden_params.instances_off + item.hidden_edge_instance_base + slot] =
+                item.chunk_index;
+            if (slot == 0u) {
+                // `first_instance` names the count until `cull_hidden_finalize`.
+                write_hidden_arg(item.hidden_edge_base, idx_count, 0u, 0u, 0, item.edge_bucket);
+            }
+        } else {
+            write_hidden_arg(
+                item.hidden_edge_base + slot,
+                idx_count,
+                1u,
+                0u,
+                i32((item.edge_first >> 1u) * 4u),
+                0u,
+            );
+        }
     }
 }
 
@@ -181,15 +230,14 @@ fn write_non_indexed_arg(
     out_u32[o + 3u] = first_instance;
 }
 
-fn emit_draw(
-    bucket: u32,
+fn emit_draw_at_slot(
+    slot: u32,
     indirect_base: u32,
     first: u32,
     count: u32,
     base_vertex: i32,
     indexed: bool,
 ) {
-    let slot = atomicAdd(&bucket_counts[bucket], 1u);
     let dst = indirect_base + slot;
     if (indexed) {
         write_indexed_arg(dst, count, 1u, first, base_vertex, 0u);
@@ -198,7 +246,8 @@ fn emit_draw(
     }
 }
 
-fn emit_repeated(
+fn emit_repeated_at_slot(
+    slot: u32,
     bucket: u32,
     inst_base: u32,
     arg_idx: u32,
@@ -206,7 +255,6 @@ fn emit_repeated(
     chunk_index: u32,
     indexed: bool,
 ) {
-    let slot = atomicAdd(&bucket_counts[bucket], 1u);
     out_u32[u.out_repeated_off + inst_base + slot] = chunk_index;
     if (slot == 0u) {
         if (indexed) {
@@ -485,48 +533,117 @@ const PHASE2_SUFFIX: &str = r#"
 @group(1) @binding(0)
 var hiz_tex: texture_2d<f32>;
 
+var<workgroup> wg_p2_bucket: atomic<u32>;
+var<workgroup> wg_p2_uniform: atomic<u32>;
+var<workgroup> wg_p2_count: atomic<u32>;
+var<workgroup> wg_p2_base: u32;
+
 @compute @workgroup_size(64, 1, 1)
-fn cull_phase2(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn cull_phase2(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
     let idx = gid.x;
-    if (idx >= u.item_count) {
-        return;
-    }
-    let state = out_u32[idx];
-    if ((state & CULL_VIS_PASSED_FS) == 0u) {
-        return;
-    }
-    let item = items[idx];
-    let has_faces = (item.flags & FLAG_HAS_FACES) != 0u;
-    let has_edges = (item.flags & FLAG_HAS_EDGES) != 0u;
-    let translucent = (item.flags & FLAG_TRANSLUCENT) != 0u;
-    let trusted = (item.flags & FLAG_TRUSTED) != 0u;
+    var item: ChunkCullItem;
+    var face_emit = false;
+    var edge_emit = false;
+    var wide_edge_indexed = false;
+    var edge_idx_count: u32 = 0u;
 
-    var face_vis = true;
-    var edge_vis = true;
-    if (trusted) {
-        let t = chunk_transforms[item.chunk_index];
-        let offset_rel = sub_q32_32(t.whole, t.frac, u.cam_whole, u.cam_frac);
-        let bounds = item_bounds_rel(item, t, offset_rel);
-        let bmin = bounds[0];
-        let bmax = bounds[1];
-        let hiz_res = cull_test_hiz_aabb_dual(
-            hiz_tex,
-            u.view_proj,
-            bmin,
-            bmax,
-            u.active_w,
-            u.active_h,
-            has_edges,
-        );
-        face_vis = hiz_res.face;
-        edge_vis = hiz_res.edge;
+    if (idx < u.item_count) {
+        let state = out_u32[idx];
+        if ((state & CULL_VIS_PASSED_FS) != 0u) {
+            item = items[idx];
+            let has_faces = (item.flags & FLAG_HAS_FACES) != 0u;
+            let has_edges = (item.flags & FLAG_HAS_EDGES) != 0u;
+            let translucent = (item.flags & FLAG_TRANSLUCENT) != 0u;
+            let trusted = (item.flags & FLAG_TRUSTED) != 0u;
+
+            var face_vis = true;
+            var edge_vis = true;
+            if (trusted) {
+                let t = chunk_transforms[item.chunk_index];
+                let offset_rel = sub_q32_32(t.whole, t.frac, u.cam_whole, u.cam_frac);
+                let bounds = item_bounds_rel(item, t, offset_rel);
+                let bmin = bounds[0];
+                let bmax = bounds[1];
+                let tight_edge = u.edge_vertex_scale > 1u && (item.flags & FLAG_EDGE_INDEXED) == 0u;
+                let edge_pull_mul = select(1.0008, 1.00004, tight_edge);
+                let edge_pull_add = select(1e-5, 2e-6, tight_edge);
+                let hiz_res = cull_test_hiz_aabb_dual_pull(
+                    hiz_tex,
+                    u.view_proj,
+                    bmin,
+                    bmax,
+                    u.active_w,
+                    u.active_h,
+                    has_edges,
+                    edge_pull_mul,
+                    edge_pull_add,
+                );
+                face_vis = hiz_res.face;
+                edge_vis = hiz_res.edge;
+            }
+
+            out_u32[idx] = select(0u, CULL_VIS_PREV, face_vis && !translucent);
+            face_emit = has_faces && face_vis && (state & CULL_VIS_DRAWN_P1) == 0u;
+            if (has_edges && edge_vis) {
+                wide_edge_indexed = u.edge_vertex_scale > 1u && (item.flags & FLAG_EDGE_INDEXED) == 0u;
+                if (wide_edge_indexed) {
+                    edge_idx_count = (item.edge_count >> 1u) * 6u;
+                    edge_emit = edge_idx_count != 0u;
+                } else {
+                    edge_emit = true;
+                }
+            }
+        }
     }
 
-    out_u32[idx] = select(0u, CULL_VIS_PREV, face_vis && !translucent);
+    // Channel 1: workgroup-compacted face draws.
+    if (lid.x == 0u) {
+        atomicStore(&wg_p2_bucket, 0xffffffffu);
+        atomicStore(&wg_p2_uniform, 1u);
+        atomicStore(&wg_p2_count, 0u);
+        wg_p2_base = 0u;
+    }
+    workgroupBarrier();
 
-    if (has_faces && face_vis && (state & CULL_VIS_DRAWN_P1) == 0u) {
+    if (face_emit) {
+        atomicMin(&wg_p2_bucket, item.face_bucket);
+    }
+    workgroupBarrier();
+
+    let shared_face_bucket = atomicLoad(&wg_p2_bucket);
+    if (face_emit && item.face_bucket != shared_face_bucket) {
+        atomicStore(&wg_p2_uniform, 0u);
+    }
+    workgroupBarrier();
+
+    let face_uniform = atomicLoad(&wg_p2_uniform) != 0u && shared_face_bucket != 0xffffffffu;
+    var face_local_slot: u32 = 0u;
+    if (face_uniform && face_emit) {
+        face_local_slot = atomicAdd(&wg_p2_count, 1u);
+    }
+    workgroupBarrier();
+
+    if (face_uniform && lid.x == 0u) {
+        let c = atomicLoad(&wg_p2_count);
+        if (c > 0u) {
+            wg_p2_base = atomicAdd(&bucket_counts[shared_face_bucket], c);
+        }
+    }
+    workgroupBarrier();
+
+    if (face_emit) {
+        var face_slot: u32 = 0u;
+        if (face_uniform) {
+            face_slot = wg_p2_base + face_local_slot;
+        } else {
+            face_slot = atomicAdd(&bucket_counts[item.face_bucket], 1u);
+        }
         if ((item.flags & FLAG_FACE_REPEATED) != 0u) {
-            emit_repeated(
+            emit_repeated_at_slot(
+                face_slot,
                 item.face_bucket,
                 item.face_indirect_base,
                 item.face_first,
@@ -535,8 +652,8 @@ fn cull_phase2(@builtin(global_invocation_id) gid: vec3<u32>) {
                 (item.flags & FLAG_FACE_INDEXED) != 0u,
             );
         } else {
-            emit_draw(
-                item.face_bucket,
+            emit_draw_at_slot(
+                face_slot,
                 item.face_indirect_base,
                 item.face_first,
                 item.face_count,
@@ -545,35 +662,77 @@ fn cull_phase2(@builtin(global_invocation_id) gid: vec3<u32>) {
             );
         }
     }
-    if (has_edges && edge_vis) {
-        if (u.edge_vertex_scale > 1u && (item.flags & FLAG_EDGE_INDEXED) == 0u) {
-            let idx_count = (item.edge_count >> 1u) * 6u;
-            if (idx_count != 0u) {
-                if ((item.flags & FLAG_EDGE_REPEATED) != 0u) {
-                    emit_repeated(
-                        item.edge_bucket,
-                        item.edge_indirect_base,
-                        u.wide_edge_indexed_base + item.hidden_edge_base,
-                        idx_count,
-                        item.chunk_index,
-                        true,
-                    );
-                } else {
-                    emit_draw(
-                        item.edge_bucket,
-                        u.wide_edge_indexed_base + item.hidden_edge_base,
-                        0u,
-                        idx_count,
-                        i32((item.edge_first >> 1u) * 4u),
-                        true,
-                    );
-                }
+
+    // Channel 2: workgroup-compacted edge draws (reusing the same LDS variables).
+    workgroupBarrier();
+    if (lid.x == 0u) {
+        atomicStore(&wg_p2_bucket, 0xffffffffu);
+        atomicStore(&wg_p2_uniform, 1u);
+        atomicStore(&wg_p2_count, 0u);
+        wg_p2_base = 0u;
+    }
+    workgroupBarrier();
+
+    if (edge_emit) {
+        atomicMin(&wg_p2_bucket, item.edge_bucket);
+    }
+    workgroupBarrier();
+
+    let shared_edge_bucket = atomicLoad(&wg_p2_bucket);
+    if (edge_emit && item.edge_bucket != shared_edge_bucket) {
+        atomicStore(&wg_p2_uniform, 0u);
+    }
+    workgroupBarrier();
+
+    let edge_uniform = atomicLoad(&wg_p2_uniform) != 0u && shared_edge_bucket != 0xffffffffu;
+    var edge_local_slot: u32 = 0u;
+    if (edge_uniform && edge_emit) {
+        edge_local_slot = atomicAdd(&wg_p2_count, 1u);
+    }
+    workgroupBarrier();
+
+    if (edge_uniform && lid.x == 0u) {
+        let c = atomicLoad(&wg_p2_count);
+        if (c > 0u) {
+            wg_p2_base = atomicAdd(&bucket_counts[shared_edge_bucket], c);
+        }
+    }
+    workgroupBarrier();
+
+    if (edge_emit) {
+        var edge_slot: u32 = 0u;
+        if (edge_uniform) {
+            edge_slot = wg_p2_base + edge_local_slot;
+        } else {
+            edge_slot = atomicAdd(&bucket_counts[item.edge_bucket], 1u);
+        }
+        if (wide_edge_indexed) {
+            if ((item.flags & FLAG_EDGE_REPEATED) != 0u) {
+                emit_repeated_at_slot(
+                    edge_slot,
+                    item.edge_bucket,
+                    item.edge_indirect_base,
+                    u.wide_edge_indexed_base + item.hidden_edge_base,
+                    edge_idx_count,
+                    item.chunk_index,
+                    true,
+                );
+            } else {
+                emit_draw_at_slot(
+                    edge_slot,
+                    u.wide_edge_indexed_base + item.hidden_edge_base,
+                    0u,
+                    edge_idx_count,
+                    i32((item.edge_first >> 1u) * 4u),
+                    true,
+                );
             }
         } else {
             let edge_scale = max(u.edge_vertex_scale, 1u);
             if ((item.flags & FLAG_EDGE_REPEATED) != 0u) {
                 // `edge_first` is the argument index of a repeated bucket, not a vertex.
-                emit_repeated(
+                emit_repeated_at_slot(
+                    edge_slot,
                     item.edge_bucket,
                     item.edge_indirect_base,
                     item.edge_first,
@@ -582,8 +741,8 @@ fn cull_phase2(@builtin(global_invocation_id) gid: vec3<u32>) {
                     (item.flags & FLAG_EDGE_INDEXED) != 0u,
                 );
             } else {
-                emit_draw(
-                    item.edge_bucket,
+                emit_draw_at_slot(
+                    edge_slot,
                     item.edge_indirect_base,
                     item.edge_first * edge_scale,
                     item.edge_count * edge_scale,
@@ -1440,6 +1599,18 @@ impl GpuCullScene {
                 item.hidden_edge_instance_base = bucket.hidden_instance_base;
             }
         }
+
+        // Group items by (face_bucket, edge_bucket) so 64-thread compute workgroups in Phase 1,
+        // Phase 2 and hidden-edge passes stay uniform-bucket and coalesce to 1 global atomic.
+        items.sort_unstable_by_key(|item| {
+            (
+                (item.flags & FLAG_HAS_FACES) == 0,
+                item.face_bucket,
+                (item.flags & FLAG_HAS_EDGES) == 0,
+                item.edge_bucket,
+                item.chunk_index,
+            )
+        });
 
         let bucket_count = u32::try_from(buckets.len()).ok()?;
         let item_count = u32::try_from(items.len()).ok()?;

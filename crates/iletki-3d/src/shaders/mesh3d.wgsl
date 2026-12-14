@@ -53,6 +53,11 @@ struct VertIn {
     @location(2) color: vec4<f32>,
 };
 
+struct EdgeVertIn {
+    @location(0) position: vec3<f32>,
+    @location(2) color: vec4<f32>,
+};
+
 struct PickIn {
     @location(3) pick_id: vec2<u32>,
 };
@@ -95,23 +100,27 @@ fn vs_mesh(v: VertIn) -> ColorOut {
 }
 
 // Reversed-Z depth-offset vertex shader for crisp 3D CAD edges over solid faces without z-fighting.
-fn edge_vertex_with_object(v: VertIn, placement: ObjectUniforms) -> ColorOut {
-    var out = mesh_vertex_with_object(v, placement);
-    var clip = out.clip_pos;
+fn edge_vertex_with_object(v: EdgeVertIn, placement: ObjectUniforms) -> ColorOut {
+    let pos_rel = object_position(placement, v.position);
+    var clip = iletki_project_3d(pos_rel);
     // In infinite Reversed-Z (near = 1.0, far = 0.0), clip.z scales with `near` (Perspective) or
     // linear depth (Ortho). Scaling multiplicatively pulls the edge ~0.08% closer across every
     // distance without ever punching through solid geometry behind it.
     clip.z = min(clip.z * 1.0008 + 1e-5, clip.w);
+    var out: ColorOut;
     out.clip_pos = clip;
+    out.pos_rel = pos_rel;
+    out.normal = vec3<f32>(0.0, 0.0, 1.0);
+    out.color = object_color(placement, v.color);
     return out;
 }
 
-fn edge_vertex(v: VertIn) -> ColorOut {
+fn edge_vertex(v: EdgeVertIn) -> ColorOut {
     return edge_vertex_with_object(v, object);
 }
 
 @vertex
-fn vs_edge(v: VertIn) -> ColorOut {
+fn vs_edge(v: EdgeVertIn) -> ColorOut {
     return edge_vertex(v);
 }
 

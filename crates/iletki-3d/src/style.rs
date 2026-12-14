@@ -729,7 +729,13 @@ struct StyleModules {
 
 /// WGSL vertex entry points `vs_style_{kind}[_section]` and `vs_style_edge_{kind}[_section]`
 /// wrapping the `style_{kind}` and `style_edge_{kind}` helpers.
-fn style_entry_points(kind: &str, params: &str, args: &str, section: bool) -> String {
+fn style_entry_points(
+    kind: &str,
+    params: &str,
+    edge_params: &str,
+    args: &str,
+    section: bool,
+) -> String {
     let (suffix, ret, open, close) = if section {
         ("_section", "StyleSectionOut", "style_section(", ")")
     } else {
@@ -741,7 +747,7 @@ fn style_entry_points(kind: &str, params: &str, args: &str, section: bool) -> St
              return {open}style_{kind}({args}){close};\n\
          }}\n\
          @vertex\n\
-         fn vs_style_edge_{kind}{suffix}({params}) -> {ret} {{\n\
+         fn vs_style_edge_{kind}{suffix}({edge_params}) -> {ret} {{\n\
              return {open}style_edge_{kind}({args}){close};\n\
          }}\n"
     )
@@ -846,40 +852,41 @@ impl StylePipelines {
                     source: wgpu::ShaderSource::Wgsl(src.into()),
                 })
         };
-        let make_modules = |kind: &str, helpers: &str, params: &str, args: &str| {
-            let plain = format!(
-                "{helpers}\n{}",
-                style_entry_points(kind, params, args, false)
-            );
-            let section = format!(
-                "{helpers}\n{}",
-                style_entry_points(kind, params, args, true)
-            );
-            StyleModules {
-                shader: create_module(
-                    format!("iletki-3d {kind} style shader"),
-                    format!("{base_wgsl}\n{plain}"),
-                ),
-                flat: flat_base_wgsl.as_ref().map(|base| {
-                    create_module(
-                        format!("iletki-3d {kind} flat style shader"),
-                        format!("{base}\n{plain}"),
-                    )
-                }),
-                section: section_base_wgsl.as_ref().map(|base| {
-                    create_module(
-                        format!("iletki-3d {kind} section style shader"),
-                        format!("{base}\n{section}"),
-                    )
-                }),
-                flat_section: flat_section_base_wgsl.as_ref().map(|base| {
-                    create_module(
-                        format!("iletki-3d {kind} flat section style shader"),
-                        format!("{base}\n{section}"),
-                    )
-                }),
-            }
-        };
+        let make_modules =
+            |kind: &str, helpers: &str, params: &str, edge_params: &str, args: &str| {
+                let plain = format!(
+                    "{helpers}\n{}",
+                    style_entry_points(kind, params, edge_params, args, false)
+                );
+                let section = format!(
+                    "{helpers}\n{}",
+                    style_entry_points(kind, params, edge_params, args, true)
+                );
+                StyleModules {
+                    shader: create_module(
+                        format!("iletki-3d {kind} style shader"),
+                        format!("{base_wgsl}\n{plain}"),
+                    ),
+                    flat: flat_base_wgsl.as_ref().map(|base| {
+                        create_module(
+                            format!("iletki-3d {kind} flat style shader"),
+                            format!("{base}\n{plain}"),
+                        )
+                    }),
+                    section: section_base_wgsl.as_ref().map(|base| {
+                        create_module(
+                            format!("iletki-3d {kind} section style shader"),
+                            format!("{base}\n{section}"),
+                        )
+                    }),
+                    flat_section: flat_section_base_wgsl.as_ref().map(|base| {
+                        create_module(
+                            format!("iletki-3d {kind} flat section style shader"),
+                            format!("{base}\n{section}"),
+                        )
+                    }),
+                }
+            };
 
         let build_set = |label: &str,
                          shader: &wgpu::ShaderModule,
@@ -888,7 +895,8 @@ impl StylePipelines {
                          vs_edge: &str,
                          entry_suffix: &str,
                          layout: &wgpu::PipelineLayout,
-                         buffers: &[Option<wgpu::VertexBufferLayout<'_>>]|
+                         buffers: &[Option<wgpu::VertexBufferLayout<'_>>],
+                         edge_buffers: &[Option<wgpu::VertexBufferLayout<'_>>]|
          -> StylePipelineSet {
             let vs_face = format!("{vs_face}{entry_suffix}");
             let vs_edge = format!("{vs_edge}{entry_suffix}");
@@ -1007,7 +1015,7 @@ impl StylePipelines {
                         module: shader,
                         entry_point: Some(&vs_edge),
                         compilation_options: wgpu::PipelineCompilationOptions::default(),
-                        buffers,
+                        buffers: edge_buffers,
                     },
                     fragment: Some(wgpu::FragmentState {
                         module: shader,
@@ -1052,7 +1060,8 @@ impl StylePipelines {
                               vs_face: &str,
                               vs_edge: &str,
                               layout: &wgpu::PipelineLayout,
-                              buffers: &[Option<wgpu::VertexBufferLayout<'_>>]|
+                              buffers: &[Option<wgpu::VertexBufferLayout<'_>>],
+                              edge_buffers: &[Option<wgpu::VertexBufferLayout<'_>>]|
          -> StylePipelineSet {
             let mut set = build_set(
                 label,
@@ -1063,6 +1072,7 @@ impl StylePipelines {
                 "",
                 layout,
                 buffers,
+                edge_buffers,
             );
             set.section = modules.section.as_ref().map(|section| {
                 Box::new(build_set(
@@ -1074,12 +1084,14 @@ impl StylePipelines {
                     "_section",
                     layout,
                     buffers,
+                    edge_buffers,
                 ))
             });
             set
         };
 
         let face_buffers = vertex_layout.buffers();
+        let edge_buffers = VertexLayout::CompactEdge.buffers();
         let slot_vertex = wgpu::VertexBufferLayout {
             array_stride: size_of::<u32>() as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
@@ -1091,21 +1103,28 @@ impl StylePipelines {
             attributes: &wgpu::vertex_attr_array![3 => Uint32],
         };
         let mut buffers_vertex_slot = face_buffers.clone();
-        buffers_vertex_slot.push(Some(slot_vertex));
+        buffers_vertex_slot.push(Some(slot_vertex.clone()));
         let mut buffers_instance_slot = face_buffers.clone();
-        buffers_instance_slot.push(Some(slot_instance));
+        buffers_instance_slot.push(Some(slot_instance.clone()));
+        let mut edge_buffers_vertex_slot = edge_buffers.clone();
+        edge_buffers_vertex_slot.push(Some(slot_vertex));
+        let mut edge_buffers_instance_slot = edge_buffers.clone();
+        edge_buffers_instance_slot.push(Some(slot_instance));
 
         const INSTANCE_PARAMS: &str = "v: VertIn, @builtin(instance_index) inst: u32";
+        const EDGE_INSTANCE_PARAMS: &str = "v: EdgeVertIn, @builtin(instance_index) inst: u32";
         const SLOT_PARAMS: &str = "v: VertIn, @location(3) slot: u32";
+        const EDGE_SLOT_PARAMS: &str = "v: EdgeVertIn, @location(3) slot: u32";
         let direct_modules = make_modules(
             "direct",
             "fn style_direct(v: VertIn, inst: u32) -> StyleOut {\n\
                  return style_vertex(v.position, v.normal, object, inst);\n\
              }\n\
-             fn style_edge_direct(v: VertIn, inst: u32) -> StyleOut {\n\
-                 return style_edge_vertex(v.position, v.normal, object, inst);\n\
+             fn style_edge_direct(v: EdgeVertIn, inst: u32) -> StyleOut {\n\
+                 return style_edge_vertex(v.position, vec3<f32>(0.0, 0.0, 1.0), object, inst);\n\
              }\n",
             INSTANCE_PARAMS,
+            EDGE_INSTANCE_PARAMS,
             "v, inst",
         );
         let direct_pl_layout = ctx
@@ -1126,6 +1145,7 @@ impl StylePipelines {
             "vs_style_edge_direct",
             &direct_pl_layout,
             &face_buffers,
+            &edge_buffers,
         );
 
         let packed = packed_layout.map(|layout| {
@@ -1134,12 +1154,18 @@ impl StylePipelines {
                  fn style_batched(v: VertIn, slot: u32) -> StyleOut {{\n\
                      return style_vertex(v.position, v.normal, page_objects[slot], slot);\n\
                  }}\n\
-                 fn style_edge_batched(v: VertIn, slot: u32) -> StyleOut {{\n\
-                     return style_edge_vertex(v.position, v.normal, page_objects[slot], slot);\n\
+                 fn style_edge_batched(v: EdgeVertIn, slot: u32) -> StyleOut {{\n\
+                     return style_edge_vertex(v.position, vec3<f32>(0.0, 0.0, 1.0), page_objects[slot], slot);\n\
                  }}\n",
                 include_str!("shaders/mesh3d_batched.wgsl")
             );
-            let modules = make_modules("batched", &helpers, SLOT_PARAMS, "v, slot");
+            let modules = make_modules(
+                "batched",
+                &helpers,
+                SLOT_PARAMS,
+                EDGE_SLOT_PARAMS,
+                "v, slot",
+            );
             let pl_layout = ctx
                 .device
                 .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1158,6 +1184,7 @@ impl StylePipelines {
                 "vs_style_edge_batched",
                 &pl_layout,
                 &buffers_vertex_slot,
+                &edge_buffers_vertex_slot,
             )
         });
 
@@ -1173,9 +1200,9 @@ impl StylePipelines {
                          }}\n\
                          return out;\n\
                      }}\n\
-                     fn style_edge_storage(v: VertIn, slot: u32) -> StyleOut {{\n\
+                     fn style_edge_storage(v: EdgeVertIn, slot: u32) -> StyleOut {{\n\
                          let st = load_storage_transform(slot);\n\
-                         var out = style_edge_vertex(v.position, v.normal, st.placement, slot);\n\
+                         var out = style_edge_vertex(v.position, vec3<f32>(0.0, 0.0, 1.0), st.placement, slot);\n\
                          if (!st.visible) {{\n\
                              out.clip_pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);\n\
                          }}\n\
@@ -1183,7 +1210,13 @@ impl StylePipelines {
                      }}\n",
                     crate::storage_batch::storage_wgsl()
                 );
-                let modules = make_modules("storage", &helpers, SLOT_PARAMS, "v, slot");
+                let modules = make_modules(
+                    "storage",
+                    &helpers,
+                    SLOT_PARAMS,
+                    EDGE_SLOT_PARAMS,
+                    "v, slot",
+                );
                 let pl_layout =
                     ctx.device
                         .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1202,6 +1235,7 @@ impl StylePipelines {
                     "vs_style_edge_storage",
                     &pl_layout,
                     &buffers_vertex_slot,
+                    &edge_buffers_vertex_slot,
                 );
                 let per_inst = build_variants(
                     "iletki-3d repeated style",
@@ -1210,6 +1244,7 @@ impl StylePipelines {
                     "vs_style_edge_storage",
                     &pl_layout,
                     &buffers_instance_slot,
+                    &edge_buffers_instance_slot,
                 );
                 (Some(per_vert), Some(per_inst))
             }

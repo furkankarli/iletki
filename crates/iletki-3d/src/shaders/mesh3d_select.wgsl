@@ -26,7 +26,7 @@ fn vs_mesh_select(v: VertIn, @builtin(instance_index) slot_id: u32) -> ColorSele
 }
 
 @vertex
-fn vs_edge_select(v: VertIn) -> ColorSelectOut {
+fn vs_edge_select(v: EdgeVertIn) -> ColorSelectOut {
     return color_with_slot(edge_vertex(v), 0u);
 }
 
