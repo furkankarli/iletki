@@ -210,44 +210,18 @@ fn f_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
     return f0 + (vec3<f32>(1.0) - f0) * (x2 * x2 * x);
 }
 
-fn env_brdf_approx(f0: vec3<f32>, roughness: f32, n_dot_v: f32) -> vec3<f32> {
-    let c0 = vec4<f32>(-1.0, -0.0275, -0.572, 0.022);
-    let c1 = vec4<f32>(1.0, 0.0425, 1.04, -0.04);
-    let r = roughness * c0 + c1;
-    let a004 = min(r.x * r.x, exp2(-9.28 * n_dot_v)) * r.x + r.y;
-    let ab = vec2<f32>(-1.04, 1.04) * a004 + r.zw;
-    return f0 * ab.x + vec3<f32>(ab.y);
-}
-
 fn sample_procedural_env(dir: vec3<f32>, roughness: f32) -> vec3<f32> {
-    let up = env.up_and_exposure.xyz;
-    let h = clamp(dot(dir, up), -1.0, 1.0);
-    let zenith = env.zenith_and_nbias.xyz;
-    let horizon = env.horizon_and_sres.xyz;
-    let ground = env.ground_and_pad.xyz;
-
-    let sky_t = pow(max(h, 0.0), mix(0.55, 0.85, roughness));
-    let gnd_t = pow(max(-h, 0.0), 0.7);
-    var col = select(mix(horizon, ground, gnd_t), mix(horizon, zenith, sky_t), h >= 0.0);
-
-    let style = env.modes.y;
-    let sharpness = mix(18.0, 1.5, roughness);
-    if (style == 0u) {
-        let key_dir = normalize(vec3<f32>(0.45, -0.55, 0.70));
-        let rim_dir = normalize(vec3<f32>(-0.70, 0.45, 0.55));
-        let k = pow(max(dot(dir, key_dir), 0.0), sharpness);
-        let r = pow(max(dot(dir, rim_dir), 0.0), sharpness * 0.8);
-        let top = smoothstep(0.45 - roughness * 0.35, 0.92, h);
-        col = col + vec3<f32>(2.2, 2.05, 1.85) * k + vec3<f32>(0.9, 1.15, 1.5) * r + vec3<f32>(0.65) * top;
-    } else if (style == 1u) {
-        let s = pow(max(dot(dir, env.sun_to_light_and_intensity.xyz), 0.0), mix(64.0, 4.0, roughness));
-        col = col + env.sun_color_and_ibl.xyz * (s * 3.0);
-    } else if (style == 2u) {
-        let s1 = pow(max(dot(dir, normalize(vec3<f32>(0.35, 0.25, 0.90))), 0.0), sharpness * 1.4);
-        let s2 = pow(max(dot(dir, normalize(vec3<f32>(-0.45, -0.30, 0.84))), 0.0), sharpness * 1.4);
-        col = col + vec3<f32>(3.4, 3.3, 3.1) * (s1 + s2);
-    }
-    return col;
+    return iletki_sample_procedural_env(
+        dir,
+        roughness,
+        env.up_and_exposure.xyz,
+        env.zenith_and_nbias.xyz,
+        env.horizon_and_sres.xyz,
+        env.ground_and_pad.xyz,
+        env.modes.y,
+        env.sun_to_light_and_intensity.xyz,
+        env.sun_color_and_ibl.xyz,
+    );
 }
 
 fn sample_shadow_cascade(pos_rel: vec3<f32>, n: vec3<f32>, cascade: u32) -> f32 {
@@ -306,76 +280,8 @@ fn eval_shadow(pos_rel: vec3<f32>, n: vec3<f32>) -> f32 {
     return sample_shadow_cascade(pos_rel, n, cascade);
 }
 
-fn agx_default_contrast(x: vec3<f32>) -> vec3<f32> {
-    let x2 = x * x;
-    let x4 = x2 * x2;
-    return 15.5 * x4 * x2
-        - 40.14 * x4 * x
-        + 31.96 * x4
-        - 6.868 * x2 * x
-        + 0.4298 * x2
-        + 0.1191 * x
-        - 0.00232;
-}
-
-fn tonemap_agx(val: vec3<f32>) -> vec3<f32> {
-    let inset = mat3x3<f32>(
-        vec3<f32>(0.84247906, 0.04232824, 0.04237565),
-        vec3<f32>(0.07843360, 0.87846864, 0.07843360),
-        vec3<f32>(0.07922375, 0.07916613, 0.87914297),
-    );
-    let outset = mat3x3<f32>(
-        vec3<f32>(1.19687900, -0.05289685, -0.05297163),
-        vec3<f32>(-0.09802088, 1.15190313, -0.09804345),
-        vec3<f32>(-0.09902974, -0.09896118, 1.15107367),
-    );
-    let min_ev = -12.47393;
-    let max_ev = 4.026069;
-    var v = max(inset * max(val, vec3<f32>(0.0)), vec3<f32>(1e-6));
-    v = clamp((log2(v) - min_ev) / (max_ev - min_ev), vec3<f32>(0.0), vec3<f32>(1.0));
-    v = agx_default_contrast(v);
-    v = clamp(outset * v, vec3<f32>(0.0), vec3<f32>(1.0));
-    return pow(v, vec3<f32>(2.2));
-}
-
-fn tonemap_aces(x: vec3<f32>) -> vec3<f32> {
-    let a = 2.51;
-    let b = 0.03;
-    let c = 2.43;
-    let d = 0.59;
-    let e = 0.14;
-    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
-}
-
-fn tonemap_pbr_neutral(col_in: vec3<f32>) -> vec3<f32> {
-    let start_compression = 0.8 - 0.04;
-    let desaturation = 0.15;
-    let x = min(col_in.r, min(col_in.g, col_in.b));
-    let offset = select(0.04, x - 6.25 * x * x, x < 0.08);
-    var color = max(col_in - vec3<f32>(offset), vec3<f32>(0.0));
-    let peak = max(color.r, max(color.g, color.b));
-    if (peak < start_compression) {
-        return color;
-    }
-    let d = 1.0 - start_compression;
-    let new_peak = 1.0 - d * d / (peak + d - start_compression);
-    color = color * (new_peak / peak);
-    let g = 1.0 - 1.0 / (desaturation * (peak - new_peak) + 1.0);
-    return mix(color, vec3<f32>(new_peak), g);
-}
-
 fn apply_tonemap(hdr: vec3<f32>) -> vec3<f32> {
-    let exposed = max(hdr * env.up_and_exposure.w, vec3<f32>(0.0));
-    if (env.modes.x == 0u) {
-        return tonemap_agx(exposed);
-    }
-    if (env.modes.x == 1u) {
-        return tonemap_aces(exposed);
-    }
-    if (env.modes.x == 2u) {
-        return tonemap_pbr_neutral(exposed);
-    }
-    return clamp(exposed, vec3<f32>(0.0), vec3<f32>(1.0));
+    return iletki_apply_tonemap(hdr, env.up_and_exposure.w, env.modes.x);
 }
 
 // Uniform-control-flow material texture sampler (skips dummy textures when material flags == 0).
@@ -469,7 +375,8 @@ fn shade_pbr(in: VertOut, front_facing: bool, samples: MaterialSamples) -> vec4<
     let kd_ibl = (vec3<f32>(1.0) - f_ibl) * (1.0 - metallic);
     let irradiance = sample_procedural_env(n, 1.0);
     let prefiltered = sample_procedural_env(r_dir, roughness);
-    let env_brdf = env_brdf_approx(f0, roughness, n_dot_v);
+    let ab = iletki_env_brdf_ab(roughness, n_dot_v);
+    let env_brdf = f0 * ab.x + vec3<f32>(ab.y);
     let ibl = (kd_ibl * albedo * irradiance + prefiltered * env_brdf) * (env.sun_color_and_ibl.w * ao);
 
     let hdr = lo + ibl + emissive;

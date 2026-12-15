@@ -72,11 +72,27 @@ fn shade_mesh_material_custom(
         return vec4<f32>(target_rgb, alpha);
     }
     let l = iletki_lighting();
+    let n_raw = normalize(normal);
+    let n = select(-n_raw, n_raw, is_front);
+    let rough = clamp(mat.emissive_roughness.w, 0.04, 1.0);
+    let metallic = clamp(mat.metallic, 0.0, 1.0);
+    let back_tint = select(mat.backface_tint, 1.0, is_front || (mat.flags & 2u) != 0u);
+    if (iletki_ibl_enabled()) {
+        let base_linear = iletki_srgb_to_linear(stored_rgb);
+        let lit = iletki_shade_studio_ibl(
+            pos_rel,
+            n,
+            base_linear,
+            rough,
+            metallic,
+            back_tint,
+            mat.emissive_roughness.rgb,
+        );
+        return vec4<f32>(lit, alpha);
+    }
     // Display-space shading lights the stored sRGB values and converts the result.
     let display = (l.params.w & 1u) != 0u;
     let base_rgb = select(target_rgb, stored_rgb, display);
-    let n_raw = normalize(normal);
-    let n = select(-n_raw, n_raw, is_front);
     let view_dir = iletki_light_view_dir(pos_rel, (l.params.w & 2u) != 0u);
     let view_frame = (l.params.w & 4u) != 0u;
     let key_dir = iletki_light_dir(l.key.xyz, view_frame);
@@ -86,16 +102,13 @@ fn shade_mesh_material_custom(
     let key = max(dot(n, key_dir), 0.0) * l.key_color.rgb * l.key_color.w;
     let fill = max(dot(n, fill_dir), 0.0) * l.fill_color.rgb * l.fill_color.w;
     let head = max(dot(n, view_dir), 0.0) * l.key.w;
-    let rough = clamp(mat.emissive_roughness.w, 0.04, 1.0);
     let shininess = exp2(mix(8.0, 2.0, rough));
     let half_v = normalize(key_dir + view_dir);
     let spec_term = pow(max(dot(n, half_v), 0.0), shininess);
-    let metallic = clamp(mat.metallic, 0.0, 1.0);
     // The default specular intensity is 0.07; scale the material's specular model with it.
     let spec_scale = l.sky.w / 0.07;
     let spec_strength = mix(0.07, 0.48, metallic) * mix(1.35, 0.25, rough) * spec_scale;
     let spec_color = mix(vec3<f32>(1.0), base_rgb, metallic) * l.key_color.rgb;
-    let back_tint = select(mat.backface_tint, 1.0, is_front || (mat.flags & 2u) != 0u);
     let diffuse_scale = 1.0 - metallic * 0.65;
     let shade = min(ambient + key + fill + vec3<f32>(head), vec3<f32>(l.ground.w))
         * back_tint * diffuse_scale;

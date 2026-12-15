@@ -1,11 +1,16 @@
-//! Configurable studio lighting for [`crate::Scene3DLayer`].
+//! Configurable studio lighting and opt-in procedural HDR studio IBL for [`crate::Scene3DLayer`].
 //!
 //! [`SceneLighting::default`] is the fixed CAD lighting iletki has always used: a key light, a
 //! fill light, a sky/ground hemisphere, a headlight and a key-light specular highlight. A host
-//! can change any of these to match its own look with [`crate::Scene3DLayer::set_lighting`].
+//! can change any of these to match its own look with [`crate::Scene3DLayer::set_lighting`], or
+//! opt into procedural HDR studio IBL and display tone mapping via
+//! [`crate::Scene3DLayer::set_studio_ibl`].
 //! The default renders exactly as before: the shaders keep the original fixed code path until a
-//! non-default value is set. Leaving or returning to the default recompiles the layer's colour
-//! pipelines once; changes between custom lightings only update a uniform.
+//! non-default lighting or enabled [`StudioIblConfig`] is set. Leaving or returning to the
+//! default recompiles the layer's colour pipelines once; changes between custom lightings or IBL
+//! parameters only update a uniform.
+
+pub use iletki_wgpu::{EnvironmentPreset, ToneMap};
 
 /// Coordinate frame in which [`SceneLighting`] directions (`key_direction`, `fill_direction`,
 /// `up_direction`) are interpreted.
@@ -179,6 +184,153 @@ impl SceneLighting {
     }
 }
 
+/// Opt-in procedural HDR studio image-based lighting (IBL) and display tone mapping for
+/// [`crate::Scene3DLayer`].
+///
+/// Disabled by default (`enabled: false`): the default fixed CAD shading path compiles and runs
+/// with zero extra shader instructions, VRAM, or runtime cost until enabled via
+/// [`crate::Scene3DLayer::set_studio_ibl`]. When enabled, faces combine direct lighting with
+/// energy-conserving multi-scattering procedural environment lighting (using each chunk's
+/// [`crate::Material3D`] roughness and metallic values when present, or [`Self::default_roughness`]
+/// and [`Self::default_metallic`] on plain chunks) followed by the chosen [`ToneMap`] curve.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct StudioIblConfig {
+    /// Enables procedural studio IBL and display tone mapping (`false` by default).
+    pub enabled: bool,
+    /// Procedural HDR environment dome preset ([`EnvironmentPreset::Studio`] by default).
+    pub preset: EnvironmentPreset,
+    /// IBL radiance multiplier (`0.0..=10.0`, default `0.85`).
+    pub intensity: f32,
+    /// Linear camera exposure multiplier before tone mapping (`0.05..=20.0`, default `1.0`).
+    pub exposure: f32,
+    /// Display tone-mapping curve ([`ToneMap::PbrNeutral`] by default to preserve CAD hues).
+    pub tone_map: ToneMap,
+    /// Surface roughness used for plain chunks without a [`crate::Material3D`] (`0.04..=1.0`).
+    pub default_roughness: f32,
+    /// Metallic factor used for plain chunks without a [`crate::Material3D`] (`0.0..=1.0`).
+    pub default_metallic: f32,
+    /// Coordinate frame for the procedural environment hemisphere ([`LightingFrame::World`]).
+    pub frame: LightingFrame,
+}
+
+impl Default for StudioIblConfig {
+    fn default() -> Self {
+        Self::DISABLED
+    }
+}
+
+impl StudioIblConfig {
+    /// Disabled default configuration (zero runtime and compile overhead).
+    pub const DISABLED: Self = Self {
+        enabled: false,
+        preset: EnvironmentPreset::Studio,
+        intensity: 0.85,
+        exposure: 1.0,
+        tone_map: ToneMap::PbrNeutral,
+        default_roughness: 0.45,
+        default_metallic: 0.0,
+        frame: LightingFrame::World,
+    };
+
+    /// Creates an enabled neutral CAD studio IBL configuration with [`ToneMap::PbrNeutral`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            enabled: true,
+            ..Self::DISABLED
+        }
+    }
+
+    /// Sets [`Self::enabled`].
+    #[must_use]
+    pub const fn enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+
+    /// Sets [`Self::preset`].
+    #[must_use]
+    pub const fn preset(mut self, preset: EnvironmentPreset) -> Self {
+        self.preset = preset;
+        self
+    }
+
+    /// Sets [`Self::intensity`].
+    #[must_use]
+    pub const fn intensity(mut self, intensity: f32) -> Self {
+        self.intensity = intensity;
+        self
+    }
+
+    /// Sets [`Self::exposure`].
+    #[must_use]
+    pub const fn exposure(mut self, exposure: f32) -> Self {
+        self.exposure = exposure;
+        self
+    }
+
+    /// Sets [`Self::tone_map`].
+    #[must_use]
+    pub const fn tone_map(mut self, tone_map: ToneMap) -> Self {
+        self.tone_map = tone_map;
+        self
+    }
+
+    /// Sets [`Self::default_roughness`].
+    #[must_use]
+    pub const fn default_roughness(mut self, roughness: f32) -> Self {
+        self.default_roughness = roughness;
+        self
+    }
+
+    /// Sets [`Self::default_metallic`].
+    #[must_use]
+    pub const fn default_metallic(mut self, metallic: f32) -> Self {
+        self.default_metallic = metallic;
+        self
+    }
+
+    /// Sets [`Self::frame`].
+    #[must_use]
+    pub const fn frame(mut self, frame: LightingFrame) -> Self {
+        self.frame = frame;
+        self
+    }
+
+    /// Returns a copy with all non-finite or out-of-range parameters clamped to safe defaults.
+    #[must_use]
+    pub fn sanitized(self) -> Self {
+        let d = Self::DISABLED;
+        Self {
+            enabled: self.enabled,
+            preset: self.preset.sanitized(),
+            intensity: if self.intensity.is_finite() {
+                self.intensity.clamp(0.0, 10.0)
+            } else {
+                d.intensity
+            },
+            exposure: if self.exposure.is_finite() && self.exposure > 0.0 {
+                self.exposure.clamp(0.05, 20.0)
+            } else {
+                d.exposure
+            },
+            tone_map: self.tone_map,
+            default_roughness: if self.default_roughness.is_finite() {
+                self.default_roughness.clamp(0.04, 1.0)
+            } else {
+                d.default_roughness
+            },
+            default_metallic: if self.default_metallic.is_finite() {
+                self.default_metallic.clamp(0.0, 1.0)
+            } else {
+                d.default_metallic
+            },
+            frame: self.frame,
+        }
+    }
+}
+
 /// `@group(3) @binding(0)` uniform mirror of `SceneLighting` in `scene_globals.wgsl`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
@@ -191,6 +343,10 @@ pub(crate) struct LightingGpu {
     ground: [f32; 4],
     up: [f32; 4],
     params: [u32; 4],
+    ibl_zenith_exposure: [f32; 4],
+    ibl_horizon_intensity: [f32; 4],
+    ibl_ground_rough: [f32; 4],
+    ibl_modes: [u32; 4],
 }
 
 fn normalized(v: [f32; 3]) -> [f32; 3] {
@@ -203,16 +359,28 @@ fn normalized(v: [f32; 3]) -> [f32; 3] {
 }
 
 impl LightingGpu {
-    /// Packs sanitized lighting plus the palette length and texture width.
-    pub(crate) fn new(lighting: &SceneLighting, palette_len: u32, palette_width: u32) -> Self {
+    /// Packs sanitized lighting, optional studio IBL, and palette dimensions.
+    pub(crate) fn new(
+        lighting: &SceneLighting,
+        ibl: Option<&StudioIblConfig>,
+        palette_len: u32,
+        palette_width: u32,
+    ) -> Self {
         let l = lighting.sanitized();
-        let custom = l != SceneLighting::DEFAULT;
+        let ibl_cfg = ibl
+            .copied()
+            .unwrap_or(StudioIblConfig::DISABLED)
+            .sanitized();
+        let ibl_enabled = ibl_cfg.enabled;
+        let custom = l != SceneLighting::DEFAULT || ibl_enabled;
         let [kx, ky, kz] = normalized(l.key_direction);
         let [fx, fy, fz] = normalized(l.fill_direction);
         let [ux, uy, uz] = normalized(l.up_direction);
         let scaled = |c: [f32; 3], s: f32| [c[0] * s, c[1] * s, c[2] * s];
         let [sr, sg, sb] = scaled(l.sky_color, l.sky_intensity);
         let [gr, gg, gb] = scaled(l.ground_color, l.ground_intensity);
+        let (zenith, horizon, ground) = ibl_cfg.preset.colors();
+        let metal_q16 = (ibl_cfg.default_metallic * 65_535.0).round() as u32;
         Self {
             key: [kx, ky, kz, l.headlight_intensity],
             fill: [fx, fy, fz, l.specular_power],
@@ -239,6 +407,15 @@ impl LightingGpu {
                     | (u32::from(l.headlight_from_view_axis) << 1)
                     | (u32::from(l.frame == LightingFrame::View) << 2),
             ],
+            ibl_zenith_exposure: [zenith[0], zenith[1], zenith[2], ibl_cfg.exposure],
+            ibl_horizon_intensity: [horizon[0], horizon[1], horizon[2], ibl_cfg.intensity],
+            ibl_ground_rough: [ground[0], ground[1], ground[2], ibl_cfg.default_roughness],
+            ibl_modes: [
+                u32::from(ibl_enabled),
+                ibl_cfg.preset.style_id(),
+                ibl_cfg.tone_map.as_u32(),
+                u32::from(ibl_cfg.frame == LightingFrame::View) | (metal_q16 << 16),
+            ],
         }
     }
 }
@@ -249,9 +426,10 @@ mod tests {
 
     #[test]
     fn default_lighting_is_not_custom_and_hostile_values_fall_back() {
-        let gpu = LightingGpu::new(&SceneLighting::default(), 0, 1);
+        let gpu = LightingGpu::new(&SceneLighting::default(), None, 0, 1);
         assert_eq!(gpu.params[0], 0);
-        assert_eq!(size_of::<LightingGpu>(), 128);
+        assert_eq!(gpu.ibl_modes[0], 0);
+        assert_eq!(size_of::<LightingGpu>(), 192);
         let hostile = SceneLighting {
             key_direction: [0.0, 0.0, 0.0],
             key_intensity: f32::NAN,
@@ -272,6 +450,21 @@ mod tests {
             key_color: [1.0, 0.9, 0.8],
             ..SceneLighting::default()
         };
-        assert_eq!(LightingGpu::new(&warm, 3, 4).params, [1, 3, 4, 0]);
+        assert_eq!(LightingGpu::new(&warm, None, 3, 4).params, [1, 3, 4, 0]);
+
+        let ibl = StudioIblConfig::new()
+            .intensity(f32::NAN)
+            .exposure(-2.0)
+            .default_roughness(0.0)
+            .default_metallic(5.0)
+            .sanitized();
+        assert!(ibl.enabled);
+        assert_eq!(ibl.intensity, StudioIblConfig::DISABLED.intensity);
+        assert_eq!(ibl.exposure, StudioIblConfig::DISABLED.exposure);
+        assert_eq!(ibl.default_roughness, 0.04);
+        assert_eq!(ibl.default_metallic, 1.0);
+        let ibl_gpu = LightingGpu::new(&SceneLighting::default(), Some(&ibl), 0, 1);
+        assert_eq!(ibl_gpu.params[0], 1);
+        assert_eq!(ibl_gpu.ibl_modes[0], 1);
     }
 }

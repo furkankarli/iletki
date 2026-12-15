@@ -16,12 +16,13 @@ pub use iletki_core::*;
 pub use iletki_wgpu as gpu;
 #[cfg(feature = "wgpu")]
 pub use iletki_wgpu::{
-    CAMERA_WGSL, CameraUniformsGpu, DEPTH_FORMAT, DEPTH_STENCIL_FORMAT, DrawOrder, FrameOutput,
-    FrameStats, GpuCullCtx, LayerPlugin, LayerRevision, OUTLINE_MASK_FORMAT, PICK_ID_FORMAT,
-    PaintCtx, PassHookCtx, PassHookMask, PassHookStage, PassTargetDesc, PendingPick,
-    PendingSlotPreview, PrepareCtx, RgbaImage, SELECTION_ID_FORMAT, SelectionPreviewSnapshot,
-    SelectionPreviewStats, SpatialLayerPlugin, UploadTracker, Viewport, ViewportBuilder,
-    ViewportConfig, ViewportError, ViewportHost, ViewportLayer, ViewportLifetime, ViewportPlugin,
+    CAMERA_WGSL, CameraUniformsGpu, DEPTH_FORMAT, DEPTH_STENCIL_FORMAT, DrawOrder,
+    EnvironmentPreset, FrameOutput, FrameStats, GpuCullCtx, LayerPlugin, LayerRevision,
+    OUTLINE_MASK_FORMAT, PICK_ID_FORMAT, PaintCtx, PassHookCtx, PassHookMask, PassHookStage,
+    PassTargetDesc, PendingPick, PendingSlotPreview, PrepareCtx, RgbaImage, SELECTION_ID_FORMAT,
+    STUDIO_IBL_WGSL, SelectionPreviewSnapshot, SelectionPreviewStats, SpatialLayerPlugin,
+    TONEMAP_WGSL, ToneMap, UploadTracker, Viewport, ViewportBuilder, ViewportConfig, ViewportError,
+    ViewportHost, ViewportLayer, ViewportLifetime, ViewportPlugin,
 };
 
 #[cfg(feature = "cad2d")]
@@ -43,8 +44,8 @@ pub use iletki_3d::{
     Grid3DConfig, GridPlane, GroundShadowConfig, GtaoConfig, HiddenEdgeStyle, InfiniteGrid3DLayer,
     Instance3D, InstancedMesh3DLayer, LightingFrame, Material3D, MaterialFlags, MaterialId, Mesh3D,
     PrototypeId, Scene3DLayer, SceneLighting, SceneRayHit, SectionCapColors, SectionCapConfig,
-    SectionCapPattern, SilhouetteConfig, TransformGizmoLayer, Vertex3D, VisualStyle,
-    palette_index_color, triangle_bvh_from_mesh3d,
+    SectionCapPattern, SilhouetteConfig, StudioIblConfig, TransformGizmoLayer, TransparencyMode,
+    Vertex3D, VisualStyle, palette_index_color, triangle_bvh_from_mesh3d,
 };
 
 #[cfg(any(
@@ -72,9 +73,8 @@ pub use iletki_points::{
 pub use iletki_pbr as pbr;
 #[cfg(feature = "pbr")]
 pub use iletki_pbr::{
-    DirectionalLight, EnvironmentPreset, PbrEnvironment, PbrGeometryStats, PbrMaterial,
-    PbrMaterialId, PbrMesh, PbrMeshId, PbrPlugin, PbrScene3DLayer, PbrTexture, PbrTextureId,
-    PbrVertex, ShadowConfig, ToneMap,
+    DirectionalLight, PbrEnvironment, PbrGeometryStats, PbrMaterial, PbrMaterialId, PbrMesh,
+    PbrMeshId, PbrPlugin, PbrScene3DLayer, PbrTexture, PbrTextureId, PbrVertex, ShadowConfig,
 };
 
 #[cfg(feature = "io")]

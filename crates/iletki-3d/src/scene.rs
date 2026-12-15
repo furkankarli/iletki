@@ -14,7 +14,7 @@ use crate::gpu_cull::{
 };
 use crate::ground_shadow::{GroundCaster, GroundShadowConfig, GroundShadows};
 use crate::gtao::{self, GtaoConfig, GtaoPipelines, GtaoUniform, ViewGtaoState, ViewGtaoTargets};
-use crate::lighting::SceneLighting;
+use crate::lighting::{SceneLighting, StudioIblConfig};
 use crate::material::{Material3D, MaterialId, MaterialTable};
 use crate::objects::{
     FaceRanges, OpaqueBundleKey, PickRelation, PickVolume, PreparedObject, SectionGroup,
@@ -179,6 +179,26 @@ impl ChunkOptions {
         self.pick_id = Some(pick_id);
         self
     }
+}
+
+/// Blending strategy used for translucent meshes in [`Scene3DLayer`].
+///
+/// Select with [`Scene3DLayer::set_transparency_mode`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum TransparencyMode {
+    /// Depth-sorted back-to-front alpha blending with depth writes disabled (`depth_write = false`).
+    ///
+    /// Translucent chunks draw in `DrawPhase::Transparent` after opaque geometry (keeping opaque
+    /// depth clean for GTAO and section caps), sorted farthest-to-nearest per viewport with zero
+    /// extra offscreen accumulation targets.
+    #[default]
+    SortedAlpha,
+    /// Weighted Blended Order-Independent Transparency (McGuire & Bavoil) in offscreen
+    /// `Rgba16Float` / `R8Unorm` accumulation targets.
+    ///
+    /// Handles arbitrarily intersecting and overlapping translucent CAD assemblies and X-ray
+    /// mode without per-triangle sorting.
+    Wboit,
 }
 
 /// Identifier of a reusable 3D mesh prototype registered inside [`Scene3DLayer`].
@@ -573,6 +593,7 @@ struct StashedPipelines {
     style: Option<StylePipelines>,
     style_unclipped: Option<StylePipelines>,
     oit: Option<OitPipelines>,
+    sorted_alpha: Option<ScenePipelines>,
 }
 
 struct SceneEnvelope {
@@ -601,10 +622,11 @@ pub struct Scene3DLayer {
     materials: MaterialTable,
     visual_style: VisualStyle,
     diagnostic_view: DiagnosticView,
-    oit_enabled: bool,
+    transparency_mode: TransparencyMode,
     xray_opacity: f32,
     style_pipelines: Option<StylePipelines>,
     oit_pipelines: Option<OitPipelines>,
+    sorted_alpha_pipelines: Option<ScenePipelines>,
     shared_oit_draws: StorageDraws,
     shared_oit_direct: Vec<usize>,
     shared_oit_rev: u64,
@@ -695,6 +717,7 @@ pub struct Scene3DLayer {
     cpu_bvh_enabled: bool,
     cpu_bvh: Option<SceneBvh>,
     lighting: SceneLighting,
+    studio_ibl: Option<StudioIblConfig>,
     palette: ScenePalette,
     globals: Option<SceneGlobalsGpu>,
     #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
@@ -756,10 +779,11 @@ impl Scene3DLayer {
             materials: MaterialTable::new(),
             visual_style: VisualStyle::default(),
             diagnostic_view: DiagnosticView::default(),
-            oit_enabled: false,
+            transparency_mode: TransparencyMode::default(),
             xray_opacity: oit::DEFAULT_XRAY_OPACITY,
             style_pipelines: None,
             oit_pipelines: None,
+            sorted_alpha_pipelines: None,
             shared_oit_draws: StorageDraws::default(),
             shared_oit_direct: Vec::new(),
             shared_oit_rev: 0,
@@ -841,6 +865,7 @@ impl Scene3DLayer {
             cpu_bvh_enabled: false,
             cpu_bvh: None,
             lighting: SceneLighting::DEFAULT,
+            studio_ibl: None,
             palette: ScenePalette::default(),
             globals: None,
             #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
@@ -1614,6 +1639,30 @@ impl Scene3DLayer {
         self.lighting
     }
 
+    /// Enables or disables opt-in procedural HDR studio IBL and display tone mapping.
+    ///
+    /// Pass `None` (or a config with `enabled: false`) to return to the zero-tax fixed CAD
+    /// lighting path. Changing parameters while enabled updates only a small uniform buffer and
+    /// preserves static visibility caches (`LayerRevision::mark_shading`).
+    pub fn set_studio_ibl(&mut self, config: Option<StudioIblConfig>) {
+        let clean = config.map(StudioIblConfig::sanitized).filter(|c| c.enabled);
+        if self.studio_ibl != clean {
+            self.studio_ibl = clean;
+            self.revision.mark_shading();
+        }
+    }
+
+    /// Returns the active opt-in procedural studio IBL configuration, if enabled.
+    #[must_use]
+    pub fn studio_ibl(&self) -> Option<StudioIblConfig> {
+        self.studio_ibl
+    }
+
+    #[inline]
+    fn uses_custom_lighting(&self) -> bool {
+        self.lighting != SceneLighting::DEFAULT || self.studio_ibl.is_some_and(|c| c.enabled)
+    }
+
     /// Replaces the palette used by chunks inserted with [`Self::insert_palette_indexed`].
     ///
     /// Colours are RGBA bytes with the same meaning as [`crate::Vertex3D::color`]. Only the
@@ -1857,6 +1906,9 @@ impl Scene3DLayer {
                 if let Some(oit) = view.oit.as_mut() {
                     oit.active = false;
                     oit.clear_draws();
+                }
+                if let Some(sa) = view.sorted_alpha.as_mut() {
+                    sa.clear();
                 }
             }
             self.revision.mark_static();
@@ -2476,25 +2528,48 @@ impl Scene3DLayer {
         self.diagnostic_view
     }
 
-    /// Enables or disables MSAA-compatible Weighted Blended OIT for vertex-alpha translucent
-    /// geometry (`false` by default for zero-tax opaque baselines).
+    /// Selects the blending strategy used for translucent meshes ([`TransparencyMode::SortedAlpha`]
+    /// by default).
     ///
-    /// Note: per-chunk ghosting (`set_chunk_ghost`), per-chunk opacity (`< 1.0`), translucent
-    /// [`Material3D`] records and [`VisualStyle::XRay`] automatically route through WBOIT when
-    /// active and release OIT targets as soon as they are no longer needed.
-    pub fn set_oit_enabled(&mut self, enabled: bool) {
-        if self.oit_enabled == enabled {
+    /// - [`TransparencyMode::SortedAlpha`]: sorts translucent chunks back-to-front per viewport and
+    ///   renders them in `DrawPhase::Transparent` with `depth_write = false` and double-sided
+    ///   alpha blending (zero offscreen OIT targets).
+    /// - [`TransparencyMode::Wboit`]: renders all translucent meshes through MSAA-compatible
+    ///   Weighted Blended OIT (`Rgba16Float` / `R8Unorm` accumulation).
+    ///
+    /// Per-chunk ghosting (`set_chunk_ghost`), per-chunk opacity (`< 1.0`), and
+    /// [`VisualStyle::XRay`] always engage WBOIT automatically while active.
+    pub fn set_transparency_mode(&mut self, mode: TransparencyMode) {
+        if self.transparency_mode == mode {
             return;
         }
-        self.oit_enabled = enabled;
+        self.transparency_mode = mode;
         self.geometry_revision = self.geometry_revision.wrapping_add(1);
         self.revision.mark_static();
     }
 
-    /// Returns whether Weighted Blended OIT is explicitly enabled for vertex-alpha meshes.
+    /// Returns the active [`TransparencyMode`].
+    #[must_use]
+    pub fn transparency_mode(&self) -> TransparencyMode {
+        self.transparency_mode
+    }
+
+    /// Enables or disables MSAA-compatible Weighted Blended OIT for translucent geometry.
+    ///
+    /// Convenience wrapper around [`Self::set_transparency_mode`]: `true` selects
+    /// [`TransparencyMode::Wboit`]; `false` selects [`TransparencyMode::SortedAlpha`].
+    pub fn set_oit_enabled(&mut self, enabled: bool) {
+        self.set_transparency_mode(if enabled {
+            TransparencyMode::Wboit
+        } else {
+            TransparencyMode::SortedAlpha
+        });
+    }
+
+    /// Returns whether [`TransparencyMode::Wboit`] is currently selected.
     #[must_use]
     pub fn oit_enabled(&self) -> bool {
-        self.oit_enabled
+        self.transparency_mode == TransparencyMode::Wboit
     }
 
     /// Sets the base opacity used in [`VisualStyle::XRay`] mode (clamped to `[0.04, 0.95]`).
@@ -2527,8 +2602,8 @@ impl Scene3DLayer {
     }
 
     #[inline]
-    fn chunk_has_explicit_translucency(chunk: &ChunkEntry, materials: &MaterialTable) -> bool {
-        chunk.ghost || chunk.opacity < 0.999 || materials.is_translucent(chunk.material_id)
+    fn chunk_has_explicit_translucency(chunk: &ChunkEntry) -> bool {
+        chunk.ghost || chunk.opacity < 0.999
     }
 
     fn refresh_translucency_flags(&mut self) -> (bool, bool) {
@@ -2544,7 +2619,7 @@ impl Scene3DLayer {
             if Self::chunk_is_translucent(chunk, &self.materials) {
                 any_tr = true;
             }
-            if Self::chunk_has_explicit_translucency(chunk, &self.materials) {
+            if Self::chunk_has_explicit_translucency(chunk) {
                 explicit_tr = true;
             }
             if any_tr && explicit_tr {
@@ -3272,7 +3347,7 @@ impl Scene3DLayer {
             return self.visible_face_chunks > 0;
         }
         let (any_tr, exp_tr) = self.refresh_translucency_flags();
-        (self.oit_enabled && any_tr) || exp_tr
+        (self.transparency_mode == TransparencyMode::Wboit && any_tr) || exp_tr
     }
 
     #[inline]
@@ -3290,7 +3365,38 @@ impl Scene3DLayer {
             return true;
         }
         let (_, any_tr, exp_tr) = self.translucent_scan_cache;
-        (self.oit_enabled && any_tr) || exp_tr
+        (self.transparency_mode == TransparencyMode::Wboit && any_tr) || exp_tr
+    }
+
+    fn sorted_alpha_active(&mut self) -> bool {
+        if self.draw_order == DrawOrder::Over
+            || self.diagnostic_view.is_active()
+            || matches!(
+                self.visual_style,
+                VisualStyle::Technical | VisualStyle::Wireframe | VisualStyle::XRay
+            )
+            || self.transparency_mode != TransparencyMode::SortedAlpha
+        {
+            return false;
+        }
+        let (any_tr, exp_tr) = self.refresh_translucency_flags();
+        any_tr && !exp_tr
+    }
+
+    #[inline]
+    fn sorted_alpha_active_cached(&self) -> bool {
+        if self.draw_order == DrawOrder::Over
+            || self.diagnostic_view.is_active()
+            || matches!(
+                self.visual_style,
+                VisualStyle::Technical | VisualStyle::Wireframe | VisualStyle::XRay
+            )
+            || self.transparency_mode != TransparencyMode::SortedAlpha
+        {
+            return false;
+        }
+        let (_, any_tr, exp_tr) = self.translucent_scan_cache;
+        any_tr && !exp_tr
     }
 
     /// Configures GPU stencil section caps for solid cross-sections sliced by active camera clip
@@ -3424,11 +3530,23 @@ impl Scene3DLayer {
         }
     }
 
+    #[inline]
+    fn sorted_alpha_pipelines_for_view(&self, view: &ViewObjects) -> Option<&ScenePipelines> {
+        if view.pipelines_id == self.active_pipelines_id {
+            self.sorted_alpha_pipelines.as_ref()
+        } else {
+            self.stashed_pipelines
+                .iter()
+                .find(|entry| entry.id == view.pipelines_id)
+                .and_then(|entry| entry.sorted_alpha.as_ref())
+        }
+    }
+
     fn ensure_pipelines<W>(&mut self, ctx: &PrepareCtx<'_, W>) {
         let want_storage = storage_batch::supports(ctx.device);
         #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
         let want_storage = want_storage && self.profile_storage_transforms;
-        let custom_lighting = self.lighting != SceneLighting::DEFAULT;
+        let custom_lighting = self.uses_custom_lighting();
         let depth_write = self.draw_order != DrawOrder::Under;
         // Wide edges reach this many pixels from their centre line: faces sloping beside them
         // are pushed back that far by their slope ([`crate::shading::face_bias`]).
@@ -3482,6 +3600,7 @@ impl Scene3DLayer {
                     style: self.style_pipelines.take(),
                     style_unclipped: self.style_pipelines_unclipped.take(),
                     oit: self.oit_pipelines.take(),
+                    sorted_alpha: self.sorted_alpha_pipelines.take(),
                 });
             }
             self.active_pipelines_id = matched.id;
@@ -3489,6 +3608,7 @@ impl Scene3DLayer {
             self.style_pipelines = matched.style;
             self.style_pipelines_unclipped = matched.style_unclipped;
             self.oit_pipelines = matched.oit;
+            self.sorted_alpha_pipelines = matched.sorted_alpha;
             return;
         }
         #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
@@ -3506,12 +3626,14 @@ impl Scene3DLayer {
                 style: self.style_pipelines.take(),
                 style_unclipped: self.style_pipelines_unclipped.take(),
                 oit: self.oit_pipelines.take(),
+                sorted_alpha: self.sorted_alpha_pipelines.take(),
             });
         } else {
             self.section_cap_pipelines = None;
             self.style_pipelines = None;
             self.style_pipelines_unclipped = None;
             self.oit_pipelines = None;
+            self.sorted_alpha_pipelines = None;
         }
         self.pipelines_generation = self.pipelines_generation.wrapping_add(1);
         self.active_pipelines_id = self.pipelines_generation;
@@ -4258,6 +4380,409 @@ impl Scene3DLayer {
         }
     }
 
+    fn prepare_sorted_alpha<W>(
+        &mut self,
+        ctx: &PrepareCtx<'_, W>,
+        view_index: usize,
+        use_storage: bool,
+        sorted_alpha_active: bool,
+    ) {
+        if !sorted_alpha_active {
+            if let Some(sa) = self
+                .views
+                .get_mut(view_index)
+                .and_then(|v| v.sorted_alpha.as_mut())
+            {
+                sa.clear();
+            }
+            return;
+        }
+        let Some(primary) = self.pipelines.as_ref() else {
+            return;
+        };
+        let has_custom_materials = self.materials.has_custom_materials();
+        let shared_direct_mat = primary
+            .materials
+            .as_ref()
+            .map(|m| m.direct_material_layout.clone());
+        let shared_storage_mat = primary
+            .materials
+            .as_ref()
+            .and_then(|m| m.storage.as_ref())
+            .map(|s| s.layout.clone());
+        let object_layout = primary.object_layout.clone();
+        let vertex_layout = primary.vertex_layout;
+        let sa_pl = self
+            .sorted_alpha_pipelines
+            .get_or_insert_with(|| primary.new_depth_read_only_sharing_layouts());
+
+        let has_clip_planes = !ctx.camera.clip_planes().is_empty();
+        let use_select = ctx.selection_id_attachment();
+        let view_section_aa = self
+            .views
+            .get(view_index)
+            .is_some_and(|v| v.use_antialiased_section);
+        let cam_pos = ctx.camera.position_3d();
+        let cam_fwd = ctx.camera.forward_3d();
+        let view_proj = ctx.camera.view_proj_relative(ctx.logical_size);
+        let frustum = iletki_core::Frustum::from_view_proj_reverse_z(view_proj);
+        let section_volume =
+            (!ctx.camera.clip_planes().is_empty()).then(|| SectionVolume::new(ctx.camera));
+
+        let Some(view) = self.views.get_mut(view_index) else {
+            return;
+        };
+        let sa = view.ensure_sorted_alpha();
+        sa.clear();
+        sa.use_storage = use_storage;
+
+        for (chunk_idx, entry) in self.chunks.iter().enumerate() {
+            let Some(chunk) = entry else { continue };
+            if !chunk.visible
+                || chunk.vertex_count == 0
+                || !Self::chunk_is_translucent(chunk, &self.materials)
+            {
+                continue;
+            }
+            if chunk.vertex_buf.is_none() {
+                continue;
+            }
+            let placed = chunk.placed_bounds();
+            if chunk.section_bounds_trusted && !placed.is_empty() {
+                let bounds =
+                    Bounds3::from_corners(chunk.origin + placed.min, chunk.origin + placed.max);
+                if !bounds.is_empty() && !frustum.intersects_bounds_world(bounds, cam_pos) {
+                    continue;
+                }
+                let offset = (chunk.origin - cam_pos).to_f32();
+                if section_volume
+                    .as_ref()
+                    .is_some_and(|sv| sv.excludes(placed, offset))
+                {
+                    continue;
+                }
+            }
+            let center = if placed.is_empty() {
+                chunk.origin
+            } else {
+                chunk.origin + (placed.min + placed.max) * 0.5
+            };
+            let dist = (center - cam_pos).dot(cam_fwd);
+            let sort_key = if dist.is_finite() { dist } else { 0.0 };
+            sa.sort_scratch.push((sort_key, chunk_idx));
+        }
+        if sa.sort_scratch.is_empty() {
+            return;
+        }
+        // Sort farthest-to-nearest (descending view-forward depth), deterministic tie-break.
+        sa.sort_scratch
+            .sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+        let mut need_direct = false;
+        let mut need_storage = false;
+        let mut need_repeated = false;
+        let mut need_smooth = false;
+        let mut need_flat = false;
+        let mut has_clip_exempt = false;
+
+        let sorted_indices: Vec<usize> = sa.sort_scratch.iter().map(|&(_, idx)| idx).collect();
+        for chunk_idx in sorted_indices {
+            let Some(Some(chunk)) = self.chunks.get(chunk_idx) else {
+                continue;
+            };
+            let Some(geometry) = chunk.vertex_buf.as_ref() else {
+                continue;
+            };
+            if geometry.is_flat() {
+                need_flat = true;
+            } else {
+                need_smooth = true;
+            }
+            if chunk.clip_exempt {
+                has_clip_exempt = true;
+            }
+            let is_direct = !use_storage || geometry.is_direct();
+            if is_direct {
+                need_direct = true;
+                let draw_idx = sa.direct.len();
+                let uniforms = chunk.object_uniforms((chunk.origin - cam_pos).to_f32());
+                sa.direct.push(PreparedObject {
+                    chunk: chunk_idx,
+                    section_culled: false,
+                    bridge_section_gap: false,
+                    direct_slot: Some(sa.direct_uniforms.len()),
+                    uniforms,
+                });
+                sa.direct_uniforms.push(uniforms);
+                if use_storage {
+                    sa.draws.push_color(geometry, draw_idx, false, false, false);
+                }
+            } else {
+                if geometry.repeats() {
+                    need_repeated = true;
+                } else {
+                    need_storage = true;
+                }
+                sa.draws.push_color(geometry, 0, false, false, true);
+            }
+        }
+        if use_storage {
+            sa.draws.upload_proto_buffers(ctx.device, ctx.queue);
+        }
+        if !sa.direct_uniforms.is_empty() {
+            sa.upload(ctx.device, ctx.queue, &object_layout);
+        }
+        sa.active = true;
+
+        if has_custom_materials {
+            sa_pl.ensure_materials_with_shared_layouts(
+                ctx,
+                use_select,
+                shared_direct_mat.as_ref(),
+                shared_storage_mat.as_ref(),
+            );
+            if need_repeated
+                && let Some(mat_storage) = sa_pl
+                    .materials
+                    .as_mut()
+                    .and_then(|mats| mats.storage.as_mut())
+            {
+                let _depth = crate::shading::depth_write::scope(false);
+                let _bias = crate::shading::face_bias::scope(0);
+                mat_storage.ensure_repeated(ctx, vertex_layout);
+            }
+        }
+        let demand = crate::shading::PipelineDemand {
+            has_clip_planes,
+            antialiased_section: view_section_aa,
+            picking: false,
+            use_select,
+            has_selection: false,
+            has_clip_exempt,
+            need_color_faces: true,
+            need_color_edges: false,
+            need_non_cull_faces: true,
+            need_cull_faces: false,
+            has_smooth_faces: need_smooth,
+            has_flat_faces: need_flat,
+            need_direct_faces: need_direct,
+            need_direct_edges: false,
+            need_direct_pick: false,
+            need_packed_faces: false,
+            need_packed_edges: false,
+            need_packed_pick: false,
+            need_storage_faces: need_storage,
+            need_storage_edges: false,
+            need_storage_pick: false,
+            need_repeated_faces: need_repeated,
+            need_repeated_edges: false,
+            need_repeated_mask: false,
+        };
+        sa_pl.ensure_for_demand(ctx, demand);
+    }
+
+    fn paint_sorted_alpha<W>(&self, pass: &mut wgpu::RenderPass<'_>, ctx: &PaintCtx<'_, W>) {
+        let Some(view) = self
+            .views
+            .iter()
+            .find(|view| view.id == ctx.viewport_id && !view.picking)
+        else {
+            return;
+        };
+        let Some(sa) = view.sorted_alpha.as_ref().filter(|s| s.active) else {
+            return;
+        };
+        let Some(sp) = self.sorted_alpha_pipelines_for_view(view) else {
+            return;
+        };
+        if let Some(globals_bg) = self.view_globals_bg(view) {
+            pass.set_bind_group(3, globals_bg, &[]);
+        }
+        let has_clip_planes = !ctx.camera.clip_planes().is_empty();
+        let aa = view.use_antialiased_section;
+        let use_select = ctx.selection_id_attachment();
+        let use_materials = self.materials.has_custom_materials();
+
+        let (lit, lit_flat) = if use_select {
+            let Some(sel) = &sp.select else {
+                return;
+            };
+            if !has_clip_planes {
+                (sel.lit_unclipped.as_ref(), sel.lit_flat_unclipped.as_ref())
+            } else if aa && sp.section_aa.is_some() {
+                sel.section
+                    .as_ref()
+                    .map_or((None, None), |s| (s.lit.as_ref(), s.lit_flat.as_ref()))
+            } else {
+                (sel.lit.as_ref(), sel.lit_flat.as_ref())
+            }
+        } else if !has_clip_planes {
+            (sp.lit_unclipped.as_ref(), sp.lit_flat_unclipped.as_ref())
+        } else if aa && sp.section_aa.is_some() {
+            sp.section
+                .as_ref()
+                .map_or((None, None), |s| (s.lit.as_ref(), s.lit_flat.as_ref()))
+        } else {
+            (sp.lit.as_ref(), sp.lit_flat.as_ref())
+        };
+        let (lit_unclipped, lit_flat_unclipped) = if use_select {
+            let Some(sel) = &sp.select else {
+                return;
+            };
+            (sel.lit_unclipped.as_ref(), sel.lit_flat_unclipped.as_ref())
+        } else {
+            (sp.lit_unclipped.as_ref(), sp.lit_flat_unclipped.as_ref())
+        };
+        let direct_mat = use_materials
+            .then(|| {
+                let mats = sp.materials.as_ref()?;
+                let set = if use_select {
+                    mats.direct_select.as_ref()?
+                } else {
+                    &mats.direct
+                };
+                let (s, f) = set.select(has_clip_planes, aa, false);
+                Some((s, f, &set.unclipped, set.flat_unclipped.as_ref()))
+            })
+            .flatten();
+
+        let draw_direct = |pass: &mut wgpu::RenderPass<'_>, draw_idx: usize| {
+            let Some(object) = sa.direct.get(draw_idx) else {
+                return;
+            };
+            let Some(Some(chunk)) = self.chunks.get(object.chunk) else {
+                return;
+            };
+            if !chunk.visible {
+                return;
+            }
+            let Some(geometry) = chunk.vertex_buf.as_ref() else {
+                return;
+            };
+            if !sa.bind(pass, draw_idx, sp.dynamic_uniforms) {
+                return;
+            }
+            let is_flat = geometry.is_flat();
+            let exempt = has_clip_planes && chunk.clip_exempt;
+            let custom_mat = chunk.material_id != MaterialId::DEFAULT;
+            if custom_mat
+                && let Some((mat_s, mat_f, mat_u, mat_fu)) = direct_mat
+                && self.materials.bind_direct(pass, chunk.material_id)
+            {
+                let pl = if exempt {
+                    if is_flat {
+                        mat_fu.unwrap_or(mat_u)
+                    } else {
+                        mat_u
+                    }
+                } else if is_flat {
+                    mat_f.unwrap_or(mat_s)
+                } else {
+                    mat_s
+                };
+                pass.set_pipeline(pl);
+            } else {
+                let Some(pl) = (if exempt {
+                    if is_flat {
+                        lit_flat_unclipped.or(lit_unclipped)
+                    } else {
+                        lit_unclipped
+                    }
+                } else if is_flat {
+                    lit_flat.or(lit)
+                } else {
+                    lit
+                }) else {
+                    return;
+                };
+                pass.set_pipeline(pl);
+            }
+            let slot_id = if use_select && chunk.has_picks {
+                u32::try_from(object.chunk.saturating_add(1)).unwrap_or(0)
+            } else {
+                0
+            };
+            geometry.draw_direct_instance(pass, chunk.vertex_count, slot_id);
+        };
+
+        if sa.use_storage {
+            if use_materials
+                && let Some(storage_mat_bg) = view
+                    .storage_binding
+                    .as_ref()
+                    .and_then(StorageViewBinding::material_bind_group)
+                && let Some(mat_storage) = sp.materials.as_ref().and_then(|m| m.storage.as_ref())
+            {
+                let ((color, flat), rep) = if use_select {
+                    mat_storage
+                        .select
+                        .as_ref()
+                        .map_or(((None, None), None), |sel| {
+                            (
+                                sel.select_color(has_clip_planes, aa),
+                                sel.select_repeated(has_clip_planes, aa),
+                            )
+                        })
+                } else {
+                    (
+                        mat_storage.select_color(has_clip_planes, aa),
+                        mat_storage.select_repeated(has_clip_planes, aa),
+                    )
+                };
+                let paint_pipelines = PaintPipelines {
+                    smooth: color.and_then(|c| c.faces.as_ref()),
+                    flat,
+                    repeated_smooth: rep.and_then(|(c, _)| c.and_then(|c| c.faces.as_ref())),
+                    repeated_flat: rep.and_then(|(_, f)| f),
+                    repeated_slots: None,
+                    cull: None,
+                };
+                sa.draws
+                    .paint(pass, storage_mat_bg, &paint_pipelines, false, draw_direct);
+                return;
+            }
+            if let Some(storage_bg) = view
+                .storage_binding
+                .as_ref()
+                .and_then(StorageViewBinding::bind_group)
+            {
+                let ((color, flat), rep) = if use_select {
+                    sp.select
+                        .as_ref()
+                        .and_then(|sel| sel.storage.as_ref())
+                        .map_or(((None, None), None), |st| {
+                            (
+                                st.select_color(has_clip_planes, aa),
+                                st.select_repeated(has_clip_planes, aa),
+                            )
+                        })
+                } else {
+                    sp.storage.as_ref().map_or(((None, None), None), |st| {
+                        (
+                            st.select_color(has_clip_planes, aa),
+                            st.select_repeated(has_clip_planes, aa)
+                                .map(|(c, f, _)| (c, f)),
+                        )
+                    })
+                };
+                let paint_pipelines = PaintPipelines {
+                    smooth: color.and_then(|c| c.faces.as_ref()),
+                    flat,
+                    repeated_smooth: rep.and_then(|(c, _)| c.and_then(|c| c.faces.as_ref())),
+                    repeated_flat: rep.and_then(|(_, f)| f),
+                    repeated_slots: None,
+                    cull: None,
+                };
+                sa.draws
+                    .paint(pass, storage_bg, &paint_pipelines, false, draw_direct);
+                return;
+            }
+        }
+        for draw_idx in 0..sa.direct.len() {
+            draw_direct(pass, draw_idx);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn refresh_opaque_bundle<W>(
         ctx: &PrepareCtx<'_, W>,
@@ -4985,7 +5510,9 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
         if any_selected {
             mask = mask.union(DrawPhaseMask::OUTLINE_MASK);
         }
-        if self.ground_shadow_active() && self.ground_shadows.has_casters() {
+        if (self.ground_shadow_active() && self.ground_shadows.has_casters())
+            || self.sorted_alpha_active_cached()
+        {
             mask = mask.union(DrawPhaseMask::TRANSPARENT);
         }
         mask
@@ -5845,7 +6372,13 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
             p.ensure_unclipped_mask(ctx);
         }
         if let Some(globals) = self.globals.as_mut()
-            && globals.sync(ctx.device, ctx.queue, &self.lighting, &mut self.palette)
+            && globals.sync(
+                ctx.device,
+                ctx.queue,
+                &self.lighting,
+                self.studio_ibl.as_ref(),
+                &mut self.palette,
+            )
         {
             for view in &mut self.views {
                 view.opaque_bundle = None;
@@ -7183,6 +7716,8 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
 
         let picking = ctx.picking_rect_px();
         let oit_active = picking.is_none() && self.oit_active();
+        let sorted_alpha_active = picking.is_none() && !oit_active && self.sorted_alpha_active();
+        let skip_translucent_opaque = oit_active || sorted_alpha_active;
         if picking.is_none() {
             self.prepare_wide_edges(ctx);
         }
@@ -7372,7 +7907,12 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                 let _profile = iletki_wgpu::profiling::scope("scene.gpu_cull_pipelines");
                 pipelines.ensure_hidden(ctx.device, ctx.pipeline_cache());
             }
-            let cull_key = (self.geometry_revision, oit_active, draws_edges, false);
+            let cull_key = (
+                self.geometry_revision,
+                skip_translucent_opaque,
+                draws_edges,
+                false,
+            );
             if self.gpu_cull_built_key != cull_key {
                 #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
                 let _profile = iletki_wgpu::profiling::scope("scene.gpu_cull_scene");
@@ -7389,7 +7929,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                                 return None;
                             }
                             let translucent = Self::chunk_is_translucent(chunk, materials);
-                            let vertex_buf = if oit_active && translucent {
+                            let vertex_buf = if skip_translucent_opaque && translucent {
                                 None
                             } else {
                                 chunk.vertex_buf.as_ref()
@@ -7453,7 +7993,13 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
             let view_globals = view
                 .globals
                 .get_or_insert_with(|| ViewGlobalsGpu::new(ctx.device, globals));
-            if view_globals.sync(ctx.device, ctx.queue, globals, &self.lighting) {
+            if view_globals.sync(
+                ctx.device,
+                ctx.queue,
+                globals,
+                &self.lighting,
+                self.studio_ibl.as_ref(),
+            ) {
                 view.opaque_bundle = None;
             }
         }
@@ -7496,6 +8042,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                 view.contact_shadow_active = cs_active;
             }
             self.prepare_oit(ctx, index, use_storage, oit_active);
+            self.prepare_sorted_alpha(ctx, index, use_storage, sorted_alpha_active);
             if let Some(cfg) = self.ground_shadow
                 && self.draw_order == DrawOrder::Normal
                 && !self.gtao_suppressed()
@@ -7707,8 +8254,9 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                             {
                                 continue;
                             }
-                            let skip_face = oit_active
-                                && (is_xray || Self::chunk_is_translucent(chunk, &self.materials));
+                            let skip_face = (oit_active && is_xray)
+                                || (skip_translucent_opaque
+                                    && Self::chunk_is_translucent(chunk, &self.materials));
                             let face_extra = (!skip_face)
                                 .then(|| {
                                     chunk.vertex_buf.as_ref().filter(|v| {
@@ -7926,8 +8474,9 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                             if chunk.vertex_count == 0 && chunk.edge_count == 0 {
                                 continue;
                             }
-                            let skip_face = oit_active
-                                && (is_xray || Self::chunk_is_translucent(chunk, &self.materials));
+                            let skip_face = (oit_active && is_xray)
+                                || (skip_translucent_opaque
+                                    && Self::chunk_is_translucent(chunk, &self.materials));
                             let face_buf =
                                 (!skip_face).then_some(chunk.vertex_buf.as_ref()).flatten();
                             let edge_buf = chunk.edge_buf.as_ref();
@@ -8000,7 +8549,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                     let bundle_backface_cull = self.backface_culling
                         && ctx.camera.clip_planes().is_empty()
                         && self.open_solid_chunks == 0
-                        && (oit_active || !self.has_translucent_faces);
+                        && (skip_translucent_opaque || !self.has_translucent_faces);
                     let view_pl_id = view.pipelines_id;
                     let view_aa = view.use_antialiased_section;
                     Self::refresh_opaque_bundle(
@@ -8016,7 +8565,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                         view_aa,
                         bundle_backface_cull,
                         bundle_edges,
-                        oit_active,
+                        skip_translucent_opaque,
                         is_xray,
                         uses_style,
                         self.globals.as_ref().map(SceneGlobalsGpu::bind_group),
@@ -8168,8 +8717,9 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                                 opaque_triangles += triangles;
                             }
                         }
-                        let skip_face = oit_active
-                            && (is_xray || Self::chunk_is_translucent(chunk, &self.materials));
+                        let skip_face = (oit_active && is_xray)
+                            || (skip_translucent_opaque
+                                && Self::chunk_is_translucent(chunk, &self.materials));
                         view.has_edges |= chunk.edge_count != 0 && !section_culled;
                         let face_buf = (!skip_face).then_some(chunk.vertex_buf.as_ref()).flatten();
                         let edge_buf = chunk.edge_buf.as_ref();
@@ -8900,8 +9450,9 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                         && !packed_mask);
                 if packed_layout.is_some() {
                     let skip_face = picking.is_none()
-                        && oit_active
-                        && (is_xray || Self::chunk_is_translucent(chunk, &self.materials));
+                        && ((oit_active && is_xray)
+                            || (skip_translucent_opaque
+                                && Self::chunk_is_translucent(chunk, &self.materials)));
                     if !skip_face && let Some(geometry) = &chunk.vertex_buf {
                         let custom_mat =
                             picking.is_none() && chunk.material_id != MaterialId::DEFAULT;
@@ -9495,6 +10046,11 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                     self.ground_shadows.paint(pass, ctx);
                 });
             }
+            if self.sorted_alpha_active_cached() {
+                crate::trace::in_pass(pass, "iletki-3d sorted alpha", |pass| {
+                    self.paint_sorted_alpha(pass, ctx);
+                });
+            }
             return;
         }
         // An overlay layer paints its opaque work in the gizmo pass.
@@ -9608,12 +10164,14 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                 }
                 let draws_edges = self.draws_edges();
                 let oit_active = self.oit_active_cached();
+                let sorted_alpha_active = !oit_active && self.sorted_alpha_active_cached();
+                let skip_translucent_opaque = oit_active || sorted_alpha_active;
                 let is_xray = self.is_xray_active();
                 let use_materials = self.materials.has_custom_materials();
                 let bf_cull = self.backface_culling && !has_clip_planes;
                 let all_closed_cull = bf_cull
                     && self.open_solid_chunks == 0
-                    && (oit_active || !self.has_translucent_faces);
+                    && (skip_translucent_opaque || !self.has_translucent_faces);
                 let direct_mat = use_materials
                     .then(|| {
                         let mats = p.materials.as_ref()?;
@@ -9816,7 +10374,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                         == (draws_edges
                             && !self.wide_visible_ready()
                             && !self.defer_edges_to_post_opaque())
-                    && bundle_key.oit_active == oit_active
+                    && bundle_key.oit_active == skip_translucent_opaque
                 {
                     pass.execute_bundles(std::iter::once(bundle));
                     // Restore @group(0) so subsequent layers in the same pass keep camera bindings.
@@ -9931,8 +10489,9 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                                 return;
                             }
                             if !edges
-                                && oit_active
-                                && (is_xray || Self::chunk_is_translucent(chunk, &self.materials))
+                                && ((oit_active && is_xray)
+                                    || (skip_translucent_opaque
+                                        && Self::chunk_is_translucent(chunk, &self.materials)))
                             {
                                 return;
                             }

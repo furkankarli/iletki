@@ -533,10 +533,14 @@ impl ModePipelines {
     fn ensure_base_src(&mut self) {
         if self.base_src.is_none() {
             let raw_pbr = include_str!("shaders/pbr3d.wgsl");
+            let tonemap = iletki_wgpu::TONEMAP_WGSL;
+            let studio_ibl = iletki_wgpu::STUDIO_IBL_WGSL;
             self.base_src = Some(if self.is_storage {
-                format!("{CAMERA_WGSL}\n{Q32_SUB_WGSL}\n{raw_pbr}\n{STORAGE_VS_SUFFIX}")
+                format!(
+                    "{CAMERA_WGSL}\n{Q32_SUB_WGSL}\n{tonemap}\n{studio_ibl}\n{raw_pbr}\n{STORAGE_VS_SUFFIX}"
+                )
             } else {
-                format!("{CAMERA_WGSL}\n{raw_pbr}\n{UNIFORM_VS_SUFFIX}")
+                format!("{CAMERA_WGSL}\n{tonemap}\n{studio_ibl}\n{raw_pbr}\n{UNIFORM_VS_SUFFIX}")
             });
         }
     }

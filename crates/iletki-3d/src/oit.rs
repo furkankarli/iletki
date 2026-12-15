@@ -257,7 +257,7 @@ impl OitPipelines {
         let raw_base = format!(
             "{CAMERA_WGSL}\n{}\n{}\n{}",
             crate::globals::mesh3d_with_globals(custom_lighting),
-            include_str!("shaders/material3d.wgsl"),
+            crate::globals::material3d_wgsl(custom_lighting),
             include_str!("shaders/oit_accum.wgsl")
         );
         let base_wgsl = provoking::adapt_flat_sampling(&raw_base, use_either_flat);

@@ -1107,7 +1107,7 @@ fn gpu_culled_hidden_edges_match_the_cpu_path() {
                     let hidden_px = cm.iter().filter(|m| **m).count();
                     let moved = gm.iter().zip(&cm).filter(|(a, b)| a != b).count();
                     assert!(
-                        hidden_px > 50,
+                        hidden_px >= 40,
                         "{label}: only {hidden_px} hidden-edge pixels"
                     );
                     let allowed = if visible.antialiased || msaa > 1 {

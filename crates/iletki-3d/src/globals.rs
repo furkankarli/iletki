@@ -4,8 +4,8 @@
 //! Only colour pipelines bind `@group(3)`. Updating the lighting or a palette entry writes a
 //! uniform or a few texels; vertex buffers are never touched.
 
-use crate::lighting::{LightingGpu, SceneLighting};
-use iletki_wgpu::wgpu;
+use crate::lighting::{LightingGpu, SceneLighting, StudioIblConfig};
+use iletki_wgpu::{STUDIO_IBL_WGSL, TONEMAP_WGSL, wgpu};
 use std::ops::Range;
 use std::sync::LazyLock;
 
@@ -24,10 +24,15 @@ const MESH3D_WITH_STUB_RAW: &str = concat!(
     "\n",
     include_str!("shaders/mesh3d.wgsl")
 );
+const MATERIAL3D_RAW: &str = include_str!("shaders/material3d.wgsl");
 
 const CUSTOM_MESH_BRANCH: &str = "    if (iletki_lighting_is_custom()) {\n        return shade_mesh_custom(pos_rel, normal, color, is_front);\n    }\n";
 const CUSTOM_MESH_FN_START: &str = "\nfn shade_mesh_custom(";
 const CUSTOM_MESH_FN_END: &str = "\n@fragment\nfn fs_lit(";
+
+const CUSTOM_MAT_BRANCH_START: &str = "    if (iletki_lighting_is_custom()) {\n";
+const CUSTOM_MAT_BRANCH_END: &str = "    }\n    let n_raw = normalize(normal);";
+const CUSTOM_MAT_FN_START: &str = "\n// Host-configured lighting";
 
 fn strip_custom_mesh_lighting(src: &str) -> String {
     let without_branch = src.replacen(CUSTOM_MESH_BRANCH, "", 1);
@@ -43,26 +48,60 @@ fn strip_custom_mesh_lighting(src: &str) -> String {
     without_branch
 }
 
+fn strip_custom_material_lighting(src: &str) -> String {
+    let without_branch = if let Some((head, tail)) = src.split_once(CUSTOM_MAT_BRANCH_START)
+        && let Some((_, rest)) = tail.split_once(CUSTOM_MAT_BRANCH_END)
+    {
+        format!("{head}    let n_raw = normalize(normal);{rest}")
+    } else {
+        src.to_string()
+    };
+    if let Some((head, _)) = without_branch.split_once(CUSTOM_MAT_FN_START) {
+        head.to_string()
+    } else {
+        without_branch
+    }
+}
+
+static MESH3D_WITH_GLOBALS_CUSTOM: LazyLock<String> =
+    LazyLock::new(|| format!("{TONEMAP_WGSL}\n{STUDIO_IBL_WGSL}\n{MESH3D_WITH_GLOBALS}"));
+
 static MESH3D_WITH_GLOBALS_FIXED: LazyLock<String> = LazyLock::new(|| {
     strip_custom_mesh_lighting(&MESH3D_WITH_GLOBALS.replace(
         "    return scene_lighting.params.x != 0u;",
         "    return false;",
     ))
+    .replace(
+        "    return scene_lighting.ibl_modes.x != 0u;",
+        "    return false;",
+    )
 });
 
 static MESH3D_WITH_STUB_FIXED: LazyLock<String> =
     LazyLock::new(|| strip_custom_mesh_lighting(MESH3D_WITH_STUB_RAW));
 
+static MATERIAL3D_FIXED: LazyLock<String> =
+    LazyLock::new(|| strip_custom_material_lighting(MATERIAL3D_RAW));
+
 /// `mesh3d.wgsl` with the bound scene globals (colour pipelines that bind `@group(3)`).
 ///
 /// With `custom_lighting == false` the lighting test is the literal `false` and the custom
-/// `shade_mesh_custom` branch/function is omitted so drivers compile the minimal original
-/// fixed shading code without reading the lighting uniform.
+/// `shade_mesh_custom` / IBL / tone-mapping functions are omitted so drivers compile the minimal
+/// original fixed shading code without reading the lighting uniform.
 pub(crate) fn mesh3d_with_globals(custom_lighting: bool) -> &'static str {
     if custom_lighting {
-        MESH3D_WITH_GLOBALS
+        MESH3D_WITH_GLOBALS_CUSTOM.as_str()
     } else {
         MESH3D_WITH_GLOBALS_FIXED.as_str()
+    }
+}
+
+/// `material3d.wgsl` matching `custom_lighting`: omits custom lighting / IBL code when `false`.
+pub(crate) fn material3d_wgsl(custom_lighting: bool) -> &'static str {
+    if custom_lighting {
+        MATERIAL3D_RAW
+    } else {
+        MATERIAL3D_FIXED.as_str()
     }
 }
 
@@ -182,6 +221,7 @@ impl ViewGlobalsGpu {
         queue: &wgpu::Queue,
         globals: &SceneGlobalsGpu,
         lighting: &SceneLighting,
+        ibl: Option<&StudioIblConfig>,
     ) -> bool {
         let mut rebound = false;
         if self.palette_gen != globals.palette_gen {
@@ -194,7 +234,7 @@ impl ViewGlobalsGpu {
             self.palette_gen = globals.palette_gen;
             rebound = true;
         }
-        let gpu = LightingGpu::new(lighting, globals.palette_len, globals.palette_dims[0]);
+        let gpu = LightingGpu::new(lighting, ibl, globals.palette_len, globals.palette_dims[0]);
         if self.uploaded_lighting != Some(gpu) {
             queue.write_buffer(&self.lighting_buf, 0, bytemuck::bytes_of(&gpu));
             self.uploaded_lighting = Some(gpu);
@@ -323,6 +363,7 @@ impl SceneGlobalsGpu {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         lighting: &SceneLighting,
+        ibl: Option<&StudioIblConfig>,
         palette: &mut ScenePalette,
     ) -> bool {
         let mut rebound = false;
@@ -382,7 +423,7 @@ impl SceneGlobalsGpu {
         }
         let len = u32::try_from(palette.len().min(capacity)).unwrap_or(u32::MAX);
         self.palette_len = len;
-        let gpu = LightingGpu::new(lighting, len, self.palette_dims[0]);
+        let gpu = LightingGpu::new(lighting, ibl, len, self.palette_dims[0]);
         if self.uploaded_lighting != Some(gpu) {
             queue.write_buffer(&self.lighting_buf, 0, bytemuck::bytes_of(&gpu));
             self.uploaded_lighting = Some(gpu);

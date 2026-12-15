@@ -218,6 +218,22 @@ fn shade_mesh_custom(
     let l = iletki_lighting();
     let n_raw = normalize(normal);
     let n = select(-n_raw, n_raw, is_front);
+    let back_tint = select(l.up.w, 1.0, is_front);
+    if (iletki_ibl_enabled()) {
+        let base_linear = iletki_srgb_to_linear(color.rgb);
+        let default_rough = l.ibl_ground_rough.w;
+        let default_metal = f32(l.ibl_modes.w >> 16u) / 65535.0;
+        let lit = iletki_shade_studio_ibl(
+            pos_rel,
+            n,
+            base_linear,
+            default_rough,
+            default_metal,
+            back_tint,
+            vec3<f32>(0.0),
+        );
+        return vec4<f32>(lit, color.a);
+    }
     let view_dir = iletki_light_view_dir(pos_rel, (l.params.w & 2u) != 0u);
     let view_frame = (l.params.w & 4u) != 0u;
     let key_dir = iletki_light_dir(l.key.xyz, view_frame);
@@ -229,7 +245,6 @@ fn shade_mesh_custom(
     let head = max(dot(n, view_dir), 0.0) * l.key.w;
     let half_v = normalize(key_dir + view_dir);
     let spec = pow(max(dot(n, half_v), 0.0), l.fill.w) * l.sky.w;
-    let back_tint = select(l.up.w, 1.0, is_front);
     let shade = min(ambient + key + fill + vec3<f32>(head), vec3<f32>(l.ground.w)) * back_tint;
     if ((l.params.w & 1u) != 0u) {
         // Display-space shading: light the stored sRGB values, then convert for the target.
@@ -239,6 +254,80 @@ fn shade_mesh_custom(
     let base_rgb = iletki_color_to_target(color.rgb);
     let lit = base_rgb * shade + l.key_color.rgb * (spec * back_tint);
     return vec4<f32>(lit, color.a);
+}
+
+fn iletki_shade_studio_ibl(
+    pos_rel: vec3<f32>,
+    n: vec3<f32>,
+    base_linear: vec3<f32>,
+    roughness: f32,
+    metallic: f32,
+    back_tint: f32,
+    emissive: vec3<f32>,
+) -> vec3<f32> {
+    let l = iletki_lighting();
+    let view_dir = iletki_light_view_dir(pos_rel, (l.params.w & 2u) != 0u);
+    let view_frame = (l.params.w & 4u) != 0u;
+    let ibl_view_frame = (l.ibl_modes.w & 1u) != 0u;
+    let key_dir = iletki_light_dir(l.key.xyz, view_frame);
+    let fill_dir = iletki_light_dir(l.fill.xyz, view_frame);
+    let up_dir = iletki_light_dir(l.up.xyz, ibl_view_frame);
+
+    let rough = clamp(roughness, 0.04, 1.0);
+    let metal = clamp(metallic, 0.0, 1.0);
+    let n_dot_v = max(dot(n, view_dir), 1e-4);
+    let f0 = mix(vec3<f32>(0.04), base_linear, metal);
+    let ibl_w = iletki_ibl_multi_scatter(f0, rough, n_dot_v, metal);
+
+    let r_dir = reflect(-view_dir, n);
+    let irradiance = iletki_sample_procedural_env(
+        n,
+        1.0,
+        up_dir,
+        l.ibl_zenith_exposure.xyz,
+        l.ibl_horizon_intensity.xyz,
+        l.ibl_ground_rough.xyz,
+        l.ibl_modes.y,
+        key_dir,
+        l.key_color.rgb,
+    );
+    let prefiltered = iletki_sample_procedural_env(
+        r_dir,
+        rough,
+        up_dir,
+        l.ibl_zenith_exposure.xyz,
+        l.ibl_horizon_intensity.xyz,
+        l.ibl_ground_rough.xyz,
+        l.ibl_modes.y,
+        key_dir,
+        l.key_color.rgb,
+    );
+    let ibl = (ibl_w.diff_weight * base_linear * irradiance + prefiltered * ibl_w.spec_weight)
+        * l.ibl_horizon_intensity.w;
+
+    let key_ndotl = max(dot(n, key_dir), 0.0);
+    let fill_ndotl = max(dot(n, fill_dir), 0.0);
+    let head_ndotl = max(dot(n, view_dir), 0.0);
+    let direct_diff = ibl_w.diff_weight * base_linear
+        * (l.key_color.rgb * (key_ndotl * l.key_color.w)
+            + l.fill_color.rgb * (fill_ndotl * l.fill_color.w)
+            + vec3<f32>(head_ndotl * l.key.w));
+    let half_v = normalize(key_dir + view_dir);
+    let n_dot_h = max(dot(n, half_v), 0.0);
+    let alpha_r = rough * rough;
+    let a2 = alpha_r * alpha_r;
+    let d_den = (n_dot_h * n_dot_h) * (a2 - 1.0) + 1.0;
+    let d_ggx = a2 / (3.14159265 * max(d_den * d_den, 1e-6));
+    let direct_spec = ibl_w.spec_weight * l.key_color.rgb
+        * (d_ggx * 0.25 * key_ndotl * l.key_color.w);
+
+    let hdr = (ibl + direct_diff + direct_spec) * back_tint + emissive;
+    let ldr_linear = iletki_apply_tonemap(hdr, l.ibl_zenith_exposure.w, l.ibl_modes.z);
+    return select(
+        iletki_linear_to_srgb(ldr_linear),
+        ldr_linear,
+        (iletki_camera.flags & 8u) != 0u,
+    );
 }
 
 @fragment

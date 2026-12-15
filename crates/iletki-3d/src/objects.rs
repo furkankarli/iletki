@@ -140,6 +140,128 @@ struct UniformPage {
     bind_group: wgpu::BindGroup,
 }
 
+pub(crate) struct SortedAlphaState {
+    pub(crate) active: bool,
+    pub(crate) use_storage: bool,
+    pub(crate) draws: StorageDraws,
+    pub(crate) direct: Vec<PreparedObject>,
+    pub(crate) direct_uniforms: Vec<ObjectUniforms>,
+    pub(crate) sort_scratch: Vec<(f64, usize)>,
+    pages: Vec<UniformPage>,
+    staging: Vec<u8>,
+    stride: usize,
+    slots_per_page: usize,
+}
+
+impl SortedAlphaState {
+    pub(crate) fn new(stride: usize, slots_per_page: usize) -> Self {
+        Self {
+            active: false,
+            use_storage: false,
+            draws: StorageDraws::default(),
+            direct: Vec::new(),
+            direct_uniforms: Vec::new(),
+            sort_scratch: Vec::new(),
+            pages: Vec::new(),
+            staging: Vec::new(),
+            stride,
+            slots_per_page,
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.active = false;
+        self.draws.clear();
+        self.direct.clear();
+        self.direct_uniforms.clear();
+        self.sort_scratch.clear();
+    }
+
+    pub(crate) fn upload(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layout: &wgpu::BindGroupLayout,
+    ) {
+        for (index, objects) in self.direct_uniforms.chunks(self.slots_per_page).enumerate() {
+            let bytes_for = |slots: usize| (slots.saturating_sub(1)) * self.stride + OBJECT_BYTES;
+            let page = match self.pages.get(index) {
+                Some(page) if page.capacity >= objects.len() => page,
+                _ => {
+                    let capacity = objects.len().next_power_of_two().min(self.slots_per_page);
+                    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("iletki-3d sorted alpha uniform page"),
+                        size: bytes_for(capacity) as u64,
+                        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
+                    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("iletki-3d sorted alpha uniform binding"),
+                        layout,
+                        entries: &[wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &buffer,
+                                offset: 0,
+                                size: NonZeroU64::new(OBJECT_BYTES as u64),
+                            }),
+                        }],
+                    });
+                    let page = UniformPage {
+                        capacity,
+                        buffer,
+                        bind_group,
+                    };
+                    if let Some(slot) = self.pages.get_mut(index) {
+                        *slot = page;
+                        slot
+                    } else {
+                        self.pages.push(page);
+                        let Some(page) = self.pages.last() else {
+                            continue;
+                        };
+                        page
+                    }
+                }
+            };
+            let bytes = if let [only] = objects {
+                bytemuck::bytes_of(only)
+            } else {
+                self.staging.resize(bytes_for(objects.len()), 0);
+                for (slot, obj) in self.staging.chunks_mut(self.stride).zip(objects) {
+                    if let Some(payload) = slot.get_mut(..OBJECT_BYTES) {
+                        payload.copy_from_slice(bytemuck::bytes_of(obj));
+                    }
+                }
+                &self.staging
+            };
+            queue.write_buffer(&page.buffer, 0, bytes);
+        }
+    }
+
+    pub(crate) fn bind(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        draw_index: usize,
+        dynamic: bool,
+    ) -> bool {
+        let Some(slot) = self.direct.get(draw_index).and_then(|o| o.direct_slot) else {
+            return false;
+        };
+        let page_index = slot / self.slots_per_page;
+        let offset = ((slot % self.slots_per_page) * self.stride) as u32;
+        let Some(page) = self.pages.get(page_index) else {
+            return false;
+        };
+        if dynamic {
+            pass.set_bind_group(1, &page.bind_group, &[offset]);
+        } else {
+            pass.set_bind_group(1, &page.bind_group, &[]);
+        }
+        true
+    }
+}
+
 pub(crate) struct ViewObjects {
     pub(crate) id: ViewportId,
     pub(crate) picking: bool,
@@ -165,6 +287,7 @@ pub(crate) struct ViewObjects {
     pub(crate) section_caps: Option<ViewSectionCaps>,
     pub(crate) hidden_edges: Option<crate::wide_edges::ViewHiddenEdgeTargets>,
     pub(crate) oit: Option<ViewOitState>,
+    pub(crate) sorted_alpha: Option<SortedAlphaState>,
     pub(crate) gtao: Option<ViewGtaoState>,
     pub(crate) silhouette_active: bool,
     pub(crate) contact_shadow_active: bool,
@@ -213,6 +336,7 @@ impl ViewObjects {
             section_caps: None,
             hidden_edges: None,
             oit: None,
+            sorted_alpha: None,
             gtao: None,
             silhouette_active: false,
             contact_shadow_active: false,
@@ -227,11 +351,19 @@ impl ViewObjects {
 
     /// Releases bind groups and caches tied to a superseded [`crate::shading::ScenePipelines`]
     /// layout so switching pipeline configurations never forces a full `views.clear()`.
+    pub(crate) fn ensure_sorted_alpha(&mut self) -> &mut SortedAlphaState {
+        let stride = self.stride;
+        let slots = self.slots_per_page;
+        self.sorted_alpha
+            .get_or_insert_with(|| SortedAlphaState::new(stride, slots))
+    }
+
     pub(crate) fn reset_pipeline_bindings(&mut self, pipelines_id: u64) {
         self.pipelines_id = pipelines_id;
         self.storage_binding = None;
         self.section_caps = None;
         self.oit = None;
+        self.sorted_alpha = None;
         self.style_uniform = None;
         self.opaque_bundle = None;
         self.outline_bounds = OutlineBounds::default();

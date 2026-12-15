@@ -16,6 +16,7 @@
 
 mod blit;
 pub mod cull;
+pub mod environment;
 pub mod error;
 mod hiz;
 pub mod host;
@@ -31,6 +32,7 @@ pub mod target;
 mod trace;
 pub mod uniforms;
 
+pub use environment::{EnvironmentPreset, STUDIO_IBL_WGSL, TONEMAP_WGSL, ToneMap};
 pub use error::ViewportError;
 pub use host::{FrameOutput, FrameStats, PassTargetDesc, PendingPick, RgbaImage, ViewportHost};
 pub use layer::{

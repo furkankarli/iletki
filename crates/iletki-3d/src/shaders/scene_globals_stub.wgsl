@@ -9,9 +9,17 @@ struct SceneLighting {
     ground: vec4<f32>,
     up: vec4<f32>,
     params: vec4<u32>,
+    ibl_zenith_exposure: vec4<f32>,
+    ibl_horizon_intensity: vec4<f32>,
+    ibl_ground_rough: vec4<f32>,
+    ibl_modes: vec4<u32>,
 };
 
 fn iletki_lighting_is_custom() -> bool {
+    return false;
+}
+
+fn iletki_ibl_enabled() -> bool {
     return false;
 }
 
@@ -25,6 +33,10 @@ fn iletki_lighting() -> SceneLighting {
         vec4<f32>(0.22, 0.22, 0.22, 1.05),
         vec4<f32>(0.0, 0.0, 1.0, 0.72),
         vec4<u32>(0u, 0u, 1u, 0u),
+        vec4<f32>(0.95, 0.98, 1.05, 1.0),
+        vec4<f32>(0.55, 0.58, 0.62, 0.85),
+        vec4<f32>(0.22, 0.21, 0.20, 0.45),
+        vec4<u32>(0u, 0u, 2u, 0u),
     );
 }
 

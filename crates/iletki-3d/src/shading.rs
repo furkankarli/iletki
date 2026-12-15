@@ -1673,6 +1673,36 @@ impl PackedPipelines {
         }
     }
 
+    fn new_lazy_sharing_layouts(&self) -> Self {
+        Self {
+            layout: self.layout.clone(),
+            storage: self.storage,
+            pick_supported: self.pick_supported,
+            section_aa: self.section_aa,
+            base: ColorPipelines::default(),
+            unclipped: ColorPipelines::default(),
+            unclipped_cull: None,
+            flat_base: None,
+            flat_unclipped: None,
+            flat_unclipped_cull: None,
+            section: None,
+            flat_section: None,
+            pipeline_layout: self.pipeline_layout.clone(),
+            source_wgsl: None,
+            flat_source_wgsl: None,
+            shader: None,
+            flat_shader: None,
+            section_shader: None,
+            flat_section_shader: None,
+            repeated: None,
+            pick: None,
+            pick_unclipped: None,
+            mask: None,
+            multisampled_mask: None,
+            section_mask: None,
+        }
+    }
+
     fn face_entry(
         storage: bool,
         section: Option<SectionAa>,
@@ -2872,6 +2902,58 @@ impl ScenePipelines {
         }
     }
 
+    /// Creates a lazy depth-read-only (`depth_write = false`, `face_bias = 0`) sibling sharing
+    /// every `@group(1)`/`@group(3)` bind group layout with `self` for sorted alpha blending.
+    pub(crate) fn new_depth_read_only_sharing_layouts(&self) -> Self {
+        Self {
+            format: self.format,
+            depth_format: self.depth_format,
+            msaa: self.msaa,
+            vertex_layout: self.vertex_layout,
+            flat_support: self.flat_support,
+            use_either: self.use_either,
+            section_aa: self.section_aa,
+            object_layout: self.object_layout.clone(),
+            globals_layout: self.globals_layout.clone(),
+            custom_lighting: self.custom_lighting,
+            depth_write: false,
+            face_bias: 0,
+            wide_edges_supported: self.wide_edges_supported,
+            pipeline_layout: self.pipeline_layout.clone(),
+            unclipped_mask: None,
+            dynamic_uniforms: self.dynamic_uniforms,
+            base_wgsl: None,
+            flat_wgsl: None,
+            direct_shader: None,
+            direct_flat_shader: None,
+            direct_section_shader: None,
+            direct_flat_section_shader: None,
+            lit: None,
+            lit_unclipped: None,
+            lit_unclipped_cull: None,
+            lit_flat: None,
+            lit_flat_unclipped: None,
+            lit_flat_unclipped_cull: None,
+            packed: self
+                .packed
+                .as_ref()
+                .map(PackedPipelines::new_lazy_sharing_layouts),
+            storage: self
+                .storage
+                .as_ref()
+                .map(PackedPipelines::new_lazy_sharing_layouts),
+            select: None,
+            materials: None,
+            section: None,
+            edge: None,
+            edge_unclipped: None,
+            mask: None,
+            multisampled_mask: None,
+            pick: None,
+            pick_unclipped: None,
+        }
+    }
+
     fn ensure_base_wgsl(&mut self) {
         if self.base_wgsl.is_none() {
             let custom_lighting = self.custom_lighting;
@@ -3780,6 +3862,16 @@ impl ScenePipelines {
     /// SSBO, plus MRT selection variants when requested). Never called while only default material
     /// `0` is in use.
     pub(crate) fn ensure_materials<W>(&mut self, ctx: &PrepareCtx<'_, W>, need_select: bool) {
+        self.ensure_materials_with_shared_layouts(ctx, need_select, None, None);
+    }
+
+    pub(crate) fn ensure_materials_with_shared_layouts<W>(
+        &mut self,
+        ctx: &PrepareCtx<'_, W>,
+        need_select: bool,
+        shared_direct_mat: Option<&wgpu::BindGroupLayout>,
+        shared_storage_mat: Option<&wgpu::BindGroupLayout>,
+    ) {
         let _depth = depth_write::scope(self.depth_write);
         let _bias = face_bias::scope(self.face_bias);
         let section_aa = SectionAa::for_viewport(ctx);
@@ -3792,8 +3884,9 @@ impl ScenePipelines {
             .is_none_or(|m| section_aa.is_some() && m.direct.section.is_none());
 
         if need_build {
-            let direct_material_layout =
-                material::direct_bind_layout(ctx.device, self.dynamic_uniforms);
+            let direct_material_layout = shared_direct_mat
+                .cloned()
+                .unwrap_or_else(|| material::direct_bind_layout(ctx.device, self.dynamic_uniforms));
             let direct_pipeline_layout =
                 ctx.device
                     .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -3810,7 +3903,7 @@ impl ScenePipelines {
                 &format!(
                     "{CAMERA_WGSL}\n{}\n{}\n{}",
                     crate::globals::mesh3d_with_globals(self.custom_lighting),
-                    include_str!("shaders/material3d.wgsl"),
+                    crate::globals::material3d_wgsl(self.custom_lighting),
                     include_str!("shaders/mesh3d_material_direct.wgsl")
                 ),
                 use_either,
@@ -3955,7 +4048,9 @@ impl ScenePipelines {
             };
 
             let storage = self.storage.is_some().then(|| {
-                let layout = storage_batch::bind_layout_with_materials(ctx.device);
+                let layout = shared_storage_mat
+                    .cloned()
+                    .unwrap_or_else(|| storage_batch::bind_layout_with_materials(ctx.device));
                 let pipeline_layout =
                     ctx.device
                         .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -3972,7 +4067,7 @@ impl ScenePipelines {
                     &format!(
                         "{CAMERA_WGSL}\n{}\n{}\n{}\n{}",
                         crate::globals::mesh3d_with_globals(self.custom_lighting),
-                        include_str!("shaders/material3d.wgsl"),
+                        crate::globals::material3d_wgsl(self.custom_lighting),
                         crate::storage_batch::storage_wgsl(),
                         include_str!("shaders/mesh3d_material_storage.wgsl")
                     ),
@@ -4138,7 +4233,7 @@ impl ScenePipelines {
                 &format!(
                     "{CAMERA_WGSL}\n{}\n{}\n{}\n{}\n{}",
                     crate::globals::mesh3d_with_globals(self.custom_lighting),
-                    include_str!("shaders/material3d.wgsl"),
+                    crate::globals::material3d_wgsl(self.custom_lighting),
                     include_str!("shaders/mesh3d_select.wgsl"),
                     include_str!("shaders/mesh3d_material_direct.wgsl"),
                     include_str!("shaders/mesh3d_material_direct_select.wgsl")
@@ -4293,7 +4388,7 @@ impl ScenePipelines {
                 &format!(
                     "{CAMERA_WGSL}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
                     crate::globals::mesh3d_with_globals(self.custom_lighting),
-                    include_str!("shaders/material3d.wgsl"),
+                    crate::globals::material3d_wgsl(self.custom_lighting),
                     include_str!("shaders/mesh3d_select.wgsl"),
                     crate::storage_batch::storage_wgsl(),
                     include_str!("shaders/mesh3d_storage_select.wgsl"),
