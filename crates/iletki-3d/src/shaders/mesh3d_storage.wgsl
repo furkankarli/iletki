@@ -76,6 +76,25 @@ fn vs_pick_storage(
 }
 
 @vertex
+fn vs_pick_storage_composed(
+    @location(0) position: vec3<f32>,
+    @location(3) slot: u32,
+    @location(4) inst_id: vec2<u32>,
+    @location(5) vert_id: vec2<u32>,
+) -> PickOut {
+    let st = load_storage_transform(slot);
+    let composed = vec2<u32>(
+        inst_id.x,
+        (inst_id.y & 0xFFFF0000u) | ((inst_id.y + vert_id.y) & 0xFFFFu),
+    );
+    var out = pick_vertex(position, st.placement, composed);
+    if (!st.visible) {
+        out.clip_pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+    }
+    return out;
+}
+
+@vertex
 fn vs_mask_storage(@location(0) position: vec3<f32>, @location(3) slot: u32) -> MaskOut {
     let st = load_storage_transform(slot);
     var out = mask_vertex_pos(position, st.placement);

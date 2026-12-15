@@ -56,7 +56,7 @@ pub use gtao::GtaoConfig;
 pub use instanced::{Instance3D, InstancedMesh3DLayer};
 pub use lighting::{LightingFrame, SceneLighting};
 pub use material::{Material3D, MaterialFlags, MaterialId};
-pub use scene::{Chunk3DId, ChunkOptions, Scene3DLayer};
+pub use scene::{Chunk3DId, ChunkOptions, PrototypeId, Scene3DLayer};
 pub use section_cap::{SectionCapColors, SectionCapConfig, SectionCapPattern};
 pub use silhouette::SilhouetteConfig;
 pub use style::{DiagnosticView, EdgeDash, EdgeStyle, HiddenEdgeStyle, VisualStyle};

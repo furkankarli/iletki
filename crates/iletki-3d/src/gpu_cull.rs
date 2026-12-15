@@ -923,7 +923,7 @@ pub(crate) fn face_in_gpu_cull(vbuf: &VertexRange, has_face_ranges: bool) -> boo
         vbuf,
         VertexRange::Packed { page, .. }
             if page.repeated_elements() == 0
-                || (page.repeated_chunk_ids().is_some() && !has_face_ranges)
+                || (page.is_repeated_instanced() && !has_face_ranges)
     )
 }
 
@@ -932,7 +932,7 @@ pub(crate) fn edge_in_gpu_cull(ebuf: &VertexRange) -> bool {
     matches!(
         ebuf,
         VertexRange::Packed { page, .. }
-            if page.repeated_elements() == 0 || page.repeated_chunk_ids().is_some()
+            if page.repeated_elements() == 0 || page.is_repeated_instanced()
     )
 }
 
@@ -1304,11 +1304,9 @@ impl GpuCullScene {
                         base_vertex,
                         ..
                     } if page.repeated_elements() == 0
-                        || (page.repeated_chunk_ids().is_some() && input.face_ranges.is_none()) =>
+                        || (page.is_repeated_instanced() && input.face_ranges.is_none()) =>
                     {
-                        let rep_elems = if page.repeated_elements() != 0
-                            && page.repeated_chunk_ids().is_some()
-                        {
+                        let rep_elems = if page.is_repeated_instanced() {
                             page.repeated_elements()
                         } else {
                             0
@@ -1435,11 +1433,9 @@ impl GpuCullScene {
             if let Some(ebuf) = input.edge_buf {
                 match ebuf {
                     VertexRange::Packed { page, elements, .. }
-                        if page.repeated_elements() == 0 || page.repeated_chunk_ids().is_some() =>
+                        if page.repeated_elements() == 0 || page.is_repeated_instanced() =>
                     {
-                        let rep_elems = if page.repeated_elements() != 0
-                            && page.repeated_chunk_ids().is_some()
-                        {
+                        let rep_elems = if page.is_repeated_instanced() {
                             page.repeated_elements()
                         } else {
                             0
@@ -1956,7 +1952,7 @@ impl GpuCullScene {
             );
             pass.set_vertex_buffer(slot_binding, view.out_buf.slice(byte_start..byte_end));
             if let Some(indices) = bucket.page.indices() {
-                pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint16);
+                pass.set_index_buffer(indices.slice(..), bucket.page.index_format());
                 let indirect_offset = indexed_base_bytes.saturating_add(
                     u64::from(bucket.indirect_base).saturating_mul(DRAW_INDEXED_STRIDE),
                 );
@@ -1985,7 +1981,7 @@ impl GpuCullScene {
                 let slot_binding = bucket.page.bind_vertices(pass);
                 pass.set_vertex_buffer(slot_binding, bucket.page.slots().slice(..));
                 if let Some(indices) = bucket.page.indices() {
-                    pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint16);
+                    pass.set_index_buffer(indices.slice(..), bucket.page.index_format());
                 }
                 *bound_page = Some(page_key);
             }

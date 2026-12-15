@@ -37,7 +37,8 @@ use crate::section_cap::{
 use crate::shading::ScenePipelines;
 use crate::silhouette::{SilhouetteConfig, Silhouettes};
 use crate::storage_batch::{
-    self, ChunkGpuExtra, ChunkTransformTable, StorageDraws, StorageViewBinding,
+    self, ChunkGpuExtra, ChunkTransformTable, RepeatedPickPipelines, StorageDraws,
+    StorageViewBinding,
 };
 use crate::style::{
     DiagnosticView, EdgeStyle, StylePipelines, StyleUniform, TechEdgeUniform, ViewStyleUniform,
@@ -47,7 +48,7 @@ use crate::vertex::{Mesh3D, Vertex3D};
 use crate::wide_edges::WideEdges;
 use bytemuck::{Pod, Zeroable};
 use iletki_core::{
-    Bounds3, Camera, DrawPhase, DrawPhaseMask, Plane, Projection, Quat, Ray, RayHit,
+    Bounds3, Camera, DrawPhase, DrawPhaseMask, PickId, Plane, Projection, Quat, Ray, RayHit,
     RigidTransform3, SceneBvh, SpatialQuery, TriangleBvh, Vec2, Vec3, ViewportId,
 };
 use iletki_wgpu::wgpu;
@@ -64,6 +65,16 @@ use std::sync::{
 };
 
 static NEXT_CHUNK_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_PROTOTYPE_ID: AtomicU64 = AtomicU64::new(1);
+
+fn compose_pick_id(inst: PickId, vert: PickId) -> PickId {
+    let inst_rg = inst.to_rg32u();
+    let vert_rg = vert.to_rg32u();
+    PickId::from_rg32u([
+        inst_rg[0],
+        (inst_rg[1] & 0xFFFF_0000) | (inst_rg[1].wrapping_add(vert_rg[1]) & 0xFFFF),
+    ])
+}
 const SECTION_GROUP_SIZE: usize = 32;
 // Keep tiny packed objects together in groups that need raster clipping anyway.
 const MAX_DEFERRED_SECTION_VERTICES: usize = 64;
@@ -122,6 +133,13 @@ pub struct ChunkOptions {
     /// datum planes and a section's own handle. Such chunks are drawn directly, outside packed
     /// pages and GPU-culled storage, so keep them few and small.
     pub clipped: bool,
+    /// Optional per-chunk or per-instance [`PickId`] identity.
+    ///
+    /// When set on a mesh or prototype without per-vertex `pick_ids`, every vertex picks as this
+    /// ID. When the mesh or prototype also carries per-vertex `pick_ids`, the output keeps this
+    /// ID's `object` and `layer` while adding each vertex's 16-bit `sub` offset
+    /// (`(pick_id.sub + vert.sub) & 0xFFFF`).
+    pub pick_id: Option<PickId>,
 }
 
 impl Default for ChunkOptions {
@@ -137,6 +155,7 @@ impl ChunkOptions {
         Self {
             palette_indexed: false,
             clipped: true,
+            pick_id: None,
         }
     }
 
@@ -153,6 +172,24 @@ impl ChunkOptions {
         self.clipped = clipped;
         self
     }
+
+    /// Sets [`Self::pick_id`].
+    #[must_use]
+    pub const fn pick_id(mut self, pick_id: PickId) -> Self {
+        self.pick_id = Some(pick_id);
+        self
+    }
+}
+
+/// Identifier of a reusable 3D mesh prototype registered inside [`Scene3DLayer`].
+///
+/// Registering a mesh once with [`Scene3DLayer::register_prototype`] and spawning instances via
+/// [`Scene3DLayer::insert_instance`] uploads face and edge geometry to GPU memory a single time
+/// and draws visible instances through hardware instancing and unified GPU culling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PrototypeId {
+    index: usize,
+    generation: u64,
 }
 
 /// Identifier of a 3D mesh chunk stored inside [`Scene3DLayer`].
@@ -345,6 +382,33 @@ struct ChunkExtras {
     gpu_rotation: Option<[f32; 4]>,
     /// Sorted unique palette indices used by face vertices (filled at upload).
     palette_used: Box<[u32]>,
+    /// Prototype backing this instance, if inserted via [`Scene3DLayer::insert_instance`].
+    prototype: Option<PrototypeId>,
+    /// Per-instance pick identity override or base ([`ChunkOptions::pick_id`]).
+    instance_pick: Option<PickId>,
+    /// True until the first `prepare` attaches the prototype's uploaded GPU pages.
+    pending_prototype: bool,
+}
+
+struct PrototypeEntry {
+    generation: u64,
+    removed: bool,
+    local_bounds: Bounds3,
+    closed_solid: bool,
+    vertex_count: u32,
+    edge_count: u32,
+    has_vert_picks: bool,
+    has_translucent: bool,
+    face_bounds_trusted: bool,
+    edge_bounds_trusted: bool,
+    palette_used: Box<[u32]>,
+    pending_mesh: Option<Arc<Mesh3D>>,
+    triangle_bvh: Option<Arc<TriangleBvh>>,
+    face_page: Option<Arc<GeometryPage>>,
+    edge_page: Option<Arc<GeometryPage>>,
+    stored_vert_count: usize,
+    vert_picks: Option<Box<[[u32; 2]]>>,
+    uploaded: bool,
 }
 
 struct ChunkEntry {
@@ -401,6 +465,21 @@ impl ChunkEntry {
     #[inline]
     fn palette_used(&self) -> &[u32] {
         self.extras.as_deref().map_or(&[], |e| &e.palette_used)
+    }
+
+    #[inline]
+    fn prototype(&self) -> Option<PrototypeId> {
+        self.extras.as_deref().and_then(|e| e.prototype)
+    }
+
+    #[inline]
+    fn instance_pick(&self) -> Option<PickId> {
+        self.extras.as_deref().and_then(|e| e.instance_pick)
+    }
+
+    #[inline]
+    fn is_pending_prototype(&self) -> bool {
+        self.extras.as_deref().is_some_and(|e| e.pending_prototype)
     }
 
     fn object_flags(&self) -> u32 {
@@ -561,6 +640,8 @@ pub struct Scene3DLayer {
     shared_storage_mask: StorageDraws,
     pending_meshes: usize,
     pending_upload_slots: Vec<usize>,
+    prototypes: Vec<PrototypeEntry>,
+    pending_prototype_instances: Vec<(usize, usize)>,
     hidden_chunks: usize,
     visible_pick_chunks: usize,
     visible_face_chunks: usize,
@@ -709,6 +790,8 @@ impl Scene3DLayer {
             shared_storage_mask: StorageDraws::default(),
             pending_meshes: 0,
             pending_upload_slots: Vec::new(),
+            prototypes: Vec::new(),
+            pending_prototype_instances: Vec::new(),
             hidden_chunks: 0,
             visible_pick_chunks: 0,
             visible_face_chunks: 0,
@@ -907,7 +990,18 @@ impl Scene3DLayer {
     ///
     /// [`Self::insert`] and [`Self::insert_palette_indexed`] are this call with the default
     /// options and with [`ChunkOptions::palette_indexed`].
-    pub fn insert_with_options(&mut self, mesh: Mesh3D, options: ChunkOptions) -> Chunk3DId {
+    pub fn insert_with_options(&mut self, mut mesh: Mesh3D, options: ChunkOptions) -> Chunk3DId {
+        if let Some(inst_pick) = options.pick_id
+            && !mesh.vertices.is_empty()
+        {
+            if mesh.pick_ids.len() == mesh.vertices.len() {
+                for id in &mut mesh.pick_ids {
+                    *id = compose_pick_id(inst_pick, PickId::from_rg32u(*id)).to_rg32u();
+                }
+            } else {
+                mesh.pick_ids = vec![inst_pick.to_rg32u(); mesh.vertices.len()];
+            }
+        }
         let palette_colors = options.palette_indexed;
         let clip_exempt = !options.clipped;
         self.revision.mark_static();
@@ -948,6 +1042,9 @@ impl Scene3DLayer {
                 rotation: Quat::IDENTITY,
                 gpu_rotation: None,
                 palette_used,
+                prototype: None,
+                instance_pick: None,
+                pending_prototype: false,
             })
         });
         let entry = ChunkEntry {
@@ -1046,6 +1143,267 @@ impl Scene3DLayer {
         Chunk3DId { index, generation }
     }
 
+    /// Registers a reusable [`Mesh3D`] prototype whose face and edge buffers are uploaded to GPU
+    /// memory once and shared by every instance created via [`Self::insert_instance`].
+    ///
+    /// Returns a [`PrototypeId`] handle valid until removed with [`Self::remove_prototype`].
+    /// Registering a prototype does not allocate GPU memory until at least one instance is
+    /// inserted.
+    pub fn register_prototype(&mut self, mesh: Mesh3D) -> PrototypeId {
+        let generation = NEXT_PROTOTYPE_ID.fetch_add(1, Ordering::Relaxed);
+        let local_bounds = mesh.local_bounds;
+        let closed_solid = mesh.closed_solid;
+        let vertex_count = u32::try_from(mesh.vertices.len()).unwrap_or(0);
+        let edge_count = u32::try_from(mesh.edges.len()).unwrap_or(0);
+        let has_vert_picks =
+            !mesh.pick_ids.is_empty() && mesh.pick_ids.len() == mesh.vertices.len();
+        let picks_slice = has_vert_picks.then_some(mesh.pick_ids.as_slice());
+        let (face_bounds_trusted, has_translucent, _) = provoking::analyze_vertices_single_pass(
+            local_bounds,
+            &mesh.vertices,
+            picks_slice,
+            None,
+            false,
+        );
+        let edge_bounds_trusted = bounds_cover_vertices(local_bounds, &mesh.edges);
+        let mut used: Vec<u32> = Vec::new();
+        let mut prev: Option<u32> = None;
+        for idx in mesh_palette_indices(&mesh.vertices) {
+            if prev != Some(idx) {
+                prev = Some(idx);
+                used.push(idx);
+            }
+        }
+        used.sort_unstable();
+        used.dedup();
+        let index = self.prototypes.len();
+        self.prototypes.push(PrototypeEntry {
+            generation,
+            removed: false,
+            local_bounds,
+            closed_solid,
+            vertex_count,
+            edge_count,
+            has_vert_picks,
+            has_translucent,
+            face_bounds_trusted,
+            edge_bounds_trusted,
+            palette_used: used.into_boxed_slice(),
+            pending_mesh: Some(Arc::new(mesh)),
+            triangle_bvh: None,
+            face_page: None,
+            edge_page: None,
+            stored_vert_count: 0,
+            vert_picks: None,
+            uploaded: false,
+        });
+        PrototypeId { index, generation }
+    }
+
+    /// Inserts an instanced chunk referencing a previously registered [`PrototypeId`].
+    ///
+    /// All instances sharing a prototype draw from a single GPU copy of its face and edge
+    /// buffers, participating in hardware instancing, unified GPU culling, wide and hidden
+    /// edges, section clipping and caps, WBOIT, selection outlines, color-frame marquee preview,
+    /// 64-bit GPU picking, and optional CPU-BVH raycasting.
+    ///
+    /// Returns `None` if `prototype` is stale or removed, or if `transform` is non-finite.
+    pub fn insert_instance(
+        &mut self,
+        prototype: PrototypeId,
+        transform: RigidTransform3,
+        options: ChunkOptions,
+    ) -> Option<Chunk3DId> {
+        if !transform.is_finite() {
+            return None;
+        }
+        let t = RigidTransform3::new(transform.rotation, transform.translation);
+        let proto = self.prototypes.get_mut(prototype.index)?;
+        if proto.generation != prototype.generation || proto.removed {
+            return None;
+        }
+        let local_bounds = proto.local_bounds;
+        let closed_solid = proto.closed_solid;
+        let face_bounds_trusted = proto.face_bounds_trusted;
+        let edge_bounds_trusted = proto.edge_bounds_trusted;
+        let has_vert_picks = proto.has_vert_picks;
+        let proto_translucent = proto.has_translucent;
+        let palette_colors = options.palette_indexed;
+        let clip_exempt = !options.clipped;
+        let palette_used: Box<[u32]> = if palette_colors {
+            proto.palette_used.clone()
+        } else {
+            Box::default()
+        };
+        let shared_tri_bvh = if self.cpu_bvh_enabled {
+            if proto.triangle_bvh.is_none()
+                && let Some(mesh) = proto.pending_mesh.as_ref()
+            {
+                let bounds = mesh_lazy_local_bounds(mesh);
+                if !bounds.is_empty() {
+                    proto.triangle_bvh = Some(Arc::new(triangle_bvh_from_mesh3d(mesh)));
+                }
+            }
+            proto.triangle_bvh.clone()
+        } else {
+            None
+        };
+        let gpu_rot = gpu_quat(t.rotation);
+        let placed_bounds = if gpu_rot.is_some() {
+            t.rotate_bounds(local_bounds)
+        } else {
+            local_bounds
+        };
+        let has_picks = has_vert_picks || options.pick_id.is_some();
+        let has_translucent = if palette_colors {
+            self.palette.any_translucent(&palette_used)
+        } else {
+            proto_translucent
+        };
+        self.has_translucent_faces |= has_translucent;
+        self.revision.mark_static();
+        self.geometry_revision = self.geometry_revision.wrapping_add(1);
+        self.scene_envelope = None;
+        self.pick_bvh = None;
+        self.pending_meshes += 1;
+        let generation = NEXT_CHUNK_ID.fetch_add(1, Ordering::Relaxed);
+        let entry = ChunkEntry {
+            generation,
+            origin: t.translation,
+            local_bounds,
+            extras: Some(Box::new(ChunkExtras {
+                placed_bounds,
+                rotation: t.rotation,
+                gpu_rotation: gpu_rot,
+                palette_used,
+                prototype: Some(prototype),
+                instance_pick: options.pick_id,
+                pending_prototype: true,
+            })),
+            palette_colors,
+            clip_exempt,
+            visible: true,
+            pending_mesh: None,
+            vertex_buf: None,
+            vertex_count: 0,
+            face_ranges: None,
+            edge_buf: None,
+            edge_count: 0,
+            pick_buf: None,
+            has_picks,
+            pick_bounds_trusted: face_bounds_trusted,
+            section_bounds_trusted: face_bounds_trusted && edge_bounds_trusted && !clip_exempt,
+            small_packed: false,
+            has_translucent,
+            closed_solid,
+            ghost: false,
+            opacity: 1.0,
+            material_id: MaterialId::DEFAULT,
+        };
+        let index = if let Some(Reverse(index)) = self.free_chunks.pop()
+            && let Some(slot @ None) = self.chunks.get_mut(index)
+        {
+            *slot = Some(entry);
+            index
+        } else {
+            let index = self.chunks.len();
+            self.chunks.push(Some(entry));
+            index
+        };
+        self.pending_prototype_instances
+            .push((index, prototype.index));
+        if has_picks {
+            self.visible_pick_chunks = self.visible_pick_chunks.saturating_add(1);
+        }
+        if !closed_solid {
+            self.open_solid_chunks = self.open_solid_chunks.saturating_add(1);
+        } else {
+            self.closed_solid_chunks = self.closed_solid_chunks.saturating_add(1);
+        }
+        if clip_exempt {
+            self.clip_exempt_chunks = self.clip_exempt_chunks.saturating_add(1);
+        }
+        self.transform_table.set_extra(
+            index,
+            ChunkGpuExtra {
+                rotation: gpu_rot,
+                palette: palette_colors,
+            },
+        );
+        self.transform_table.mark_chunk(
+            index,
+            t.translation,
+            true,
+            has_picks,
+            false,
+            1.0,
+            MaterialId::DEFAULT,
+        );
+        if index >= self.chunk_generations.len() {
+            self.chunk_generations.resize(index.saturating_add(1), 0);
+            self.chunk_select_meta
+                .resize(index.saturating_add(1), ChunkSelectMeta::EMPTY);
+        }
+        if let Some(gen_slot) = self.chunk_generations.get_mut(index) {
+            *gen_slot = generation;
+        }
+        if let Some(meta) = self.chunk_select_meta.get_mut(index) {
+            let (bounds_flag, bounds_rel) = match pack_select_bounds(
+                t.translation,
+                placed_bounds,
+                self.transform_table.anchor(),
+            ) {
+                Some(bounds) => (SELECT_META_BOUNDS_F32, bounds),
+                None => (0, [0.0; 6]),
+            };
+            *meta = ChunkSelectMeta {
+                repeated_face_page: u32::MAX,
+                flags: SELECT_META_VISIBLE | bounds_flag,
+                bounds_rel,
+            };
+        }
+        if let Some(tri_bvh) = shared_tri_bvh {
+            let bvh = self.cpu_bvh.get_or_insert_with(SceneBvh::new);
+            bvh.set_instance(index, t.translation, true, tri_bvh);
+            if gpu_rot.is_some() {
+                bvh.set_transform(index, t);
+            }
+            if clip_exempt {
+                bvh.set_clipped(index, false);
+            }
+        }
+        Some(Chunk3DId { index, generation })
+    }
+
+    /// Removes a previously registered [`PrototypeId`], preventing future instances from being
+    /// spawned from it.
+    ///
+    /// Existing live instances keep rendering normally until removed via [`Self::remove`].
+    /// Returns `true` if `id` was live and removed, or `false` if already removed or stale.
+    pub fn remove_prototype(&mut self, id: PrototypeId) -> bool {
+        let Some(proto) = self.prototypes.get_mut(id.index) else {
+            return false;
+        };
+        if proto.generation != id.generation || proto.removed {
+            return false;
+        }
+        proto.removed = true;
+        if proto.uploaded {
+            proto.pending_mesh = None;
+            proto.triangle_bvh = None;
+            proto.face_page = None;
+            proto.edge_page = None;
+            proto.vert_picks = None;
+        }
+        true
+    }
+
+    /// Returns the number of currently registered (not removed) prototypes.
+    #[must_use]
+    pub fn prototype_count(&self) -> usize {
+        self.prototypes.iter().filter(|p| !p.removed).count()
+    }
+
     /// Returns the live [`Chunk3DId`] stored at internal chunk slot `slot`, if any.
     ///
     /// Pair with [`iletki_wgpu::ViewportHost::take_color_frame_selection_preview`] to resolve
@@ -1105,7 +1463,12 @@ impl Scene3DLayer {
             let old_placed = entry.placed_bounds();
             let rotation_changed = entry.rotation() != rotation;
             if rotation_changed {
-                if rotation == Quat::IDENTITY && entry.palette_used().is_empty() {
+                if rotation == Quat::IDENTITY
+                    && entry.palette_used().is_empty()
+                    && entry.prototype().is_none()
+                    && entry.instance_pick().is_none()
+                    && !entry.is_pending_prototype()
+                {
                     entry.extras = None;
                 } else {
                     let local_bounds = entry.local_bounds;
@@ -1125,6 +1488,9 @@ impl Scene3DLayer {
                             rotation: Quat::IDENTITY,
                             gpu_rotation: None,
                             palette_used: Box::default(),
+                            prototype: None,
+                            instance_pick: None,
+                            pending_prototype: false,
                         })
                     });
                     extras.rotation = rotation;
@@ -1426,8 +1792,8 @@ impl Scene3DLayer {
                 .is_some_and(|entry| entry.generation == id.generation)
         {
             if let Some(removed) = slot.take() {
-                if removed.pending_mesh.is_some() {
-                    self.pending_meshes -= 1;
+                if removed.pending_mesh.is_some() || removed.is_pending_prototype() {
+                    self.pending_meshes = self.pending_meshes.saturating_sub(1);
                 }
                 if !removed.visible {
                     self.hidden_chunks = self.hidden_chunks.saturating_sub(1);
@@ -1593,6 +1959,27 @@ impl Scene3DLayer {
                 if entry.clip_exempt {
                     bvh.set_clipped(slot, false);
                 }
+            } else if let Some(proto_id) = entry.prototype()
+                && let Some(proto) = self.prototypes.get_mut(proto_id.index)
+                && proto.generation == proto_id.generation
+            {
+                if proto.triangle_bvh.is_none()
+                    && let Some(mesh) = proto.pending_mesh.as_ref()
+                {
+                    let bounds = mesh_lazy_local_bounds(mesh);
+                    if !bounds.is_empty() {
+                        proto.triangle_bvh = Some(Arc::new(triangle_bvh_from_mesh3d(mesh)));
+                    }
+                }
+                if let Some(tri_bvh) = proto.triangle_bvh.as_ref() {
+                    bvh.set_instance(slot, entry.origin, entry.visible, Arc::clone(tri_bvh));
+                    if entry.gpu_rotation().is_some() {
+                        bvh.set_transform(slot, entry.transform());
+                    }
+                    if entry.clip_exempt {
+                        bvh.set_clipped(slot, false);
+                    }
+                }
             }
         }
         self.cpu_bvh = Some(bvh);
@@ -1666,8 +2053,14 @@ impl Scene3DLayer {
     /// `[0, max_t]`.
     #[must_use]
     pub fn raycast(&mut self, ray: Ray, clip_planes: &[Plane], max_t: f64) -> Option<SceneRayHit> {
-        let hit = self.cpu_bvh.as_mut()?.raycast(ray, clip_planes, max_t)?;
-        let chunk_id = self.chunk_id_at_slot(hit.instance_id as usize)?;
+        let mut hit = self.cpu_bvh.as_mut()?.raycast(ray, clip_planes, max_t)?;
+        let slot = hit.instance_id as usize;
+        let chunk_id = self.chunk_id_at_slot(slot)?;
+        if let Some(Some(entry)) = self.chunks.get(slot)
+            && let Some(inst_pick) = entry.instance_pick()
+        {
+            hit.pick_id = compose_pick_id(inst_pick, hit.pick_id);
+        }
         Some(SceneRayHit { chunk_id, hit })
     }
 
@@ -1680,8 +2073,14 @@ impl Scene3DLayer {
         };
         let hits = bvh.raycast_all(ray, clip_planes, max_t);
         hits.into_iter()
-            .filter_map(|hit| {
-                let chunk_id = self.chunk_id_at_slot(hit.instance_id as usize)?;
+            .filter_map(|mut hit| {
+                let slot = hit.instance_id as usize;
+                let chunk_id = self.chunk_id_at_slot(slot)?;
+                if let Some(Some(entry)) = self.chunks.get(slot)
+                    && let Some(inst_pick) = entry.instance_pick()
+                {
+                    hit.pick_id = compose_pick_id(inst_pick, hit.pick_id);
+                }
                 Some(SceneRayHit { chunk_id, hit })
             })
             .collect()
@@ -2260,6 +2659,10 @@ impl Scene3DLayer {
                     match chunk.edge_buf.as_ref() {
                         Some(VertexRange::Direct(buffers)) => {
                             wide.ensure_direct(ctx.device, index, buffers);
+                            *max_segments = (*max_segments).max(chunk.edge_count / 2);
+                        }
+                        Some(VertexRange::DirectPage(page)) => {
+                            wide.ensure_direct(ctx.device, index, page.vertex_buffers());
                             *max_segments = (*max_segments).max(chunk.edge_count / 2);
                         }
                         Some(VertexRange::Packed { page, elements, .. }) => {
@@ -5525,6 +5928,238 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
         let mut uploaded_edges = Vec::new();
         let mut uploaded_any = false;
 
+        if !self.pending_prototype_instances.is_empty() {
+            let pending_insts = std::mem::take(&mut self.pending_prototype_instances);
+            for (chunk_index, proto_index) in pending_insts {
+                let is_pending = self
+                    .chunks
+                    .get(chunk_index)
+                    .and_then(Option::as_ref)
+                    .is_some_and(ChunkEntry::is_pending_prototype);
+                if !is_pending {
+                    continue;
+                }
+                if let Some(proto) = self.prototypes.get_mut(proto_index)
+                    && !proto.uploaded
+                {
+                    if let Some(mesh) = proto.pending_mesh.take() {
+                        let picks = (mesh.pick_ids.len() == mesh.vertices.len()
+                            && !mesh.pick_ids.is_empty())
+                        .then_some(mesh.pick_ids.as_slice());
+                        if !mesh.vertices.is_empty() {
+                            let mut indexed_mode: Option<bool> = None;
+                            if use_indexed && mesh.vertices.len().is_multiple_of(3) {
+                                if let Some(corner) = flat_corner
+                                    && provoking::first_triangle_is_flat(&mesh.vertices, picks)
+                                    && provoking::build_provoking_indexed(
+                                        &mesh.vertices,
+                                        picks,
+                                        corner,
+                                        &mut self.dedup_scratch,
+                                    )
+                                {
+                                    indexed_mode = Some(true);
+                                } else if provoking::build_exact_indexed(
+                                    &mesh.vertices,
+                                    picks,
+                                    &mut self.dedup_scratch,
+                                ) {
+                                    indexed_mode = Some(false);
+                                }
+                            }
+                            let (page, stored_verts, stored_picks) =
+                                if let Some(is_flat) = indexed_mode {
+                                    let kind = if is_flat {
+                                        PageKind::IndexedFlat
+                                    } else {
+                                        PageKind::IndexedSmooth
+                                    };
+                                    let idx_picks = (!self.dedup_scratch.picks.is_empty())
+                                        .then_some(self.dedup_scratch.picks.as_slice());
+                                    let page = GeometryPage::from_prototype(
+                                        ctx.device,
+                                        vertex_layout,
+                                        kind,
+                                        &self.dedup_scratch.vertices,
+                                        Some(&self.dedup_scratch.indices),
+                                        idx_picks,
+                                        wgpu::BufferUsages::empty(),
+                                    );
+                                    let stored = idx_picks.map(|p| p.to_vec().into_boxed_slice());
+                                    (page, self.dedup_scratch.vertices.len(), stored)
+                                } else {
+                                    let page = GeometryPage::from_prototype(
+                                        ctx.device,
+                                        vertex_layout,
+                                        PageKind::Unindexed,
+                                        &mesh.vertices,
+                                        None,
+                                        picks,
+                                        wgpu::BufferUsages::empty(),
+                                    );
+                                    let stored = picks.map(|p| p.to_vec().into_boxed_slice());
+                                    (page, mesh.vertices.len(), stored)
+                                };
+                            proto.face_page = page;
+                            proto.stored_vert_count = stored_verts;
+                            proto.vert_picks = stored_picks;
+                        }
+                        if !mesh.edges.is_empty() {
+                            proto.edge_page = GeometryPage::from_prototype(
+                                ctx.device,
+                                face_batch::VertexLayout::CompactEdge,
+                                PageKind::Unindexed,
+                                &mesh.edges,
+                                None,
+                                None,
+                                edge_usage,
+                            );
+                        }
+                        if proto.removed {
+                            proto.triangle_bvh = None;
+                        }
+                    }
+                    proto.uploaded = true;
+                }
+                let Some(proto) = self.prototypes.get(proto_index) else {
+                    continue;
+                };
+                let face_page = proto.face_page.clone();
+                let edge_page = proto.edge_page.clone();
+                let vertex_count = proto.vertex_count;
+                let edge_count = proto.edge_count;
+                let stored_vert_count = proto.stored_vert_count;
+                let proto_vert_picks = proto.vert_picks.as_deref();
+
+                let Some(Some(chunk)) = self.chunks.get_mut(chunk_index) else {
+                    continue;
+                };
+                if let Some(extras) = chunk.extras.as_deref_mut() {
+                    extras.pending_prototype = false;
+                }
+                self.pending_meshes = self.pending_meshes.saturating_sub(1);
+                uploaded_any = true;
+                self.revision.mark_static();
+                if let Some(group) = self
+                    .section_groups
+                    .get_mut(chunk_index / SECTION_GROUP_SIZE)
+                {
+                    *group = None;
+                }
+                let old_has_verts = chunk.vertex_count != 0;
+                chunk.vertex_count = if face_page.is_some() { vertex_count } else { 0 };
+                chunk.edge_count = if edge_page.is_some() { edge_count } else { 0 };
+                let clip_exempt = chunk.clip_exempt;
+                let inst_pick = chunk.instance_pick();
+                if let Some(page) = face_page {
+                    if page.kind() == PageKind::IndexedFlat {
+                        self.has_flat_faces = true;
+                    } else {
+                        self.has_smooth_faces = true;
+                    }
+                    if clip_exempt {
+                        self.has_direct_faces = true;
+                        chunk.vertex_buf = Some(VertexRange::DirectPage(Arc::clone(&page)));
+                        if let Some(id) = inst_pick
+                            && stored_vert_count > 0
+                        {
+                            let composed: Vec<[u32; 2]> = if let Some(vp) = proto_vert_picks {
+                                vp.iter()
+                                    .map(|&v| compose_pick_id(id, PickId::from_rg32u(v)).to_rg32u())
+                                    .collect()
+                            } else {
+                                vec![id.to_rg32u(); stored_vert_count]
+                            };
+                            chunk.pick_buf = Some(Box::new(ctx.device.create_buffer_init(
+                                &wgpu::util::BufferInitDescriptor {
+                                    label: Some("iletki-3d direct prototype pick IDs"),
+                                    contents: bytemuck::cast_slice(&composed),
+                                    usage: wgpu::BufferUsages::VERTEX,
+                                },
+                            )));
+                        }
+                    } else {
+                        self.has_repeated_pages = true;
+                        self.has_repeated_faces = true;
+                        let ptr = Arc::as_ptr(&page) as usize;
+                        let page_idx =
+                            if let Some(&existing) = self.repeated_face_page_map.get(&ptr) {
+                                existing
+                            } else if let Ok(idx) = u32::try_from(self.repeated_face_pages.len()) {
+                                self.repeated_face_pages.push(Arc::clone(&page));
+                                self.repeated_face_page_map.insert(ptr, idx);
+                                idx
+                            } else {
+                                u32::MAX
+                            };
+                        if let Some(meta) = self.chunk_select_meta.get_mut(chunk_index) {
+                            meta.repeated_face_page = page_idx;
+                        }
+                        chunk.vertex_buf = Some(VertexRange::Packed {
+                            elements: 0..page.repeated_elements(),
+                            page,
+                            base_vertex: 0,
+                            slot: chunk_index,
+                        });
+                        if !use_storage
+                            && let Some(id) = inst_pick
+                            && stored_vert_count > 0
+                        {
+                            let composed: Vec<[u32; 2]> = if let Some(vp) = proto_vert_picks {
+                                vp.iter()
+                                    .map(|&v| compose_pick_id(id, PickId::from_rg32u(v)).to_rg32u())
+                                    .collect()
+                            } else {
+                                vec![id.to_rg32u(); stored_vert_count]
+                            };
+                            chunk.pick_buf = Some(Box::new(ctx.device.create_buffer_init(
+                                &wgpu::util::BufferInitDescriptor {
+                                    label: Some("iletki-3d fallback prototype pick IDs"),
+                                    contents: bytemuck::cast_slice(&composed),
+                                    usage: wgpu::BufferUsages::VERTEX,
+                                },
+                            )));
+                        }
+                    }
+                }
+                if let Some(page) = edge_page {
+                    if clip_exempt {
+                        self.has_direct_edges = true;
+                        chunk.edge_buf = Some(VertexRange::DirectPage(page));
+                    } else {
+                        self.has_repeated_pages = true;
+                        self.has_repeated_edges = true;
+                        chunk.edge_buf = Some(VertexRange::Packed {
+                            elements: 0..page.repeated_elements(),
+                            page,
+                            base_vertex: 0,
+                            slot: chunk_index,
+                        });
+                    }
+                    if !self.wide_edges_full_rescan {
+                        self.wide_edges_new_chunks.push(chunk_index);
+                    }
+                }
+                if chunk.visible && !old_has_verts && chunk.vertex_count != 0 {
+                    self.visible_face_chunks = self.visible_face_chunks.saturating_add(1);
+                }
+                if let Some(meta) = self.chunk_select_meta.get_mut(chunk_index) {
+                    if chunk.vertex_count != 0 {
+                        meta.flags |= SELECT_META_HAS_VERTS;
+                    } else {
+                        meta.flags &= !SELECT_META_HAS_VERTS;
+                    }
+                }
+            }
+            for proto in &mut self.prototypes {
+                if proto.removed && proto.uploaded {
+                    proto.face_page = None;
+                    proto.edge_page = None;
+                    proto.vert_picks = None;
+                }
+            }
+        }
+
         let mut dirty_slots = if self.pending_meshes == 0 {
             self.pending_upload_slots.clear();
             Vec::new()
@@ -6493,8 +7128,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                     self.has_smooth_faces = true;
                 }
                 if let VertexRange::Packed { page, .. } = &faces
-                    && page.repeated_elements() != 0
-                    && page.repeated_chunk_ids().is_some()
+                    && page.is_repeated_instanced()
                 {
                     let ptr = Arc::as_ptr(page) as usize;
                     let page_idx = if let Some(&existing) = self.repeated_face_page_map.get(&ptr) {
@@ -7113,6 +7747,10 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                                     .push_color(geometry, draw_index, false, false, true);
                             }
                         }
+                        view.storage_faces
+                            .upload_proto_buffers(ctx.device, ctx.queue);
+                        view.storage_edges
+                            .upload_proto_buffers(ctx.device, ctx.queue);
                         if !view.direct_uniforms.is_empty() {
                             view.upload(ctx.device, ctx.queue, &p.object_layout);
                         }
@@ -7335,6 +7973,10 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                         view.retained_full_scene = true;
                         view.retained_has_edges = has_edges;
                         view.has_edges = has_edges;
+                        view.storage_faces
+                            .upload_proto_buffers(ctx.device, ctx.queue);
+                        view.storage_edges
+                            .upload_proto_buffers(ctx.device, ctx.queue);
                         if !view.direct_uniforms.is_empty() {
                             view.upload(ctx.device, ctx.queue, &p.object_layout);
                         }
@@ -7640,6 +8282,10 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                 }
                 #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
                 drop(visibility);
+                view.storage_faces
+                    .upload_proto_buffers(ctx.device, ctx.queue);
+                view.storage_edges
+                    .upload_proto_buffers(ctx.device, ctx.queue);
                 if !view.direct_uniforms.is_empty() {
                     view.upload(ctx.device, ctx.queue, &p.object_layout);
                 }
@@ -7789,7 +8435,13 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                     candidates += 1;
                 }
                 if storage_pick && !geometry.is_direct() {
-                    if let Some(ranges) = &chunk.face_ranges
+                    if geometry.is_prototype() {
+                        view.storage_faces.push_prototype_pick(
+                            geometry,
+                            chunk_idx,
+                            chunk.instance_pick().map(PickId::to_rg32u),
+                        );
+                    } else if let Some(ranges) = &chunk.face_ranges
                         && (!pick_inside || !sec_inside)
                     {
                         let pick_ref = pick_volume.as_ref().filter(|_| !pick_inside);
@@ -7982,6 +8634,14 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                                 span.elem_start,
                                 span.elem_end,
                             );
+                        } else if let Some(geometry) = chunk.vertex_buf.as_ref()
+                            && geometry.is_prototype()
+                        {
+                            view.storage_faces.push_prototype_pick(
+                                geometry,
+                                chunk_idx,
+                                chunk.instance_pick().map(PickId::to_rg32u),
+                            );
                         } else {
                             let offset =
                                 offset_rel.unwrap_or_else(|| (chunk.origin - cam_pos).to_f32());
@@ -8032,6 +8692,8 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
             }
             #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
             drop(visibility);
+            view.storage_faces
+                .upload_proto_buffers(ctx.device, ctx.queue);
             if !view.direct_uniforms.is_empty() {
                 view.upload(ctx.device, ctx.queue, &p.object_layout);
             }
@@ -9485,6 +10147,25 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                         storage.pick_unclipped.as_ref()
                     }
                 });
+                let storage_rep_pick = p
+                    .storage
+                    .as_ref()
+                    .and_then(|storage| storage.repeated.as_ref())
+                    .map(|rep| {
+                        if has_clip_planes {
+                            RepeatedPickPipelines {
+                                vert: rep.pick_vert.as_ref(),
+                                inst: rep.pick_inst.as_ref(),
+                                composed: rep.pick_composed.as_ref(),
+                            }
+                        } else {
+                            RepeatedPickPipelines {
+                                vert: rep.pick_vert_unclipped.as_ref(),
+                                inst: rep.pick_inst_unclipped.as_ref(),
+                                composed: rep.pick_composed_unclipped.as_ref(),
+                            }
+                        }
+                    });
                 let storage_bg = view
                     .storage_binding
                     .as_ref()
@@ -9507,11 +10188,11 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                         repeated_slots: None,
                         cull: None,
                     };
-                    view.storage_faces.paint(
+                    view.storage_faces.paint_picking(
                         pass,
                         storage_bg,
                         &paint_pipelines,
-                        true,
+                        storage_rep_pick.as_ref(),
                         |pass, index| {
                             if let Some(dp) = direct_pick {
                                 pass.set_pipeline(dp);
@@ -9583,6 +10264,7 @@ fn build_pick_bvh(rev: (u64, u64), chunks: &[Option<ChunkEntry>]) -> CachedPickB
                 ..
             } = geometry
                 && elements.start < elements.end
+                && !page.is_prototype()
             {
                 let ptr = Arc::as_ptr(page) as usize;
                 let page_idx = if ptr == last_ptr && !pages.is_empty() {

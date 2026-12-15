@@ -132,6 +132,12 @@ pub(crate) struct RepeatedPipelines {
     pub(crate) mask: Option<wgpu::RenderPipeline>,
     pub(crate) multisampled_mask: Option<wgpu::RenderPipeline>,
     pub(crate) section_mask: Option<wgpu::RenderPipeline>,
+    pub(crate) pick_vert: Option<wgpu::RenderPipeline>,
+    pub(crate) pick_vert_unclipped: Option<wgpu::RenderPipeline>,
+    pub(crate) pick_inst: Option<wgpu::RenderPipeline>,
+    pub(crate) pick_inst_unclipped: Option<wgpu::RenderPipeline>,
+    pub(crate) pick_composed: Option<wgpu::RenderPipeline>,
+    pub(crate) pick_composed_unclipped: Option<wgpu::RenderPipeline>,
 }
 
 #[derive(Default)]
@@ -2125,7 +2131,9 @@ impl PackedPipelines {
         }
 
         // 2. Repeated packed / storage color + mask pipelines.
-        if need_rep_faces || need_rep_edges || (need_rep_mask && storage) {
+        let need_rep_pick =
+            storage && need_pick && self.pick_supported && demand.need_repeated_faces;
+        if need_rep_faces || need_rep_edges || (need_rep_mask && storage) || need_rep_pick {
             if self.repeated.is_none() {
                 let slots = (0..face_batch::OBJECTS as u32).collect::<Vec<_>>();
                 self.repeated = Some(RepeatedPipelines {
@@ -2147,6 +2155,12 @@ impl PackedPipelines {
                     mask: None,
                     multisampled_mask: None,
                     section_mask: None,
+                    pick_vert: None,
+                    pick_vert_unclipped: None,
+                    pick_inst: None,
+                    pick_inst_unclipped: None,
+                    pick_composed: None,
+                    pick_composed_unclipped: None,
                 });
             }
             if need_rep_faces || need_rep_edges {
@@ -2384,7 +2398,10 @@ impl PackedPipelines {
                 {
                     #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
                     let _profile = iletki_wgpu::profiling::scope("pipelines.storage_pick_mask");
-                    let mask_buffers = [Some(vertex_layout.position()), Some(rep_slot_layout)];
+                    let mask_buffers = [
+                        Some(vertex_layout.position()),
+                        Some(rep_slot_layout.clone()),
+                    ];
                     if want_m1 && let Some(sh) = self.shader.as_ref() {
                         rep.mask = Some(mask_pipeline(
                             ctx,
@@ -2552,6 +2569,116 @@ impl PackedPipelines {
                         &self.pipeline_layout,
                         &pick_buffers,
                     ));
+                }
+            }
+            if need_rep_pick {
+                let want_clipped = demand.has_clip_planes
+                    && self.repeated.as_ref().is_some_and(|r| {
+                        r.pick_vert.is_none() || r.pick_inst.is_none() || r.pick_composed.is_none()
+                    });
+                let want_unclipped = !demand.has_clip_planes
+                    && self.repeated.as_ref().is_some_and(|r| {
+                        r.pick_vert_unclipped.is_none()
+                            || r.pick_inst_unclipped.is_none()
+                            || r.pick_composed_unclipped.is_none()
+                    });
+                if want_clipped || want_unclipped {
+                    self.ensure_shader(ctx.device, base_wgsl);
+                    if let (Some(sh), Some(rep)) = (self.shader.as_ref(), self.repeated.as_mut()) {
+                        let vert_id_layout = wgpu::VertexBufferLayout {
+                            array_stride: size_of::<[u32; 2]>() as u64,
+                            step_mode: wgpu::VertexStepMode::Vertex,
+                            attributes: &wgpu::vertex_attr_array![4 => Uint32x2],
+                        };
+                        let inst_slot_pick_layout = wgpu::VertexBufferLayout {
+                            array_stride: size_of::<[u32; 3]>() as u64,
+                            step_mode: wgpu::VertexStepMode::Instance,
+                            attributes: &wgpu::vertex_attr_array![3 => Uint32, 4 => Uint32x2],
+                        };
+                        let composed_vert_id_layout = wgpu::VertexBufferLayout {
+                            array_stride: size_of::<[u32; 2]>() as u64,
+                            step_mode: wgpu::VertexStepMode::Vertex,
+                            attributes: &wgpu::vertex_attr_array![5 => Uint32x2],
+                        };
+                        let vert_bufs = [
+                            Some(vertex_layout.position()),
+                            Some(rep_slot_layout),
+                            Some(vert_id_layout),
+                        ];
+                        let inst_bufs = [
+                            Some(vertex_layout.position()),
+                            Some(inst_slot_pick_layout.clone()),
+                        ];
+                        let composed_bufs = [
+                            Some(vertex_layout.position()),
+                            Some(inst_slot_pick_layout),
+                            Some(composed_vert_id_layout),
+                        ];
+                        if want_clipped {
+                            if rep.pick_vert.is_none() {
+                                rep.pick_vert = Some(pick_pipeline(
+                                    ctx,
+                                    sh,
+                                    "vs_pick_storage",
+                                    "fs_pick",
+                                    &self.pipeline_layout,
+                                    &vert_bufs,
+                                ));
+                            }
+                            if rep.pick_inst.is_none() {
+                                rep.pick_inst = Some(pick_pipeline(
+                                    ctx,
+                                    sh,
+                                    "vs_pick_storage",
+                                    "fs_pick",
+                                    &self.pipeline_layout,
+                                    &inst_bufs,
+                                ));
+                            }
+                            if rep.pick_composed.is_none() {
+                                rep.pick_composed = Some(pick_pipeline(
+                                    ctx,
+                                    sh,
+                                    "vs_pick_storage_composed",
+                                    "fs_pick",
+                                    &self.pipeline_layout,
+                                    &composed_bufs,
+                                ));
+                            }
+                        }
+                        if want_unclipped {
+                            if rep.pick_vert_unclipped.is_none() {
+                                rep.pick_vert_unclipped = Some(pick_pipeline(
+                                    ctx,
+                                    sh,
+                                    "vs_pick_storage",
+                                    "fs_pick_unclipped",
+                                    &self.pipeline_layout,
+                                    &vert_bufs,
+                                ));
+                            }
+                            if rep.pick_inst_unclipped.is_none() {
+                                rep.pick_inst_unclipped = Some(pick_pipeline(
+                                    ctx,
+                                    sh,
+                                    "vs_pick_storage",
+                                    "fs_pick_unclipped",
+                                    &self.pipeline_layout,
+                                    &inst_bufs,
+                                ));
+                            }
+                            if rep.pick_composed_unclipped.is_none() {
+                                rep.pick_composed_unclipped = Some(pick_pipeline(
+                                    ctx,
+                                    sh,
+                                    "vs_pick_storage_composed",
+                                    "fs_pick_unclipped",
+                                    &self.pipeline_layout,
+                                    &composed_bufs,
+                                ));
+                            }
+                        }
+                    }
                 }
             }
         }

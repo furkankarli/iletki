@@ -271,20 +271,98 @@ fn bind_vertices(
 pub(crate) struct GeometryPage {
     vertices: VertexBuffers,
     indices: Option<wgpu::Buffer>,
+    index_format: wgpu::IndexFormat,
     slots: wgpu::Buffer,
     picks: Option<wgpu::Buffer>,
     kind: PageKind,
     repeated_elements: u32,
     repeated_chunk_ids: Option<wgpu::Buffer>,
+    is_prototype: bool,
 }
 
 impl GeometryPage {
+    /// Uploads a single deduplicated prototype mesh into its own instanced [`GeometryPage`]
+    /// (`1×` vertices/indices/picks in VRAM regardless of instance count).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_prototype(
+        device: &wgpu::Device,
+        layout: VertexLayout,
+        kind: PageKind,
+        vertices: &[Vertex3D],
+        indices: Option<&[u32]>,
+        picks: Option<&[[u32; 2]]>,
+        extra_usage: wgpu::BufferUsages,
+    ) -> Option<Arc<Self>> {
+        if vertices.is_empty() {
+            return None;
+        }
+        let (indices_buf, index_format, repeated_elements) = match indices {
+            Some(idx) if !idx.is_empty() => {
+                let count = u32::try_from(idx.len()).ok()?;
+                if vertices.len() <= usize::from(u16::MAX) + 1 {
+                    let mut u16_idx: Vec<u16> = idx.iter().map(|&i| i as u16).collect();
+                    if !u16_idx.len().is_multiple_of(2) {
+                        u16_idx.push(0);
+                    }
+                    let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("iletki-3d prototype indices u16"),
+                        contents: bytemuck::cast_slice(&u16_idx),
+                        usage: wgpu::BufferUsages::INDEX,
+                    });
+                    (Some(buf), wgpu::IndexFormat::Uint16, count)
+                } else {
+                    let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("iletki-3d prototype indices u32"),
+                        contents: bytemuck::cast_slice(idx),
+                        usage: wgpu::BufferUsages::INDEX,
+                    });
+                    (Some(buf), wgpu::IndexFormat::Uint32, count)
+                }
+            }
+            Some(_) => return None,
+            None => {
+                let count = u32::try_from(vertices.len()).ok()?;
+                (None, wgpu::IndexFormat::Uint16, count)
+            }
+        };
+        let vertex_buffers = VertexBuffers::upload_with(device, layout, vertices, extra_usage);
+        // Minimal zeroed slot buffer satisfies non-instanced fallback bindings if needed.
+        let slot_zeros = vec![0u32; vertices.len().max(1)];
+        let slots = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("iletki-3d prototype slots"),
+            contents: bytemuck::cast_slice(&slot_zeros),
+            usage: wgpu::BufferUsages::VERTEX | extra_usage,
+        });
+        let picks_buf = picks.filter(|p| p.len() == vertices.len()).map(|ids| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("iletki-3d prototype pick IDs"),
+                contents: bytemuck::cast_slice(ids),
+                usage: wgpu::BufferUsages::VERTEX,
+            })
+        });
+        Some(Arc::new(Self {
+            vertices: vertex_buffers,
+            indices: indices_buf,
+            index_format,
+            slots,
+            picks: picks_buf,
+            kind,
+            repeated_elements,
+            repeated_chunk_ids: None,
+            is_prototype: true,
+        }))
+    }
+
     pub(crate) fn kind(&self) -> PageKind {
         self.kind
     }
 
     pub(crate) fn indices(&self) -> Option<&wgpu::Buffer> {
         self.indices.as_ref()
+    }
+
+    pub(crate) fn index_format(&self) -> wgpu::IndexFormat {
+        self.index_format
     }
 
     pub(crate) fn slots(&self) -> &wgpu::Buffer {
@@ -305,6 +383,16 @@ impl GeometryPage {
 
     pub(crate) fn repeated_chunk_ids(&self) -> Option<&wgpu::Buffer> {
         self.repeated_chunk_ids.as_ref()
+    }
+
+    pub(crate) fn is_prototype(&self) -> bool {
+        self.is_prototype
+    }
+
+    /// Returns whether this page draws hardware-instanced via per-instance chunk slots (either
+    /// an auto-detected repeated page or an explicit [`crate::PrototypeId`] prototype page).
+    pub(crate) fn is_repeated_instanced(&self) -> bool {
+        self.repeated_elements != 0 && (self.repeated_chunk_ids.is_some() || self.is_prototype)
     }
 
     pub(crate) fn bind_vertices(&self, pass: &mut wgpu::RenderPass<'_>) -> u32 {
@@ -333,6 +421,8 @@ pub(crate) enum VertexRange {
         index_count: u32,
         flat: bool,
     },
+    /// Clip-exempt or direct-fallback reference to a shared prototype page (`is_direct() == true`).
+    DirectPage(Arc<GeometryPage>),
     Packed {
         page: Arc<GeometryPage>,
         /// Vertex range for unindexed pages; index range for indexed pages.
@@ -348,16 +438,25 @@ impl VertexRange {
         match self {
             Self::Direct(_) => false,
             Self::DirectIndexed { flat, .. } => *flat,
-            Self::Packed { page, .. } => page.kind == PageKind::IndexedFlat,
+            Self::DirectPage(page) | Self::Packed { page, .. } => {
+                page.kind == PageKind::IndexedFlat
+            }
         }
     }
 
     pub(crate) fn is_direct(&self) -> bool {
-        matches!(self, Self::Direct(_) | Self::DirectIndexed { .. })
+        matches!(
+            self,
+            Self::Direct(_) | Self::DirectIndexed { .. } | Self::DirectPage(_)
+        )
     }
 
     pub(crate) fn repeats(&self) -> bool {
         matches!(self, Self::Packed { page, .. } if page.repeated_elements != 0)
+    }
+
+    pub(crate) fn is_prototype(&self) -> bool {
+        matches!(self, Self::Packed { page, .. } if page.is_prototype)
     }
 
     pub(crate) fn packed_subrange(&self, range: Range<u32>) -> Option<Self> {
@@ -408,6 +507,16 @@ impl VertexRange {
                 pass.set_index_buffer(indices.slice(..), *index_format);
                 pass.draw_indexed(0..*index_count, 0, instances);
             }
+            Self::DirectPage(page) => {
+                if let Some(indices) = &page.indices {
+                    page.vertices.bind(pass, None);
+                    pass.set_index_buffer(indices.slice(..), page.index_format);
+                    pass.draw_indexed(0..page.repeated_elements, 0, instances);
+                } else {
+                    page.vertices.bind(pass, None);
+                    pass.draw(0..page.repeated_elements, instances);
+                }
+            }
             Self::Packed {
                 page,
                 elements,
@@ -416,7 +525,7 @@ impl VertexRange {
             } => {
                 if let Some(indices) = &page.indices {
                     page.vertices.bind(pass, None);
-                    pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint16);
+                    pass.set_index_buffer(indices.slice(..), page.index_format);
                     pass.draw_indexed(elements.clone(), *base_vertex, instances);
                 } else {
                     page.vertices.bind(pass, Some(elements));
@@ -443,6 +552,16 @@ impl VertexRange {
                 pass.set_index_buffer(indices.slice(..), *index_format);
                 pass.draw_indexed(0..*index_count, 0, 0..1);
             }
+            Self::DirectPage(page) => {
+                if let Some(indices) = &page.indices {
+                    page.vertices.bind_position(pass, None);
+                    pass.set_index_buffer(indices.slice(..), page.index_format);
+                    pass.draw_indexed(0..page.repeated_elements, 0, 0..1);
+                } else {
+                    page.vertices.bind_position(pass, None);
+                    pass.draw(0..page.repeated_elements, 0..1);
+                }
+            }
             Self::Packed {
                 page,
                 elements,
@@ -451,7 +570,7 @@ impl VertexRange {
             } => {
                 if let Some(indices) = &page.indices {
                     page.vertices.bind_position(pass, None);
-                    pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint16);
+                    pass.set_index_buffer(indices.slice(..), page.index_format);
                     pass.draw_indexed(elements.clone(), *base_vertex, 0..1);
                 } else {
                     page.vertices.bind_position(pass, Some(elements));
@@ -491,19 +610,32 @@ impl VertexRange {
                 pass.set_index_buffer(indices.slice(..), *index_format);
                 pass.draw_indexed(0..*index_count, 0, 0..1);
             }
+            Self::DirectPage(page) => {
+                let Some(picks) = direct_picks.or(page.picks.as_ref()) else {
+                    return;
+                };
+                page.vertices.bind_position(pass, None);
+                pass.set_vertex_buffer(1, picks.slice(..));
+                if let Some(indices) = &page.indices {
+                    pass.set_index_buffer(indices.slice(..), page.index_format);
+                    pass.draw_indexed(0..page.repeated_elements, 0, 0..1);
+                } else {
+                    pass.draw(0..page.repeated_elements, 0..1);
+                }
+            }
             Self::Packed {
                 page,
                 elements,
                 base_vertex,
                 ..
             } => {
-                let Some(picks) = &page.picks else {
+                let Some(picks) = direct_picks.or(page.picks.as_ref()) else {
                     return;
                 };
                 if let Some(indices) = &page.indices {
                     page.vertices.bind_position(pass, None);
                     pass.set_vertex_buffer(1, picks.slice(..));
-                    pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint16);
+                    pass.set_index_buffer(indices.slice(..), page.index_format);
                     pass.draw_indexed(elements.clone(), *base_vertex, 0..1);
                 } else {
                     let stride = size_of::<[u32; 2]>() as u64;
@@ -936,6 +1068,7 @@ impl PageBuilder {
         let page = Arc::new(GeometryPage {
             vertices: vertex_buffers,
             indices,
+            index_format: wgpu::IndexFormat::Uint16,
             slots: make_buffer(
                 "iletki-3d geometry slots",
                 bytemuck::cast_slice(&self.slots),
@@ -951,6 +1084,7 @@ impl PageBuilder {
             kind: self.kind,
             repeated_elements,
             repeated_chunk_ids,
+            is_prototype: false,
         });
         for (slot, (chunk, elements, _, base_vertex)) in self.objects.drain(..).enumerate() {
             uploaded.push((
@@ -1585,11 +1719,13 @@ pub(crate) fn pack_and_upload_stream(
         let gpu_page = Arc::new(GeometryPage {
             vertices,
             indices: idx_buf,
+            index_format: wgpu::IndexFormat::Uint16,
             slots: slots_buf,
             picks: picks_buf,
             kind: cfg.kind,
             repeated_elements: page.repeated_elements,
             repeated_chunk_ids,
+            is_prototype: false,
         });
         (gpu_page, page.entries)
     };
@@ -1786,6 +1922,10 @@ impl PackedDraws {
             return;
         };
         let repeat = repeat && page.repeated_elements != 0;
+        if page.is_prototype && !repeat {
+            self.commands.push(Draw::Direct(draw_index));
+            return;
+        }
         let continuation = !repeat
             || matches!(self.commands.last(), Some(Draw::Packed { instances, .. }) if *instances != 0);
         if !continuation
@@ -2056,7 +2196,7 @@ impl PackedDraws {
                             pass.set_vertex_buffer(slot_binding + 1, picks.slice(..));
                         }
                         if let Some(indices) = &geometry.indices {
-                            pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint16);
+                            pass.set_index_buffer(indices.slice(..), geometry.index_format);
                         }
                         bound = Some((*uniforms, is_repeated));
                     }
