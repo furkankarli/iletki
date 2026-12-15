@@ -5,223 +5,10 @@
 //! indexing when vertex reuse is substantial, or remain unindexed otherwise.
 
 use crate::Vertex3D;
-use iletki_wgpu::wgpu;
 
-/// Which corner of each triangle supplies `@interpolate(flat)` attributes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ProvokingCorner {
-    /// First triangle vertex (WGSL default on Vulkan, DX12, Metal and WebGPU core).
-    First,
-    /// Last triangle vertex (OpenGL / GLES / WebGL2 default with `@interpolate(flat, either)`).
-    Last,
-}
-
-/// Verified backend capability for flat provoking-vertex delivery.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct FlatSupport {
-    pub(crate) corner: ProvokingCorner,
-    pub(crate) use_either: bool,
-}
-
-/// Detects flat interpolation support and the active provoking corner for `device`.
-///
-/// On native OpenGL backends where `naga` requires `@interpolate(flat, either)`, this renders a
-/// one-triangle self-test with distinct corner colors and falls back (`None`) if the observed
-/// provoking corner cannot be verified.
-pub(crate) fn detect_flat_support(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-) -> Option<FlatSupport> {
-    match device.adapter_info().backend {
-        wgpu::Backend::Vulkan
-        | wgpu::Backend::Dx12
-        | wgpu::Backend::Metal
-        | wgpu::Backend::BrowserWebGpu => Some(FlatSupport {
-            corner: ProvokingCorner::First,
-            use_either: false,
-        }),
-        wgpu::Backend::Gl => {
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                detect_gl_provoking_corner(device, queue).map(|corner| FlatSupport {
-                    corner,
-                    use_either: true,
-                })
-            }
-            #[cfg(target_arch = "wasm32")]
-            {
-                let _ = queue;
-                // OpenGL ES 3.0 / WebGL2 fixes the provoking vertex to the last corner.
-                Some(FlatSupport {
-                    corner: ProvokingCorner::Last,
-                    use_either: true,
-                })
-            }
-        }
-        _ => None,
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn detect_gl_provoking_corner(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-) -> Option<ProvokingCorner> {
-    const SELF_TEST_WGSL: &str = r#"
-struct Out {
-    @builtin(position) pos: vec4<f32>,
-    @location(0) @interpolate(flat, either) col: vec4<f32>,
+pub(crate) use iletki_wgpu::provoking::{
+    FlatSupport, ProvokingCorner, adapt_flat_sampling, detect_flat_support_with_cache,
 };
-@vertex
-fn vs(@builtin(vertex_index) idx: u32) -> Out {
-    var p = array<vec2<f32>, 3>(
-        vec2<f32>(-1.0, -1.0),
-        vec2<f32>(3.0, -1.0),
-        vec2<f32>(-1.0, 3.0),
-    );
-    var c = array<vec4<f32>, 3>(
-        vec4<f32>(1.0, 0.0, 0.0, 1.0),
-        vec4<f32>(0.0, 1.0, 0.0, 1.0),
-        vec4<f32>(0.0, 0.0, 1.0, 1.0),
-    );
-    return Out(vec4<f32>(p[idx], 0.5, 1.0), c[idx]);
-}
-@fragment
-fn fs(in: Out) -> @location(0) vec4<f32> {
-    return in.col;
-}
-"#;
-
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("iletki-3d provoking self-test"),
-        source: wgpu::ShaderSource::Wgsl(SELF_TEST_WGSL.into()),
-    });
-    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("iletki-3d provoking self-test pipeline"),
-        layout: None,
-        vertex: wgpu::VertexState {
-            module: &shader,
-            entry_point: Some("vs"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            buffers: &[],
-        },
-        fragment: Some(wgpu::FragmentState {
-            module: &shader,
-            entry_point: Some("fs"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            targets: &[Some(wgpu::TextureFormat::Rgba8Unorm.into())],
-        }),
-        primitive: wgpu::PrimitiveState::default(),
-        depth_stencil: None,
-        multisample: wgpu::MultisampleState::default(),
-        multiview_mask: None,
-        cache: None,
-    });
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("iletki-3d provoking self-test target"),
-        size: wgpu::Extent3d {
-            width: 4,
-            height: 4,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
-    });
-    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-    let readback = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("iletki-3d provoking self-test readback"),
-        size: u64::from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * 4,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("iletki-3d provoking self-test encoder"),
-    });
-    {
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("iletki-3d provoking self-test pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        pass.set_pipeline(&pipeline);
-        pass.draw(0..3, 0..1);
-    }
-    encoder.copy_texture_to_buffer(
-        wgpu::TexelCopyTextureInfo {
-            texture: &texture,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        wgpu::TexelCopyBufferInfo {
-            buffer: &readback,
-            layout: wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT),
-                rows_per_image: Some(4),
-            },
-        },
-        wgpu::Extent3d {
-            width: 4,
-            height: 4,
-            depth_or_array_layers: 1,
-        },
-    );
-    let submission = queue.submit([encoder.finish()]);
-    let (tx, rx) = std::sync::mpsc::channel();
-    readback
-        .slice(..)
-        .map_async(wgpu::MapMode::Read, move |res| {
-            let _ = tx.send(res);
-        });
-    device
-        .poll(wgpu::PollType::Wait {
-            submission_index: Some(submission),
-            timeout: None,
-        })
-        .ok()?;
-    rx.recv().ok()?.ok()?;
-    let mapped = readback.slice(..).get_mapped_range().ok()?;
-    let px = [
-        *mapped.first()?,
-        *mapped.get(1)?,
-        *mapped.get(2)?,
-        *mapped.get(3)?,
-    ];
-    drop(mapped);
-    readback.unmap();
-    if px[0] > 200 && px[1] < 20 && px[2] < 20 {
-        Some(ProvokingCorner::First)
-    } else if px[2] > 200 && px[0] < 20 && px[1] < 20 {
-        Some(ProvokingCorner::Last)
-    } else {
-        None
-    }
-}
-
-/// Adapts WGSL `@interpolate(flat)` attributes for backends requiring `either` (OpenGL/WebGL2).
-pub(crate) fn adapt_flat_sampling(wgsl: &str, use_either: bool) -> String {
-    if use_either {
-        wgsl.replace("@interpolate(flat)", "@interpolate(flat, either)")
-    } else {
-        wgsl.to_owned()
-    }
-}
 
 /// Transforms inter-stage color output structs in `mesh3d` WGSL to use flat normal and color
 /// interpolation without touching vertex shader inputs (`VertIn`).
@@ -253,8 +40,17 @@ type AttrKey = ([u32; 3], [u8; 4], [u32; 2]);
 type ExactKey = (PosKey, [u32; 3], [u8; 4], [u32; 2]);
 
 #[inline]
+fn f32_canonical_bits(x: f32) -> u32 {
+    if x == 0.0 { 0 } else { x.to_bits() }
+}
+
+#[inline]
 fn vec3_bits(v: [f32; 3]) -> [u32; 3] {
-    [v[0].to_bits(), v[1].to_bits(), v[2].to_bits()]
+    [
+        f32_canonical_bits(v[0]),
+        f32_canonical_bits(v[1]),
+        f32_canonical_bits(v[2]),
+    ]
 }
 
 #[inline]
@@ -432,6 +228,120 @@ pub(crate) fn first_triangle_is_flat(vertices: &[Vertex3D], picks: Option<&[[u32
     true
 }
 
+/// Single-pass mesh vertex analysis combining bounds coverage, alpha translucency check, and
+/// flat-triangle eligibility so upload workers touch vertex memory once instead of three times.
+pub(crate) fn analyze_vertices_single_pass(
+    bounds: iletki_core::Bounds3,
+    vertices: &[Vertex3D],
+    picks: Option<&[[u32; 2]]>,
+    palette_translucent: Option<bool>,
+    check_flat: bool,
+) -> (bool, bool, bool) {
+    let bounds_empty = bounds.is_empty();
+    let (min, max) = if bounds_empty {
+        ([0.0f32; 3], [0.0f32; 3])
+    } else {
+        (bounds.min.to_f32(), bounds.max.to_f32())
+    };
+    let mut face_bounds = !bounds_empty;
+    let check_alpha = palette_translucent.is_none();
+    let mut has_translucent = palette_translucent.unwrap_or(false);
+    let mut flat_eligible = check_flat
+        && !vertices.is_empty()
+        && vertices.len().is_multiple_of(3)
+        && picks.is_none_or(|p| p.len() == vertices.len());
+
+    #[inline]
+    fn in_bounds(p: [f32; 3], min: [f32; 3], max: [f32; 3]) -> bool {
+        p[0] >= min[0]
+            && p[0] <= max[0]
+            && p[1] >= min[1]
+            && p[1] <= max[1]
+            && p[2] >= min[2]
+            && p[2] <= max[2]
+    }
+
+    if vertices.len().is_multiple_of(3) {
+        let (v_tris, _) = vertices.as_chunks::<3>();
+        if let Some(picks) = picks.filter(|p| p.len() == vertices.len()) {
+            let (p_tris, _) = picks.as_chunks::<3>();
+            for ([v0, v1, v2], [p0, p1, p2]) in v_tris.iter().zip(p_tris) {
+                if face_bounds
+                    && (!in_bounds(v0.position, min, max)
+                        || !in_bounds(v1.position, min, max)
+                        || !in_bounds(v2.position, min, max))
+                {
+                    face_bounds = false;
+                }
+                if check_alpha
+                    && !has_translucent
+                    && (v0.color[3] < 255 || v1.color[3] < 255 || v2.color[3] < 255)
+                {
+                    has_translucent = true;
+                }
+                if flat_eligible {
+                    let n0 = vec3_bits(v0.normal);
+                    if vec3_bits(v1.normal) != n0
+                        || vec3_bits(v2.normal) != n0
+                        || v1.color != v0.color
+                        || v2.color != v0.color
+                        || p1 != p0
+                        || p2 != p0
+                    {
+                        flat_eligible = false;
+                    }
+                }
+                if !face_bounds && (!check_alpha || has_translucent) && !flat_eligible {
+                    break;
+                }
+            }
+        } else {
+            for [v0, v1, v2] in v_tris {
+                if face_bounds
+                    && (!in_bounds(v0.position, min, max)
+                        || !in_bounds(v1.position, min, max)
+                        || !in_bounds(v2.position, min, max))
+                {
+                    face_bounds = false;
+                }
+                if check_alpha
+                    && !has_translucent
+                    && (v0.color[3] < 255 || v1.color[3] < 255 || v2.color[3] < 255)
+                {
+                    has_translucent = true;
+                }
+                if flat_eligible {
+                    let n0 = vec3_bits(v0.normal);
+                    if vec3_bits(v1.normal) != n0
+                        || vec3_bits(v2.normal) != n0
+                        || v1.color != v0.color
+                        || v2.color != v0.color
+                    {
+                        flat_eligible = false;
+                    }
+                }
+                if !face_bounds && (!check_alpha || has_translucent) && !flat_eligible {
+                    break;
+                }
+            }
+        }
+    } else {
+        for v in vertices {
+            if face_bounds && !in_bounds(v.position, min, max) {
+                face_bounds = false;
+            }
+            if check_alpha && !has_translucent && v.color[3] < 255 {
+                has_translucent = true;
+            }
+            if !face_bounds && (!check_alpha || has_translucent) {
+                break;
+            }
+        }
+    }
+
+    (face_bounds, has_translucent, flat_eligible)
+}
+
 /// Returns `true` iff every triangle in `vertices` has bit-identical normal, color and pick ID
 /// across all three corners.
 pub(crate) fn is_flat_eligible(vertices: &[Vertex3D], picks: Option<&[[u32; 2]]>) -> bool {
@@ -491,6 +401,115 @@ pub(crate) fn build_provoking_indexed(
     let has_picks = picks.is_some();
     scratch.indices.reserve(vertices.len());
     let (v_tris, _) = vertices.as_chunks::<3>();
+
+    // For small flat prototypes (e.g. boxes, bolts, beams), pre-match each flat face group
+    // (same AttrKey across all its triangles) to a unique shared corner via bipartite augmenting
+    // paths so a 12-triangle box packs into the exact 8-vertex minimum instead of 10 vertices.
+    if use_linear && v_tris.len() <= 64 {
+        struct FlatGroup {
+            attr: AttrKey,
+            normal: [f32; 3],
+            color: [u8; 4],
+            pick_id: [u32; 2],
+            shared_corners: Vec<usize>,
+        }
+        let mut unique_attrs: Vec<FlatGroup> = Vec::new();
+        for (tri_idx, [v0, v1, v2]) in v_tris.iter().enumerate() {
+            let pick_id = picks
+                .and_then(|p| p.get(tri_idx * 3).copied())
+                .unwrap_or([0, 0]);
+            let attr: AttrKey = (vec3_bits(v0.normal), v0.color, pick_id);
+            let mut s = [0usize; 3];
+            for (dst, pos) in s.iter_mut().zip([v0.position, v1.position, v2.position]) {
+                let pk = vec3_bits(pos);
+                *dst = match scratch.slots_vec.iter().position(|slot| slot.pk == pk) {
+                    Some(si) => si,
+                    None => {
+                        let vid = scratch.vertices.len() as u32;
+                        scratch
+                            .vertices
+                            .push(Vertex3D::new(pos, [0.0, 0.0, 1.0], [0, 0, 0, 255]));
+                        if has_picks {
+                            scratch.picks.push([0, 0]);
+                        }
+                        let si = scratch.slots_vec.len();
+                        scratch.slots_vec.push(PosSlot {
+                            pk,
+                            base_vid: vid,
+                            assigned: None,
+                            extra_head: NONE_EXTRA,
+                        });
+                        si
+                    }
+                };
+            }
+            if let Some(entry) = unique_attrs.iter_mut().find(|e| e.attr == attr) {
+                entry
+                    .shared_corners
+                    .retain(|c| *c == s[0] || *c == s[1] || *c == s[2]);
+            } else {
+                unique_attrs.push(FlatGroup {
+                    attr,
+                    normal: v0.normal,
+                    color: v0.color,
+                    pick_id,
+                    shared_corners: vec![s[0], s[1], s[2]],
+                });
+            }
+        }
+        let num_slots = scratch.slots_vec.len();
+        let mut slot_owner: Vec<Option<usize>> = vec![None; num_slots];
+        fn try_kuhn(
+            a_idx: usize,
+            groups: &[FlatGroup],
+            visited: &mut [bool],
+            slot_owner: &mut [Option<usize>],
+        ) -> bool {
+            let Some(group) = groups.get(a_idx) else {
+                return false;
+            };
+            for &si in &group.shared_corners {
+                let Some(vis) = visited.get_mut(si) else {
+                    continue;
+                };
+                if *vis {
+                    continue;
+                }
+                *vis = true;
+                let owner = slot_owner.get(si).copied().flatten();
+                if owner.is_none()
+                    || owner.is_some_and(|prev| try_kuhn(prev, groups, visited, slot_owner))
+                {
+                    if let Some(dst) = slot_owner.get_mut(si) {
+                        *dst = Some(a_idx);
+                    }
+                    return true;
+                }
+            }
+            false
+        }
+        let mut visited = vec![false; num_slots];
+        for a_idx in 0..unique_attrs.len() {
+            visited.fill(false);
+            let _ = try_kuhn(a_idx, &unique_attrs, &mut visited, &mut slot_owner);
+        }
+        for (si, owner) in slot_owner.into_iter().enumerate() {
+            if let Some(a_idx) = owner
+                && let Some(group) = unique_attrs.get(a_idx)
+                && let Some(slot) = scratch.slots_vec.get_mut(si)
+            {
+                let vid = slot.base_vid;
+                if let Some(vert) = scratch.vertices.get_mut(vid as usize) {
+                    vert.normal = group.normal;
+                    vert.color = group.color;
+                }
+                if has_picks && let Some(pid) = scratch.picks.get_mut(vid as usize) {
+                    *pid = group.pick_id;
+                }
+                slot.assigned = Some(group.attr);
+            }
+        }
+    }
 
     for (tri_idx, [v0, v1, v2]) in v_tris.iter().enumerate() {
         let pick_id = picks
@@ -752,7 +771,7 @@ mod tests {
     #[test]
     fn make_flat_color_wgsl_handles_windows_crlf_line_endings() {
         let shaders = [
-            include_str!("shaders/mesh3d.wgsl"),
+            crate::globals::mesh3d_with_stub(),
             include_str!("shaders/sampled_section.wgsl"),
             include_str!("shaders/raster_section.wgsl"),
             include_str!("shaders/mesh3d_select.wgsl"),
@@ -782,5 +801,113 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn analyze_vertices_single_pass_matches_separate_checks_and_guards_hostile_inputs() {
+        let mut mesh = Mesh3D::at_origin(Vec3::ZERO);
+        mesh.push_box(
+            Vec3::new(-1.0, -1.0, -1.0),
+            Vec3::new(1.0, 1.0, 1.0),
+            [120, 170, 200, 255],
+            PickId::new(1, 7, 0),
+            true,
+        );
+        let tight = iletki_core::Bounds3::from_corners(
+            Vec3::new(-1.0, -1.0, -1.0),
+            Vec3::new(1.0, 1.0, 1.0),
+        );
+        assert_eq!(
+            analyze_vertices_single_pass(tight, &mesh.vertices, Some(&mesh.pick_ids), None, true),
+            (true, false, true)
+        );
+        assert_eq!(
+            analyze_vertices_single_pass(tight, &mesh.vertices, Some(&mesh.pick_ids), None, false),
+            (true, false, false)
+        );
+        assert_eq!(
+            analyze_vertices_single_pass(
+                tight,
+                &mesh.vertices,
+                Some(&mesh.pick_ids),
+                Some(true),
+                true,
+            ),
+            (true, true, true)
+        );
+
+        // Empty bounds disables bounds coverage.
+        assert_eq!(
+            analyze_vertices_single_pass(
+                iletki_core::Bounds3::EMPTY,
+                &mesh.vertices,
+                Some(&mesh.pick_ids),
+                None,
+                true,
+            ),
+            (false, false, true)
+        );
+
+        // Smaller bounds misses vertices.
+        let small = iletki_core::Bounds3::from_corners(
+            Vec3::new(-0.5, -0.5, -0.5),
+            Vec3::new(0.5, 0.5, 0.5),
+        );
+        assert_eq!(
+            analyze_vertices_single_pass(small, &mesh.vertices, Some(&mesh.pick_ids), None, true),
+            (false, false, true)
+        );
+
+        // Translucent alpha is detected when palette does not override it, and ignored when overridden.
+        let mut trans = mesh.vertices.clone();
+        if let Some(last) = trans.last_mut() {
+            last.color[3] = 128;
+        }
+        assert_eq!(
+            analyze_vertices_single_pass(tight, &trans, Some(&mesh.pick_ids), None, true),
+            (true, true, false)
+        );
+        assert_eq!(
+            analyze_vertices_single_pass(tight, &trans, Some(&mesh.pick_ids), Some(false), true),
+            (true, false, false)
+        );
+
+        // Mismatched pick ID inside one triangle disqualifies flat-vertex indexing.
+        let mut bad_picks = mesh.pick_ids.clone();
+        if let Some(p) = bad_picks.get_mut(1) {
+            *p = [99, 0];
+        }
+        assert_eq!(
+            analyze_vertices_single_pass(tight, &mesh.vertices, Some(&bad_picks), None, true),
+            (true, false, false)
+        );
+
+        // Hostile NaN/Inf positions fail bounds coverage safely without panicking.
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut hostile = mesh.vertices.clone();
+            if let Some(v) = hostile.first_mut() {
+                v.position[0] = bad;
+            }
+            let (in_b, _, _) =
+                analyze_vertices_single_pass(tight, &hostile, Some(&mesh.pick_ids), None, true);
+            assert!(
+                !in_b,
+                "non-finite position {bad} must not pass bounds check"
+            );
+        }
+
+        // Non-multiple-of-3 vertex streams (e.g. edge segments) still check bounds and alpha.
+        let line_verts = [
+            Vertex3D::new([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [255, 255, 255, 255]),
+            Vertex3D::new([0.5, 0.5, 0.5], [0.0, 0.0, 1.0], [255, 255, 255, 100]),
+        ];
+        assert_eq!(
+            analyze_vertices_single_pass(tight, &line_verts, None, None, true),
+            (true, true, false)
+        );
+        assert_eq!(
+            analyze_vertices_single_pass(tight, &[], None, None, true),
+            (true, false, false)
+        );
     }
 }

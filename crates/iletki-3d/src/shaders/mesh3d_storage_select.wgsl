@@ -13,7 +13,7 @@ fn vs_mesh_storage_select(v: VertIn, @location(3) slot: u32) -> ColorSelectOut {
 }
 
 @vertex
-fn vs_edge_storage_select(v: VertIn, @location(3) slot: u32) -> ColorSelectOut {
+fn vs_edge_storage_select(v: EdgeVertIn, @location(3) slot: u32) -> ColorSelectOut {
     let st = load_storage_transform(slot);
     var out = color_with_slot(edge_vertex_with_object(v, st.placement), 0u);
     if (!st.visible) {

@@ -1,10 +1,10 @@
 //! Render instrumentation is compiled out of ordinary builds.
 
 #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
-pub(crate) use crate::profiling::{pass, scope};
+pub(crate) use crate::profiling::{active, pass, scope};
 
 #[cfg(not(all(feature = "profiling", not(target_arch = "wasm32"))))]
-pub(crate) use disabled::{pass, scope};
+pub(crate) use disabled::{active, pass, scope};
 
 #[cfg(not(all(feature = "profiling", not(target_arch = "wasm32"))))]
 mod disabled {
@@ -27,6 +27,10 @@ mod disabled {
         pub(crate) fn end_stats(&self, _pass: &mut wgpu::RenderPass<'_>) {
             match *self {}
         }
+    }
+
+    pub(crate) const fn active() -> bool {
+        false
     }
 
     pub(crate) const fn pass(_label: &'static str) -> Option<Pass> {

@@ -15,26 +15,32 @@
 //! - **64-bit ID + Reversed-Z depth picking** and **headless RGBA readback**.
 
 mod blit;
+pub mod cull;
+pub mod environment;
 pub mod error;
 mod hiz;
 pub mod host;
 pub mod layer;
 mod outline;
 mod pass_graph;
+pub mod plugin;
 #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
 pub mod profiling;
+pub mod provoking;
 mod selection_preview;
 pub mod target;
 mod trace;
 pub mod uniforms;
 
+pub use environment::{EnvironmentPreset, STUDIO_IBL_WGSL, TONEMAP_WGSL, ToneMap};
 pub use error::ViewportError;
 pub use host::{FrameOutput, FrameStats, PassTargetDesc, PendingPick, RgbaImage, ViewportHost};
 pub use layer::{
-    GpuCullCtx, LayerRevision, PaintCtx, PassHookCtx, PassHookMask, PassHookStage, PrepareCtx,
-    UploadTracker, ViewportLayer, ViewportLifetime,
+    DrawOrder, GpuCullCtx, LayerRevision, PaintCtx, PassHookCtx, PassHookMask, PassHookStage,
+    PrepareCtx, UploadTracker, ViewportLayer, ViewportLifetime,
 };
 pub use outline::OUTLINE_MASK_FORMAT;
+pub use plugin::{LayerPlugin, SpatialLayerPlugin, Viewport, ViewportBuilder, ViewportPlugin};
 pub use selection_preview::{PendingSlotPreview, SelectionPreviewSnapshot, SelectionPreviewStats};
 pub use target::{
     DEPTH_FORMAT, DEPTH_STENCIL_FORMAT, PICK_ID_FORMAT, SELECTION_ID_FORMAT, ViewportConfig,

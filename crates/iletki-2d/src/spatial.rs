@@ -189,7 +189,9 @@ pub(crate) fn bucket_wide(
     for prim in verts.as_chunks::<G>().0 {
         if let Some(first) = prim.first() {
             world.include(reconstruct_pos(first.a_hi, first.a_lo));
-            world.include(reconstruct_pos(first.b_hi, first.b_lo));
+            if !first.is_join() {
+                world.include(reconstruct_pos(first.b_hi, first.b_lo));
+            }
         }
     }
     let world_size = world.size();
@@ -205,7 +207,9 @@ pub(crate) fn bucket_wide(
         let mut pb = Bounds2::EMPTY;
         if let Some(first) = prim.first() {
             pb.include(reconstruct_pos(first.a_hi, first.a_lo));
-            pb.include(reconstruct_pos(first.b_hi, first.b_lo));
+            if !first.is_join() {
+                pb.include(reconstruct_pos(first.b_hi, first.b_lo));
+            }
         }
         let b = bucket_for(pb, world, world_size);
         assignments.push(b);

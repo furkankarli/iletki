@@ -1,5 +1,6 @@
 //! Per-viewport chunk draws and aligned object uniform pages.
 
+use crate::cluster::{ClusterInfo, compute_cluster_info};
 use crate::gpu_cull::GpuCullView;
 use crate::gtao::ViewGtaoState;
 use crate::oit::ViewOitState;
@@ -22,69 +23,107 @@ const PAGE_BYTES: usize = 1024 * 1024;
 const FACE_RANGE_VERTICES: usize = 1536;
 
 pub(crate) struct FaceRanges {
-    bounds: Box<[Bounds3]>,
+    clusters: Box<[ClusterInfo]>,
     vertex_count: u32,
 }
 
 impl FaceRanges {
+    pub(crate) fn from_clusters(clusters: Box<[ClusterInfo]>, vertex_count: u32) -> Self {
+        Self {
+            clusters,
+            vertex_count,
+        }
+    }
+
     pub(crate) fn new(vertices: &[Vertex3D]) -> Option<Self> {
         if vertices.len() < 4 * FACE_RANGE_VERTICES {
             return None;
         }
-        let bounds = vertices.chunks(FACE_RANGE_VERTICES).map(|vertices| {
-            let mut bounds = Bounds3::EMPTY;
-            for vertex in vertices {
-                let [x, y, z] = vertex.position.map(f64::from);
-                let position = Vec3::new(x, y, z);
-                if !position.is_finite() {
-                    // An uncertain range must always go through the rasterizer.
-                    return Bounds3::EMPTY;
-                }
-                bounds.include(position);
-            }
-            bounds
-        });
+        let vertex_count = u32::try_from(vertices.len()).ok()?;
+        let clusters: Box<[ClusterInfo]> = vertices
+            .chunks(FACE_RANGE_VERTICES)
+            .enumerate()
+            .map(|(block, verts)| {
+                let start = (block * FACE_RANGE_VERTICES) as u32;
+                compute_cluster_info(start, verts)
+            })
+            .collect();
         Some(Self {
-            bounds: bounds.collect(),
-            vertex_count: u32::try_from(vertices.len()).ok()?,
+            clusters,
+            vertex_count,
         })
     }
 
-    /// Emits adjacent visible blocks in a single draw and returns the number of omitted vertices.
+    /// Emits adjacent visible clusters in a single draw and returns the number of omitted vertices.
     pub(crate) fn visit_visible(
         &self,
-        mut visible: impl FnMut(Bounds3) -> bool,
+        mut visible: impl FnMut(&ClusterInfo) -> bool,
         mut emit: impl FnMut(Range<u32>),
     ) -> u32 {
-        let mut start = 0;
-        let mut omitted = 0;
-        for (block, &bounds) in self.bounds.iter().enumerate() {
-            if !visible(bounds) {
-                let end = (block * FACE_RANGE_VERTICES) as u32;
-                if start < end {
-                    emit(start..end);
+        let mut run_start: Option<u32> = None;
+        let mut run_end: u32 = 0;
+        let mut omitted = 0u32;
+        for cluster in self.clusters.iter() {
+            let end = cluster
+                .start
+                .saturating_add(cluster.count)
+                .min(self.vertex_count);
+            if visible(cluster) {
+                match run_start {
+                    Some(_) if run_end == cluster.start => {
+                        run_end = end;
+                    }
+                    Some(start) => {
+                        if start < run_end {
+                            emit(start..run_end);
+                        }
+                        run_start = Some(cluster.start);
+                        run_end = end;
+                    }
+                    None => {
+                        run_start = Some(cluster.start);
+                        run_end = end;
+                    }
                 }
-                start = end
-                    .saturating_add(FACE_RANGE_VERTICES as u32)
-                    .min(self.vertex_count);
-                omitted += start - end;
+            } else {
+                if let Some(start) = run_start.take()
+                    && start < run_end
+                {
+                    emit(start..run_end);
+                }
+                omitted = omitted.saturating_add(end.saturating_sub(cluster.start));
             }
         }
-        if start < self.vertex_count {
-            emit(start..self.vertex_count);
+        if let Some(start) = run_start
+            && start < run_end
+        {
+            emit(start..run_end);
         }
         omitted
     }
 
-    pub(crate) fn iter_ranges(&self) -> impl Iterator<Item = (Range<u32>, Bounds3)> + '_ {
-        self.bounds.iter().enumerate().map(|(block, &bounds)| {
-            let start = (block * FACE_RANGE_VERTICES) as u32;
-            let end = start
-                .saturating_add(FACE_RANGE_VERTICES as u32)
-                .min(self.vertex_count);
-            (start..end, bounds)
-        })
+    pub(crate) fn iter_clusters(&self) -> impl Iterator<Item = &ClusterInfo> + '_ {
+        self.clusters.iter()
     }
+}
+
+/// Cache key validating a pre-recorded static opaque [`wgpu::RenderBundle`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OpaqueBundleKey {
+    pub(crate) geometry_rev: u64,
+    pub(crate) pipelines_gen: u64,
+    pub(crate) transforms_gen: u64,
+    pub(crate) materials_gen: u64,
+    pub(crate) use_materials: bool,
+    pub(crate) use_select: bool,
+    pub(crate) has_clip_planes: bool,
+    pub(crate) section_aa: bool,
+    pub(crate) backface_cull: bool,
+    pub(crate) draws_edges: bool,
+    pub(crate) oit_active: bool,
+    pub(crate) color_format: wgpu::TextureFormat,
+    pub(crate) depth_format: wgpu::TextureFormat,
+    pub(crate) msaa_samples: u32,
 }
 
 pub(crate) struct PreparedObject {
@@ -101,10 +140,135 @@ struct UniformPage {
     bind_group: wgpu::BindGroup,
 }
 
+pub(crate) struct SortedAlphaState {
+    pub(crate) active: bool,
+    pub(crate) use_storage: bool,
+    pub(crate) draws: StorageDraws,
+    pub(crate) direct: Vec<PreparedObject>,
+    pub(crate) direct_uniforms: Vec<ObjectUniforms>,
+    pub(crate) sort_scratch: Vec<(f64, usize)>,
+    pages: Vec<UniformPage>,
+    staging: Vec<u8>,
+    stride: usize,
+    slots_per_page: usize,
+}
+
+impl SortedAlphaState {
+    pub(crate) fn new(stride: usize, slots_per_page: usize) -> Self {
+        Self {
+            active: false,
+            use_storage: false,
+            draws: StorageDraws::default(),
+            direct: Vec::new(),
+            direct_uniforms: Vec::new(),
+            sort_scratch: Vec::new(),
+            pages: Vec::new(),
+            staging: Vec::new(),
+            stride,
+            slots_per_page,
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.active = false;
+        self.draws.clear();
+        self.direct.clear();
+        self.direct_uniforms.clear();
+        self.sort_scratch.clear();
+    }
+
+    pub(crate) fn upload(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layout: &wgpu::BindGroupLayout,
+    ) {
+        for (index, objects) in self.direct_uniforms.chunks(self.slots_per_page).enumerate() {
+            let bytes_for = |slots: usize| (slots.saturating_sub(1)) * self.stride + OBJECT_BYTES;
+            let page = match self.pages.get(index) {
+                Some(page) if page.capacity >= objects.len() => page,
+                _ => {
+                    let capacity = objects.len().next_power_of_two().min(self.slots_per_page);
+                    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("iletki-3d sorted alpha uniform page"),
+                        size: bytes_for(capacity) as u64,
+                        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
+                    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("iletki-3d sorted alpha uniform binding"),
+                        layout,
+                        entries: &[wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &buffer,
+                                offset: 0,
+                                size: NonZeroU64::new(OBJECT_BYTES as u64),
+                            }),
+                        }],
+                    });
+                    let page = UniformPage {
+                        capacity,
+                        buffer,
+                        bind_group,
+                    };
+                    if let Some(slot) = self.pages.get_mut(index) {
+                        *slot = page;
+                        slot
+                    } else {
+                        self.pages.push(page);
+                        let Some(page) = self.pages.last() else {
+                            continue;
+                        };
+                        page
+                    }
+                }
+            };
+            let bytes = if let [only] = objects {
+                bytemuck::bytes_of(only)
+            } else {
+                self.staging.resize(bytes_for(objects.len()), 0);
+                for (slot, obj) in self.staging.chunks_mut(self.stride).zip(objects) {
+                    if let Some(payload) = slot.get_mut(..OBJECT_BYTES) {
+                        payload.copy_from_slice(bytemuck::bytes_of(obj));
+                    }
+                }
+                &self.staging
+            };
+            queue.write_buffer(&page.buffer, 0, bytes);
+        }
+    }
+
+    pub(crate) fn bind(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        draw_index: usize,
+        dynamic: bool,
+    ) -> bool {
+        let Some(slot) = self.direct.get(draw_index).and_then(|o| o.direct_slot) else {
+            return false;
+        };
+        let page_index = slot / self.slots_per_page;
+        let offset = ((slot % self.slots_per_page) * self.stride) as u32;
+        let Some(page) = self.pages.get(page_index) else {
+            return false;
+        };
+        if dynamic {
+            pass.set_bind_group(1, &page.bind_group, &[offset]);
+        } else {
+            pass.set_bind_group(1, &page.bind_group, &[]);
+        }
+        true
+    }
+}
+
 pub(crate) struct ViewObjects {
     pub(crate) id: ViewportId,
     pub(crate) picking: bool,
     pub(crate) lifetime: ViewportLifetime,
+    pub(crate) pipelines_id: u64,
+    pub(crate) use_antialiased_section: bool,
+    pub(crate) globals: Option<crate::globals::ViewGlobalsGpu>,
     pub(crate) draws: Vec<PreparedObject>,
     pub(crate) has_edges: bool,
     pub(crate) faces: PackedDraws,
@@ -118,10 +282,15 @@ pub(crate) struct ViewObjects {
     pub(crate) retained_geometry_rev: u64,
     pub(crate) retained_full_scene: bool,
     pub(crate) retained_has_edges: bool,
+    pub(crate) opaque_bundle: Option<(OpaqueBundleKey, wgpu::RenderBundle)>,
     pub(crate) outline_bounds: OutlineBounds,
     pub(crate) section_caps: Option<ViewSectionCaps>,
+    pub(crate) hidden_edges: Option<crate::wide_edges::ViewHiddenEdgeTargets>,
     pub(crate) oit: Option<ViewOitState>,
+    pub(crate) sorted_alpha: Option<SortedAlphaState>,
     pub(crate) gtao: Option<ViewGtaoState>,
+    pub(crate) silhouette_active: bool,
+    pub(crate) contact_shadow_active: bool,
     pub(crate) style_uniform: Option<ViewStyleUniform>,
     pub(crate) direct_uniforms: Vec<ObjectUniforms>,
     pages: Vec<UniformPage>,
@@ -146,6 +315,9 @@ impl ViewObjects {
             id: ctx.viewport_id,
             picking,
             lifetime: ctx.viewport_lifetime(),
+            pipelines_id: 0,
+            use_antialiased_section: false,
+            globals: None,
             draws: Vec::new(),
             has_edges: false,
             faces: PackedDraws::default(),
@@ -159,10 +331,15 @@ impl ViewObjects {
             retained_geometry_rev: 0,
             retained_full_scene: false,
             retained_has_edges: false,
+            opaque_bundle: None,
             outline_bounds: OutlineBounds::default(),
             section_caps: None,
+            hidden_edges: None,
             oit: None,
+            sorted_alpha: None,
             gtao: None,
+            silhouette_active: false,
+            contact_shadow_active: false,
             style_uniform: None,
             direct_uniforms: Vec::new(),
             pages: Vec::new(),
@@ -170,6 +347,32 @@ impl ViewObjects {
             stride,
             slots_per_page,
         }
+    }
+
+    /// Releases bind groups and caches tied to a superseded [`crate::shading::ScenePipelines`]
+    /// layout so switching pipeline configurations never forces a full `views.clear()`.
+    pub(crate) fn ensure_sorted_alpha(&mut self) -> &mut SortedAlphaState {
+        let stride = self.stride;
+        let slots = self.slots_per_page;
+        self.sorted_alpha
+            .get_or_insert_with(|| SortedAlphaState::new(stride, slots))
+    }
+
+    pub(crate) fn reset_pipeline_bindings(&mut self, pipelines_id: u64) {
+        self.pipelines_id = pipelines_id;
+        self.storage_binding = None;
+        self.section_caps = None;
+        self.oit = None;
+        self.sorted_alpha = None;
+        self.style_uniform = None;
+        self.opaque_bundle = None;
+        self.outline_bounds = OutlineBounds::default();
+        self.gpu_cull_active = false;
+        self.faces.clear();
+        self.edges.clear();
+        self.mask.clear();
+        self.pages.clear();
+        self.retained_full_scene = false;
     }
 
     pub(crate) fn upload(
@@ -311,10 +514,11 @@ fn translated_corner(local: Vec3, [ox, oy, oz]: [f32; 3]) -> [f32; 3] {
 /// Conservative rejection for the color and picking section passes.
 pub(crate) struct SectionVolume {
     planes: [[f64; 4]; MAX_CLIP_PLANES],
+    abs_planes: [[f64; 4]; MAX_CLIP_PLANES],
     count: usize,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SectionRelation {
     Outside,
     Inside,
@@ -382,6 +586,32 @@ impl SectionGroup {
             && wmax.max(self.world.max) == self.world.max
     }
 
+    pub(crate) fn touches_boundary(&self, origin: Vec3, local: Bounds3) -> bool {
+        if self.invalid_origin || self.world.is_empty() {
+            return false;
+        }
+        let origin_edge = origin.x <= self.origins.min.x
+            || origin.y <= self.origins.min.y
+            || origin.z <= self.origins.min.z
+            || origin.x >= self.origins.max.x
+            || origin.y >= self.origins.max.y
+            || origin.z >= self.origins.max.z;
+        if origin_edge {
+            return true;
+        }
+        if local.is_empty() {
+            return false;
+        }
+        let wmin = origin + local.min;
+        let wmax = origin + local.max;
+        wmin.x <= self.world.min.x
+            || wmin.y <= self.world.min.y
+            || wmin.z <= self.world.min.z
+            || wmax.x >= self.world.max.x
+            || wmax.y >= self.world.max.y
+            || wmax.z >= self.world.max.z
+    }
+
     pub(crate) fn section_relation(&self, volume: &SectionVolume, camera: Vec3) -> SectionRelation {
         if self.invalid_origin {
             return SectionRelation::Crossing;
@@ -429,10 +659,42 @@ impl SectionGroup {
     }
 }
 
+/// Conservative camera-relative `(center, half_ext, max_abs)` box for a finite world-space box
+/// enclosing chunks whose local coordinates stay within `max_local_extent`. Expands `half_ext` by
+/// a tight `f32`-rounding margin so every member's `rounded_bounds` lies inside.
+#[inline]
+pub(crate) fn rel_center_extent(
+    center: Vec3,
+    half_ext: Vec3,
+    max_local_extent: f64,
+    camera: Vec3,
+) -> Option<([f64; 3], [f64; 3], [f64; 3])> {
+    let cx = center.x - camera.x;
+    let cy = center.y - camera.y;
+    let cz = center.z - camera.z;
+    let mx0 = cx.abs() + half_ext.x;
+    let my0 = cy.abs() + half_ext.y;
+    let mz0 = cz.abs() + half_ext.z;
+    let max_abs = mx0.max(my0).max(mz0);
+    let pad = 4.0 * f64::from(f32::EPSILON) * (max_abs + max_local_extent)
+        + 2.0 * f64::from(f32::MIN_POSITIVE);
+    if !pad.is_finite() {
+        return None;
+    }
+    let e = [half_ext.x + pad, half_ext.y + pad, half_ext.z + pad];
+    let m = [mx0 + pad, my0 + pad, mz0 + pad];
+    Some(([cx, cy, cz], e, m))
+}
+
 impl SectionVolume {
     pub(crate) fn new(camera: &Camera) -> Self {
         let mut planes = [[0.0; 4]; MAX_CLIP_PLANES];
-        for (dst, plane) in planes.iter_mut().zip(camera.clip_planes()) {
+        let mut abs_planes = [[0.0; 4]; MAX_CLIP_PLANES];
+        for ((dst, abs_dst), plane) in planes
+            .iter_mut()
+            .zip(abs_planes.iter_mut())
+            .zip(camera.clip_planes())
+        {
             let coefficients = plane.to_camera_relative_f32(camera.position_3d());
             let [x, y, z, d] = coefficients;
             // Public plane fields can bypass normalization. Keep planes whose normals might
@@ -442,11 +704,14 @@ impl SectionVolume {
                     .into_iter()
                     .all(|n| n == 0.0 || (n.is_normal() && n.abs() <= 1.0))
             {
-                *dst = coefficients.map(f64::from);
+                let p = coefficients.map(f64::from);
+                *dst = p;
+                *abs_dst = p.map(f64::abs);
             }
         }
         Self {
             planes,
+            abs_planes,
             count: camera.clip_planes().len(),
         }
     }
@@ -456,6 +721,51 @@ impl SectionVolume {
             return false;
         };
         self.classify(lo, hi, false) == SectionRelation::Outside
+    }
+
+    pub(crate) fn classify_bounds(&self, bounds: Bounds3, offset: [f32; 3]) -> SectionRelation {
+        let Some((lo, hi)) = rounded_bounds(bounds, offset) else {
+            return SectionRelation::Crossing;
+        };
+        self.classify(lo, hi, true)
+    }
+
+    /// Branchless center/half-extent classification against all active section planes.
+    #[inline]
+    pub(crate) fn classify_center_extent(
+        &self,
+        [cx, cy, cz]: [f64; 3],
+        [ex, ey, ez]: [f64; 3],
+        [mx, my, mz]: [f64; 3],
+        check_inside: bool,
+    ) -> SectionRelation {
+        let tolerance = f64::from(1e-4_f32);
+        let mut inside = check_inside;
+        for (&[x, y, z, d], &[ax, ay, az, ad]) in
+            self.planes.iter().zip(&self.abs_planes).take(self.count)
+        {
+            let magnitude = ax * mx + ay * my + az * mz + ad;
+            let error = (magnitude + tolerance) * (16.0 * f64::from(f32::EPSILON));
+            if magnitude >= f64::from(f32::MAX) * 0.5 || !error.is_finite() {
+                inside = false;
+                continue;
+            }
+            let center_d = x * cx + y * cy + z * cz + d;
+            let radius = ax * ex + ay * ey + az * ez;
+            let support = center_d + radius;
+            if support.is_finite() && support + error < -tolerance {
+                return SectionRelation::Outside;
+            }
+            if inside {
+                let minimum = center_d - radius;
+                inside = minimum.is_finite() && minimum - error >= -tolerance;
+            }
+        }
+        if inside {
+            SectionRelation::Inside
+        } else {
+            SectionRelation::Crossing
+        }
     }
 
     fn classify(
@@ -502,10 +812,18 @@ impl SectionVolume {
     }
 }
 
+/// Classification of an AABB against a [`PickVolume`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PickRelation {
+    Outside,
+    Crossing,
+    Inside,
+}
+
 /// Four homogeneous side planes for the pick rectangle. Testing the camera-relative f32
 /// bounds in f64 avoids rounding world-space positions a second, different way.
 pub(crate) struct PickVolume {
-    planes: [(Vec4, Vec4); 4],
+    planes: [(Vec4, Vec3, Vec4); 4],
 }
 
 impl PickVolume {
@@ -527,20 +845,20 @@ impl PickVolume {
         let side = |row: Vec4, sign: f64, edge: f64| {
             let combine = |a: f64, b: f64| a * sign + b * edge;
             let magnitude = |a: f64, b: f64| a.abs() + (b * edge).abs();
-            (
-                Vec4::new(
-                    combine(row.x, w_row.x),
-                    combine(row.y, w_row.y),
-                    combine(row.z, w_row.z),
-                    combine(row.w, w_row.w),
-                ),
-                Vec4::new(
-                    magnitude(row.x, w_row.x),
-                    magnitude(row.y, w_row.y),
-                    magnitude(row.z, w_row.z),
-                    magnitude(row.w, w_row.w),
-                ),
-            )
+            let p = Vec4::new(
+                combine(row.x, w_row.x),
+                combine(row.y, w_row.y),
+                combine(row.z, w_row.z),
+                combine(row.w, w_row.w),
+            );
+            let abs_p = Vec3::new(p.x.abs(), p.y.abs(), p.z.abs());
+            let m = Vec4::new(
+                magnitude(row.x, w_row.x),
+                magnitude(row.y, w_row.y),
+                magnitude(row.z, w_row.z),
+                magnitude(row.w, w_row.w),
+            );
+            (p, abs_p, m)
         };
         Self {
             planes: [
@@ -552,30 +870,105 @@ impl PickVolume {
         }
     }
 
+    /// Branchless center/half-extent classification against the four pick frustum planes.
+    #[inline]
+    pub(crate) fn classify_center_extent(
+        &self,
+        [cx, cy, cz]: [f64; 3],
+        [ex, ey, ez]: [f64; 3],
+        [mx, my, mz]: [f64; 3],
+        check_inside: bool,
+    ) -> PickRelation {
+        let mut inside = check_inside;
+        for &(p, abs_p, m) in &self.planes {
+            let magnitude = m.x * mx + m.y * my + m.z * mz + m.w;
+            let rounding =
+                magnitude * (16.0 * f64::from(f32::EPSILON)) + f64::from(f32::MIN_POSITIVE);
+            if magnitude >= f64::from(f32::MAX) * 0.5 || !rounding.is_finite() {
+                inside = false;
+                continue;
+            }
+            let center_d = p.x * cx + p.y * cy + p.z * cz + p.w;
+            let radius = abs_p.x * ex + abs_p.y * ey + abs_p.z * ez;
+            let far_dist = center_d + radius;
+            if far_dist.is_finite() && far_dist < -rounding {
+                return PickRelation::Outside;
+            }
+            if inside {
+                let near_dist = center_d - radius;
+                inside = near_dist.is_finite() && near_dist >= rounding;
+            }
+        }
+        if inside {
+            PickRelation::Inside
+        } else {
+            PickRelation::Crossing
+        }
+    }
+
+    fn classify_rel_box(
+        &self,
+        [lx, ly, lz]: [f64; 3],
+        [hx, hy, hz]: [f64; 3],
+        check_inside: bool,
+    ) -> PickRelation {
+        let [mx, my, mz] = [
+            lx.abs().max(hx.abs()),
+            ly.abs().max(hy.abs()),
+            lz.abs().max(hz.abs()),
+        ];
+        let mut inside = check_inside;
+        for &(p, _, m) in &self.planes {
+            let (near_x, far_x) = if p.x >= 0.0 { (lx, hx) } else { (hx, lx) };
+            let (near_y, far_y) = if p.y >= 0.0 { (ly, hy) } else { (hy, ly) };
+            let (near_z, far_z) = if p.z >= 0.0 { (lz, hz) } else { (hz, lz) };
+            let magnitude = m.x * mx + m.y * my + m.z * mz + m.w;
+            let rounding =
+                magnitude * (16.0 * f64::from(f32::EPSILON)) + f64::from(f32::MIN_POSITIVE);
+            if magnitude >= f64::from(f32::MAX) * 0.5 || !rounding.is_finite() {
+                inside = false;
+                continue;
+            }
+            let far_dist = p.x * far_x + p.y * far_y + p.z * far_z + p.w;
+            if far_dist.is_finite() && far_dist < -rounding {
+                return PickRelation::Outside;
+            }
+            if inside {
+                let near_dist = p.x * near_x + p.y * near_y + p.z * near_z + p.w;
+                inside = near_dist.is_finite() && near_dist >= rounding;
+            }
+        }
+        if inside {
+            PickRelation::Inside
+        } else {
+            PickRelation::Crossing
+        }
+    }
+
+    pub(crate) fn classify(
+        &self,
+        bounds: Bounds3,
+        offset: [f32; 3],
+        check_inside: bool,
+    ) -> PickRelation {
+        let Some((lo, hi)) = rounded_bounds(bounds, offset) else {
+            return PickRelation::Crossing;
+        };
+        self.classify_rel_box(lo, hi, check_inside)
+    }
+
     pub(crate) fn intersects(
         &self,
         bounds: Bounds3,
         offset: [f32; 3],
         section: Option<&SectionVolume>,
     ) -> bool {
-        let Some((lo @ [lx, ly, lz], hi @ [hx, hy, hz])) = rounded_bounds(bounds, offset) else {
+        let Some((lo, hi)) = rounded_bounds(bounds, offset) else {
             return true;
         };
-        let [mx, my, mz] = [
-            lx.abs().max(hx.abs()),
-            ly.abs().max(hy.abs()),
-            lz.abs().max(hz.abs()),
-        ];
-        let support = |a: f64, low, high| a * if a >= 0.0 { high } else { low };
-        self.planes.iter().all(|(p, m)| {
-            let distance = support(p.x, lx, hx) + support(p.y, ly, hy) + support(p.z, lz, hz) + p.w;
-            let magnitude = m.x * mx + m.y * my + m.z * mz + m.w;
-            let rounding =
-                magnitude * (16.0 * f64::from(f32::EPSILON)) + f64::from(f32::MIN_POSITIVE);
-            // Uncertain precision or overflow always keeps the object in the candidate set.
-            !distance.is_finite() || magnitude >= f64::from(f32::MAX) * 0.5 || distance >= -rounding
-        }) && section
-            .is_none_or(|volume| volume.classify(lo, hi, false) != SectionRelation::Outside)
+        self.classify_rel_box(lo, hi, false) != PickRelation::Outside
+            && section
+                .is_none_or(|volume| volume.classify(lo, hi, false) != SectionRelation::Outside)
     }
 }
 

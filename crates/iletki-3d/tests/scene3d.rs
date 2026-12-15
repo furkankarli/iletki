@@ -9,11 +9,11 @@
 use iletki_3d::{
     DiagnosticView, GizmoAxis, Grid3DConfig, GtaoConfig, InfiniteGrid3DLayer, Material3D,
     MaterialFlags, MaterialId, Mesh3D, Scene3DLayer, SectionCapConfig, SectionCapPattern,
-    TransformGizmoLayer, VisualStyle,
+    TransformGizmoLayer, VisualStyle, triangle_bvh_from_mesh3d,
 };
 use iletki_core::{
-    Bounds3, Camera, DirtyFlags, DrawPhase, DrawPhaseMask, PickId, Plane, Vec3, ViewportId,
-    ViewportMode,
+    Bounds3, Camera, DirtyFlags, DrawPhase, DrawPhaseMask, PickId, Plane, SpatialQuery, Vec2, Vec3,
+    ViewportId, ViewportMode,
 };
 use iletki_wgpu::{
     DEPTH_FORMAT, DEPTH_STENCIL_FORMAT, PaintCtx, PrepareCtx, ViewportConfig, ViewportHost,
@@ -1273,7 +1273,7 @@ fn gpu_culling_and_hiz_match_cpu_reference_across_views_sections_and_edits() {
         );
     }
 
-    // Compose Milestone 3 MRT selection preview with Milestone 4 two-phase GPU culling!
+    // Compose the MRT selection preview with two-phase GPU culling.
     *gpu_front.camera_mut() = cam_reveal;
     gpu_front.set_color_frame_selection_rect(Some([40, 40, 160, 120]));
     let mut enc = gpu_device.create_command_encoder(&Default::default());
@@ -3672,4 +3672,925 @@ fn antialiased_section_styles_render_cleanly_with_clip_distances_and_sampled_fal
     if let Some((device, queue)) = create_device_with_clip_distances() {
         verify_antialiased_section_styles_on_device(&device, &queue, "clip_distances");
     }
+}
+
+#[test]
+fn opt_in_cpu_bvh_and_spatial_query_match_gpu_picks_at_utm_coordinates() {
+    let Some((device, queue)) = create_headless_device() else {
+        return;
+    };
+    let origin = Vec3::new(661_858.0, 4_491_159.0, 120.0);
+    let vp_u32 = [256u32, 256u32];
+    let vp = Vec2::new(f64::from(vp_u32[0]), f64::from(vp_u32[1]));
+
+    let mut scene = Scene3DLayer::new(1);
+    // 1. Strictly opt-in zero-tax default.
+    assert!(!scene.cpu_bvh_enabled());
+    assert!(scene.cpu_bvh().is_none());
+
+    let mut mesh_a = Mesh3D::at_origin(origin);
+    mesh_a.push_box(
+        Vec3::new(-1.0, -1.0, 0.0),
+        Vec3::new(1.0, 1.0, 2.0),
+        [180, 195, 215, 255],
+        PickId::new(1, 10, 0),
+        true,
+    );
+    let chunk_a = scene.insert(mesh_a);
+
+    // Enabling before render indexes pending meshes automatically.
+    scene.set_cpu_bvh_enabled(true);
+    assert!(scene.cpu_bvh_enabled());
+    assert_eq!(scene.cpu_bvh().map(|b| b.instance_count()), Some(1));
+
+    let mut mesh_b = Mesh3D::at_origin(origin + Vec3::new(0.0, 4.0, 0.0));
+    mesh_b.push_box(
+        Vec3::new(-1.0, -1.0, 0.0),
+        Vec3::new(1.0, 1.0, 2.0),
+        [210, 170, 140, 255],
+        PickId::new(1, 20, 0),
+        true,
+    );
+    let shared_blas = std::sync::Arc::new(triangle_bvh_from_mesh3d(&mesh_b));
+    let chunk_b = scene.insert(mesh_b);
+
+    let mut host = ViewportHost::new(
+        &device,
+        ViewportConfig {
+            initial_px: vp_u32,
+            upload_budget: iletki_core::UploadBudget::UNLIMITED,
+            ..ViewportConfig::default()
+        },
+    )
+    .expect("viewport host creation");
+
+    let cam = Camera::perspective_3d(
+        origin + Vec3::new(0.0, -5.5, 4.2),
+        origin + Vec3::new(0.0, 0.0, 1.0),
+        Vec3::Z,
+        45.0_f64.to_radians(),
+        0.05,
+    );
+    *host.camera_mut() = cam.clone();
+
+    // Render frame (uploads and frees CPU pending_mesh buffers); CPU-BVH stays intact!
+    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    host.render_to_texture(&device, &queue, &mut enc, &(), &mut [&mut scene]);
+    queue.submit(std::iter::once(enc.finish()));
+
+    // 2. Real GPU pick on top face center matches analytical f64 raycast and SpatialQuery!
+    let top_center = origin + Vec3::new(0.0, 0.0, 2.0);
+    let top_px = cam.world_to_screen_3d(top_center, vp).expect("project top");
+    let gpu_hits = host
+        .pick_rect_blocking(
+            &device,
+            &queue,
+            &(),
+            &mut [&mut scene],
+            [top_px.x as u32, top_px.y as u32, 1, 1],
+        )
+        .expect("gpu pick");
+    let gpu_top = gpu_hits
+        .into_iter()
+        .find(|h| !h.id.is_none())
+        .expect("top face GPU pick hit");
+
+    let ray_hit = scene
+        .raycast_screen(&cam, top_px, vp)
+        .expect("CPU-BVH screen raycast hit");
+    assert_eq!(ray_hit.chunk_id, chunk_a);
+    assert_eq!(ray_hit.hit.pick_id, gpu_top.id);
+    assert!(ray_hit.hit.point.approx_eq(top_center, 1e-6));
+
+    let sq: &mut dyn SpatialQuery = &mut scene;
+    assert!(!sq.world_bounds().is_empty());
+    let sq_hit = sq
+        .raycast_screen(&cam, top_px, vp)
+        .expect("SpatialQuery screen raycast hit");
+    assert_eq!(sq_hit.pick_id, gpu_top.id);
+    assert!(sq.scene_bvh_mut().is_some());
+
+    // 3. Chunk lifecycle mutations (set_visible, set_origin, set_chunk_bvh, remove, disable).
+    let level_cam = Camera::perspective_3d(
+        origin + Vec3::new(0.0, -5.0, 1.0),
+        origin + Vec3::new(0.0, 0.0, 1.0),
+        Vec3::Z,
+        45.0_f64.to_radians(),
+        0.05,
+    );
+    let center_px = Vec2::new(vp.x * 0.5, vp.y * 0.5);
+    scene.set_visible(chunk_a, false);
+    let hit_after_hide = scene
+        .raycast_screen(&level_cam, center_px, vp)
+        .expect("hiding chunk_a must expose chunk_b");
+    assert_eq!(hit_after_hide.chunk_id, chunk_b);
+
+    let shifted = origin + Vec3::new(10.0, 4.0, 0.0);
+    scene.set_origin(chunk_b, shifted);
+    assert!(scene.raycast_screen(&level_cam, center_px, vp).is_none());
+
+    assert!(scene.set_chunk_bvh(chunk_b, shared_blas));
+    scene.remove(chunk_b);
+    assert_eq!(scene.cpu_bvh().map(|b| b.instance_count()), Some(1));
+
+    scene.set_cpu_bvh_enabled(false);
+    assert!(!scene.cpu_bvh_enabled());
+    assert!(scene.cpu_bvh().is_none());
+    assert!(scene.raycast_screen(&cam, top_px, vp).is_none());
+}
+
+#[test]
+fn clustered_gpu_culling_and_normal_cones_match_reference_and_respect_clip_planes() {
+    let instance =
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    let Ok(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::LowPower,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+        ..wgpu::RequestAdapterOptions::default()
+    }))
+    .or_else(|_| {
+        block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: None,
+            force_fallback_adapter: true,
+            ..wgpu::RequestAdapterOptions::default()
+        }))
+    }) else {
+        return;
+    };
+    let wanted = wgpu::Features::MULTI_DRAW_INDIRECT_COUNT
+        | wgpu::Features::DEPTH32FLOAT_STENCIL8
+        | wgpu::Features::CLIP_DISTANCES;
+    let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("iletki-3d cluster cull test"),
+        required_features: adapter.features() & wanted,
+        ..wgpu::DeviceDescriptor::default()
+    })) else {
+        return;
+    };
+    let is_gl = device.adapter_info().backend == wgpu::Backend::Gl;
+    let expect_gpu_cull = !is_gl
+        && device
+            .features()
+            .contains(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT);
+
+    let make_uv_sphere = |origin: Vec3,
+                          lat_steps: usize,
+                          lon_steps: usize,
+                          radius: f64,
+                          obj_id: u32,
+                          color: [u8; 4]|
+     -> Mesh3D {
+        let mut mesh = Mesh3D::at_origin(origin).with_closed_solid(true);
+        let pt = |i: usize, j: usize| -> Vec3 {
+            let phi = std::f64::consts::PI * (i as f64) / (lat_steps as f64);
+            let theta = 2.0 * std::f64::consts::PI * (j as f64) / (lon_steps as f64);
+            Vec3::new(
+                radius * phi.sin() * theta.cos(),
+                radius * phi.sin() * theta.sin(),
+                radius * phi.cos(),
+            )
+        };
+        let pid = PickId::new(1, obj_id, 0);
+        for i in 0..lat_steps {
+            for j in 0..lon_steps {
+                let p00 = pt(i, j);
+                let p10 = pt(i + 1, j);
+                let p11 = pt(i + 1, (j + 1) % lon_steps);
+                let p01 = pt(i, (j + 1) % lon_steps);
+                if i + 1 < lat_steps {
+                    mesh.push_triangle(p00, p10, p11, color, pid);
+                }
+                if i > 0 {
+                    mesh.push_triangle(p00, p11, p01, color, pid);
+                }
+            }
+        }
+        mesh
+    };
+
+    // 18 closed-solid spheres (~7,920 tris = 62 128-tri clusters each -> 1,116 cluster cull items
+    // from only 18 chunks!) plus 1 open back-facing single-sided shell (closed_solid = false).
+    let mut scene = Scene3DLayer::new(1);
+    for idx in 0..18u32 {
+        let col = (idx % 6) as f64;
+        let row = (idx / 6) as f64;
+        let origin = Vec3::new((col - 2.5) * 4.2, (row - 1.0) * 4.2, 0.0);
+        let color = [
+            120u8.saturating_add((idx * 7) as u8),
+            165u8.saturating_sub((idx * 3) as u8),
+            210u8,
+            255,
+        ];
+        scene.insert(make_uv_sphere(origin, 56, 72, 1.5, 100 + idx, color));
+    }
+
+    // Open-shell back-facing sheet (outward normal points -Z, AWAY from camera at +Z) with 512 tris
+    // so it is clustered too, but closed_solid = false -> MUST NEVER be backface-culled!
+    let mut open_shell = Mesh3D::at_origin(Vec3::new(0.0, 0.0, 2.2));
+    assert!(!open_shell.closed_solid);
+    let cells = 16usize;
+    let step = 1.6 / (cells as f64);
+    for iy in 0..cells {
+        for ix in 0..cells {
+            let x0 = -0.8 + (ix as f64) * step;
+            let y0 = -0.8 + (iy as f64) * step;
+            let x1 = x0 + step;
+            let y1 = y0 + step;
+            // Winding chosen so geometric normal points +Z away from a camera on -Z, or -Z away from
+            // a camera on +Z: (p10 - p00) x (p01 - p00) = (+X) x (+Y) = +Z; flip to -Z!
+            open_shell.push_quad(
+                Vec3::new(x0, y0, 0.0),
+                Vec3::new(x0, y1, 0.0),
+                Vec3::new(x1, y1, 0.0),
+                Vec3::new(x1, y0, 0.0),
+                [240, 80, 50, 255],
+                PickId::new(1, 999, 0),
+            );
+        }
+    }
+    let open_id = scene.insert(open_shell);
+    assert!(!scene.is_chunk_closed_solid(open_id));
+
+    let mut host = ViewportHost::new(
+        &device,
+        ViewportConfig {
+            color_format: wgpu::TextureFormat::Rgba8Unorm,
+            msaa_samples: 1,
+            clear_color: [0.05, 0.07, 0.11, 1.0],
+            upload_budget: iletki_core::UploadBudget::UNLIMITED,
+            initial_px: [256, 160],
+            ..ViewportConfig::default()
+        },
+    )
+    .unwrap();
+
+    let render_two =
+        |host: &mut ViewportHost, scene: &mut Scene3DLayer| -> iletki_wgpu::RgbaImage {
+            for _ in 0..2 {
+                let mut enc = device.create_command_encoder(&Default::default());
+                host.render_to_texture(&device, &queue, &mut enc, &(), &mut [scene]);
+                queue.submit([enc.finish()]);
+            }
+            host.readback_rgba_blocking(&device, &queue).unwrap()
+        };
+
+    // 1. Perspective view: verify few-chunk clustered GPU culling activates and normal-cone
+    //    backface culling produces a pixel-identical render while keeping the open shell visible.
+    let persp_cam = Camera::perspective_3d(
+        Vec3::new(0.0, 0.0, 18.0),
+        Vec3::ZERO,
+        Vec3::Y,
+        45.0_f64.to_radians(),
+        0.1,
+    );
+    *host.camera_mut() = persp_cam.clone();
+    scene.set_backface_culling(false);
+    let persp_ref = render_two(&mut host, &mut scene);
+
+    if expect_gpu_cull {
+        assert!(
+            <Scene3DLayer as ViewportLayer<()>>::uses_gpu_culling(&scene, host.id()),
+            "18 clustered spheres (>1024 cluster items) must activate GPU culling"
+        );
+    }
+
+    scene.set_backface_culling(true);
+    assert!(scene.backface_culling());
+    let persp_bf = render_two(&mut host, &mut scene);
+    let diff_count = persp_ref
+        .pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(persp_bf.pixels.as_chunks::<4>().0)
+        .filter(|(a, b)| a != b)
+        .count();
+    let sample_diffs: Vec<_> = persp_ref
+        .pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(persp_bf.pixels.as_chunks::<4>().0)
+        .enumerate()
+        .filter(|(_, (a, b))| a != b)
+        .take(8)
+        .map(|(idx, (a, b))| (idx % 256, idx / 256, a.to_vec(), b.to_vec()))
+        .collect();
+    assert_eq!(
+        diff_count, 0,
+        "perspective normal-cone culling on closed solids must match reference pixel-for-pixel (diffs={diff_count}, samples={sample_diffs:?})"
+    );
+
+    // Center pixel hits the open back-facing red shell (must NOT have been culled!).
+    let center_px = persp_bf.pixel(128, 80).unwrap();
+    assert!(
+        center_px[0] > 140 && center_px[1] < 100 && center_px[2] < 90,
+        "open shell with closed_solid=false must never be backface-culled, got {center_px:?}"
+    );
+
+    // Exact 64-bit GPU pick parity with clustered GPU culling + backface culling enabled.
+    let picks = host
+        .pick_rect_blocking(&device, &queue, &(), &mut [&mut scene], [0, 0, 256, 160])
+        .unwrap();
+    let pick_objs: std::collections::HashSet<u32> = picks.iter().map(|h| h.id.object).collect();
+    assert!(
+        pick_objs.contains(&999) && pick_objs.contains(&108),
+        "GPU pick must hit open shell and clustered closed solids, got {pick_objs:?}"
+    );
+
+    // 2. Orthographic view: normal-cone culling also matches reference pixel-for-pixel.
+    let ortho_cam = Camera::ortho_3d(
+        Vec3::new(0.0, 0.0, 18.0),
+        Vec3::ZERO,
+        Vec3::Y,
+        16.0,
+        0.1,
+        40.0,
+    );
+    *host.camera_mut() = ortho_cam;
+    scene.set_backface_culling(false);
+    let ortho_ref = render_two(&mut host, &mut scene);
+    scene.set_backface_culling(true);
+    let ortho_bf = render_two(&mut host, &mut scene);
+    assert_eq!(
+        ortho_ref.pixels, ortho_bf.pixels,
+        "orthographic normal-cone culling on closed solids must match reference pixel-for-pixel"
+    );
+
+    // 3. Section clip plane slicing right through the spheres MUST auto-suspend normal-cone
+    //    culling so interior back faces remain completely visible!
+    let mut clipped_cam = persp_cam;
+    clipped_cam.set_clip_planes(&[Plane::from_normal_point(
+        Vec3::new(0.0, 0.0, -1.0),
+        Vec3::new(0.0, 0.0, 0.0),
+    )
+    .unwrap()]);
+    *host.camera_mut() = clipped_cam;
+    scene.set_backface_culling(false);
+    let cut_ref = render_two(&mut host, &mut scene);
+    scene.set_backface_culling(true);
+    let cut_bf = render_two(&mut host, &mut scene);
+    assert_eq!(
+        cut_ref.pixels, cut_bf.pixels,
+        "active section clip planes must suspend normal-cone culling so cut solid interiors stay visible"
+    );
+}
+
+#[test]
+fn render_bundle_cache_matches_across_orbit_grid_and_invalidations() {
+    let Some((device, queue)) = create_headless_device() else {
+        return;
+    };
+
+    let mut scene = Scene3DLayer::new(1);
+    let custom_mat = scene.insert_material(Material3D::surface([0.86, 0.63, 0.27, 1.0], 0.4, 0.25));
+    let mut ids = Vec::new();
+    for ix in 0..4 {
+        for iy in 0..4 {
+            let mut mesh = Mesh3D::at_origin(Vec3::new(
+                (ix as f64 - 1.5) * 2.4,
+                (iy as f64 - 1.5) * 2.4,
+                0.0,
+            ));
+            let obj = (ix * 4 + iy + 1) as u32;
+            mesh.push_box_with_edges(
+                Vec3::new(-0.7, -0.7, 0.0),
+                Vec3::new(0.7, 0.7, 1.4),
+                [140, 175, 220, 255],
+                [25, 30, 40, 255],
+                PickId::new(1, obj, 0),
+                true,
+            );
+            let id = scene.insert(mesh);
+            if (ix + iy) % 3 == 0 {
+                scene.set_chunk_material(id, custom_mat);
+            }
+            ids.push(id);
+        }
+    }
+    // Pair with an InfiniteGrid3DLayer rendered AFTER Scene3DLayer in the same opaque pass
+    // to verify @group(0) camera bind group is restored immediately after execute_bundles().
+    let mut grid = InfiniteGrid3DLayer::new(2, Grid3DConfig::default());
+
+    let mut host = ViewportHost::new(
+        &device,
+        ViewportConfig {
+            color_format: wgpu::TextureFormat::Rgba8Unorm,
+            msaa_samples: 4,
+            clear_color: [0.05, 0.07, 0.10, 1.0],
+            upload_budget: iletki_core::UploadBudget::UNLIMITED,
+            initial_px: [240, 160],
+            ..ViewportConfig::default()
+        },
+    )
+    .unwrap();
+
+    let cam_a = Camera::perspective_3d(
+        Vec3::new(9.0, -10.0, 8.0),
+        Vec3::new(0.0, 0.0, 0.7),
+        Vec3::Z,
+        45.0_f64.to_radians(),
+        0.1,
+    );
+    let cam_b = Camera::perspective_3d(
+        Vec3::new(-9.0, -10.0, 8.5),
+        Vec3::new(0.0, 0.0, 0.7),
+        Vec3::Z,
+        45.0_f64.to_radians(),
+        0.1,
+    );
+
+    let render = |host: &mut ViewportHost,
+                  scene: &mut Scene3DLayer,
+                  grid: &mut InfiniteGrid3DLayer|
+     -> iletki_wgpu::RgbaImage {
+        let mut enc = device.create_command_encoder(&Default::default());
+        host.render_to_texture(&device, &queue, &mut enc, &(), &mut [scene, grid]);
+        queue.submit([enc.finish()]);
+        host.readback_rgba_blocking(&device, &queue).unwrap()
+    };
+
+    // Frame 1 & Frame 2 (orbit reuse of cached RenderBundle): both must render scene + grid cleanly.
+    *host.camera_mut() = cam_a.clone();
+    let frame_a = render(&mut host, &mut scene, &mut grid);
+    *host.camera_mut() = cam_b;
+    let frame_b = render(&mut host, &mut scene, &mut grid);
+    assert_ne!(
+        frame_a.pixels, frame_b.pixels,
+        "orbiting camera must update rendered image via camera UBO while reusing static bundle"
+    );
+
+    // Return to cam_a: cached RenderBundle must reproduce frame_a bit-for-bit!
+    *host.camera_mut() = cam_a.clone();
+    let frame_a_again = render(&mut host, &mut scene, &mut grid);
+    assert_eq!(
+        frame_a.pixels, frame_a_again.pixels,
+        "returning to cam_a with cached RenderBundle must reproduce exact pixels"
+    );
+
+    // Style toggle (Shaded hides authored edges) must invalidate bundle cleanly.
+    scene.set_visual_style(VisualStyle::Shaded);
+    let frame_shaded = render(&mut host, &mut scene, &mut grid);
+    assert_ne!(
+        frame_a.pixels, frame_shaded.pixels,
+        "toggling VisualStyle::Shaded must invalidate cached RenderBundle and hide edges"
+    );
+
+    // Clip plane toggle must invalidate bundle and switch to clipped pipelines.
+    let mut clipped = cam_a.clone();
+    clipped.set_clip_planes(&[Plane::from_normal_point(
+        Vec3::new(0.0, 0.0, -1.0),
+        Vec3::new(0.0, 0.0, 0.6),
+    )
+    .unwrap()]);
+    *host.camera_mut() = clipped;
+    let frame_clipped = render(&mut host, &mut scene, &mut grid);
+    assert_ne!(
+        frame_shaded.pixels, frame_clipped.pixels,
+        "adding a clip plane must invalidate cached RenderBundle and clip geometry"
+    );
+
+    // Removing chunks must invalidate bundle and update scene cleanly.
+    *host.camera_mut() = cam_a;
+    scene.set_visual_style(VisualStyle::ShadedWithEdges);
+    for id in ids.into_iter().take(8) {
+        scene.remove(id);
+    }
+    let frame_half = render(&mut host, &mut scene, &mut grid);
+    assert_ne!(
+        frame_a.pixels, frame_half.pixels,
+        "removing chunks must invalidate cached RenderBundle"
+    );
+}
+
+#[test]
+fn pick_bvh_matches_linear_scan_across_sections_transforms_visibility_and_async() {
+    let instance =
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    let Some(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::LowPower,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+        ..wgpu::RequestAdapterOptions::default()
+    }))
+    .or_else(|_| {
+        block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: None,
+            force_fallback_adapter: true,
+            ..wgpu::RequestAdapterOptions::default()
+        }))
+    })
+    .ok() else {
+        return;
+    };
+    let required_features = adapter.features()
+        & (wgpu::Features::DEPTH32FLOAT_STENCIL8 | wgpu::Features::MULTI_DRAW_INDIRECT_COUNT);
+    let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("iletki-3d pick_bvh test device"),
+        required_features,
+        required_limits: adapter.limits(),
+        ..Default::default()
+    })) else {
+        return;
+    };
+
+    let mut host = ViewportHost::new(
+        &device,
+        ViewportConfig {
+            initial_px: [256, 256],
+            msaa_samples: 1,
+            mode: ViewportMode::OnDemand,
+            ..ViewportConfig::default()
+        },
+    )
+    .unwrap();
+    let mut scene = Scene3DLayer::new(1);
+
+    // Insert 196 chunks in scrambled spatial order (triggers multi_draw_indexed_indirect on
+    // marquee when supported) plus one clip-exempt direct chunk on the clipped side.
+    let mut chunk_ids = Vec::with_capacity(197);
+    for i in 0..196u32 {
+        let gx = f64::from((i * 11) % 14) - 6.5;
+        let gy = f64::from((i * 5) % 14) - 6.5;
+        let gz = f64::from(i % 3) * 0.6;
+        let mut mesh = Mesh3D::at_origin(Vec3::new(gx, gy, gz));
+        mesh.push_box(
+            Vec3::new(-0.35, -0.35, -0.35),
+            Vec3::new(0.35, 0.35, 0.35),
+            [180, 190, 210, 255],
+            PickId::new(1, i + 1, 0),
+            false,
+        );
+        chunk_ids.push(scene.insert(mesh));
+    }
+    let exempt_pick = PickId::new(2, 999, 0);
+    let mut exempt_mesh = Mesh3D::at_origin(Vec3::new(-4.0, 0.0, 1.5));
+    exempt_mesh.push_box(
+        Vec3::new(-0.6, -0.6, -0.6),
+        Vec3::new(0.6, 0.6, 0.6),
+        [250, 100, 100, 255],
+        exempt_pick,
+        false,
+    );
+    let exempt_id =
+        scene.insert_with_options(exempt_mesh, iletki_3d::ChunkOptions::new().clipped(false));
+    chunk_ids.push(exempt_id);
+
+    let mut cam = Camera::perspective_3d(
+        Vec3::new(0.0, -18.0, 14.0),
+        Vec3::ZERO,
+        Vec3::Z,
+        55.0_f64.to_radians(),
+        0.1,
+    );
+    cam.set_clip_planes(&[Plane::from_normal_point(Vec3::X, Vec3::ZERO).unwrap()]);
+    *host.camera_mut() = cam;
+
+    // Upload all geometry cleanly before picking.
+    let mut enc = device.create_command_encoder(&Default::default());
+    host.render_to_texture(&device, &queue, &mut enc, &(), &mut [&mut scene]);
+    queue.submit([enc.finish()]);
+
+    let click_rect = [126, 126, 5, 5];
+    let marquee_rect = [32, 32, 192, 192];
+
+    // Blocking pick and async PendingPick must return identical hits & depths.
+    let blocking_marquee = host
+        .pick_rect_blocking(&device, &queue, &(), &mut [&mut scene], marquee_rect)
+        .unwrap();
+    assert!(
+        blocking_marquee.len() >= 20,
+        "expected marquee to hit many chunks, got {}",
+        blocking_marquee.len()
+    );
+    assert!(
+        blocking_marquee
+            .iter()
+            .any(|h| h.id.object == exempt_pick.object),
+        "clip-exempt chunk on clipped side must remain pickable through BVH"
+    );
+
+    let mut pending = host
+        .begin_pick_rect(&device, &queue, &(), &mut [&mut scene], marquee_rect)
+        .unwrap();
+    let async_marquee = loop {
+        match pending.try_read() {
+            Poll::Ready(res) => break res.unwrap(),
+            Poll::Pending => std::thread::yield_now(),
+        }
+    };
+    assert_eq!(
+        blocking_marquee
+            .iter()
+            .map(|h| (h.id, h.depth.to_bits()))
+            .collect::<Vec<_>>(),
+        async_marquee
+            .iter()
+            .map(|h| (h.id, h.depth.to_bits()))
+            .collect::<Vec<_>>(),
+        "begin_pick_rect async readback must match pick_rect_blocking bit-for-bit"
+    );
+
+    // When profiling toggles are compiled in, BVH path must match linear scan bit-for-bit.
+    #[cfg(feature = "profiling")]
+    {
+        for rect in [click_rect, marquee_rect] {
+            scene.set_profile_section_groups(true);
+            let bvh_hits = host
+                .pick_rect_blocking(&device, &queue, &(), &mut [&mut scene], rect)
+                .unwrap();
+            scene.set_profile_section_groups(false);
+            let linear_hits = host
+                .pick_rect_blocking(&device, &queue, &(), &mut [&mut scene], rect)
+                .unwrap();
+            scene.set_profile_section_groups(true);
+            assert_eq!(
+                bvh_hits
+                    .iter()
+                    .map(|h| (h.id, h.depth.to_bits()))
+                    .collect::<Vec<_>>(),
+                linear_hits
+                    .iter()
+                    .map(|h| (h.id, h.depth.to_bits()))
+                    .collect::<Vec<_>>(),
+                "PickBvh must match linear pick scan bit-for-bit for rect {rect:?}"
+            );
+        }
+    }
+
+    // Visibility and transform mutations must invalidate PickBvh immediately.
+    let target_chunk = chunk_ids[0];
+    let target_obj = 1u32;
+    scene.set_visible(target_chunk, false);
+    let after_hide = host
+        .pick_rect_blocking(&device, &queue, &(), &mut [&mut scene], marquee_rect)
+        .unwrap();
+    assert!(
+        after_hide.iter().all(|h| h.id.object != target_obj),
+        "hiding a chunk must invalidate PickBvh and exclude it from pick hits"
+    );
+
+    // Move & rotate chunk directly to the center of the click rect and re-show it.
+    scene.set_visible(target_chunk, true);
+    scene.set_transform(
+        target_chunk,
+        iletki_core::RigidTransform3::new(
+            iletki_core::Quat::from_axis_angle(Vec3::Z, 0.5),
+            Vec3::new(0.2, -10.0, 8.0),
+        ),
+    );
+    let after_move = host
+        .pick_rect_blocking(&device, &queue, &(), &mut [&mut scene], click_rect)
+        .unwrap();
+    assert!(
+        after_move.iter().any(|h| h.id.object == target_obj),
+        "moving and rotating a chunk into the click rect must invalidate PickBvh"
+    );
+
+    // Removing the moved chunk must invalidate PickBvh and drop it from hits.
+    scene.remove(target_chunk);
+    let after_remove = host
+        .pick_rect_blocking(&device, &queue, &(), &mut [&mut scene], click_rect)
+        .unwrap();
+    assert!(
+        after_remove.iter().all(|h| h.id.object != target_obj),
+        "removing a chunk must invalidate PickBvh"
+    );
+}
+
+#[test]
+fn wboit_cubic_depth_order_post_gtao_composite_and_marquee_selection() {
+    let Some((device, queue)) = create_headless_device() else {
+        return;
+    };
+    let is_gl = device.adapter_info().backend == wgpu::Backend::Gl;
+    let px = 192u32;
+
+    let mut scene = Scene3DLayer::new(1);
+    scene.set_oit_enabled(true);
+
+    // Distant blue translucent sheet behind a closer red translucent sheet.
+    let mut back_blue = Mesh3D::at_origin(Vec3::new(0.0, 2.5, 0.2));
+    back_blue.push_box(
+        Vec3::new(-1.8, -0.1, -1.2),
+        Vec3::new(1.8, 0.1, 1.2),
+        [40, 80, 240, 140],
+        PickId::new(1, 901, 0),
+        false,
+    );
+    let _back_id = scene.insert(back_blue);
+
+    let mut front_red = Mesh3D::at_origin(Vec3::new(0.0, -0.5, 0.2));
+    front_red.push_box(
+        Vec3::new(-1.2, -0.1, -0.8),
+        Vec3::new(1.2, 0.1, 0.8),
+        [240, 60, 50, 140],
+        PickId::new(1, 903, 0),
+        false,
+    );
+    let glass_id = scene.insert(front_red);
+
+    let mut host = ViewportHost::new(
+        &device,
+        ViewportConfig {
+            color_format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            msaa_samples: 4,
+            clear_color: [0.92, 0.94, 0.96, 1.0],
+            upload_budget: iletki_core::UploadBudget::UNLIMITED,
+            initial_px: [px, px],
+            ..ViewportConfig::default()
+        },
+    )
+    .unwrap();
+    *host.camera_mut() = Camera::perspective_3d(
+        Vec3::new(0.0, -5.5, 0.9),
+        Vec3::new(0.0, 0.0, 0.2),
+        Vec3::Z,
+        45.0_f64.to_radians(),
+        0.1,
+    );
+
+    let render = |host: &mut ViewportHost, scene: &mut Scene3DLayer| {
+        let mut enc = device.create_command_encoder(&Default::default());
+        host.render_to_texture(&device, &queue, &mut enc, &(), &mut [scene]);
+        queue.submit([enc.finish()]);
+        host.readback_rgba_blocking(&device, &queue).unwrap()
+    };
+
+    // 1. Cubic Reversed-Z WBOIT strongly prioritizes the closer red glass over the distant blue glass.
+    let img_oit = render(&mut host, &mut scene);
+    let center = img_oit.pixel(px / 2, px / 2).unwrap();
+    assert!(
+        center[0] > center[2].saturating_add(50),
+        "closer red WBOIT sheet must strongly dominate distant blue sheet (center={center:?})"
+    );
+
+    // 2. Color-frame marquee selection preview includes WBOIT translucent chunks.
+    if host.supports_color_frame_selection(&device) {
+        host.set_color_frame_selection_rect(Some([px / 3, px / 3, px * 2 / 3, px * 2 / 3]));
+        let mut enc = device.create_command_encoder(&Default::default());
+        host.render_to_texture(&device, &queue, &mut enc, &(), &mut [&mut scene]);
+        queue.submit([enc.finish()]);
+        let mut pending = host.take_color_frame_selection_preview(&device).unwrap();
+        let slots = loop {
+            match pending.try_read() {
+                std::task::Poll::Ready(s) => break s.unwrap(),
+                std::task::Poll::Pending => {
+                    let _ = device.poll(wgpu::PollType::Poll);
+                    std::thread::yield_now();
+                }
+            }
+        };
+        host.set_color_frame_selection_rect(None);
+        assert!(
+            slots
+                .iter()
+                .any(|&s| scene.chunk_id_at_slot(s as usize) == Some(glass_id)),
+            "WBOIT marquee preview must include translucent chunk {glass_id:?}; got {slots:?}"
+        );
+    }
+
+    // 3. With GTAO active, WBOIT composites after GTAO so opaque AO never darkens glass.
+    if !is_gl {
+        let mut gtao_scene = Scene3DLayer::new(1);
+        gtao_scene.set_oit_enabled(true);
+        let mut plate = Mesh3D::at_origin(Vec3::new(0.0, -1.0, 0.0));
+        plate.push_box(
+            Vec3::new(-1.5, -0.1, -1.5),
+            Vec3::new(1.5, 0.1, 1.5),
+            [220, 80, 80, 140],
+            PickId::new(1, 910, 0),
+            false,
+        );
+        gtao_scene.insert(plate);
+        let mut cavity = Mesh3D::at_origin(Vec3::new(0.0, 2.0, -1.5));
+        cavity.push_box(
+            Vec3::new(-3.0, -1.0, -0.2),
+            Vec3::new(3.0, 1.0, 0.0),
+            [200, 200, 200, 255],
+            PickId::new(1, 911, 0),
+            false,
+        );
+        cavity.push_box(
+            Vec3::new(-3.0, 0.8, 0.0),
+            Vec3::new(3.0, 1.0, 3.0),
+            [200, 200, 200, 255],
+            PickId::new(1, 912, 0),
+            false,
+        );
+        gtao_scene.insert(cavity);
+
+        let before = render(&mut host, &mut gtao_scene);
+        gtao_scene.set_gtao(GtaoConfig::with_radius(2.5));
+        let after = render(&mut host, &mut gtao_scene);
+        let pb = before.pixel(px / 2, px / 2).unwrap();
+        let pa = after.pixel(px / 2, px / 2).unwrap();
+        assert!(
+            pa[0] > 140 && pa[0] > pa[1].saturating_add(40),
+            "translucent glass must remain visibly tinted red after deferred GTAO+WBOIT composite (before={pb:?}, after={pa:?})"
+        );
+    }
+}
+
+#[test]
+fn retained_direct_chunk_rotation_and_non_oit_translucent_backface_parity() {
+    let Some((device, queue)) = create_headless_device() else {
+        return;
+    };
+    let px = 128u32;
+
+    // 1. Direct chunk (clip_exempt) rotated after first retained render must update its orientation.
+    let cam = Camera::perspective_3d(
+        Vec3::new(0.0, 0.0, 8.0),
+        Vec3::ZERO,
+        Vec3::Y,
+        45.0_f64.to_radians(),
+        0.1,
+    );
+    let mut bar = Mesh3D::at_origin(Vec3::ZERO);
+    bar.push_box(
+        Vec3::new(-2.2, -0.25, -0.25),
+        Vec3::new(2.2, 0.25, 0.25),
+        [230, 70, 50, 255],
+        PickId::new(1, 1, 0),
+        false,
+    );
+    let mut host = ViewportHost::new(
+        &device,
+        ViewportConfig {
+            color_format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            msaa_samples: 1,
+            clear_color: [0.05, 0.05, 0.08, 1.0],
+            upload_budget: iletki_core::UploadBudget::UNLIMITED,
+            initial_px: [px, px],
+            ..ViewportConfig::default()
+        },
+    )
+    .unwrap();
+    *host.camera_mut() = cam;
+
+    let mut scene = Scene3DLayer::new(1);
+    let bar_id = scene.insert_with_options(bar, iletki_3d::ChunkOptions::new().clipped(false));
+    let mut enc = device.create_command_encoder(&Default::default());
+    host.render_to_texture(&device, &queue, &mut enc, &(), &mut [&mut scene]);
+    queue.submit([enc.finish()]);
+    let horizontal = host.readback_rgba_blocking(&device, &queue).unwrap();
+
+    scene.set_transform(
+        bar_id,
+        iletki_core::RigidTransform3::new(
+            iletki_core::Quat::from_axis_angle(Vec3::Z, std::f64::consts::FRAC_PI_2),
+            Vec3::ZERO,
+        ),
+    );
+    let mut enc = device.create_command_encoder(&Default::default());
+    host.render_to_texture(&device, &queue, &mut enc, &(), &mut [&mut scene]);
+    queue.submit([enc.finish()]);
+    let vertical = host.readback_rgba_blocking(&device, &queue).unwrap();
+
+    assert!(
+        horizontal.pixel(px / 4, px / 2).unwrap()[0] > 120
+            && vertical.pixel(px / 4, px / 2).unwrap()[0] < 40,
+        "retained direct chunk must clear old horizontal footprint after 90-deg rotation"
+    );
+    assert!(
+        horizontal.pixel(px / 2, px / 4).unwrap()[0] < 40
+            && vertical.pixel(px / 2, px / 4).unwrap()[0] > 120,
+        "retained direct chunk must render at new vertical footprint after 90-deg rotation"
+    );
+
+    // 2. Non-OIT closed_solid translucent chunk must remain double-sided even with backface_culling=true.
+    let mut bf_scene = Scene3DLayer::new(1);
+    bf_scene.set_backface_culling(true);
+    bf_scene.set_oit_enabled(false);
+    let mut tr_box = Mesh3D::at_origin(Vec3::ZERO);
+    tr_box.push_box(
+        Vec3::new(-4.0, -4.0, -4.0),
+        Vec3::new(4.0, 4.0, 4.0),
+        [50, 210, 90, 140],
+        PickId::new(1, 2, 0),
+        false,
+    );
+    tr_box.set_closed_solid(true);
+    bf_scene.insert(tr_box);
+
+    *host.camera_mut() = Camera::perspective_3d(
+        Vec3::ZERO,
+        Vec3::new(0.0, 3.0, 0.0),
+        Vec3::Z,
+        60.0_f64.to_radians(),
+        0.1,
+    );
+    let mut enc = device.create_command_encoder(&Default::default());
+    host.render_to_texture(&device, &queue, &mut enc, &(), &mut [&mut bf_scene]);
+    queue.submit([enc.finish()]);
+    let inside = host.readback_rgba_blocking(&device, &queue).unwrap();
+    let center = inside.pixel(px / 2, px / 2).unwrap();
+    assert!(
+        center[1] > 100 && center[1] > center[0].saturating_add(40),
+        "non-OIT translucent closed solid must keep interior backfaces visible (center={center:?})"
+    );
 }

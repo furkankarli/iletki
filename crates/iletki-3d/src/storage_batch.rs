@@ -8,48 +8,27 @@ use crate::face_batch::{GeometryPage, PageKind, PaintPipelines, VertexRange};
 use crate::material::{MAX_MATERIAL_ID, MaterialGpu, MaterialId, MaterialTable};
 use bytemuck::{Pod, Zeroable};
 use iletki_core::Vec3;
+use iletki_wgpu::cull::{
+    DRAW_INDEXED_INDIRECT_STRIDE as DRAW_INDEXED_STRIDE,
+    DRAW_INDIRECT_STRIDE as DRAW_NON_INDEXED_STRIDE, DrawIndexedIndirectArgs, DrawIndirectArgs,
+    in_q32_range, supports_vertex_storage, to_q32_32,
+};
 use iletki_wgpu::wgpu;
 use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::ops::Range;
 use std::sync::Arc;
 
+pub(crate) use iletki_wgpu::cull::ViewCameraOrigin;
+
 const MIN_TRANSFORM_CAPACITY: usize = 256;
 // Bound the extra vertex work bridged across clipped gaps in raster section mode.
 const MAX_SECTION_GAP_ELEMENTS: u32 = 256;
-// Safe range for Q32.32 signed differences without i32 overflow (+/- 536,870 km from anchor).
-const MAX_Q32_COORD: f64 = 536_870_912.0;
-// Merge nearby dirty transform writes (up to 16 entries = 512 B) to avoid many tiny queue writes
+// Merge nearby dirty transform writes (up to 16 entries = 768 B) to avoid many tiny queue writes
 // without turning sparse strided edits into multi-megabyte uploads.
 const DIRTY_SPAN_GAP: usize = 16;
 // Threshold at which unordered masks pack into per-page multi-draw indirect buffers.
 const MIN_INDIRECT_DRAWS: usize = 32;
-const DRAW_INDEXED_STRIDE: u64 = 20;
-const DRAW_NON_INDEXED_STRIDE: u64 = 16;
-
-/// Per-viewport Q32.32 fixed-point camera origin relative to the scene anchor (`@group(1) @binding(1)`).
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable, Default)]
-pub(crate) struct ViewCameraOrigin {
-    pub(crate) cam_whole: [i32; 3],
-    pub(crate) _pad0: u32,
-    pub(crate) cam_frac: [u32; 3],
-    pub(crate) _pad1: u32,
-}
-
-impl ViewCameraOrigin {
-    pub(crate) fn from_vec3(v: Vec3) -> Self {
-        let (wx, fx) = to_q32_32(v.x);
-        let (wy, fy) = to_q32_32(v.y);
-        let (wz, fz) = to_q32_32(v.z);
-        Self {
-            cam_whole: [wx, wy, wz],
-            _pad0: 0,
-            cam_frac: [fx, fy, fz],
-            _pad1: 0,
-        }
-    }
-}
 
 /// Chunk flag bit indicating per-chunk CAD ghost translucency.
 pub(crate) const CHUNK_FLAG_GHOST: u32 = 1 << 2;
@@ -65,20 +44,37 @@ pub(crate) fn pack_chunk_opacity(opacity: f32) -> u32 {
     step.saturating_add(1)
 }
 
-/// Per-chunk persistent GPU transform entry (`@group(1) @binding(2)`).
+/// Per-chunk rotation and colour-source state stored next to the Q32.32 origin.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(crate) struct ChunkGpuExtra {
+    /// `f32` unit quaternion, `Some` only for rotated chunks.
+    pub(crate) rotation: Option<[f32; 4]>,
+    /// Vertex colour bytes are palette indices.
+    pub(crate) palette: bool,
+}
+
+/// [`ChunkTransformGpu::object_flags`] bits, equal to the `ObjectUniforms::flags` bits.
+pub(crate) const CHUNK_OBJECT_ROTATED: u32 = 1 << 0;
+pub(crate) const CHUNK_OBJECT_PALETTE: u32 = 1 << 1;
+
+/// Per-chunk persistent GPU transform entry (`@group(1) @binding(2)`, 48 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable, Default)]
 pub(crate) struct ChunkTransformGpu {
     pub(crate) whole: [i32; 3],
-    pub(crate) scale: f32,
+    /// `ObjectUniforms::flags` bits: rotated, palette colours (chunks are never scaled).
+    pub(crate) object_flags: u32,
     pub(crate) frac: [u32; 3],
     /// Bit 0 = visible (`1` = drawn, `0` = clipped by vertex shader); bit 1 = pickable;
     /// bit 2 = ghost; bits 3..=7 = 5-bit quantized opacity (`0` = 1.0, `1..=31` = `(k-1)/30`);
     /// bits 8..=31 = 24-bit [`MaterialId`] index.
     pub(crate) flags: u32,
+    /// Unit quaternion `(x, y, z, w)`, read only when [`CHUNK_OBJECT_ROTATED`] is set.
+    pub(crate) rotation: [f32; 4],
 }
 
 impl ChunkTransformGpu {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         origin_rel: Vec3,
         visible: bool,
@@ -86,6 +82,7 @@ impl ChunkTransformGpu {
         ghost: bool,
         opacity: f32,
         material_id: MaterialId,
+        extra: ChunkGpuExtra,
     ) -> Self {
         let (wx, fx) = to_q32_32(origin_rel.x);
         let (wy, fy) = to_q32_32(origin_rel.y);
@@ -93,47 +90,37 @@ impl ChunkTransformGpu {
         let ghost_bit = if ghost { CHUNK_FLAG_GHOST } else { 0 };
         let op_bits = (pack_chunk_opacity(opacity) & 31) << 3;
         let mat_bits = (material_id.index().min(MAX_MATERIAL_ID)) << 8;
+        let object_flags = (if extra.rotation.is_some() {
+            CHUNK_OBJECT_ROTATED
+        } else {
+            0
+        }) | (if extra.palette {
+            CHUNK_OBJECT_PALETTE
+        } else {
+            0
+        });
         Self {
             whole: [wx, wy, wz],
-            scale: 1.0,
+            object_flags,
             frac: [fx, fy, fz],
             flags: u32::from(visible) | (u32::from(pickable) << 1) | ghost_bit | op_bits | mat_bits,
+            rotation: extra.rotation.unwrap_or([0.0, 0.0, 0.0, 1.0]),
         }
     }
 }
 
-#[inline]
-fn in_q32_range(v: Vec3) -> bool {
-    v.is_finite()
-        && v.x.abs() < MAX_Q32_COORD
-        && v.y.abs() < MAX_Q32_COORD
-        && v.z.abs() < MAX_Q32_COORD
-}
-
-#[inline]
-fn to_q32_32(v: f64) -> (i32, u32) {
-    if !v.is_finite() || v.abs() >= MAX_Q32_COORD {
-        return (0, 0);
-    }
-    let floor = v.floor();
-    let scaled = ((v - floor) * 4_294_967_296.0).round();
-    if scaled >= 4_294_967_296.0 {
-        ((floor as i32).saturating_add(1), 0)
-    } else if scaled <= 0.0 {
-        (floor as i32, 0)
-    } else {
-        (floor as i32, scaled as u32)
-    }
+/// Returns the storage-transform WGSL source prepended with the shared Q32.32 subtraction helper.
+pub(crate) fn storage_wgsl() -> String {
+    format!(
+        "{}\n{}",
+        iletki_wgpu::cull::Q32_SUB_WGSL,
+        include_str!("shaders/mesh3d_storage.wgsl")
+    )
 }
 
 /// Returns whether `device` supports vertex-stage storage buffers for chunk transforms.
 pub(crate) fn supports(device: &wgpu::Device) -> bool {
-    let info = device.adapter_info();
-    let limits = device.limits();
-    info.backend != wgpu::Backend::Gl
-        && limits.max_storage_buffers_per_shader_stage >= 1
-        && limits.max_storage_buffer_binding_size >= (1024 * 1024)
-        && limits.max_buffer_size >= (1024 * 1024)
+    supports_vertex_storage(device)
 }
 
 pub(crate) fn bind_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
@@ -210,6 +197,7 @@ pub(crate) struct ChunkTransformTable {
     anchor: Option<Vec3>,
     out_of_range: bool,
     cpu: Vec<ChunkTransformGpu>,
+    extras: Vec<ChunkGpuExtra>,
     dirty: Vec<usize>,
     dirty_flags: Vec<bool>,
     buffer: Option<wgpu::Buffer>,
@@ -246,12 +234,37 @@ impl ChunkTransformTable {
         }
         self.set_raw(
             index,
-            ChunkTransformGpu::new(rel, visible, pickable, ghost, opacity, material_id),
+            ChunkTransformGpu::new(
+                rel,
+                visible,
+                pickable,
+                ghost,
+                opacity,
+                material_id,
+                self.extras.get(index).copied().unwrap_or_default(),
+            ),
         );
     }
 
     pub(crate) fn clear_chunk(&mut self, index: usize) {
+        if let Some(extra) = self.extras.get_mut(index) {
+            *extra = ChunkGpuExtra::default();
+        }
         self.set_raw(index, ChunkTransformGpu::default());
+    }
+
+    /// Records the rotation and colour source used by the next [`Self::mark_chunk`] of `index`.
+    pub(crate) fn set_extra(&mut self, index: usize, extra: ChunkGpuExtra) {
+        if index >= self.extras.len() {
+            if extra == ChunkGpuExtra::default() {
+                return;
+            }
+            self.extras
+                .resize(index.saturating_add(1), ChunkGpuExtra::default());
+        }
+        if let Some(slot) = self.extras.get_mut(index) {
+            *slot = extra;
+        }
     }
 
     fn set_raw(&mut self, index: usize, transform: ChunkTransformGpu) {
@@ -471,25 +484,6 @@ impl StorageViewBinding {
     }
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-struct DrawIndexedIndirectArgs {
-    index_count: u32,
-    instance_count: u32,
-    first_index: u32,
-    base_vertex: i32,
-    first_instance: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-struct DrawIndirectArgs {
-    vertex_count: u32,
-    instance_count: u32,
-    first_vertex: u32,
-    first_instance: u32,
-}
-
 struct IndirectPageGroup {
     geometry: Arc<GeometryPage>,
     indexed: bool,
@@ -524,10 +518,10 @@ struct IndirectMaskState {
     rep_offsets: Vec<u32>,
     rep_buf: Option<wgpu::Buffer>,
     rep_capacity: usize,
-    // Reusable scratch for zero-per-chunk-Arc::clone unordered mask builds.
+    // Reusable scratch for zero-per-chunk-Arc::clone unordered mask builds: (page_idx, base_vertex, start, end).
     page_table: Vec<Arc<GeometryPage>>,
     page_index: HashMap<usize, u32>,
-    raw_ranges: Vec<(u32, u32, u32)>,
+    raw_ranges: Vec<(u32, i32, u32, u32)>,
 }
 
 impl IndirectMaskState {
@@ -546,12 +540,28 @@ impl IndirectMaskState {
     }
 }
 
+/// Instanced picking pipelines for repeated / prototype storage geometry.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct RepeatedPickPipelines<'a> {
+    /// Per-vertex prototype pick IDs only (`slot`: instance, `id`: vertex).
+    pub(crate) vert: Option<&'a wgpu::RenderPipeline>,
+    /// Per-instance uniform pick IDs only (`slot`: instance, `id`: instance).
+    pub(crate) inst: Option<&'a wgpu::RenderPipeline>,
+    /// Composed per-instance + per-vertex pick IDs (`slot`: instance, `inst_id`: instance, `vert_id`: vertex).
+    pub(crate) composed: Option<&'a wgpu::RenderPipeline>,
+}
+
 /// Retained draw list for storage-buffer packed geometry (zero per-frame uniform copies).
 #[derive(Default)]
 pub(crate) struct StorageDraws {
     commands: Vec<StorageDraw>,
     section_gap_end: Option<u32>,
     indirect: IndirectMaskState,
+    proto_slots: Vec<u32>,
+    proto_slots_buf: Option<(wgpu::Buffer, usize)>,
+    /// Packed `[chunk_slot, pick_id_lo, pick_id_hi]` per instance so picking uses <= 3 vertex buffers.
+    proto_pick_insts: Vec<[u32; 3]>,
+    proto_pick_buf: Option<(wgpu::Buffer, usize)>,
     #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
     section_gap_vertices: usize,
 }
@@ -561,8 +571,17 @@ enum StorageDraw {
     Packed {
         geometry: Arc<GeometryPage>,
         elements: Range<u32>,
+        base_vertex: i32,
         /// `None` for regular vertex-stream draw; `Some(range)` for repeated instanced draw.
         instances: Option<Range<u32>>,
+    },
+    PackedProto {
+        geometry: Arc<GeometryPage>,
+        elements: u32,
+        /// Range into `StorageDraws::proto_slots`.
+        instances: Range<u32>,
+        /// Optional range into `StorageDraws::proto_pick_ids` for per-instance pick IDs.
+        pick_ids: Option<Range<u32>>,
     },
 }
 
@@ -571,6 +590,8 @@ impl StorageDraws {
         self.commands.clear();
         self.section_gap_end = None;
         self.indirect.reset();
+        self.proto_slots.clear();
+        self.proto_pick_insts.clear();
         #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
         {
             self.section_gap_vertices = 0;
@@ -580,10 +601,27 @@ impl StorageDraws {
     pub(crate) fn has_packed(&self) -> bool {
         !self.indirect.rep_groups.is_empty()
             || (self.indirect.active && !self.indirect.groups.is_empty())
+            || self.commands.iter().any(|cmd| {
+                matches!(
+                    cmd,
+                    StorageDraw::Packed { .. } | StorageDraw::PackedProto { .. }
+                )
+            })
+    }
+
+    pub(crate) fn has_direct(&self) -> bool {
+        !self.indirect.direct.is_empty()
             || self
                 .commands
                 .iter()
-                .any(|cmd| matches!(cmd, StorageDraw::Packed { .. }))
+                .any(|cmd| matches!(cmd, StorageDraw::Direct(_)))
+    }
+
+    pub(crate) fn can_record_bundle(&self) -> bool {
+        !self.indirect.active
+            && self.indirect.rep_groups.is_empty()
+            && self.proto_slots.is_empty()
+            && !self.has_direct()
     }
 
     #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
@@ -606,18 +644,26 @@ impl StorageDraws {
 
     /// Stages a clipped element gap after an active raster draw.
     fn stage_section_gap(&mut self, geometry: &VertexRange) {
-        let VertexRange::Packed { page, elements, .. } = geometry else {
+        let VertexRange::Packed {
+            page,
+            elements,
+            base_vertex,
+            ..
+        } = geometry
+        else {
             return;
         };
         let Some(StorageDraw::Packed {
             geometry: previous_page,
             elements: previous,
+            base_vertex: prev_base_vertex,
             instances: None,
         }) = self.commands.last()
         else {
             return;
         };
-        if self.section_gap_end.unwrap_or(previous.end) == elements.start
+        if *prev_base_vertex == *base_vertex
+            && self.section_gap_end.unwrap_or(previous.end) == elements.start
             && elements.end.saturating_sub(previous.end) <= MAX_SECTION_GAP_ELEMENTS
             && Arc::ptr_eq(previous_page, page)
         {
@@ -645,12 +691,126 @@ impl StorageDraws {
         self.push_inner(geometry, draw_index, false);
     }
 
+    /// Appends a prototype instance draw for GPU picking, optionally supplying a per-instance
+    /// packed [`iletki_core::PickId`] (`[object, (layer << 16) | sub]`).
+    pub(crate) fn push_prototype_pick(
+        &mut self,
+        geometry: &VertexRange,
+        chunk_slot: usize,
+        inst_pick: Option<[u32; 2]>,
+    ) {
+        let VertexRange::Packed { page, .. } = geometry else {
+            return;
+        };
+        let repeated_elems = page.repeated_elements();
+        if !page.is_prototype() || repeated_elems == 0 {
+            return;
+        }
+        if inst_pick.is_none() && page.picks().is_none() {
+            return;
+        }
+        let Ok(slot_u32) = u32::try_from(chunk_slot) else {
+            return;
+        };
+        let Ok(inst_idx) = u32::try_from(self.proto_slots.len()) else {
+            return;
+        };
+        self.proto_slots.push(slot_u32);
+        let pick_idx = if let Some(id) = inst_pick {
+            let Ok(idx) = u32::try_from(self.proto_pick_insts.len()) else {
+                self.proto_slots.pop();
+                return;
+            };
+            self.proto_pick_insts.push([slot_u32, id[0], id[1]]);
+            Some(idx)
+        } else {
+            None
+        };
+        self.section_gap_end = None;
+        if let Some(StorageDraw::PackedProto {
+            geometry: prev_page,
+            instances,
+            pick_ids,
+            ..
+        }) = self.commands.last_mut()
+            && Arc::ptr_eq(prev_page, page)
+            && instances.end == inst_idx
+        {
+            match (pick_ids.as_mut(), pick_idx) {
+                (Some(pr), Some(pidx)) if pr.end == pidx => {
+                    instances.end = inst_idx.saturating_add(1);
+                    pr.end = pidx.saturating_add(1);
+                    return;
+                }
+                (None, None) => {
+                    instances.end = inst_idx.saturating_add(1);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        self.commands.push(StorageDraw::PackedProto {
+            geometry: page.clone(),
+            elements: repeated_elems,
+            instances: inst_idx..inst_idx.saturating_add(1),
+            pick_ids: pick_idx.map(|i| i..i.saturating_add(1)),
+        });
+    }
+
+    /// Uploads dynamic per-instance chunk slots (and optional per-instance pick IDs) queued by
+    /// prototype instances on CPU-culled or picking passes.
+    pub(crate) fn upload_proto_buffers(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        if !self.proto_slots.is_empty() {
+            let needed = self.proto_slots.len();
+            if self
+                .proto_slots_buf
+                .as_ref()
+                .is_none_or(|(_, cap)| *cap < needed)
+            {
+                let capacity = needed.max(64).next_power_of_two();
+                let byte_size = (capacity as u64).saturating_mul(4);
+                let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("iletki-3d prototype instance slots"),
+                    size: byte_size,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                self.proto_slots_buf = Some((buf, capacity));
+            }
+            if let Some((buf, _)) = &self.proto_slots_buf {
+                queue.write_buffer(buf, 0, bytemuck::cast_slice(&self.proto_slots));
+            }
+        }
+        if !self.proto_pick_insts.is_empty() {
+            let needed = self.proto_pick_insts.len();
+            if self
+                .proto_pick_buf
+                .as_ref()
+                .is_none_or(|(_, cap)| *cap < needed)
+            {
+                let capacity = needed.max(64).next_power_of_two();
+                let byte_size = (capacity as u64).saturating_mul(size_of::<[u32; 3]>() as u64);
+                let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("iletki-3d prototype instance pick IDs"),
+                    size: byte_size,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                self.proto_pick_buf = Some((buf, capacity));
+            }
+            if let Some((buf, _)) = &self.proto_pick_buf {
+                queue.write_buffer(buf, 0, bytemuck::cast_slice(&self.proto_pick_insts));
+            }
+        }
+    }
+
     fn push_inner(&mut self, geometry: &VertexRange, draw_index: usize, repeat: bool) {
         self.indirect.active = false;
         let gap_end = self.section_gap_end.take();
         let VertexRange::Packed {
             page,
             elements,
+            base_vertex,
             slot,
         } = geometry
         else {
@@ -658,6 +818,34 @@ impl StorageDraws {
             return;
         };
         let repeated_elems = page.repeated_elements();
+        if repeat && page.is_prototype() && repeated_elems != 0 {
+            let Ok(chunk_slot) = u32::try_from(*slot) else {
+                return;
+            };
+            let Ok(inst_idx) = u32::try_from(self.proto_slots.len()) else {
+                return;
+            };
+            self.proto_slots.push(chunk_slot);
+            if let Some(StorageDraw::PackedProto {
+                geometry: prev_page,
+                instances,
+                pick_ids: None,
+                ..
+            }) = self.commands.last_mut()
+                && Arc::ptr_eq(prev_page, page)
+                && instances.end == inst_idx
+            {
+                instances.end = inst_idx.saturating_add(1);
+                return;
+            }
+            self.commands.push(StorageDraw::PackedProto {
+                geometry: page.clone(),
+                elements: repeated_elems,
+                instances: inst_idx..inst_idx.saturating_add(1),
+                pick_ids: None,
+            });
+            return;
+        }
         if repeat && repeated_elems != 0 && page.repeated_chunk_ids().is_some() {
             let inst = *slot as u32;
             if let Some(StorageDraw::Packed {
@@ -674,6 +862,7 @@ impl StorageDraws {
             self.commands.push(StorageDraw::Packed {
                 geometry: page.clone(),
                 elements: 0..repeated_elems,
+                base_vertex: 0,
                 instances: Some(inst..inst.saturating_add(1)),
             });
             return;
@@ -682,9 +871,11 @@ impl StorageDraws {
         if let Some(StorageDraw::Packed {
             geometry: prev_page,
             elements: range,
+            base_vertex: prev_base_vertex,
             instances: None,
         }) = self.commands.last_mut()
             && Arc::ptr_eq(prev_page, page)
+            && *prev_base_vertex == *base_vertex
             && gap_end.unwrap_or(range.end) == elements.start
         {
             #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
@@ -699,8 +890,276 @@ impl StorageDraws {
         self.commands.push(StorageDraw::Packed {
             geometry: page.clone(),
             elements: elements.clone(),
+            base_vertex: *base_vertex,
             instances: None,
         });
+    }
+
+    /// Appends a subrange of a packed `geometry` without cloning the page `Arc` unless a new
+    /// draw command is started.
+    pub(crate) fn push_packed_subrange(&mut self, geometry: &VertexRange, subrange: Range<u32>) {
+        let VertexRange::Packed {
+            page,
+            elements,
+            base_vertex,
+            ..
+        } = geometry
+        else {
+            return;
+        };
+        let len = elements.end.saturating_sub(elements.start);
+        if subrange.start >= subrange.end || subrange.end > len {
+            return;
+        }
+        let start = elements.start.saturating_add(subrange.start);
+        let end = elements.start.saturating_add(subrange.end);
+        self.indirect.active = false;
+        self.section_gap_end = None;
+        if let Some(StorageDraw::Packed {
+            geometry: prev_page,
+            elements: range,
+            base_vertex: prev_base_vertex,
+            instances: None,
+        }) = self.commands.last_mut()
+            && Arc::ptr_eq(prev_page, page)
+            && *prev_base_vertex == *base_vertex
+            && range.end == start
+        {
+            range.end = end;
+            return;
+        }
+        self.commands.push(StorageDraw::Packed {
+            geometry: page.clone(),
+            elements: start..end,
+            base_vertex: *base_vertex,
+            instances: None,
+        });
+    }
+
+    /// Stages a pre-indexed packed draw span without cloning `Arc<GeometryPage>`, coalescing
+    /// contiguous ranges on the same page and base vertex immediately on the fly.
+    #[inline]
+    pub(crate) fn push_staged_packed_span(
+        &mut self,
+        page_idx: u32,
+        base_vertex: i32,
+        start: u32,
+        end: u32,
+    ) {
+        if start >= end {
+            return;
+        }
+        if let Some((prev_page, prev_bv, _, prev_end)) = self.indirect.raw_ranges.last_mut()
+            && *prev_page == page_idx
+            && *prev_bv == base_vertex
+            && *prev_end == start
+        {
+            *prev_end = end;
+            return;
+        }
+        self.indirect
+            .raw_ranges
+            .push((page_idx, base_vertex, start, end));
+    }
+
+    /// Stages a direct (non-packed) draw index alongside staged packed spans.
+    #[inline]
+    pub(crate) fn push_staged_direct(&mut self, draw_index: usize) {
+        self.indirect.direct.push(draw_index);
+    }
+
+    fn flush_staged_to_commands(&mut self, pages: &[Arc<GeometryPage>]) {
+        self.indirect.active = false;
+        for &slot in &self.indirect.direct {
+            self.commands.push(StorageDraw::Direct(slot));
+        }
+        self.indirect.direct.clear();
+        for &(page_idx, base_vertex, start, end) in &self.indirect.raw_ranges {
+            let Some(page) = pages.get(page_idx as usize) else {
+                continue;
+            };
+            self.commands.push(StorageDraw::Packed {
+                geometry: page.clone(),
+                elements: start..end,
+                base_vertex,
+                instances: None,
+            });
+        }
+        self.indirect.raw_ranges.clear();
+    }
+
+    /// Groups pre-coalesced staged packed spans by `page_idx` in O(N) time (preserving caller
+    /// order within each page) so each active geometry page binds at most once, packing into
+    /// per-page `multi_draw_indexed_indirect` groups when the draw count reaches `min_indirect_draws`.
+    pub(crate) fn finish_grouped_packed(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pages: &[Arc<GeometryPage>],
+        min_indirect_draws: usize,
+    ) {
+        if self.indirect.raw_ranges.is_empty() {
+            if !self.indirect.direct.is_empty() {
+                self.flush_staged_to_commands(pages);
+            }
+            return;
+        }
+        let use_indirect = self.indirect.raw_ranges.len() >= min_indirect_draws
+            && device
+                .features()
+                .contains(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT);
+        if !use_indirect {
+            self.flush_staged_to_commands(pages);
+            return;
+        }
+
+        let num_pages = pages.len();
+        self.indirect.rep_counts.clear();
+        self.indirect.rep_counts.resize(num_pages, 0);
+        for &(page_idx, _, start, end) in &self.indirect.raw_ranges {
+            if start < end
+                && let Some(count) = self.indirect.rep_counts.get_mut(page_idx as usize)
+            {
+                *count = count.saturating_add(1);
+            }
+        }
+
+        self.indirect.rep_offsets.clear();
+        self.indirect.rep_offsets.resize(num_pages, 0);
+        let mut running_indexed: u32 = 0;
+        let mut running_non_indexed: u32 = 0;
+        for (page_idx, &count) in self.indirect.rep_counts.iter().enumerate() {
+            if count == 0 {
+                continue;
+            }
+            let Some(page) = pages.get(page_idx) else {
+                continue;
+            };
+            let indexed = page.indices().is_some();
+            let first_arg = if indexed {
+                let Some(next) = running_indexed.checked_add(count) else {
+                    self.indirect.groups.clear();
+                    self.flush_staged_to_commands(pages);
+                    return;
+                };
+                let first = running_indexed;
+                running_indexed = next;
+                first
+            } else {
+                let Some(next) = running_non_indexed.checked_add(count) else {
+                    self.indirect.groups.clear();
+                    self.flush_staged_to_commands(pages);
+                    return;
+                };
+                let first = running_non_indexed;
+                running_non_indexed = next;
+                first
+            };
+            if let Some(off) = self.indirect.rep_offsets.get_mut(page_idx) {
+                *off = first_arg;
+            }
+            self.indirect.groups.push(IndirectPageGroup {
+                geometry: page.clone(),
+                indexed,
+                first_arg,
+                arg_count: count,
+            });
+        }
+
+        if self.indirect.groups.is_empty() {
+            for &slot in &self.indirect.direct {
+                self.commands.push(StorageDraw::Direct(slot));
+            }
+            self.indirect.reset();
+            return;
+        }
+
+        self.indirect
+            .indexed_args
+            .resize(running_indexed as usize, DrawIndexedIndirectArgs::zeroed());
+        self.indirect
+            .non_indexed_args
+            .resize(running_non_indexed as usize, DrawIndirectArgs::zeroed());
+        for &(page_idx, base_vertex, start, end) in &self.indirect.raw_ranges {
+            let count = end.saturating_sub(start);
+            if count == 0 {
+                continue;
+            }
+            let Some(page) = pages.get(page_idx as usize) else {
+                continue;
+            };
+            let Some(cursor) = self.indirect.rep_offsets.get_mut(page_idx as usize) else {
+                continue;
+            };
+            let slot = *cursor as usize;
+            *cursor = cursor.saturating_add(1);
+            if page.indices().is_some() {
+                if let Some(dst) = self.indirect.indexed_args.get_mut(slot) {
+                    *dst = DrawIndexedIndirectArgs {
+                        index_count: count,
+                        instance_count: 1,
+                        first_index: start,
+                        base_vertex,
+                        first_instance: 0,
+                    };
+                }
+            } else if let Some(dst) = self.indirect.non_indexed_args.get_mut(slot) {
+                *dst = DrawIndirectArgs {
+                    vertex_count: count,
+                    instance_count: 1,
+                    first_vertex: start,
+                    first_instance: 0,
+                };
+            }
+        }
+        self.indirect.raw_ranges.clear();
+        self.upload_indirect_buffers(device, queue);
+        self.indirect.active = true;
+    }
+
+    fn upload_indirect_buffers(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        if !self.indirect.indexed_args.is_empty() {
+            let needed = self.indirect.indexed_args.len();
+            if self.indirect.indexed_buf.is_none() || self.indirect.indexed_capacity < needed {
+                let capacity = needed.max(64).next_power_of_two();
+                let byte_size = (capacity as u64).saturating_mul(DRAW_INDEXED_STRIDE);
+                self.indirect.indexed_buf = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("iletki-3d mask indirect indexed args"),
+                    size: byte_size,
+                    usage: wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
+                self.indirect.indexed_capacity = capacity;
+            }
+            if let Some(buf) = &self.indirect.indexed_buf {
+                queue.write_buffer(buf, 0, bytemuck::cast_slice(&self.indirect.indexed_args));
+            }
+        }
+
+        if !self.indirect.non_indexed_args.is_empty() {
+            let needed = self.indirect.non_indexed_args.len();
+            if self.indirect.non_indexed_buf.is_none()
+                || self.indirect.non_indexed_capacity < needed
+            {
+                let capacity = needed.max(64).next_power_of_two();
+                let byte_size = (capacity as u64).saturating_mul(DRAW_NON_INDEXED_STRIDE);
+                self.indirect.non_indexed_buf =
+                    Some(device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("iletki-3d mask indirect args"),
+                        size: byte_size,
+                        usage: wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    }));
+                self.indirect.non_indexed_capacity = capacity;
+            }
+            if let Some(buf) = &self.indirect.non_indexed_buf {
+                queue.write_buffer(
+                    buf,
+                    0,
+                    bytemuck::cast_slice(&self.indirect.non_indexed_args),
+                );
+            }
+        }
     }
 
     /// Rebuilds an order-independent draw list directly from `(chunk_slot, geometry)` pairs without
@@ -718,9 +1177,13 @@ impl StorageDraws {
 
         for (slot_index, geometry) in items {
             match geometry {
-                VertexRange::Packed { page, elements, .. } => {
-                    let is_repeated =
-                        page.repeated_elements() != 0 && page.repeated_chunk_ids().is_some();
+                VertexRange::Packed {
+                    page,
+                    elements,
+                    base_vertex,
+                    ..
+                } => {
+                    let is_repeated = page.is_repeated_instanced();
                     if !is_repeated && elements.end <= elements.start {
                         continue;
                     }
@@ -746,12 +1209,17 @@ impl StorageDraws {
                             self.indirect.rep_entries.push((page_idx, slot_u32));
                         }
                     } else {
-                        self.indirect
-                            .raw_ranges
-                            .push((page_idx, elements.start, elements.end));
+                        self.indirect.raw_ranges.push((
+                            page_idx,
+                            *base_vertex,
+                            elements.start,
+                            elements.end,
+                        ));
                     }
                 }
-                VertexRange::Direct(_) | VertexRange::DirectIndexed { .. } => {
+                VertexRange::Direct(_)
+                | VertexRange::DirectIndexed { .. }
+                | VertexRange::DirectPage(_) => {
                     self.indirect.direct.push(slot_index);
                 }
             }
@@ -770,22 +1238,25 @@ impl StorageDraws {
             return;
         }
 
-        // Sort flat 12-byte Copy triples (page_idx, start, end) and coalesce adjacent ranges.
+        // Sort flat 16-byte Copy tuples (page_idx, base_vertex, start, end) and coalesce adjacent ranges.
         self.indirect.raw_ranges.sort_unstable();
         let mut write = 0usize;
         for read in 0..self.indirect.raw_ranges.len() {
-            let Some(&(page_idx, start, end)) = self.indirect.raw_ranges.get(read) else {
+            let Some(&(page_idx, base_vertex, start, end)) = self.indirect.raw_ranges.get(read)
+            else {
                 continue;
             };
             if write > 0
-                && let Some((prev_page, _, prev_end)) = self.indirect.raw_ranges.get_mut(write - 1)
+                && let Some((prev_page, prev_bv, _, prev_end)) =
+                    self.indirect.raw_ranges.get_mut(write - 1)
                 && *prev_page == page_idx
+                && *prev_bv == base_vertex
                 && start <= *prev_end
             {
                 *prev_end = (*prev_end).max(end);
             } else {
                 if let Some(dst) = self.indirect.raw_ranges.get_mut(write) {
-                    *dst = (page_idx, start, end);
+                    *dst = (page_idx, base_vertex, start, end);
                 }
                 write += 1;
             }
@@ -800,11 +1271,12 @@ impl StorageDraws {
             for &slot in &self.indirect.direct {
                 self.commands.push(StorageDraw::Direct(slot));
             }
-            for &(page_idx, start, end) in &self.indirect.raw_ranges {
+            for &(page_idx, base_vertex, start, end) in &self.indirect.raw_ranges {
                 if let Some(page) = self.indirect.page_table.get(page_idx as usize) {
                     self.commands.push(StorageDraw::Packed {
                         geometry: page.clone(),
                         elements: start..end,
+                        base_vertex,
                         instances: None,
                     });
                 }
@@ -817,7 +1289,7 @@ impl StorageDraws {
         }
 
         let mut active_page: Option<(u32, usize)> = None;
-        for &(page_idx, start, end) in &self.indirect.raw_ranges {
+        for &(page_idx, base_vertex, start, end) in &self.indirect.raw_ranges {
             let count = end.saturating_sub(start);
             if count == 0 {
                 continue;
@@ -835,7 +1307,7 @@ impl StorageDraws {
                     index_count: count,
                     instance_count: 1,
                     first_index: start,
-                    base_vertex: 0,
+                    base_vertex,
                     first_instance: 0,
                 });
                 idx
@@ -880,49 +1352,7 @@ impl StorageDraws {
             return;
         }
 
-        if !self.indirect.indexed_args.is_empty() {
-            let needed = self.indirect.indexed_args.len();
-            if self.indirect.indexed_buf.is_none() || self.indirect.indexed_capacity < needed {
-                let capacity = needed.max(64).next_power_of_two();
-                let byte_size = (capacity as u64).saturating_mul(DRAW_INDEXED_STRIDE);
-                self.indirect.indexed_buf = Some(device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("iletki-3d mask indirect indexed args"),
-                    size: byte_size,
-                    usage: wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                }));
-                self.indirect.indexed_capacity = capacity;
-            }
-            if let Some(buf) = &self.indirect.indexed_buf {
-                queue.write_buffer(buf, 0, bytemuck::cast_slice(&self.indirect.indexed_args));
-            }
-        }
-
-        if !self.indirect.non_indexed_args.is_empty() {
-            let needed = self.indirect.non_indexed_args.len();
-            if self.indirect.non_indexed_buf.is_none()
-                || self.indirect.non_indexed_capacity < needed
-            {
-                let capacity = needed.max(64).next_power_of_two();
-                let byte_size = (capacity as u64).saturating_mul(DRAW_NON_INDEXED_STRIDE);
-                self.indirect.non_indexed_buf =
-                    Some(device.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("iletki-3d mask indirect args"),
-                        size: byte_size,
-                        usage: wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
-                        mapped_at_creation: false,
-                    }));
-                self.indirect.non_indexed_capacity = capacity;
-            }
-            if let Some(buf) = &self.indirect.non_indexed_buf {
-                queue.write_buffer(
-                    buf,
-                    0,
-                    bytemuck::cast_slice(&self.indirect.non_indexed_args),
-                );
-            }
-        }
-
+        self.upload_indirect_buffers(device, queue);
         self.indirect.active = true;
     }
 
@@ -1032,6 +1462,187 @@ impl StorageDraws {
         self.upload_repeated_instances(device, queue);
     }
 
+    /// Records packed/repeated draws into a reusable [`wgpu::RenderBundleEncoder`] for static
+    /// opaque scenes (`can_record_bundle()` must hold). Caller must bind `@group(0)` on `enc`
+    /// prior to calling this method.
+    pub(crate) fn record_bundle<'a>(
+        &'a self,
+        enc: &mut wgpu::RenderBundleEncoder<'a>,
+        storage_bg: &'a wgpu::BindGroup,
+        pipelines: &PaintPipelines<'a>,
+    ) {
+        if self.commands.is_empty() || !self.can_record_bundle() {
+            return;
+        }
+        let mut group_bound = false;
+        let mut bound_page: Option<(*const GeometryPage, bool)> = None;
+        for command in &self.commands {
+            let StorageDraw::Packed {
+                geometry,
+                elements,
+                base_vertex,
+                instances,
+            } = command
+            else {
+                continue;
+            };
+            if !group_bound {
+                enc.set_bind_group(1, storage_bg, &[]);
+                group_bound = true;
+            }
+            let is_repeated = instances.is_some();
+            let page_key = (Arc::as_ptr(geometry), is_repeated);
+            if bound_page != Some(page_key) {
+                let is_flat = geometry.kind() == PageKind::IndexedFlat;
+                let slots = if is_repeated {
+                    let pipeline = if is_flat {
+                        pipelines.repeated_flat.or(pipelines.repeated_smooth)
+                    } else {
+                        pipelines.repeated_smooth
+                    };
+                    let (Some(pipeline), Some(slots)) = (pipeline, geometry.repeated_chunk_ids())
+                    else {
+                        continue;
+                    };
+                    enc.set_pipeline(pipeline);
+                    slots
+                } else {
+                    let Some(pipeline) = (if is_flat {
+                        pipelines.flat.or(pipelines.smooth)
+                    } else {
+                        pipelines.smooth
+                    }) else {
+                        continue;
+                    };
+                    enc.set_pipeline(pipeline);
+                    geometry.slots()
+                };
+                let slot_binding = geometry.bind_vertices_bundle(enc);
+                enc.set_vertex_buffer(slot_binding, slots.slice(..));
+                if let Some(indices) = geometry.indices() {
+                    enc.set_index_buffer(indices.slice(..), geometry.index_format());
+                }
+                bound_page = Some(page_key);
+            }
+            let inst_range = instances.clone().unwrap_or(0..1);
+            if geometry.indices().is_some() {
+                enc.draw_indexed(elements.clone(), *base_vertex, inst_range);
+            } else {
+                enc.draw(elements.clone(), inst_range);
+            }
+        }
+    }
+
+    /// Replays a retained edge list as wide edges ([`crate::wide_edges`]): each packed range
+    /// draws indexed four-vertex quads using `pattern` `(index_buffer, segment_capacity)`, pulled
+    /// from the page bound at `@group(2)` by `page_group`. `page` and `repeated` are the wide
+    /// pipelines for normal and repeated pages; `direct` draws a chunk with its own buffer. Pages
+    /// without a group are skipped.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn paint_wide_edges<'a>(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        storage_bg: &wgpu::BindGroup,
+        pattern: (&wgpu::Buffer, u32),
+        page: Option<&wgpu::RenderPipeline>,
+        repeated: Option<&wgpu::RenderPipeline>,
+        page_group: impl Fn(&GeometryPage) -> Option<&'a wgpu::BindGroup>,
+        mut direct: impl FnMut(&mut wgpu::RenderPass<'_>, usize),
+    ) {
+        let (index_buf, pattern_segments) = pattern;
+        let mut group_bound = false;
+        let mut bound_page: Option<(*const GeometryPage, bool)> = None;
+        for command in &self.commands {
+            match command {
+                StorageDraw::Direct(index) => {
+                    group_bound = false;
+                    bound_page = None;
+                    direct(pass, *index);
+                }
+                StorageDraw::Packed {
+                    geometry,
+                    elements,
+                    instances,
+                    ..
+                } => {
+                    if !group_bound {
+                        pass.set_bind_group(1, storage_bg, &[]);
+                        pass.set_index_buffer(index_buf.slice(..), wgpu::IndexFormat::Uint32);
+                        group_bound = true;
+                    }
+                    let is_repeated = instances.is_some();
+                    let page_key = (Arc::as_ptr(geometry), is_repeated);
+                    if bound_page != Some(page_key) {
+                        let Some(group) = page_group(geometry) else {
+                            continue;
+                        };
+                        if is_repeated {
+                            let (Some(slots), Some(rep_pl)) =
+                                (geometry.repeated_chunk_ids(), repeated)
+                            else {
+                                continue;
+                            };
+                            pass.set_pipeline(rep_pl);
+                            pass.set_vertex_buffer(0, slots.slice(..));
+                        } else {
+                            let Some(page_pl) = page else {
+                                continue;
+                            };
+                            pass.set_pipeline(page_pl);
+                        }
+                        pass.set_bind_group(2, group, &[]);
+                        bound_page = Some(page_key);
+                    }
+                    let first_seg = elements.start / 2;
+                    let segs = elements.end.saturating_sub(elements.start) / 2;
+                    crate::wide_edges::draw_indexed_quads(
+                        pass,
+                        first_seg,
+                        segs,
+                        pattern_segments,
+                        instances.clone().unwrap_or(0..1),
+                    );
+                }
+                StorageDraw::PackedProto {
+                    geometry,
+                    elements,
+                    instances,
+                    ..
+                } => {
+                    let (Some(group), Some(rep_pl), Some((slots_buf, _))) = (
+                        page_group(geometry),
+                        repeated,
+                        self.proto_slots_buf.as_ref(),
+                    ) else {
+                        continue;
+                    };
+                    if !group_bound {
+                        pass.set_bind_group(1, storage_bg, &[]);
+                        pass.set_index_buffer(index_buf.slice(..), wgpu::IndexFormat::Uint32);
+                        group_bound = true;
+                    }
+                    let count = instances.end.saturating_sub(instances.start);
+                    if count == 0 {
+                        continue;
+                    }
+                    let byte_start = u64::from(instances.start).saturating_mul(4);
+                    let byte_end = u64::from(instances.end).saturating_mul(4);
+                    pass.set_pipeline(rep_pl);
+                    pass.set_bind_group(2, group, &[]);
+                    pass.set_vertex_buffer(0, slots_buf.slice(byte_start..byte_end));
+                    bound_page = None;
+                    crate::wide_edges::draw_indexed_quads(
+                        pass,
+                        0,
+                        *elements / 2,
+                        pattern_segments,
+                        0..count,
+                    );
+                }
+            }
+        }
+    }
+
     /// Replays the retained draw list into `pass` with a single `@group(1)` storage binding.
     pub(crate) fn paint(
         &self,
@@ -1041,7 +1652,28 @@ impl StorageDraws {
         picking: bool,
         direct: impl FnMut(&mut wgpu::RenderPass<'_>, usize),
     ) {
-        self.paint_inner(pass, storage_bg, pipelines, picking, picking, direct);
+        self.paint_inner(pass, storage_bg, pipelines, None, picking, picking, direct);
+    }
+
+    /// Replays the retained picking draw list into `pass`, including hardware-instanced prototype
+    /// picks with per-vertex, per-instance, or composed pick IDs.
+    pub(crate) fn paint_picking(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        storage_bg: &wgpu::BindGroup,
+        pipelines: &PaintPipelines<'_>,
+        repeated_pick: Option<&RepeatedPickPipelines<'_>>,
+        direct: impl FnMut(&mut wgpu::RenderPass<'_>, usize),
+    ) {
+        self.paint_inner(
+            pass,
+            storage_bg,
+            pipelines,
+            repeated_pick,
+            true,
+            true,
+            direct,
+        );
     }
 
     /// Replays the retained draw list binding only position (`@location(0)`) and chunk slot
@@ -1050,7 +1682,7 @@ impl StorageDraws {
         &self,
         pass: &mut wgpu::RenderPass<'_>,
         storage_bg: &wgpu::BindGroup,
-        pipeline: &wgpu::RenderPipeline,
+        pipeline: Option<&wgpu::RenderPipeline>,
         repeated_pipeline: Option<&wgpu::RenderPipeline>,
         direct: impl FnMut(&mut wgpu::RenderPass<'_>, usize),
     ) {
@@ -1060,15 +1692,18 @@ impl StorageDraws {
             repeated_smooth: repeated_pipeline,
             repeated_flat: None,
             repeated_slots: None,
+            cull: None,
         };
-        self.paint_inner(pass, storage_bg, &pipelines, true, false, direct);
+        self.paint_inner(pass, storage_bg, &pipelines, None, true, false, direct);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn paint_inner(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
         storage_bg: &wgpu::BindGroup,
         pipelines: &PaintPipelines<'_>,
+        repeated_pick: Option<&RepeatedPickPipelines<'_>>,
         position_only: bool,
         picking: bool,
         mut direct: impl FnMut(&mut wgpu::RenderPass<'_>, usize),
@@ -1076,7 +1711,7 @@ impl StorageDraws {
         if !self.indirect.rep_groups.is_empty()
             && !picking
             && let Some(rep_buf) = self.indirect.rep_buf.as_ref()
-            && pipelines.repeated_smooth.is_some()
+            && (pipelines.repeated_smooth.is_some() || pipelines.repeated_flat.is_some())
         {
             pass.set_bind_group(1, storage_bg, &[]);
             let mut active_flat: Option<bool> = None;
@@ -1106,7 +1741,7 @@ impl StorageDraws {
                 pass.set_vertex_buffer(slot_binding, rep_buf.slice(byte_start..byte_end));
                 if group.indexed {
                     if let Some(indices) = group.geometry.indices() {
-                        pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint16);
+                        pass.set_index_buffer(indices.slice(..), group.geometry.index_format());
                         pass.draw_indexed(0..group.elements, 0, 0..group.instance_count);
                     }
                 } else {
@@ -1114,7 +1749,7 @@ impl StorageDraws {
                 }
             }
         }
-        if self.indirect.active && !picking {
+        if self.indirect.active {
             for &index in &self.indirect.direct {
                 direct(pass, index);
             }
@@ -1125,10 +1760,12 @@ impl StorageDraws {
                     let use_flat =
                         group.geometry.kind() == PageKind::IndexedFlat && pipelines.flat.is_some();
                     if active_flat != Some(use_flat) {
-                        let pipeline = if use_flat {
-                            pipelines.flat.unwrap_or(pipelines.smooth)
+                        let Some(pipeline) = (if use_flat {
+                            pipelines.flat.or(pipelines.smooth)
                         } else {
                             pipelines.smooth
+                        }) else {
+                            continue;
                         };
                         pass.set_pipeline(pipeline);
                         active_flat = Some(use_flat);
@@ -1140,11 +1777,17 @@ impl StorageDraws {
                         group.geometry.bind_vertices(pass)
                     };
                     pass.set_vertex_buffer(slot_binding, group.geometry.slots().slice(..));
+                    if picking {
+                        let Some(picks) = group.geometry.picks() else {
+                            continue;
+                        };
+                        pass.set_vertex_buffer(slot_binding + 1, picks.slice(..));
+                    }
                     if group.indexed {
                         if let (Some(indices), Some(buf)) =
                             (group.geometry.indices(), self.indirect.indexed_buf.as_ref())
                         {
-                            pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint16);
+                            pass.set_index_buffer(indices.slice(..), group.geometry.index_format());
                             let offset =
                                 u64::from(group.first_arg).saturating_mul(DRAW_INDEXED_STRIDE);
                             pass.multi_draw_indexed_indirect(buf, offset, group.arg_count);
@@ -1156,7 +1799,9 @@ impl StorageDraws {
                     }
                 }
             }
-            return;
+            if self.commands.is_empty() {
+                return;
+            }
         }
 
         let mut group_bound = false;
@@ -1172,6 +1817,7 @@ impl StorageDraws {
                 StorageDraw::Packed {
                     geometry,
                     elements,
+                    base_vertex,
                     instances,
                 } => {
                     if !group_bound {
@@ -1196,10 +1842,12 @@ impl StorageDraws {
                             pass.set_pipeline(pipeline);
                             slots
                         } else {
-                            let pipeline = if is_flat {
-                                pipelines.flat.unwrap_or(pipelines.smooth)
+                            let Some(pipeline) = (if is_flat {
+                                pipelines.flat.or(pipelines.smooth)
                             } else {
                                 pipelines.smooth
+                            }) else {
+                                continue;
                             };
                             pass.set_pipeline(pipeline);
                             geometry.slots()
@@ -1218,15 +1866,103 @@ impl StorageDraws {
                             pass.set_vertex_buffer(slot_binding + 1, picks.slice(..));
                         }
                         if let Some(indices) = geometry.indices() {
-                            pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint16);
+                            pass.set_index_buffer(indices.slice(..), geometry.index_format());
                         }
                         bound_page = Some(page_key);
                     }
                     let inst_range = instances.clone().unwrap_or(0..1);
                     if geometry.indices().is_some() {
-                        pass.draw_indexed(elements.clone(), 0, inst_range);
+                        pass.draw_indexed(elements.clone(), *base_vertex, inst_range);
                     } else {
                         pass.draw(elements.clone(), inst_range);
+                    }
+                }
+                StorageDraw::PackedProto {
+                    geometry,
+                    elements,
+                    instances,
+                    pick_ids,
+                } => {
+                    let count = instances.end.saturating_sub(instances.start);
+                    if count == 0 {
+                        continue;
+                    }
+                    let Some((slots_buf, _)) = self.proto_slots_buf.as_ref() else {
+                        continue;
+                    };
+                    if !group_bound {
+                        pass.set_bind_group(1, storage_bg, &[]);
+                        group_bound = true;
+                    }
+                    let slot_start = u64::from(instances.start).saturating_mul(4);
+                    let slot_end = u64::from(instances.end).saturating_mul(4);
+                    if picking {
+                        let Some(rep_pick) = repeated_pick else {
+                            continue;
+                        };
+                        match (pick_ids.as_ref(), geometry.picks()) {
+                            (Some(pr), Some(vert_picks)) => {
+                                let (Some(pl), Some((pick_buf, _))) =
+                                    (rep_pick.composed, self.proto_pick_buf.as_ref())
+                                else {
+                                    continue;
+                                };
+                                let stride = size_of::<[u32; 3]>() as u64;
+                                let p_start = u64::from(pr.start).saturating_mul(stride);
+                                let p_end = u64::from(pr.end).saturating_mul(stride);
+                                pass.set_pipeline(pl);
+                                geometry.bind_position(pass);
+                                pass.set_vertex_buffer(1, pick_buf.slice(p_start..p_end));
+                                pass.set_vertex_buffer(2, vert_picks.slice(..));
+                            }
+                            (Some(pr), None) => {
+                                let (Some(pl), Some((pick_buf, _))) =
+                                    (rep_pick.inst, self.proto_pick_buf.as_ref())
+                                else {
+                                    continue;
+                                };
+                                let stride = size_of::<[u32; 3]>() as u64;
+                                let p_start = u64::from(pr.start).saturating_mul(stride);
+                                let p_end = u64::from(pr.end).saturating_mul(stride);
+                                pass.set_pipeline(pl);
+                                geometry.bind_position(pass);
+                                pass.set_vertex_buffer(1, pick_buf.slice(p_start..p_end));
+                            }
+                            (None, Some(vert_picks)) => {
+                                let Some(pl) = rep_pick.vert else {
+                                    continue;
+                                };
+                                pass.set_pipeline(pl);
+                                geometry.bind_position(pass);
+                                pass.set_vertex_buffer(1, slots_buf.slice(slot_start..slot_end));
+                                pass.set_vertex_buffer(2, vert_picks.slice(..));
+                            }
+                            (None, None) => continue,
+                        }
+                    } else {
+                        let is_flat = geometry.kind() == PageKind::IndexedFlat;
+                        let Some(pipeline) = (if is_flat {
+                            pipelines.repeated_flat.or(pipelines.repeated_smooth)
+                        } else {
+                            pipelines.repeated_smooth
+                        }) else {
+                            continue;
+                        };
+                        pass.set_pipeline(pipeline);
+                        let slot_binding = if position_only {
+                            geometry.bind_position(pass);
+                            1
+                        } else {
+                            geometry.bind_vertices(pass)
+                        };
+                        pass.set_vertex_buffer(slot_binding, slots_buf.slice(slot_start..slot_end));
+                    }
+                    bound_page = None;
+                    if let Some(indices) = geometry.indices() {
+                        pass.set_index_buffer(indices.slice(..), geometry.index_format());
+                        pass.draw_indexed(0..*elements, 0, 0..count);
+                    } else {
+                        pass.draw(0..*elements, 0..count);
                     }
                 }
             }

@@ -149,16 +149,17 @@ impl SelectionPreviewReducer {
         slot: &'a mut Option<Self>,
         device: &wgpu::Device,
         msaa_samples: u32,
+        cache: Option<&wgpu::PipelineCache>,
     ) -> &'a mut Self {
         let rebuild = slot.as_ref().is_none_or(|r| r.msaa_samples != msaa_samples);
         if rebuild {
-            *slot = Some(Self::new(device, msaa_samples));
+            *slot = Some(Self::new(device, msaa_samples, cache));
         }
         // Safe unwrap alternative: re-insert only if None (unreachable here).
-        slot.get_or_insert_with(|| Self::new(device, msaa_samples))
+        slot.get_or_insert_with(|| Self::new(device, msaa_samples, cache))
     }
 
-    fn new(device: &wgpu::Device, msaa_samples: u32) -> Self {
+    fn new(device: &wgpu::Device, msaa_samples: u32, cache: Option<&wgpu::PipelineCache>) -> Self {
         let multisampled = msaa_samples > 1;
         let wgsl = format!(
             "{}\n{}",
@@ -219,7 +220,7 @@ impl SelectionPreviewReducer {
             module: &shader,
             entry_point: Some("reduce_main"),
             compilation_options: wgpu::PipelineCompilationOptions::default(),
-            cache: None,
+            cache,
         });
         let params_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("iletki selection reduce params"),

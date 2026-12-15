@@ -51,3 +51,27 @@ impl SectionAa {
         })
     }
 }
+
+/// The plane-count expression every clip test and clip-distance function reads.
+const CLIP_PLANE_COUNT: &str = "min(iletki_camera.clip_plane_count, 6u)";
+
+/// `src` with every clip test reading zero planes: the module of a pipeline variant for chunks
+/// that sections never cut ([`crate::ChunkOptions::clipped`]). Built only when such chunks are
+/// drawn with clip planes active, so default modules never change.
+pub(crate) fn unclipped_wgsl(src: &str) -> String {
+    src.replace(CLIP_PLANE_COUNT, "0u")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unclipped_modules_read_no_planes() {
+        // The pattern must stay in sync with the clip test it disables.
+        assert!(iletki_wgpu::CAMERA_WGSL.contains(CLIP_PLANE_COUNT));
+        let out = unclipped_wgsl(iletki_wgpu::CAMERA_WGSL);
+        assert!(!out.contains("clip_plane_count, 6u"));
+        assert!(out.contains("let count = 0u;"));
+    }
+}

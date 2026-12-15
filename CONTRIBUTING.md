@@ -49,9 +49,10 @@ requirements, lockfiles and [changelog](CHANGELOG.md) together. Run `cargo xtask
 and `python3 .github/scripts/package-smoke.py` before publishing.
 
 Publish the crates with `cargo publish --locked -p <crate>` from the release commit.
-Publish `iletki-core` first, then `iletki-wgpu`. Next publish `iletki-2d`, `iletki-3d`,
-`iletki-egui`, and `iletki-slint`. Publish the `iletki` facade last. Wait for each
-dependency to be visible in the registry before publishing a crate that uses it.
+Publish `iletki-core` first, then `iletki-wgpu` and `iletki-io`. Next publish `iletki-2d`,
+`iletki-3d`, `iletki-kit`, `iletki-points`, `iletki-pbr`, `iletki-egui`, and `iletki-slint`.
+Publish the `iletki` facade last. Wait for each dependency to be visible in the registry before
+publishing a crate that uses it.
 
 Push the matching `v<version>` tag from the release commit. The CI workflow publishes
 the GitHub Release with the corresponding changelog entry after its checks pass.

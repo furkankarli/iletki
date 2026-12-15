@@ -4,7 +4,7 @@ fn vs_mesh_sampled(v: VertIn) -> SampledColorOut {
 }
 
 @vertex
-fn vs_edge_sampled(v: VertIn) -> SampledColorOut {
+fn vs_edge_sampled(v: EdgeVertIn) -> SampledColorOut {
     return sampled_color(edge_vertex(v));
 }
 

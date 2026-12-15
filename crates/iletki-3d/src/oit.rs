@@ -12,7 +12,7 @@ use crate::material::MaterialGpu;
 use crate::provoking;
 use crate::scene::ObjectUniforms;
 use bytemuck::{Pod, Zeroable};
-use iletki_wgpu::{CAMERA_WGSL, PrepareCtx, wgpu};
+use iletki_wgpu::{CAMERA_WGSL, PrepareCtx, SELECTION_ID_FORMAT, wgpu};
 use std::num::NonZeroU64;
 
 pub(crate) const OIT_ACCUM_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -53,6 +53,14 @@ pub(crate) struct OitStorageVariant {
     pub(crate) repeated_flat: Option<wgpu::RenderPipeline>,
 }
 
+/// Lazily compiled selection-ID pipelines for color-frame marquee preview of translucent chunks.
+pub(crate) struct OitSelectPipelines {
+    pub(crate) direct: wgpu::RenderPipeline,
+    pub(crate) direct_unclipped: wgpu::RenderPipeline,
+    pub(crate) storage: Option<wgpu::RenderPipeline>,
+    pub(crate) repeated: Option<wgpu::RenderPipeline>,
+}
+
 /// Lazily compiled WBOIT accumulation and composite pipelines.
 pub(crate) struct OitPipelines {
     color_format: wgpu::TextureFormat,
@@ -70,7 +78,12 @@ pub(crate) struct OitPipelines {
     pub(crate) packed_flat: Option<wgpu::RenderPipeline>,
     pub(crate) storage: Option<OitStorageVariant>,
     pub(crate) storage_materials: Option<OitStorageVariant>,
+    /// Fullscreen composite attached alongside scene depth (used in `PostOpaque` at `msaa_samples`).
     pub(crate) composite: wgpu::RenderPipeline,
+    /// Lazy 1× resolved composite without depth attachment (used in `PostSceneResolved` after GTAO).
+    pub(crate) composite_resolved: Option<wgpu::RenderPipeline>,
+    /// Lazy selection-ID pipelines for marquee preview of WBOIT chunks.
+    pub(crate) select: Option<OitSelectPipelines>,
 }
 
 impl OitPipelines {
@@ -97,6 +110,8 @@ impl OitPipelines {
         packed_layout: Option<&wgpu::BindGroupLayout>,
         storage_layout: Option<&wgpu::BindGroupLayout>,
         storage_material_layout: Option<&wgpu::BindGroupLayout>,
+        globals_layout: &wgpu::BindGroupLayout,
+        custom_lighting: bool,
         dynamic_uniforms: bool,
         has_flat_support: bool,
         use_either_flat: bool,
@@ -235,14 +250,14 @@ impl OitPipelines {
                             ..wgpu::MultisampleState::default()
                         },
                         multiview_mask: None,
-                        cache: None,
+                        cache: ctx.pipeline_cache(),
                     })
             };
 
         let raw_base = format!(
             "{CAMERA_WGSL}\n{}\n{}\n{}",
-            include_str!("shaders/mesh3d.wgsl"),
-            include_str!("shaders/material3d.wgsl"),
+            crate::globals::mesh3d_with_globals(custom_lighting),
+            crate::globals::material3d_wgsl(custom_lighting),
             include_str!("shaders/oit_accum.wgsl")
         );
         let base_wgsl = provoking::adapt_flat_sampling(&raw_base, use_either_flat);
@@ -306,6 +321,7 @@ impl OitPipelines {
                     Some(ctx.camera_bind_group_layout),
                     Some(object_layout),
                     Some(&direct_meta_layout),
+                    Some(globals_layout),
                 ],
                 immediate_size: 0,
             });
@@ -356,6 +372,7 @@ impl OitPipelines {
                                 Some(ctx.camera_bind_group_layout),
                                 Some(layout),
                                 Some(&direct_meta_layout),
+                                Some(globals_layout),
                             ],
                             immediate_size: 0,
                         });
@@ -398,7 +415,7 @@ impl OitPipelines {
             };
             let suffix = format!(
                 "{}\n{mat_decl}{}",
-                include_str!("shaders/mesh3d_storage.wgsl"),
+                crate::storage_batch::storage_wgsl(),
                 storage_oit_suffix_wgsl(mat_fetch),
             );
             let smooth_src =
@@ -425,6 +442,7 @@ impl OitPipelines {
                         Some(ctx.camera_bind_group_layout),
                         Some(layout),
                         Some(&global_layout),
+                        Some(globals_layout),
                     ],
                     immediate_size: 0,
                 });
@@ -517,7 +535,7 @@ impl OitPipelines {
                     ..wgpu::MultisampleState::default()
                 },
                 multiview_mask: None,
-                cache: None,
+                cache: ctx.pipeline_cache(),
             });
 
         Self {
@@ -537,7 +555,280 @@ impl OitPipelines {
             storage,
             storage_materials,
             composite,
+            composite_resolved: None,
+            select: None,
         }
+    }
+
+    /// Lazily compiles the 1× resolved composite pipeline (without depth attachment) used when
+    /// WBOIT compositing is deferred into `PostSceneResolved` after GTAO / contact shadows.
+    pub(crate) fn ensure_composite_resolved<W>(&mut self, ctx: &PrepareCtx<'_, W>) {
+        if self.composite_resolved.is_some() {
+            return;
+        }
+        let comp_shader = ctx
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("iletki-3d oit composite resolved shader"),
+                source: wgpu::ShaderSource::Wgsl(include_str!("shaders/oit_composite.wgsl").into()),
+            });
+        let comp_layout = ctx
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("iletki-3d oit composite resolved layout"),
+                bind_group_layouts: &[Some(&self.composite_layout)],
+                immediate_size: 0,
+            });
+        self.composite_resolved = Some(ctx.device.create_render_pipeline(
+            &wgpu::RenderPipelineDescriptor {
+                label: Some("iletki-3d oit composite resolved"),
+                layout: Some(&comp_layout),
+                vertex: wgpu::VertexState {
+                    module: &comp_shader,
+                    entry_point: Some("vs_oit_composite"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &comp_shader,
+                    entry_point: Some("fs_oit_composite"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: ctx.color_format,
+                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: None,
+                    ..wgpu::PrimitiveState::default()
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: ctx.pipeline_cache(),
+            },
+        ));
+    }
+
+    /// Lazily compiles selection-ID pipelines for translucent chunks during marquee preview.
+    pub(crate) fn ensure_select<W>(
+        &mut self,
+        ctx: &PrepareCtx<'_, W>,
+        vertex_layout: VertexLayout,
+        object_layout: &wgpu::BindGroupLayout,
+        storage_layout: Option<&wgpu::BindGroupLayout>,
+        globals_layout: &wgpu::BindGroupLayout,
+    ) {
+        if self.select.is_some() {
+            return;
+        }
+        let make_sel = |label: &str,
+                        shader: &wgpu::ShaderModule,
+                        vs_entry: &str,
+                        fs_entry: &str,
+                        layout: &wgpu::PipelineLayout,
+                        buffers: &[Option<wgpu::VertexBufferLayout<'_>>]| {
+            ctx.device
+                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(layout),
+                    vertex: wgpu::VertexState {
+                        module: shader,
+                        entry_point: Some(vs_entry),
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                        buffers,
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: shader,
+                        entry_point: Some(fs_entry),
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: SELECTION_ID_FORMAT,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleList,
+                        cull_mode: None,
+                        ..wgpu::PrimitiveState::default()
+                    },
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: ctx.depth_format,
+                        depth_write_enabled: Some(false),
+                        depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                        stencil: wgpu::StencilState::default(),
+                        bias: wgpu::DepthBiasState::default(),
+                    }),
+                    multisample: wgpu::MultisampleState {
+                        count: ctx.msaa_samples,
+                        ..wgpu::MultisampleState::default()
+                    },
+                    multiview_mask: None,
+                    cache: ctx.pipeline_cache(),
+                })
+        };
+
+        let base_wgsl = format!(
+            "{CAMERA_WGSL}\n{}",
+            crate::globals::mesh3d_with_globals(false)
+        );
+        let direct_wgsl = format!(
+            "{base_wgsl}\n\
+            struct OitSelOut {{\n\
+                @builtin(position) clip_pos: vec4<f32>,\n\
+                @location(0) pos_rel: vec3<f32>,\n\
+                @location(1) @interpolate(flat) slot_id: u32,\n\
+            }};\n\
+            @vertex\n\
+            fn vs_oit_sel_direct(v: VertIn, @builtin(instance_index) slot_id: u32) -> OitSelOut {{\n\
+                let base = mesh_vertex(v);\n\
+                return OitSelOut(base.clip_pos, base.pos_rel, slot_id);\n\
+            }}\n\
+            @fragment\n\
+            fn fs_oit_sel_clipped(in: OitSelOut) -> @location(0) vec2<u32> {{\n\
+                if (in.slot_id == 0u || iletki_is_clipped(in.pos_rel)) {{\n\
+                    discard;\n\
+                }}\n\
+                return vec2<u32>(in.slot_id & 0xFFFFu, in.slot_id >> 16u);\n\
+            }}\n\
+            @fragment\n\
+            fn fs_oit_sel_unclipped(in: OitSelOut) -> @location(0) vec2<u32> {{\n\
+                if (in.slot_id == 0u) {{\n\
+                    discard;\n\
+                }}\n\
+                return vec2<u32>(in.slot_id & 0xFFFFu, in.slot_id >> 16u);\n\
+            }}\n"
+        );
+        let direct_shader = ctx
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("iletki-3d oit select direct shader"),
+                source: wgpu::ShaderSource::Wgsl(direct_wgsl.into()),
+            });
+        let direct_layout = ctx
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("iletki-3d oit select direct layout"),
+                bind_group_layouts: &[
+                    Some(ctx.camera_bind_group_layout),
+                    Some(object_layout),
+                    Some(&self.global_layout),
+                    Some(globals_layout),
+                ],
+                immediate_size: 0,
+            });
+        let face_buffers = vertex_layout.buffers();
+        let direct = make_sel(
+            "iletki-3d oit select direct",
+            &direct_shader,
+            "vs_oit_sel_direct",
+            "fs_oit_sel_clipped",
+            &direct_layout,
+            &face_buffers,
+        );
+        let direct_unclipped = make_sel(
+            "iletki-3d oit select direct unclipped",
+            &direct_shader,
+            "vs_oit_sel_direct",
+            "fs_oit_sel_unclipped",
+            &direct_layout,
+            &face_buffers,
+        );
+
+        let (storage, repeated) = match storage_layout {
+            Some(st_layout) => {
+                let st_wgsl = format!(
+                    "{base_wgsl}\n{}\n\
+                    struct OitSelOut {{\n\
+                        @builtin(position) clip_pos: vec4<f32>,\n\
+                        @location(0) pos_rel: vec3<f32>,\n\
+                        @location(1) @interpolate(flat) slot_id: u32,\n\
+                    }};\n\
+                    @vertex\n\
+                    fn vs_oit_sel_storage(v: VertIn, @location(3) slot: u32) -> OitSelOut {{\n\
+                        let st = load_storage_transform(slot);\n\
+                        let base = mesh_vertex_with_object(v, st.placement);\n\
+                        var out = OitSelOut(\n\
+                            base.clip_pos,\n\
+                            base.pos_rel,\n\
+                            select(0u, slot + 1u, st.pickable),\n\
+                        );\n\
+                        if (!st.visible) {{\n\
+                            out.clip_pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);\n\
+                        }}\n\
+                        return out;\n\
+                    }}\n\
+                    @fragment\n\
+                    fn fs_oit_sel_storage(in: OitSelOut) -> @location(0) vec2<u32> {{\n\
+                        if (in.slot_id == 0u || iletki_is_clipped(in.pos_rel)) {{\n\
+                            discard;\n\
+                        }}\n\
+                        return vec2<u32>(in.slot_id & 0xFFFFu, in.slot_id >> 16u);\n\
+                    }}\n",
+                    crate::storage_batch::storage_wgsl(),
+                );
+                let st_shader = ctx
+                    .device
+                    .create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some("iletki-3d oit select storage shader"),
+                        source: wgpu::ShaderSource::Wgsl(st_wgsl.into()),
+                    });
+                let st_pl_layout =
+                    ctx.device
+                        .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                            label: Some("iletki-3d oit select storage layout"),
+                            bind_group_layouts: &[
+                                Some(ctx.camera_bind_group_layout),
+                                Some(st_layout),
+                                Some(&self.global_layout),
+                                Some(globals_layout),
+                            ],
+                            immediate_size: 0,
+                        });
+                let slot_vertex = wgpu::VertexBufferLayout {
+                    array_stride: size_of::<u32>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![3 => Uint32],
+                };
+                let slot_instance = wgpu::VertexBufferLayout {
+                    array_stride: size_of::<u32>() as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &wgpu::vertex_attr_array![3 => Uint32],
+                };
+                let mut buffers_v = face_buffers.clone();
+                buffers_v.push(Some(slot_vertex));
+                let mut buffers_i = face_buffers;
+                buffers_i.push(Some(slot_instance));
+                let st_pl = make_sel(
+                    "iletki-3d oit select storage",
+                    &st_shader,
+                    "vs_oit_sel_storage",
+                    "fs_oit_sel_storage",
+                    &st_pl_layout,
+                    &buffers_v,
+                );
+                let rep_pl = make_sel(
+                    "iletki-3d oit select repeated",
+                    &st_shader,
+                    "vs_oit_sel_storage",
+                    "fs_oit_sel_storage",
+                    &st_pl_layout,
+                    &buffers_i,
+                );
+                (Some(st_pl), Some(rep_pl))
+            }
+            None => (None, None),
+        };
+
+        self.select = Some(OitSelectPipelines {
+            direct,
+            direct_unclipped,
+            storage,
+            repeated,
+        });
     }
 }
 
@@ -851,6 +1142,25 @@ impl ViewOitState {
         );
     }
 
+    pub(crate) fn bind_direct_object(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        direct_idx: usize,
+        dynamic: bool,
+    ) -> bool {
+        let obj_slots = self.object_slots_per_page.max(1);
+        let Some(obj_page) = self.object_pages.get(direct_idx / obj_slots) else {
+            return false;
+        };
+        let obj_off = (direct_idx % obj_slots) * self.object_stride;
+        if dynamic {
+            pass.set_bind_group(1, &obj_page.bind_group, &[obj_off as u32]);
+        } else {
+            pass.set_bind_group(1, &obj_page.bind_group, &[]);
+        }
+        true
+    }
+
     pub(crate) fn bind_direct(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
@@ -971,7 +1281,7 @@ struct OitStorageOut {
 fn vs_oit_storage(v: VertIn, @location(3) slot: u32) -> OitStorageOut {
     let t = chunk_transforms[slot];
     let offset_rel = sub_q32_32(t.whole, t.frac, view_origin.cam_whole, view_origin.cam_frac);
-    let base = mesh_vertex_with_object(v, ObjectUniforms(offset_rel, t.scale));
+    let base = mesh_vertex_with_object(v, storage_object_uniforms(t, offset_rel));
     var clip = base.clip_pos;
     if ((t.flags & 1u) == 0u) {
         clip = vec4<f32>(2.0, 2.0, 2.0, 1.0);
@@ -1008,7 +1318,7 @@ mod tests {
     fn storage_oit_flat_wgsl_marks_oit_storage_out_flat_without_touching_vert_in() {
         let src = format!(
             "{}\n{}",
-            include_str!("shaders/mesh3d.wgsl"),
+            crate::globals::MESH3D_WITH_GLOBALS,
             storage_oit_suffix_wgsl("let mat = oit_default_material();\n")
         );
         for use_either in [false, true] {

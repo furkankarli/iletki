@@ -10,7 +10,7 @@ publish = false
 profiling = ["iletki/profiling"]
 
 [dependencies]
-iletki = { path = "../../crates/iletki" }
+iletki = { path = "../../crates/iletki", features = ["full"] }
 # Avoid `wayland-csd-adwaita` so the demo does not pull in unmaintained `ttf-parser` (RUSTSEC-2026-0192).
 winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen"] }
 

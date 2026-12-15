@@ -4,7 +4,7 @@ fn vs_mesh_raster(v: VertIn) -> RasterClippedColorOut {
 }
 
 @vertex
-fn vs_edge_raster(v: VertIn) -> RasterClippedColorOut {
+fn vs_edge_raster(v: EdgeVertIn) -> RasterClippedColorOut {
     return raster_clipped_color(edge_vertex(v));
 }
 

@@ -1,5 +1,91 @@
 # Changelog
 
+## 0.2.0
+
+### New crates and features
+
+- Add `iletki-kit` (`kit`, `kit-viewcube`, `kit-snap`, `kit-annotations` features on `iletki`):
+  interactive ViewCube overlay, `f64` CAD object snapping (OSNAP) with single-pass `PickDisk`
+  acceleration, and screen-space/world-anchored SDF annotations and dimensioning.
+- Add `iletki-points` (`points` feature on `iletki`): `f64`-anchored chunked spatial octree
+  `PointCloud3DLayer` with GPU leaf culling, continuous screen-space LOD, 1D scientific colormap
+  LUTs, opt-in Eye-Dome Lighting (EDL), and 64-bit GPU point picking.
+- Add `iletki-pbr` (`pbr` feature on `iletki`): opt-in Metallic-Roughness Cook-Torrance GGX
+  `PbrScene3DLayer` with optional UV/tangent/texture streams, 3-cascade camera-relative
+  Directional Cascaded Shadow Maps (CSM), GPU occlusion culling, and 64-bit picking.
+- Add `iletki-io` (`io` feature on `iletki`): zero-dependency, GPU-free pure-Rust STL, OBJ,
+  glTF 2.0/GLB, and LAS 1.0–1.4 loaders with optional `threaded` parallel decoding.
+- Add shared procedural studio IBL and tone mapping in `iletki-wgpu` (`EnvironmentPreset`,
+  `ToneMap::{AgX, Aces, PbrNeutral, Linear}`, `TONEMAP_WGSL`, `STUDIO_IBL_WGSL`), shared by both
+  `iletki-pbr` and `iletki-3d`.
+- Add `iletki-2d` analytic anti-aliased strokes, Bezier curves, dashed styles, holed polygons,
+  and CAD hatch fills.
+
+### 3D rendering, visual quality, and scene APIs
+
+- Add deduplicated prototype instancing on `Scene3DLayer`: `register_prototype`,
+  `insert_instance`, `remove_prototype`, and `prototype_count` share one GPU geometry page across
+  thousands of instances with full GPU occlusion culling, wide/hidden edges, sections, picking,
+  marquee selection, and shared CPU-BVH support.
+- Add opt-in procedural studio IBL and tone mapping on `Scene3DLayer` (`set_studio_ibl` with
+  `StudioIblConfig`), disabled by default with zero shader or VRAM cost on the default path.
+- Add selectable transparency modes on `Scene3DLayer` (`TransparencyMode::{SortedAlpha, Wboit}`,
+  defaulting to depth-sorted alpha blending in `DrawPhase::Transparent` that preserves opaque
+  depth for GTAO and section caps; WBOIT remains available via `TransparencyMode::Wboit` or
+  `set_oit_enabled(true)`).
+- Add full-resolution depth-only GTAO (`GtaoConfig`), GPU stencil section caps with hatch
+  patterns (`SectionCapConfig`, `SectionCapColors::FromChunk`), visual styles, ghosting, and
+  per-chunk marquee selection preview.
+- Add per-chunk rigid transforms: `Scene3DLayer::set_transform` and `transform` take an
+  `iletki_core::RigidTransform3` (rotation, then `f64` translation). The GPU rotates positions
+  and normals in the vertex stage, so moving or rotating a chunk uploads no vertices. Culling
+  (frustum, section, cluster normal cones, GPU culling and Hi-Z), section caps, outlines, GPU
+  picking, the CPU BVH and `iletki-kit` snapping all use the rotated placement.
+  `SceneBvh::set_transform` and `TriangleBvh::*_transformed` queries are the core equivalents.
+- Add optional palette-indexed vertex colours: `Scene3DLayer::insert_palette_indexed` reads
+  each vertex colour as a palette index (`palette_index_color`). `set_palette` and
+  `set_palette_color` recolour chunks by updating the palette texture only. Translucent
+  palette entries route chunks to the translucent path, as vertex alpha does.
+- Add configurable lighting: `Scene3DLayer::set_lighting` takes a `SceneLighting` (key, fill,
+  sky, ground, headlight and specular terms). `display_space` shades stored sRGB values
+  instead of linear light, and `headlight_from_view_axis` lights the headlight and highlight
+  from one direction per view, as some CAD viewers do. Under a custom lighting, vertices with a
+  zero normal (reference planes, flat fills) are drawn unlit. The default renders bit for bit as
+  before.
+- Add per-chunk section exemption: `Scene3DLayer::insert_with_options` takes `ChunkOptions`,
+  and `ChunkOptions::clipped(false)` keeps a chunk whole on every section path: drawing, styles,
+  outlines, transparency, culling, caps, GPU picking, CPU BVH queries and `iletki-kit` snapping.
+  `SceneBvh::set_clipped` is the core equivalent.
+- Add layer draw order: `ViewportLayer::draw_order` (default `DrawOrder::Normal`) and
+  `Scene3DLayer::set_draw_order`. `DrawOrder::Under` layers draw first without writing depth, so
+  other layers always cover them; `DrawOrder::Over` layers draw after the scene and its
+  post-processing, over every other layer, in the same host and depth buffer. Picking follows
+  the same order, in both viewport modes.
+- Add wide mesh edges (`EdgeStyle { width_px, antialiased }`) drawn as screen-space quads with
+  compact 16-byte edge vertices and discard-free alpha coverage across all render paths including
+  GPU culling and sections, plus hidden edges (`HiddenEdgeStyle { color, width_px, dash }`)
+  composited via a max-coverage mask pass before visible edges.
+- Add silhouette outlines (`SilhouetteConfig`), cached ground shadows (`GroundShadowConfig`),
+  and screen-space contact shadows (`ContactShadowConfig`).
+
+### Performance and host architecture
+
+- Add two-phase Hi-Z GPU occlusion culling with multi-draw indirect count, 128-triangle spatial
+  cluster normal-cone culling, 4-storage-buffer packed cull bindings (working even on 4-storage
+  downlevel devices), and phase-2 / hidden-edge workgroup compaction.
+- Add `ViewportHost::recommended_limits` and `ViewportHost::set_pipeline_cache` /
+  `ViewportConfig::pipeline_cache` wired across all layer pipelines, plus lazy pipeline
+  compilation and optional `threaded` parallel zero-copy geometry packing for sub-second cold
+  starts on multi-million-triangle scenes.
+- Split scene shading revisions from geometry/camera revisions and isolate per-viewport caches
+  so multi-view editors and `OnDemand` redraws avoid redundant uploads, Hi-Z rebuilds, and
+  shadow re-renders.
+- Accelerate `iletki-core` BVH builds, raycasts, and `PickDisk` queries; unify GPU pick readback
+  staging and reuse decode buffers.
+- Existing APIs and default rendering remain compatible where preserved; `Scene3DLayer`'s
+  default transparency mode is now `TransparencyMode::SortedAlpha` (opt into
+  `TransparencyMode::Wboit` or `set_oit_enabled(true)` for weighted blended OIT).
+
 ## 0.1.1
 
 - Apply 4× MSAA to live 3D section boundaries on supported adapters. Use

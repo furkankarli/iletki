@@ -25,7 +25,7 @@ fn vs_mesh_select_sampled(v: VertIn, @builtin(instance_index) slot_id: u32) -> S
 }
 
 @vertex
-fn vs_edge_select_sampled(v: VertIn) -> SampledColorSelectOut {
+fn vs_edge_select_sampled(v: EdgeVertIn) -> SampledColorSelectOut {
     return sampled_color_select(edge_vertex(v), 0u);
 }
 

@@ -17,7 +17,29 @@ default = ["wgpu", "cad2d", "cad3d"]
 wgpu = ["dep:iletki-wgpu"]
 cad2d = ["wgpu", "dep:iletki-2d"]
 cad3d = ["wgpu", "dep:iletki-3d"]
-profiling = ["wgpu", "iletki-wgpu/profiling", "iletki-3d?/profiling"]
+kit-viewcube = ["wgpu", "dep:iletki-kit", "iletki-kit/viewcube"]
+kit-snap = ["wgpu", "dep:iletki-kit", "iletki-kit/snap"]
+kit-annotations = ["wgpu", "dep:iletki-kit", "iletki-kit/annotations"]
+kit = ["kit-viewcube", "kit-snap", "kit-annotations"]
+points = ["wgpu", "dep:iletki-points"]
+pbr = ["wgpu", "dep:iletki-pbr"]
+io = ["dep:iletki-io"]
+full = ["wgpu", "cad2d", "cad3d", "kit", "points", "pbr", "io"]
+threaded = [
+    "iletki-core/threaded",
+    "iletki-3d?/threaded",
+    "iletki-pbr?/threaded",
+    "iletki-points?/threaded",
+    "iletki-io?/threaded",
+]
+profiling = [
+    "wgpu",
+    "iletki-wgpu/profiling",
+    "iletki-3d?/profiling",
+    "iletki-kit?/profiling",
+    "iletki-pbr?/profiling",
+    "iletki-points?/profiling",
+]
 
 [[example]]
 name = "webgpu_smoke"
@@ -27,11 +49,19 @@ required-features = ["cad2d"]
 name = "assembly_bench"
 required-features = ["cad3d", "profiling"]
 
+[[example]]
+name = "extreme_bench"
+required-features = ["full", "profiling"]
+
 [dependencies]
 iletki-core.workspace = true
 iletki-wgpu = { workspace = true, optional = true }
 iletki-2d = { workspace = true, optional = true }
 iletki-3d = { workspace = true, optional = true }
+iletki-kit = { workspace = true, default-features = false, optional = true }
+iletki-points = { workspace = true, optional = true }
+iletki-pbr = { workspace = true, optional = true }
+iletki-io = { workspace = true, optional = true }
 
 [lints]
 workspace = true

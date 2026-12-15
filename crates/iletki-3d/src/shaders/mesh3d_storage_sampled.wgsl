@@ -9,7 +9,7 @@ fn vs_mesh_storage_sampled(v: VertIn, @location(3) slot: u32) -> SampledColorOut
 }
 
 @vertex
-fn vs_edge_storage_sampled(v: VertIn, @location(3) slot: u32) -> SampledColorOut {
+fn vs_edge_storage_sampled(v: EdgeVertIn, @location(3) slot: u32) -> SampledColorOut {
     let st = load_storage_transform(slot);
     var out = sampled_color(edge_vertex_with_object(v, st.placement));
     if (!st.visible) {

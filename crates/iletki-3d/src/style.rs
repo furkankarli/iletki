@@ -13,6 +13,165 @@ use iletki_core::{Camera, Projection, Vec2};
 use iletki_wgpu::{CAMERA_WGSL, PassHookCtx, PrepareCtx, wgpu};
 use std::num::NonZeroU64;
 
+/// How [`crate::Scene3DLayer`] draws mesh edges ([`crate::Mesh3D::edges`]).
+///
+/// The default, 1 logical pixel, draws hardware lines exactly as before. Any other width draws
+/// each edge segment as a screen-space quad of that width with round ends, at every distance, in
+/// perspective and orthographic views, cut by sections like the hardware lines. While edges are
+/// wide, the layer's faces are pushed back by their own slope over the edge's reach, so faces
+/// beside an edge never cover its sides, while a face in front of an edge still hides it.
+///
+/// Wide edges need vertex-stage storage buffers (Vulkan, Metal, DX12, WebGPU). On OpenGL and
+/// WebGL2, with [`VisualStyle::Technical`] or [`VisualStyle::Wireframe`], and while the camera is
+/// too far from the scene for storage transforms, edges stay 1 px wide. Picking is unchanged:
+/// edges pick as 1 px lines.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct EdgeStyle {
+    /// Edge width in logical pixels (scaled by the viewport's DPI). Non-finite or non-positive
+    /// values mean `1.0`.
+    pub width_px: f32,
+    /// Analytic coverage at the sides of wide edges (smooth without MSAA). Hardware lines ignore
+    /// it.
+    pub antialiased: bool,
+    /// Edges behind faces drawn in their own style ([`HiddenEdgeStyle`]); `None` (the default)
+    /// leaves them out.
+    pub hidden: Option<HiddenEdgeStyle>,
+}
+
+impl EdgeStyle {
+    /// Edges `width_px` logical pixels wide, antialiased.
+    #[must_use]
+    pub const fn new(width_px: f32) -> Self {
+        Self {
+            width_px,
+            antialiased: true,
+            hidden: None,
+        }
+    }
+
+    /// Sets [`Self::hidden`].
+    #[must_use]
+    pub const fn hidden(mut self, hidden: Option<HiddenEdgeStyle>) -> Self {
+        self.hidden = hidden;
+        self
+    }
+
+    /// Sets [`Self::antialiased`].
+    #[must_use]
+    pub const fn antialiased(mut self, antialiased: bool) -> Self {
+        self.antialiased = antialiased;
+        self
+    }
+
+    /// The width actually drawn: `width_px`, or `1.0` for invalid values.
+    #[must_use]
+    pub fn effective_width(&self) -> f32 {
+        if self.width_px.is_finite() && self.width_px > 0.0 {
+            self.width_px.min(256.0)
+        } else {
+            1.0
+        }
+    }
+
+    /// Whether edges draw as quads rather than 1 px hardware lines.
+    #[must_use]
+    pub fn is_wide(&self) -> bool {
+        (self.effective_width() - 1.0).abs() > f32::EPSILON
+    }
+}
+
+impl Default for EdgeStyle {
+    fn default() -> Self {
+        Self::new(1.0)
+    }
+}
+
+/// How edges behind faces are drawn ([`EdgeStyle::hidden`]), as CAD hidden lines.
+///
+/// A second edge pass after the layer's opaque faces draws the parts of edges that lie behind
+/// them, so every edge pixel is drawn once, visible or hidden. Faces drawn by layers painted
+/// later still cover hidden edges they are in front of. Translucent faces do not hide edges.
+/// Sections cut hidden edges like visible ones. Hidden edges need what wide edges need. With GPU
+/// occlusion culling, they are drawn from their own list, culled only by the frustum and
+/// sections, so occluded chunks keep their hidden edges.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct HiddenEdgeStyle {
+    /// Colour (sRGB, straight alpha) of every hidden edge.
+    pub color: [u8; 4],
+    /// Width in logical pixels.
+    pub width_px: f32,
+    /// Dashes along each segment, restarting at its start; `None` draws solid lines.
+    pub dash: Option<EdgeDash>,
+}
+
+impl HiddenEdgeStyle {
+    /// Solid 1 px hidden edges in `color`.
+    #[must_use]
+    pub const fn new(color: [u8; 4]) -> Self {
+        Self {
+            color,
+            width_px: 1.0,
+            dash: None,
+        }
+    }
+
+    /// Sets [`Self::width_px`].
+    #[must_use]
+    pub const fn width(mut self, width_px: f32) -> Self {
+        self.width_px = width_px;
+        self
+    }
+
+    /// Sets [`Self::dash`].
+    #[must_use]
+    pub const fn dash(mut self, dash: Option<EdgeDash>) -> Self {
+        self.dash = dash;
+        self
+    }
+
+    /// The width drawn: `width_px`, or `1.0` for invalid values.
+    #[must_use]
+    pub fn effective_width(&self) -> f32 {
+        if self.width_px.is_finite() && self.width_px > 0.0 {
+            self.width_px.min(256.0)
+        } else {
+            1.0
+        }
+    }
+}
+
+/// A repeating dash and gap along an edge, in logical pixels on screen.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct EdgeDash {
+    /// Drawn length.
+    pub dash_px: f32,
+    /// Gap length.
+    pub gap_px: f32,
+}
+
+impl EdgeDash {
+    /// The common CAD hidden-line pattern: 6 px dashes, 3 px gaps.
+    pub const HIDDEN: Self = Self::new(6.0, 3.0);
+
+    /// `dash_px` drawn, `gap_px` left out. Non-finite or non-positive lengths draw solid lines.
+    #[must_use]
+    pub const fn new(dash_px: f32, gap_px: f32) -> Self {
+        Self { dash_px, gap_px }
+    }
+
+    /// `[dash, gap]` when both are valid.
+    pub(crate) fn lengths(&self) -> Option<[f32; 2]> {
+        (self.dash_px.is_finite()
+            && self.gap_px.is_finite()
+            && self.dash_px > 0.0
+            && self.gap_px > 0.0)
+            .then_some([self.dash_px, self.gap_px])
+    }
+}
+
 /// High-level CAD/BIM visual presentation style for [`crate::Scene3DLayer`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum VisualStyle {
@@ -372,7 +531,7 @@ impl TechnicalEdgePipeline {
                 ..wgpu::MultisampleState::default()
             },
             multiview_mask: None,
-            cache: None,
+            cache: ctx.pipeline_cache(),
         });
         Self { layout, pipeline }
     }
@@ -570,7 +729,13 @@ struct StyleModules {
 
 /// WGSL vertex entry points `vs_style_{kind}[_section]` and `vs_style_edge_{kind}[_section]`
 /// wrapping the `style_{kind}` and `style_edge_{kind}` helpers.
-fn style_entry_points(kind: &str, params: &str, args: &str, section: bool) -> String {
+fn style_entry_points(
+    kind: &str,
+    params: &str,
+    edge_params: &str,
+    args: &str,
+    section: bool,
+) -> String {
     let (suffix, ret, open, close) = if section {
         ("_section", "StyleSectionOut", "style_section(", ")")
     } else {
@@ -582,7 +747,7 @@ fn style_entry_points(kind: &str, params: &str, args: &str, section: bool) -> St
              return {open}style_{kind}({args}){close};\n\
          }}\n\
          @vertex\n\
-         fn vs_style_edge_{kind}{suffix}({params}) -> {ret} {{\n\
+         fn vs_style_edge_{kind}{suffix}({edge_params}) -> {ret} {{\n\
              return {open}style_edge_{kind}({args}){close};\n\
          }}\n"
     )
@@ -619,6 +784,7 @@ impl StylePipelines {
             && (self.has_section || SectionAa::for_viewport(ctx).is_none())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn build<W>(
         ctx: &PrepareCtx<'_, W>,
         vertex_layout: VertexLayout,
@@ -627,6 +793,7 @@ impl StylePipelines {
         storage_layout: Option<&wgpu::BindGroupLayout>,
         has_flat_support: bool,
         use_either_flat: bool,
+        clipped: bool,
     ) -> Self {
         let style_layout = ctx
             .device
@@ -650,14 +817,20 @@ impl StylePipelines {
             .contains(wgpu::Features::POLYGON_MODE_LINE);
         let raw_base = format!(
             "{CAMERA_WGSL}\n{}\n{}",
-            include_str!("shaders/mesh3d.wgsl"),
+            crate::globals::mesh3d_with_stub(),
             include_str!("shaders/style3d.wgsl")
         );
+        // The variant for chunks sections never cut reads no clip planes and has no section AA.
+        let raw_base = if clipped {
+            raw_base
+        } else {
+            crate::section::unclipped_wgsl(&raw_base)
+        };
         let base_wgsl = provoking::adapt_flat_sampling(&raw_base, use_either_flat);
         let flat_base_wgsl =
             has_flat_support.then(|| make_flat_style_wgsl(&raw_base, use_either_flat));
         // Antialiased section variants, used only while clip planes are active.
-        let section_aa = SectionAa::for_viewport(ctx);
+        let section_aa = SectionAa::for_viewport(ctx).filter(|_| clipped);
         let raw_section_base = section_aa.map(|aa| {
             aa.shader_source(
                 &raw_base,
@@ -679,40 +852,41 @@ impl StylePipelines {
                     source: wgpu::ShaderSource::Wgsl(src.into()),
                 })
         };
-        let make_modules = |kind: &str, helpers: &str, params: &str, args: &str| {
-            let plain = format!(
-                "{helpers}\n{}",
-                style_entry_points(kind, params, args, false)
-            );
-            let section = format!(
-                "{helpers}\n{}",
-                style_entry_points(kind, params, args, true)
-            );
-            StyleModules {
-                shader: create_module(
-                    format!("iletki-3d {kind} style shader"),
-                    format!("{base_wgsl}\n{plain}"),
-                ),
-                flat: flat_base_wgsl.as_ref().map(|base| {
-                    create_module(
-                        format!("iletki-3d {kind} flat style shader"),
-                        format!("{base}\n{plain}"),
-                    )
-                }),
-                section: section_base_wgsl.as_ref().map(|base| {
-                    create_module(
-                        format!("iletki-3d {kind} section style shader"),
-                        format!("{base}\n{section}"),
-                    )
-                }),
-                flat_section: flat_section_base_wgsl.as_ref().map(|base| {
-                    create_module(
-                        format!("iletki-3d {kind} flat section style shader"),
-                        format!("{base}\n{section}"),
-                    )
-                }),
-            }
-        };
+        let make_modules =
+            |kind: &str, helpers: &str, params: &str, edge_params: &str, args: &str| {
+                let plain = format!(
+                    "{helpers}\n{}",
+                    style_entry_points(kind, params, edge_params, args, false)
+                );
+                let section = format!(
+                    "{helpers}\n{}",
+                    style_entry_points(kind, params, edge_params, args, true)
+                );
+                StyleModules {
+                    shader: create_module(
+                        format!("iletki-3d {kind} style shader"),
+                        format!("{base_wgsl}\n{plain}"),
+                    ),
+                    flat: flat_base_wgsl.as_ref().map(|base| {
+                        create_module(
+                            format!("iletki-3d {kind} flat style shader"),
+                            format!("{base}\n{plain}"),
+                        )
+                    }),
+                    section: section_base_wgsl.as_ref().map(|base| {
+                        create_module(
+                            format!("iletki-3d {kind} section style shader"),
+                            format!("{base}\n{section}"),
+                        )
+                    }),
+                    flat_section: flat_section_base_wgsl.as_ref().map(|base| {
+                        create_module(
+                            format!("iletki-3d {kind} flat section style shader"),
+                            format!("{base}\n{section}"),
+                        )
+                    }),
+                }
+            };
 
         let build_set = |label: &str,
                          shader: &wgpu::ShaderModule,
@@ -721,7 +895,8 @@ impl StylePipelines {
                          vs_edge: &str,
                          entry_suffix: &str,
                          layout: &wgpu::PipelineLayout,
-                         buffers: &[Option<wgpu::VertexBufferLayout<'_>>]|
+                         buffers: &[Option<wgpu::VertexBufferLayout<'_>>],
+                         edge_buffers: &[Option<wgpu::VertexBufferLayout<'_>>]|
          -> StylePipelineSet {
             let vs_face = format!("{vs_face}{entry_suffix}");
             let vs_edge = format!("{vs_edge}{entry_suffix}");
@@ -762,7 +937,9 @@ impl StylePipelines {
                         },
                         depth_stencil: Some(wgpu::DepthStencilState {
                             format: ctx.depth_format,
-                            depth_write_enabled: Some(depth_write),
+                            depth_write_enabled: Some(
+                                depth_write && crate::shading::depth_write::current(),
+                            ),
                             depth_compare: Some(depth_compare),
                             stencil: wgpu::StencilState::default(),
                             bias: wgpu::DepthBiasState::default(),
@@ -772,7 +949,7 @@ impl StylePipelines {
                             ..wgpu::MultisampleState::default()
                         },
                         multiview_mask: None,
-                        cache: None,
+                        cache: ctx.pipeline_cache(),
                     })
             };
 
@@ -838,7 +1015,7 @@ impl StylePipelines {
                         module: shader,
                         entry_point: Some(&vs_edge),
                         compilation_options: wgpu::PipelineCompilationOptions::default(),
-                        buffers,
+                        buffers: edge_buffers,
                     },
                     fragment: Some(wgpu::FragmentState {
                         module: shader,
@@ -867,7 +1044,7 @@ impl StylePipelines {
                         ..wgpu::MultisampleState::default()
                     },
                     multiview_mask: None,
-                    cache: None,
+                    cache: ctx.pipeline_cache(),
                 });
             StylePipelineSet {
                 opaque,
@@ -883,7 +1060,8 @@ impl StylePipelines {
                               vs_face: &str,
                               vs_edge: &str,
                               layout: &wgpu::PipelineLayout,
-                              buffers: &[Option<wgpu::VertexBufferLayout<'_>>]|
+                              buffers: &[Option<wgpu::VertexBufferLayout<'_>>],
+                              edge_buffers: &[Option<wgpu::VertexBufferLayout<'_>>]|
          -> StylePipelineSet {
             let mut set = build_set(
                 label,
@@ -894,6 +1072,7 @@ impl StylePipelines {
                 "",
                 layout,
                 buffers,
+                edge_buffers,
             );
             set.section = modules.section.as_ref().map(|section| {
                 Box::new(build_set(
@@ -905,12 +1084,14 @@ impl StylePipelines {
                     "_section",
                     layout,
                     buffers,
+                    edge_buffers,
                 ))
             });
             set
         };
 
         let face_buffers = vertex_layout.buffers();
+        let edge_buffers = VertexLayout::CompactEdge.buffers();
         let slot_vertex = wgpu::VertexBufferLayout {
             array_stride: size_of::<u32>() as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
@@ -922,21 +1103,28 @@ impl StylePipelines {
             attributes: &wgpu::vertex_attr_array![3 => Uint32],
         };
         let mut buffers_vertex_slot = face_buffers.clone();
-        buffers_vertex_slot.push(Some(slot_vertex));
+        buffers_vertex_slot.push(Some(slot_vertex.clone()));
         let mut buffers_instance_slot = face_buffers.clone();
-        buffers_instance_slot.push(Some(slot_instance));
+        buffers_instance_slot.push(Some(slot_instance.clone()));
+        let mut edge_buffers_vertex_slot = edge_buffers.clone();
+        edge_buffers_vertex_slot.push(Some(slot_vertex));
+        let mut edge_buffers_instance_slot = edge_buffers.clone();
+        edge_buffers_instance_slot.push(Some(slot_instance));
 
         const INSTANCE_PARAMS: &str = "v: VertIn, @builtin(instance_index) inst: u32";
+        const EDGE_INSTANCE_PARAMS: &str = "v: EdgeVertIn, @builtin(instance_index) inst: u32";
         const SLOT_PARAMS: &str = "v: VertIn, @location(3) slot: u32";
+        const EDGE_SLOT_PARAMS: &str = "v: EdgeVertIn, @location(3) slot: u32";
         let direct_modules = make_modules(
             "direct",
             "fn style_direct(v: VertIn, inst: u32) -> StyleOut {\n\
                  return style_vertex(v.position, v.normal, object, inst);\n\
              }\n\
-             fn style_edge_direct(v: VertIn, inst: u32) -> StyleOut {\n\
-                 return style_edge_vertex(v.position, v.normal, object, inst);\n\
+             fn style_edge_direct(v: EdgeVertIn, inst: u32) -> StyleOut {\n\
+                 return style_edge_vertex(v.position, vec3<f32>(0.0, 0.0, 1.0), object, inst);\n\
              }\n",
             INSTANCE_PARAMS,
+            EDGE_INSTANCE_PARAMS,
             "v, inst",
         );
         let direct_pl_layout = ctx
@@ -957,6 +1145,7 @@ impl StylePipelines {
             "vs_style_edge_direct",
             &direct_pl_layout,
             &face_buffers,
+            &edge_buffers,
         );
 
         let packed = packed_layout.map(|layout| {
@@ -965,12 +1154,18 @@ impl StylePipelines {
                  fn style_batched(v: VertIn, slot: u32) -> StyleOut {{\n\
                      return style_vertex(v.position, v.normal, page_objects[slot], slot);\n\
                  }}\n\
-                 fn style_edge_batched(v: VertIn, slot: u32) -> StyleOut {{\n\
-                     return style_edge_vertex(v.position, v.normal, page_objects[slot], slot);\n\
+                 fn style_edge_batched(v: EdgeVertIn, slot: u32) -> StyleOut {{\n\
+                     return style_edge_vertex(v.position, vec3<f32>(0.0, 0.0, 1.0), page_objects[slot], slot);\n\
                  }}\n",
                 include_str!("shaders/mesh3d_batched.wgsl")
             );
-            let modules = make_modules("batched", &helpers, SLOT_PARAMS, "v, slot");
+            let modules = make_modules(
+                "batched",
+                &helpers,
+                SLOT_PARAMS,
+                EDGE_SLOT_PARAMS,
+                "v, slot",
+            );
             let pl_layout = ctx
                 .device
                 .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -989,6 +1184,7 @@ impl StylePipelines {
                 "vs_style_edge_batched",
                 &pl_layout,
                 &buffers_vertex_slot,
+                &edge_buffers_vertex_slot,
             )
         });
 
@@ -1004,17 +1200,23 @@ impl StylePipelines {
                          }}\n\
                          return out;\n\
                      }}\n\
-                     fn style_edge_storage(v: VertIn, slot: u32) -> StyleOut {{\n\
+                     fn style_edge_storage(v: EdgeVertIn, slot: u32) -> StyleOut {{\n\
                          let st = load_storage_transform(slot);\n\
-                         var out = style_edge_vertex(v.position, v.normal, st.placement, slot);\n\
+                         var out = style_edge_vertex(v.position, vec3<f32>(0.0, 0.0, 1.0), st.placement, slot);\n\
                          if (!st.visible) {{\n\
                              out.clip_pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);\n\
                          }}\n\
                          return out;\n\
                      }}\n",
-                    include_str!("shaders/mesh3d_storage.wgsl")
+                    crate::storage_batch::storage_wgsl()
                 );
-                let modules = make_modules("storage", &helpers, SLOT_PARAMS, "v, slot");
+                let modules = make_modules(
+                    "storage",
+                    &helpers,
+                    SLOT_PARAMS,
+                    EDGE_SLOT_PARAMS,
+                    "v, slot",
+                );
                 let pl_layout =
                     ctx.device
                         .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1033,6 +1235,7 @@ impl StylePipelines {
                     "vs_style_edge_storage",
                     &pl_layout,
                     &buffers_vertex_slot,
+                    &edge_buffers_vertex_slot,
                 );
                 let per_inst = build_variants(
                     "iletki-3d repeated style",
@@ -1041,6 +1244,7 @@ impl StylePipelines {
                     "vs_style_edge_storage",
                     &pl_layout,
                     &buffers_instance_slot,
+                    &edge_buffers_instance_slot,
                 );
                 (Some(per_vert), Some(per_inst))
             }
@@ -1152,7 +1356,7 @@ mod tests {
     fn flat_style_wgsl_only_modifies_style_out_and_not_vert_in() {
         let base = format!(
             "{}\n{}",
-            include_str!("shaders/mesh3d.wgsl"),
+            crate::globals::mesh3d_with_stub(),
             include_str!("shaders/style3d.wgsl")
         );
         let variants = [

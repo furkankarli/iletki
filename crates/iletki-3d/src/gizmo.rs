@@ -176,7 +176,7 @@ impl TransformGizmoLayer {
                 usage: wgpu::BufferUsages::VERTEX,
             });
 
-        let wgsl = format!("{CAMERA_WGSL}\n{}", include_str!("shaders/mesh3d.wgsl"));
+        let wgsl = format!("{CAMERA_WGSL}\n{}", crate::globals::mesh3d_with_stub());
         let shader = ctx
             .device
             .create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -255,7 +255,7 @@ impl TransformGizmoLayer {
                     ..wgpu::MultisampleState::default()
                 },
                 multiview_mask: None,
-                cache: None,
+                cache: ctx.pipeline_cache(),
             });
 
         let pick_pipe = ctx
@@ -289,7 +289,7 @@ impl TransformGizmoLayer {
                 }),
                 multisample: wgpu::MultisampleState::default(),
                 multiview_mask: None,
-                cache: None,
+                cache: ctx.pipeline_cache(),
             });
 
         self.gpu = Some(GizmoGpu {
@@ -351,10 +351,7 @@ impl<W> ViewportLayer<W> for TransformGizmoLayer {
                 .device
                 .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some("iletki-3d gizmo uniforms"),
-                    contents: bytemuck::bytes_of(&ObjectUniforms {
-                        offset_rel: [0.0, 0.0, 0.0],
-                        scale: 1.0,
-                    }),
+                    contents: bytemuck::bytes_of(&ObjectUniforms::translated([0.0, 0.0, 0.0], 1.0)),
                     usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 });
             let bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -407,10 +404,7 @@ impl<W> ViewportLayer<W> for TransformGizmoLayer {
             {
                 world_scale = world_scale.min(cap);
             }
-            let u = ObjectUniforms {
-                offset_rel: offset.to_f32(),
-                scale: world_scale as f32,
-            };
+            let u = ObjectUniforms::translated(offset.to_f32(), world_scale as f32);
             ctx.queue
                 .write_buffer(&binding.buf, 0, bytemuck::bytes_of(&u));
         }

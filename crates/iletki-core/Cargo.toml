@@ -10,6 +10,9 @@ repository.workspace = true
 readme = "README.md"
 documentation = "https://docs.rs/iletki-core"
 
+[features]
+threaded = []
+
 [dependencies]
 
 [dev-dependencies]

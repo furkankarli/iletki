@@ -502,11 +502,13 @@ struct HookProbeLayer {
     hooks: PassHookMask,
     want_stencil: bool,
     draw_overlay: bool,
+    draw_opaque: bool,
     seen_depth_format: Option<wgpu::TextureFormat>,
     stages_seen: Vec<PassHookStage>,
     post_resolved_saw_depth_sample: bool,
     post_opaque_pipe: Option<(wgpu::TextureFormat, u32, wgpu::RenderPipeline)>,
     post_resolved_pipe: Option<wgpu::RenderPipeline>,
+    rev: iletki_wgpu::LayerRevision,
 }
 
 impl HookProbeLayer {
@@ -515,11 +517,13 @@ impl HookProbeLayer {
             hooks: PassHookMask::NONE,
             want_stencil: false,
             draw_overlay: false,
+            draw_opaque: false,
             seen_depth_format: None,
             stages_seen: Vec::new(),
             post_resolved_saw_depth_sample: false,
             post_opaque_pipe: None,
             post_resolved_pipe: None,
+            rev: iletki_wgpu::LayerRevision::new(),
         }
     }
 }
@@ -529,12 +533,19 @@ impl ViewportLayer<()> for HookProbeLayer {
         9
     }
 
+    fn revision(&self) -> iletki_wgpu::LayerRevision {
+        self.rev
+    }
+
     fn phases(&self) -> DrawPhaseMask {
-        if self.draw_overlay {
-            DrawPhaseMask::OVERLAY
-        } else {
-            DrawPhaseMask::NONE
+        let mut mask = DrawPhaseMask::NONE;
+        if self.draw_opaque {
+            mask = mask.union(DrawPhaseMask::OPAQUE);
         }
+        if self.draw_overlay {
+            mask = mask.union(DrawPhaseMask::OVERLAY);
+        }
+        mask
     }
 
     fn requires_stencil(&self, _viewport_id: ViewportId) -> bool {
@@ -659,7 +670,7 @@ impl ViewportLayer<()> for HookProbeLayer {
                     depth_stencil: None,
                     multisample: wgpu::MultisampleState::default(),
                     multiview_mask: None,
-                    cache: None,
+                    cache: ctx.pipeline_cache(),
                 },
             ));
         }
@@ -672,6 +683,7 @@ impl ViewportLayer<()> for HookProbeLayer {
         encoder: &mut wgpu::CommandEncoder,
         ctx: &PassHookCtx<'_, ()>,
     ) {
+        assert!(ctx.pipeline_cache().is_none());
         self.stages_seen.push(stage);
         match stage {
             PassHookStage::PreScene => {}
@@ -857,4 +869,150 @@ fn pass_hooks_and_lazy_stencil_execute_and_toggle_cleanly() {
     queue.submit([enc.finish()]);
     assert_eq!(host.depth_format(), DEPTH_FORMAT);
     assert!(probe.stages_seen.is_empty());
+    assert!(host.pipeline_cache().is_none());
+    host.set_pipeline_cache(None);
+    assert!(host.pipeline_cache().is_none());
+}
+
+#[test]
+fn set_camera_dedup_shading_revision_and_resize_preserve_caches() {
+    let Some((device, queue)) = create_headless_device() else {
+        return;
+    };
+    let mut host = ViewportHost::new(
+        &device,
+        ViewportConfig {
+            color_format: wgpu::TextureFormat::Rgba8Unorm,
+            msaa_samples: 1,
+            clear_color: [0.0, 0.0, 0.0, 1.0],
+            mode: ViewportMode::OnDemand,
+            initial_px: [128, 128],
+            ..ViewportConfig::default()
+        },
+    )
+    .unwrap();
+    let mut probe = HookProbeLayer::new();
+    probe.draw_opaque = true;
+    let initial_cam = host.camera().clone();
+
+    let mut enc = device.create_command_encoder(&Default::default());
+    let first = {
+        let mut layers: [&mut dyn ViewportLayer<()>; 1] = [&mut probe];
+        host.render_to_texture(&device, &queue, &mut enc, &(), &mut layers)
+            .stats
+    };
+    queue.submit([enc.finish()]);
+    assert!(first.static_rebuilt);
+
+    // Passing an identical camera to `set_camera` must return `false` and preserve static cache.
+    assert!(!host.set_camera(initial_cam.clone()));
+    let mut enc = device.create_command_encoder(&Default::default());
+    let idle = {
+        let mut layers: [&mut dyn ViewportLayer<()>; 1] = [&mut probe];
+        host.render_to_texture(&device, &queue, &mut enc, &(), &mut layers)
+            .stats
+    };
+    queue.submit([enc.finish()]);
+    assert!(
+        !idle.static_rebuilt,
+        "set_camera with an identical camera must not invalidate static cache"
+    );
+
+    // Passing a changed camera returns `true` and triggers a rebuild.
+    let moved_cam = iletki_core::Camera::perspective_3d(
+        iletki_core::Vec3::new(0.0, -5.0, 2.0),
+        iletki_core::Vec3::ZERO,
+        iletki_core::Vec3::Z,
+        45.0_f64.to_radians(),
+        0.1,
+    );
+    assert!(host.set_camera(moved_cam));
+    let mut enc = device.create_command_encoder(&Default::default());
+    let moved = {
+        let mut layers: [&mut dyn ViewportLayer<()>; 1] = [&mut probe];
+        host.render_to_texture(&device, &queue, &mut enc, &(), &mut layers)
+            .stats
+    };
+    queue.submit([enc.finish()]);
+    assert!(moved.static_rebuilt);
+
+    // `LayerRevision::mark_shading()` invalidates `static_only()` (forcing color redraw) while
+    // keeping `geometry_only()` and `without_shading()` untouched.
+    let before_rev = probe.rev;
+    probe.rev.mark_shading();
+    assert_eq!(probe.rev.geometry_only(), before_rev.geometry_only());
+    assert_eq!(probe.rev.without_shading(), before_rev.without_shading());
+    assert_ne!(probe.rev.static_only(), before_rev.static_only());
+
+    let mut enc = device.create_command_encoder(&Default::default());
+    let shaded = {
+        let mut layers: [&mut dyn ViewportLayer<()>; 1] = [&mut probe];
+        host.render_to_texture(&device, &queue, &mut enc, &(), &mut layers)
+            .stats
+    };
+    queue.submit([enc.finish()]);
+    assert!(
+        shaded.static_rebuilt,
+        "mark_shading() must trigger a static color redraw in ViewportHost"
+    );
+
+    // Resize within the same power-of-two bucket and across buckets cleanly.
+    for px in [[120, 120], [160, 160], [96, 96]] {
+        host.resize(&device, px, 1.0);
+        let mut enc = device.create_command_encoder(&Default::default());
+        {
+            let mut layers: [&mut dyn ViewportLayer<()>; 1] = [&mut probe];
+            host.render_to_texture(&device, &queue, &mut enc, &(), &mut layers);
+        }
+        queue.submit([enc.finish()]);
+        let img = host.readback_rgba_blocking(&device, &queue).unwrap();
+        assert_eq!((img.width, img.height), (px[0], px[1]));
+    }
+}
+
+#[test]
+fn recommended_features_and_limits_create_valid_device_and_host() {
+    let instance =
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    let Ok(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::LowPower,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+        ..wgpu::RequestAdapterOptions::default()
+    })) else {
+        return;
+    };
+    let required_features = ViewportHost::recommended_features(&adapter);
+    let required_limits = ViewportHost::recommended_limits(&adapter);
+    assert!(adapter.features().contains(required_features));
+    let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("iletki recommended limits test"),
+        required_features,
+        required_limits,
+        ..wgpu::DeviceDescriptor::default()
+    })) else {
+        panic!(
+            "ViewportHost::recommended_features/recommended_limits must never fail request_device"
+        );
+    };
+    let mut host = ViewportHost::new_with_adapter(
+        &device,
+        &adapter,
+        ViewportConfig {
+            color_format: wgpu::TextureFormat::Rgba8Unorm,
+            msaa_samples: 1,
+            initial_px: [64, 64],
+            ..ViewportConfig::default()
+        },
+    )
+    .unwrap();
+    let mut probe = HookProbeLayer::new();
+    let mut enc = device.create_command_encoder(&Default::default());
+    {
+        let mut layers: [&mut dyn ViewportLayer<()>; 1] = [&mut probe];
+        host.render_to_texture(&device, &queue, &mut enc, &(), &mut layers);
+    }
+    queue.submit([enc.finish()]);
+    let img = host.readback_rgba_blocking(&device, &queue).unwrap();
+    assert_eq!((img.width, img.height), (64, 64));
 }

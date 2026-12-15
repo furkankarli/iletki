@@ -18,6 +18,7 @@ struct Recorder {
     stat_queries: Option<wgpu::QuerySet>,
     passes: Vec<&'static str>,
     stat_passes: Vec<&'static str>,
+    inside_passes: bool,
 }
 
 /// CPU timings, GPU timings and work counters for one capture.
@@ -64,6 +65,7 @@ pub fn begin(device: &wgpu::Device) {
             stat_queries,
             passes: Vec::new(),
             stat_passes: Vec::new(),
+            inside_passes: features.contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES),
         });
     });
 }
@@ -166,7 +168,11 @@ pub fn finish(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<Capture, Vie
             let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] = *bytes;
             let first = u64::from_le_bytes([a, b, c, d, e, f, g, h]);
             let second = u64::from_le_bytes([i, j, k, l, m, n, o, p]);
-            if let Some(ticks) = second.checked_sub(first) {
+            // A zero is a slot that was never written; skip the pair instead of reporting a
+            // bogus duration.
+            if first != 0
+                && let Some(ticks) = second.checked_sub(first)
+            {
                 record
                     .capture
                     .gpu
@@ -202,6 +208,12 @@ pub fn finish(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<Capture, Vie
                     "gpu.pick.clipper_in",
                     "gpu.pick.clipper_out",
                     "gpu.pick.fs_invocations",
+                ),
+                "iletki-pbr csm shadow pass" => (
+                    "gpu.csm.vs_invocations",
+                    "gpu.csm.clipper_in",
+                    "gpu.csm.clipper_out",
+                    "gpu.csm.fs_invocations",
                 ),
                 _ => (
                     "gpu.other.vs_invocations",
@@ -299,17 +311,65 @@ impl Pass {
             })
     }
 
-    pub(crate) fn begin_stats(&self, pass: &mut wgpu::RenderPass<'_>) {
+    /// Begins the pass pipeline-statistics query when pipeline statistics are active.
+    pub fn begin_stats(&self, pass: &mut wgpu::RenderPass<'_>) {
         if let Some(query_set) = &self.stat_queries {
             pass.begin_pipeline_statistics_query(query_set, self.stat_index);
         }
     }
 
-    pub(crate) fn end_stats(&self, pass: &mut wgpu::RenderPass<'_>) {
+    /// Ends the pass pipeline-statistics query started by [`Self::begin_stats`].
+    pub fn end_stats(&self, pass: &mut wgpu::RenderPass<'_>) {
         if self.stat_queries.is_some() {
             pass.end_pipeline_statistics_query();
         }
     }
+}
+
+/// Timestamp pair written inside an open render pass, returned by [`span`].
+///
+/// A span times draws that share a render pass with other work, such as edges drawn after the
+/// faces of the same pass. GPUs can overlap neighbouring draws, so a span is an estimate; pass
+/// timings stay the reference.
+#[derive(Debug)]
+pub struct Span {
+    queries: wgpu::QuerySet,
+    first: u32,
+}
+
+impl Span {
+    /// Writes the start timestamp into `pass`.
+    pub fn begin(&self, pass: &mut wgpu::RenderPass<'_>) {
+        pass.write_timestamp(&self.queries, self.first);
+    }
+
+    /// Writes the end timestamp into `pass`.
+    pub fn end(&self, pass: &mut wgpu::RenderPass<'_>) {
+        pass.write_timestamp(&self.queries, self.first + 1);
+    }
+}
+
+/// Allocates a timestamp pair for draws inside an open render pass during an active capture.
+///
+/// Returns `None` without an active capture, without `TIMESTAMP_QUERY_INSIDE_PASSES` on the
+/// device, or when the capture has no query slots left. Call [`Span::begin`] and [`Span::end`] on
+/// the same pass; a span with a missing write is dropped from the capture.
+#[must_use]
+pub fn span(label: &'static str) -> Option<Span> {
+    ACTIVE.with(|state| {
+        let mut state = state.borrow_mut();
+        let record = state.as_mut()?;
+        if !record.inside_passes {
+            return None;
+        }
+        let first = u32::try_from(record.passes.len() * 2).ok()?;
+        if first >= MAX_QUERIES {
+            return None;
+        }
+        let queries = record.queries.clone()?;
+        record.passes.push(label);
+        Some(Span { queries, first })
+    })
 }
 
 /// Allocates timestamp and pipeline-statistics query slots for a GPU pass during an active capture.
@@ -333,6 +393,7 @@ pub fn pass(label: &'static str) -> Option<Pass> {
                 | "iletki static scene phase2"
                 | "iletki continuous scene phase2"
                 | "iletki pick pass"
+                | "iletki-pbr csm shadow pass"
         );
         let (stat_queries, stat_index) = match record.stat_queries.as_ref() {
             Some(q) if want_stats && (record.stat_passes.len() as u32) < MAX_STAT_PASSES => {

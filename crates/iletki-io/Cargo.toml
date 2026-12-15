@@ -1,0 +1,21 @@
+[package]
+name = "iletki-io"
+description = "Zero-dependency, GPU-free pure-Rust STL, OBJ, glTF 2.0/GLB and LAS 1.0-1.4 loaders and neutral CAD/BIM streaming sinks for iletki"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+documentation = "https://docs.rs/iletki-io"
+
+[features]
+# Decode and transform large imports on scoped worker threads (native only, no new dependencies).
+threaded = []
+
+[dependencies]
+iletki-core.workspace = true
+
+[lints]
+workspace = true

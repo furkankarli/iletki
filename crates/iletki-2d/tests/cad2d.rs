@@ -6,7 +6,10 @@
 
 #![cfg(not(target_arch = "wasm32"))]
 
-use iletki_2d::{DrawStyle2D, Mesh2D, Scene2DLayer, order_to_depth};
+use iletki_2d::{
+    DashPattern, DrawStyle2D, HatchPattern, HatchStyle, LineCap, LineJoin, Mesh2D, Scene2DLayer,
+    StrokeStyle2D, order_to_depth,
+};
 use iletki_core::{Camera, PickId, UploadBudget, Vec2, ViewportMode};
 use iletki_wgpu::{ViewportConfig, ViewportHost, ViewportLayer, wgpu};
 use std::future::Future;
@@ -372,4 +375,297 @@ fn upload_budget_is_shared_by_multiple_layers() {
             .pixel(47, 32);
         assert_eq!(pixel, Some([if expected { 0 } else { 255 }, 0, 0, 255]));
     }
+}
+
+#[test]
+fn curves_dashes_caps_joins_analytic_aa_and_holed_hatches_at_utm() {
+    let Some((device, queue)) = create_headless_device() else {
+        return;
+    };
+    let origin = Vec2::new(661_858.125, 4_491_159.875);
+
+    // 1x MSAA explicitly verifies zero-compute analytic SDF AA (WebGL2/downlevel parity!).
+    let mut host = ViewportHost::new(
+        &device,
+        ViewportConfig {
+            color_format: wgpu::TextureFormat::Rgba8Unorm,
+            msaa_samples: 1,
+            clear_color: [0.0, 0.0, 0.0, 1.0],
+            mode: ViewportMode::OnDemand,
+            initial_px: [256, 256],
+            upload_budget: UploadBudget::UNLIMITED,
+            ..ViewportConfig::default()
+        },
+    )
+    .unwrap();
+    // 1 world unit == 4 logical points -> 256x256 spans [-32, +32] around `origin`.
+    *host.camera_mut() = Camera::ortho_2d(origin, 4.0);
+
+    let mut mesh = Mesh2D::default();
+
+    // 1. LineCap comparison at y = +22 (Butt vs Square vs Round, width = 12 pt = 3 world units).
+    // Segment runs x in [-22, -14]; past x = -14 (+1.0 world = +4 pt), Butt is dark, Square is lit.
+    mesh.push_styled_line(
+        origin + Vec2::new(-22.0, 24.0),
+        origin + Vec2::new(-14.0, 24.0),
+        StrokeStyle2D::solid(12.0).with_cap(LineCap::Butt),
+        DrawStyle2D::new(
+            [255, 40, 40, 255],
+            false,
+            order_to_depth(10, 100),
+            PickId::new(1, 1, 0),
+        ),
+    );
+    mesh.push_styled_line(
+        origin + Vec2::new(-22.0, 18.0),
+        origin + Vec2::new(-14.0, 18.0),
+        StrokeStyle2D::solid(12.0).with_cap(LineCap::Square),
+        DrawStyle2D::new(
+            [40, 255, 40, 255],
+            false,
+            order_to_depth(11, 100),
+            PickId::new(1, 2, 0),
+        ),
+    );
+    mesh.push_styled_line(
+        origin + Vec2::new(-22.0, 12.0),
+        origin + Vec2::new(-14.0, 12.0),
+        StrokeStyle2D::solid(12.0).with_cap(LineCap::Round),
+        DrawStyle2D::new(
+            [40, 140, 255, 255],
+            false,
+            order_to_depth(12, 100),
+            PickId::new(1, 3, 0),
+        ),
+    );
+
+    // 2. Dashed horizontal stroke across y = +4, x in [-24, +24]: dash=16 pt (4 world), gap=16 pt (4 world).
+    let dash_id = PickId::new(1, 40, 0);
+    mesh.push_styled_line(
+        origin + Vec2::new(-24.0, 4.0),
+        origin + Vec2::new(24.0, 4.0),
+        StrokeStyle2D::dashed(
+            8.0,
+            DashPattern::Screen {
+                dash_pt: 16.0,
+                gap_pt: 16.0,
+            },
+        ),
+        DrawStyle2D::new([255, 220, 40, 255], false, order_to_depth(20, 100), dash_id),
+    );
+
+    // 3. 90-degree Miter vs Bevel join comparison at top-right:
+    // Miter corner at (+12, +20), outer apex at (+12 + 1.5, +20 + 1.5) = (+13.5, +21.5).
+    mesh.push_polyline_styled(
+        &[
+            origin + Vec2::new(4.0, 20.0),
+            origin + Vec2::new(12.0, 20.0),
+            origin + Vec2::new(12.0, 12.0),
+        ],
+        false,
+        StrokeStyle2D::solid(12.0)
+            .with_cap(LineCap::Butt)
+            .with_join(LineJoin::Miter),
+        DrawStyle2D::new(
+            [255, 120, 255, 255],
+            false,
+            order_to_depth(30, 100),
+            PickId::new(1, 30, 0),
+        ),
+    );
+    // Bevel corner at (+24, +20), outer diagonal chamfer cuts off (+25.3, +21.3).
+    mesh.push_polyline_styled(
+        &[
+            origin + Vec2::new(18.0, 20.0),
+            origin + Vec2::new(24.0, 20.0),
+            origin + Vec2::new(24.0, 12.0),
+        ],
+        false,
+        StrokeStyle2D::solid(12.0)
+            .with_cap(LineCap::Butt)
+            .with_join(LineJoin::Bevel),
+        DrawStyle2D::new(
+            [120, 255, 255, 255],
+            false,
+            order_to_depth(31, 100),
+            PickId::new(1, 31, 0),
+        ),
+    );
+
+    // 4. Diagonal Cubic Bézier curve (verifies analytic SDF AA soft edge pixels at 1x MSAA!).
+    mesh.push_cubic_bezier_styled(
+        origin + Vec2::new(-24.0, -4.0),
+        origin + Vec2::new(-16.0, -24.0),
+        origin + Vec2::new(-8.0, -2.0),
+        origin + Vec2::new(0.0, -22.0),
+        0.05,
+        StrokeStyle2D::solid(5.0),
+        DrawStyle2D::new(
+            [240, 240, 240, 255],
+            false,
+            order_to_depth(40, 100),
+            PickId::new(1, 41, 0),
+        ),
+    );
+
+    // 5. Holed polygon with ANSI31 hatch + background fill + 64-bit pick in bottom-right:
+    // Outer square x in [6, 26], y in [-26, -6], hole x in [12, 20], y in [-20, -12].
+    let poly_id = PickId::new(1, 55, 0);
+    let outer = [
+        origin + Vec2::new(6.0, -26.0),
+        origin + Vec2::new(26.0, -26.0),
+        origin + Vec2::new(26.0, -6.0),
+        origin + Vec2::new(6.0, -6.0),
+    ];
+    let hole = [
+        origin + Vec2::new(12.0, -20.0),
+        origin + Vec2::new(20.0, -20.0),
+        origin + Vec2::new(20.0, -12.0),
+        origin + Vec2::new(12.0, -12.0),
+    ];
+    mesh.push_hatch(
+        &outer,
+        &[&hole],
+        &HatchStyle::new(HatchPattern::Ansi31, 2.0)
+            .with_origin(origin)
+            .with_line_width(1.5)
+            .with_background_fill([30, 55, 95, 255]),
+        DrawStyle2D::new(
+            [190, 225, 255, 255],
+            false,
+            order_to_depth(50, 100),
+            poly_id,
+        ),
+    );
+
+    let mut scene = Scene2DLayer::new(1);
+    scene.upload_static_mesh(&device, &queue, &mesh);
+
+    let mut enc = device.create_command_encoder(&Default::default());
+    {
+        let mut layers: [&mut dyn ViewportLayer<()>; 1] = [&mut scene];
+        host.render_to_texture(&device, &queue, &mut enc, &(), &mut layers);
+    }
+    queue.submit([enc.finish()]);
+    let img = host.readback_rgba_blocking(&device, &queue).unwrap();
+
+    // Helper: convert world offset (dx, dy) from `origin` to pixel coordinates (zoom=4, center=128).
+    let px_at = |dx: f64, dy: f64| -> (u32, u32) {
+        (
+            (128.0 + dx * 4.0).round() as u32,
+            (128.0 - dy * 4.0).round() as u32,
+        )
+    };
+
+    // Cap check: 1 world unit (4 pt) past x = -14 -> Butt is black, Square is green, Round is blue!
+    let (bx, by) = px_at(-13.0, 24.0);
+    let (sx, sy) = px_at(-13.0, 18.0);
+    let (rx, ry) = px_at(-13.0, 12.0);
+    assert_eq!(
+        img.pixel(bx, by),
+        Some([0, 0, 0, 255]),
+        "Butt cap must stop flush"
+    );
+    assert!(
+        img.pixel(sx, sy).unwrap()[1] > 200,
+        "Square cap must protrude half-width"
+    );
+    assert!(
+        img.pixel(rx, ry).unwrap()[2] > 200,
+        "Round cap center must protrude half-width"
+    );
+    // Round cap corner (+1.3, +1.3) lies outside circle radius 1.5 (sqrt(2)*1.3 = 1.84 > 1.5),
+    // whereas Square cap corner (+1.2, +1.2) lies inside square [-1.5, +1.5]!
+    let (scx, scy) = px_at(-12.8, 19.2);
+    let (rcx, rcy) = px_at(-12.7, 13.3);
+    assert!(
+        img.pixel(scx, scy).unwrap()[1] > 200,
+        "Square cap corner must be filled"
+    );
+    assert_eq!(
+        img.pixel(rcx, rcy),
+        Some([0, 0, 0, 255]),
+        "Round cap outer corner must be empty"
+    );
+
+    // Miter vs Bevel apex check at (+1.2, +1.2) outside the 90-degree corner:
+    let (mx, my) = px_at(13.2, 21.2);
+    let (bvx, bvy) = px_at(25.2, 21.2);
+    assert!(
+        img.pixel(mx, my).unwrap()[0] > 200,
+        "Miter join must fill sharp outer corner"
+    );
+    assert_eq!(
+        img.pixel(bvx, bvy),
+        Some([0, 0, 0, 255]),
+        "Bevel join must clip outer corner"
+    );
+
+    // Dash check: along y = +4 starting at x = -24 (dash=4w, gap=4w -> dash [-24,-20], gap [-20,-16]).
+    let (dx_on, dy_on) = px_at(-22.0, 4.0);
+    let (dx_off, dy_off) = px_at(-18.0, 4.0);
+    assert!(
+        img.pixel(dx_on, dy_on).unwrap()[0] > 200,
+        "dash interior must be lit"
+    );
+    assert_eq!(
+        img.pixel(dx_off, dy_off),
+        Some([0, 0, 0, 255]),
+        "dash gap must be empty"
+    );
+
+    // Pixel-exact 64-bit picking on dashed line: hits dash, skips gap!
+    let mut layers: [&mut dyn ViewportLayer<()>; 1] = [&mut scene];
+    let hit_on = host
+        .pick_rect_blocking(&device, &queue, &(), &mut layers, [dx_on, dy_on, 1, 1])
+        .unwrap();
+    let hit_off = host
+        .pick_rect_blocking(&device, &queue, &(), &mut layers, [dx_off, dy_off, 1, 1])
+        .unwrap();
+    assert_eq!(hit_on.first().map(|h| h.id), Some(dash_id));
+    assert!(
+        hit_off.is_empty(),
+        "picking inside dash gap must return empty"
+    );
+
+    // Analytic AA check at 1x MSAA: diagonal Cubic Bézier region must contain intermediate AA pixels!
+    let mut partial_aa_px = 0usize;
+    for y in 140..220u32 {
+        for x in 30..130u32 {
+            let p = img.pixel(x, y).unwrap();
+            if p[0] > 15 && p[0] < 225 {
+                partial_aa_px += 1;
+            }
+        }
+    }
+    assert!(
+        partial_aa_px >= 20,
+        "analytic SDF AA must produce smooth partial-coverage edge pixels at 1x MSAA (found {partial_aa_px})"
+    );
+
+    // Holed polygon + ANSI31 hatch check: center of hole (+16, -16) must stay pure background and unpickable,
+    // while outer ring (+9, -16) must show blue/hatch fill and pick `poly_id`!
+    let (hx, hy) = px_at(16.0, -16.0);
+    let (wx, wy) = px_at(9.0, -16.0);
+    assert_eq!(
+        img.pixel(hx, hy),
+        Some([0, 0, 0, 255]),
+        "polygon hole must remain empty"
+    );
+    assert!(
+        img.pixel(wx, wy).unwrap()[2] > 60,
+        "polygon exterior must be filled/hatched"
+    );
+
+    let hit_hole = host
+        .pick_rect_blocking(&device, &queue, &(), &mut layers, [hx, hy, 1, 1])
+        .unwrap();
+    let hit_wall = host
+        .pick_rect_blocking(&device, &queue, &(), &mut layers, [wx, wy, 1, 1])
+        .unwrap();
+    assert!(
+        hit_hole.is_empty(),
+        "picking inside polygon hole must return empty"
+    );
+    assert_eq!(hit_wall.first().map(|h| h.id), Some(poly_id));
 }

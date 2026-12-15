@@ -10,6 +10,7 @@ static NEXT_LAYER_REVISION: AtomicU64 = AtomicU64::new(1);
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LayerRevision {
     pub(crate) static_scene: u64,
+    pub(crate) shading: u64,
     pub(crate) dynamic: u64,
 }
 
@@ -20,13 +21,22 @@ impl LayerRevision {
         let revision = NEXT_LAYER_REVISION.fetch_add(1, Ordering::Relaxed);
         Self {
             static_scene: revision,
+            shading: revision,
             dynamic: revision,
         }
     }
 
-    /// Invalidates opaque and transparent scene content.
+    /// Invalidates opaque and transparent scene content (geometry, transforms, visibility,
+    /// visibility-affecting materials or clipping state).
     pub fn mark_static(&mut self) {
         self.static_scene = NEXT_LAYER_REVISION.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Invalidates shading-only static scene state (lighting, exposure, environment uniforms or
+    /// opaque palette recolors) without invalidating geometry, visibility, outline bounds,
+    /// section-cap bounds, render bundles or selection-preview snapshots.
+    pub fn mark_shading(&mut self) {
+        self.shading = NEXT_LAYER_REVISION.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Invalidates outline, gizmo and overlay content.
@@ -34,12 +44,37 @@ impl LayerRevision {
         self.dynamic = NEXT_LAYER_REVISION.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Returns the revision without its dynamic component.
-    /// Compare this only for work known to ignore dynamic scene content.
+    /// Returns the revision without its dynamic component (retains both geometry and shading).
+    /// Compare this for work that redraws static scene colour while ignoring dynamic overlays.
     #[must_use]
     pub const fn static_only(self) -> Self {
         Self {
             static_scene: self.static_scene,
+            shading: self.shading,
+            dynamic: 0,
+        }
+    }
+
+    /// Returns the revision without its shading component (retains geometry and dynamic state).
+    /// Compare this for work such as outline bounds that depends on geometry and selection but
+    /// not on lighting or exposure.
+    #[must_use]
+    pub const fn without_shading(self) -> Self {
+        Self {
+            static_scene: self.static_scene,
+            shading: 0,
+            dynamic: self.dynamic,
+        }
+    }
+
+    /// Returns only the static geometry/visibility component (ignoring both shading and dynamic
+    /// state). Compare this for caches such as section-cap bounds, render bundles, and selection
+    /// preview snapshots.
+    #[must_use]
+    pub const fn geometry_only(self) -> Self {
+        Self {
+            static_scene: self.static_scene,
+            shading: 0,
             dynamic: 0,
         }
     }
@@ -137,6 +172,7 @@ pub struct PrepareCtx<'a, W = ()> {
     pub(crate) selection_id_attachment: bool,
     pub(crate) gpu_culling: bool,
     pub(crate) picking_rect: Option<[u32; 4]>,
+    pub(crate) pipeline_cache: Option<&'a wgpu::PipelineCache>,
     /// Unique identifier of the viewport being prepared (use as key for per-viewport GPU buffers
     /// when one scene is shared across multiple split viewports).
     pub viewport_id: ViewportId,
@@ -148,6 +184,9 @@ pub struct PrepareCtx<'a, W = ()> {
     pub camera: &'a Camera,
     /// Shared `@group(0)` bind group layout for [`crate::CAMERA_WGSL`].
     pub camera_bind_group_layout: &'a wgpu::BindGroupLayout,
+    /// Shared `@group(0)` camera uniform bind group for recording [`wgpu::RenderBundle`]s during
+    /// preparation.
+    pub camera_bind_group: &'a wgpu::BindGroup,
     /// Shared application world/scene reference.
     pub world: &'a W,
     /// Active viewport size in physical pixels.
@@ -169,7 +208,7 @@ pub struct PrepareCtx<'a, W = ()> {
     pub msaa_samples: u32,
 }
 
-impl<W> PrepareCtx<'_, W> {
+impl<'a, W> PrepareCtx<'a, W> {
     /// Returns the clipped physical-pixel picking rectangle, or `None` when preparing a frame.
     ///
     /// Layers may use this hint to discard objects that cannot contribute to the pick pass.
@@ -203,6 +242,12 @@ impl<W> PrepareCtx<'_, W> {
     pub fn viewport_lifetime(&self) -> ViewportLifetime {
         ViewportLifetime(Arc::downgrade(self.viewport_lifetime))
     }
+
+    /// Returns the optional [`wgpu::PipelineCache`] attached to the host viewport.
+    #[must_use]
+    pub const fn pipeline_cache(&self) -> Option<&'a wgpu::PipelineCache> {
+        self.pipeline_cache
+    }
 }
 
 impl<W> std::fmt::Debug for PrepareCtx<'_, W> {
@@ -218,6 +263,7 @@ impl<W> std::fmt::Debug for PrepareCtx<'_, W> {
 
 /// Context handed to two-phase GPU culling hooks before and between scene passes.
 pub struct GpuCullCtx<'a, W = ()> {
+    pub(crate) pipeline_cache: Option<&'a wgpu::PipelineCache>,
     /// Unique identifier of the viewport being rendered.
     pub viewport_id: ViewportId,
     /// Shared GPU device.
@@ -232,6 +278,14 @@ pub struct GpuCullCtx<'a, W = ()> {
     pub active_px: [u32; 2],
     /// Active viewport size in logical points.
     pub logical_size: Vec2,
+}
+
+impl<'a, W> GpuCullCtx<'a, W> {
+    /// Returns the optional [`wgpu::PipelineCache`] attached to the host viewport.
+    #[must_use]
+    pub const fn pipeline_cache(&self) -> Option<&'a wgpu::PipelineCache> {
+        self.pipeline_cache
+    }
 }
 
 impl<W> std::fmt::Debug for GpuCullCtx<'_, W> {
@@ -305,6 +359,7 @@ impl PassHookMask {
 
 /// Typed context handed to [`ViewportLayer::encode_pass_hook`] during optional frame stages.
 pub struct PassHookCtx<'a, W = ()> {
+    pub(crate) pipeline_cache: Option<&'a wgpu::PipelineCache>,
     /// Unique identifier of the viewport being rendered.
     pub viewport_id: ViewportId,
     /// Shared GPU device.
@@ -344,6 +399,14 @@ pub struct PassHookCtx<'a, W = ()> {
     pub depth_sample_view: Option<&'a wgpu::TextureView>,
     /// Active MRT selection slot-ID attachment view when color-frame selection is enabled.
     pub selection_id_view: Option<&'a wgpu::TextureView>,
+}
+
+impl<'a, W> PassHookCtx<'a, W> {
+    /// Returns the optional [`wgpu::PipelineCache`] attached to the host viewport.
+    #[must_use]
+    pub const fn pipeline_cache(&self) -> Option<&'a wgpu::PipelineCache> {
+        self.pipeline_cache
+    }
 }
 
 impl<W> std::fmt::Debug for PassHookCtx<'_, W> {
@@ -395,6 +458,23 @@ impl<W> std::fmt::Debug for PaintCtx<'_, W> {
     }
 }
 
+/// Where a layer draws relative to the depth of the other layers ([`ViewportLayer::draw_order`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum DrawOrder {
+    /// Drawn first in the opaque phase, without writing depth: every other layer covers it, and
+    /// it never hides them (ground grids, backdrops). It is picked first too, so it never hides
+    /// another layer's picks.
+    Under,
+    /// Depth-tested with the other layers in layer order (the default).
+    #[default]
+    Normal,
+    /// Drawn after the scene and its post-processing, over every other layer, depth-tested only
+    /// against itself (overlays drawn through everything). Such a layer paints in the
+    /// [`DrawPhase::Gizmo`] phase. It is picked over the other layers in the same way.
+    Over,
+}
+
 /// A pluggable rendering layer drawn inside a [`crate::ViewportHost`].
 ///
 /// Applications implement this trait for 2D CAD geometry, 3D meshes, gizmos, grids, or screen-space
@@ -406,6 +486,14 @@ pub trait ViewportLayer<W = ()>: wgpu::WasmNotSendSync {
 
     /// Declares which [`DrawPhase`]s this layer participates in. Unused phases are skipped cleanly.
     fn phases(&self) -> DrawPhaseMask;
+
+    /// Where this layer draws relative to the others' depth. The host paints and picks
+    /// [`DrawOrder::Under`] layers before every other layer, and picks [`DrawOrder::Over`] layers
+    /// in a pass of their own after the others; an `Over` layer draws itself in the
+    /// [`DrawPhase::Gizmo`] phase.
+    fn draw_order(&self) -> DrawOrder {
+        DrawOrder::Normal
+    }
 
     /// Returns the revision of the layer's cached output after preparation.
     ///
@@ -497,6 +585,15 @@ pub trait ViewportLayer<W = ()>: wgpu::WasmNotSendSync {
         _phase: DrawPhase,
         _pass: &mut wgpu::RenderPass<'_>,
         _ctx: &PaintCtx<'_, W>,
+    ) {
+    }
+
+    /// Records optional GPU compute work (such as frustum/clip culling for large instanced layers)
+    /// inside the picking command encoder immediately before the [`DrawPhase::Picking`] render pass.
+    fn encode_pick_prepare(
+        &mut self,
+        _encoder: &mut wgpu::CommandEncoder,
+        _ctx: &GpuCullCtx<'_, W>,
     ) {
     }
 

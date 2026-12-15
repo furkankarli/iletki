@@ -42,7 +42,8 @@ impl OutlineBounds {
         chunk_count: usize,
         selected: impl IntoIterator<Item = (usize, Bounds3, Vec3)>,
     ) -> OutlineUpdate {
-        let geometry = revision.static_only();
+        let geometry = revision.geometry_only();
+        let tracked = revision.without_shading();
         let same_view = self.view.as_ref().is_some_and(|key| {
             key.camera == *ctx.camera
                 && key.size == ctx.active_px
@@ -63,10 +64,10 @@ impl OutlineBounds {
                 self.view_gen = 1;
             }
         }
-        if self.revision == Some(revision) {
+        if self.revision == Some(tracked) {
             return OutlineUpdate::Unchanged;
         }
-        self.revision = Some(revision);
+        self.revision = Some(tracked);
         self.rect = self.combine(ctx, chunk_count, selected);
         if same_view {
             OutlineUpdate::Selection
@@ -83,7 +84,8 @@ impl OutlineBounds {
         revision: LayerRevision,
         envelope: Option<(Bounds3, Vec3)>,
     ) -> OutlineUpdate {
-        let geometry = revision.static_only();
+        let geometry = revision.geometry_only();
+        let tracked = revision.without_shading();
         let same_view = self.view.as_ref().is_some_and(|key| {
             key.camera == *ctx.camera
                 && key.size == ctx.active_px
@@ -104,10 +106,10 @@ impl OutlineBounds {
                 self.view_gen = 1;
             }
         }
-        if self.revision == Some(revision) {
+        if self.revision == Some(tracked) {
             return OutlineUpdate::Unchanged;
         }
-        self.revision = Some(revision);
+        self.revision = Some(tracked);
         self.rect = envelope.and_then(|(bounds, origin)| {
             let projector = BoundsProjector::new(ctx.camera, ctx.logical_size, ctx.active_px);
             let [x0, y0, x1, y1] = projector.project(bounds, origin)?;

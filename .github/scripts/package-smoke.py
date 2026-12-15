@@ -14,8 +14,12 @@ EXAMPLE = ROOT / "examples" / "egui"
 CRATES = (
     "iletki-core",
     "iletki-wgpu",
+    "iletki-io",
     "iletki-2d",
     "iletki-3d",
+    "iletki-kit",
+    "iletki-points",
+    "iletki-pbr",
     "iletki-egui",
     "iletki-slint",
     "iletki",
@@ -53,10 +57,14 @@ def main():
                 raise ValueError(f"{basename} has an empty README.md")
             patches.append(f"{name} = {{ path = {json.dumps('../archives/' + basename)} }}")
 
-        with (consumer / "Cargo.toml").open("a", encoding="utf-8") as manifest:
-            # Compile the Slint adapter from its archive as part of this consumer too.
-            manifest.write(f'\niletki-slint = "={version}"\n')
-            manifest.write("\n[patch.crates-io]\n" + "\n".join(patches) + "\n")
+        manifest_path = consumer / "Cargo.toml"
+        manifest_text = manifest_path.read_text(encoding="utf-8").replace(
+            f'iletki = "={version}"',
+            f'iletki = {{ version = "={version}", features = ["full"] }}',
+        )
+        manifest_text += f'\niletki-slint = "={version}"\n'
+        manifest_text += "\n[patch.crates-io]\n" + "\n".join(patches) + "\n"
+        manifest_path.write_text(manifest_text, encoding="utf-8")
         with (consumer / "src" / "main.rs").open("a", encoding="utf-8") as source:
             source.write("\nuse iletki_slint as _;\n")
         cargo("generate-lockfile", cwd=consumer)
