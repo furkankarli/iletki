@@ -3544,7 +3544,8 @@ impl Scene3DLayer {
     }
 
     fn ensure_pipelines<W>(&mut self, ctx: &PrepareCtx<'_, W>) {
-        let want_storage = storage_batch::supports(ctx.device);
+        let want_storage =
+            storage_batch::supports(ctx.device) && self.transform_table.fits_binding(ctx.device);
         #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
         let want_storage = want_storage && self.profile_storage_transforms;
         let custom_lighting = self.uses_custom_lighting();

@@ -206,6 +206,18 @@ pub(crate) struct ChunkTransformTable {
 }
 
 impl ChunkTransformTable {
+    fn max_capacity(device: &wgpu::Device) -> usize {
+        let limits = device.limits();
+        let bytes = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size);
+        usize::try_from(bytes / size_of::<ChunkTransformGpu>() as u64).unwrap_or(usize::MAX)
+    }
+
+    pub(crate) fn fits_binding(&self, device: &wgpu::Device) -> bool {
+        self.cpu.len().max(1) <= Self::max_capacity(device)
+    }
+
     pub(crate) fn anchor(&self) -> Vec3 {
         self.anchor.unwrap_or(Vec3::ZERO)
     }
@@ -297,8 +309,14 @@ impl ChunkTransformTable {
         let needed = self.cpu.len().max(1);
         let reallocate = self.buffer.is_none() || self.capacity < needed;
         if reallocate {
-            let capacity = needed.max(MIN_TRANSFORM_CAPACITY).next_power_of_two();
-            let byte_size = (capacity as u64).saturating_mul(size_of::<ChunkTransformGpu>() as u64);
+            let stride = size_of::<ChunkTransformGpu>() as u64;
+            // Spare capacity must not turn a table that fits into an invalid storage binding.
+            let capacity = needed
+                .max(MIN_TRANSFORM_CAPACITY)
+                .checked_next_power_of_two()
+                .unwrap_or(needed)
+                .min(Self::max_capacity(device));
+            let byte_size = (capacity as u64).saturating_mul(stride);
             let buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("iletki-3d chunk transforms storage"),
                 size: byte_size,

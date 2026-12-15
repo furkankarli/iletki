@@ -38,9 +38,9 @@ struct CullViewUniforms {
     out_indexed_off: u32,
     out_non_indexed_off: u32,
     out_repeated_off: u32,
-    _pad_out0: u32,
-    _pad_out1: u32,
-    _pad_out2: u32,
+    out_edge_ranges_off: u32,
+    out_edge_meta_off: u32,
+    edge_wg_count: u32,
 };
 
 struct ChunkTransformGpu {

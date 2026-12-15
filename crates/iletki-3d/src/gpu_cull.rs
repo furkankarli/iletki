@@ -501,6 +501,292 @@ fn cull_phase1_scatter(
     }
 }
 
+const CULL_WG_BOUNDARY: u32 = 0xffffffffu;
+
+// Returns a 32-bit mask with bits `[a, b)` set (`0 <= a <= b <= 32`), safe against `<< 32u`.
+fn bitmask32(a: u32, b: u32) -> u32 {
+    if (a >= b || a >= 32u) {
+        return 0u;
+    }
+    let len = min(b, 32u) - a;
+    let ones = select((1u << len) - 1u, 0xffffffffu, len >= 32u);
+    return ones << a;
+}
+
+fn mask_range64(lo_lane: u32, hi_lane: u32) -> vec2<u32> {
+    let lo_m = bitmask32(lo_lane, min(hi_lane, 32u));
+    var hi_m: u32 = 0u;
+    if (hi_lane > 32u) {
+        let hi_a = select(0u, lo_lane - 32u, lo_lane > 32u);
+        hi_m = bitmask32(hi_a, min(hi_lane - 32u, 32u));
+    }
+    return vec2<u32>(lo_m, hi_m);
+}
+
+// Exact count of set bits strictly below `lane` (`0 <= lane < 64`), zero `<< 32u` shift UB.
+fn popcnt_below64(mask_lo: u32, mask_hi: u32, lane: u32) -> u32 {
+    if (lane < 32u) {
+        if (lane == 0u) {
+            return 0u;
+        }
+        return countOneBits(mask_lo & ((1u << lane) - 1u));
+    }
+    let h = lane - 32u;
+    if (h == 0u) {
+        return countOneBits(mask_lo);
+    }
+    return countOneBits(mask_lo) + countOneBits(mask_hi & ((1u << h) - 1u));
+}
+
+var<workgroup> lds_seg_tag: array<u32, 256>;
+var<workgroup> lds_seg_sum: array<u32, 256>;
+
+// Level-1 parallel segmented scan over 256-workgroup blocks of middle uniform edged workgroups.
+@compute @workgroup_size(256, 1, 1)
+fn cull_phase2_edge_block_scan(
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wid: vec3<u32>,
+) {
+    let tid = lid.x;
+    let w = wid.x * 256u + tid;
+    var tag: u32 = CULL_WG_BOUNDARY;
+    var cnt: u32 = 0u;
+    if (w < u.edge_wg_count) {
+        let wg_off = u.out_edge_meta_off + w * 4u;
+        tag = out_u32[wg_off];
+        if (tag != CULL_WG_BOUNDARY) {
+            cnt = countOneBits(out_u32[wg_off + 1u]) + countOneBits(out_u32[wg_off + 2u]);
+        }
+    }
+    lds_seg_tag[tid] = tag;
+    lds_seg_sum[tid] = cnt;
+    workgroupBarrier();
+
+    // Middle uniform runs of each bucket are contiguous and monotonically ordered by `edge_bucket`,
+    // so `lds_seg_tag[tid - off] == tag != CULL_WG_BOUNDARY` holds iff all lanes in `[tid-off..tid]`
+    // belong to the same bucket.
+    for (var off: u32 = 1u; off < 256u; off = off << 1u) {
+        var s = lds_seg_sum[tid];
+        if (tid >= off && tag != CULL_WG_BOUNDARY && lds_seg_tag[tid - off] == tag) {
+            s = s + lds_seg_sum[tid - off];
+        }
+        workgroupBarrier();
+        lds_seg_sum[tid] = s;
+        workgroupBarrier();
+    }
+
+    if (w < u.edge_wg_count && tag != CULL_WG_BOUNDARY) {
+        out_u32[u.out_edge_meta_off + w * 4u + 3u] = lds_seg_sum[tid] - cnt;
+    }
+    if (tid == 255u) {
+        let blk_off = u.out_edge_meta_off + u.edge_wg_count * 4u + wid.x * 3u;
+        out_u32[blk_off] = tag;
+        out_u32[blk_off + 1u] = lds_seg_sum[255u];
+        if (wid.x == 0u) {
+            out_u32[blk_off + 2u] = 0u;
+        }
+    }
+}
+
+// Level-2 segmented scan over `num_blocks <= 256` block tails (covers up to 65,536 workgroups).
+@compute @workgroup_size(256, 1, 1)
+fn cull_phase2_edge_block_carry(@builtin(local_invocation_id) lid: vec3<u32>) {
+    let tid = lid.x;
+    let num_blocks = (u.edge_wg_count + 255u) >> 8u;
+    let blk_base = u.out_edge_meta_off + u.edge_wg_count * 4u;
+    var tag: u32 = CULL_WG_BOUNDARY;
+    var s0: u32 = 0u;
+    if (tid < num_blocks) {
+        let off = blk_base + tid * 3u;
+        tag = out_u32[off];
+        s0 = out_u32[off + 1u];
+    }
+    lds_seg_tag[tid] = tag;
+    lds_seg_sum[tid] = s0;
+    workgroupBarrier();
+
+    for (var off: u32 = 1u; off < 256u; off = off << 1u) {
+        var s = lds_seg_sum[tid];
+        if (tid >= off && tag != CULL_WG_BOUNDARY && lds_seg_tag[tid - off] == tag) {
+            s = s + lds_seg_sum[tid - off];
+        }
+        workgroupBarrier();
+        lds_seg_sum[tid] = s;
+        workgroupBarrier();
+    }
+
+    if (tid < num_blocks) {
+        var carry: u32 = 0u;
+        if (tid > 0u) {
+            let head_tag = out_u32[u.out_edge_meta_off + (tid * 256u) * 4u];
+            if (head_tag != CULL_WG_BOUNDARY && head_tag == lds_seg_tag[tid - 1u]) {
+                carry = lds_seg_sum[tid - 1u];
+            }
+        }
+        out_u32[blk_base + tid * 3u + 2u] = carry;
+    }
+}
+
+// O(1) per-bucket finalize: combines leading slice + middle uniform run + trailing slice.
+@compute @workgroup_size(64, 1, 1)
+fn cull_phase2_edge_finalize(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let b = gid.x;
+    if (b >= u.bucket_count) {
+        return;
+    }
+    let r_off = u.out_edge_ranges_off + b * 4u;
+    let item_start = out_u32[r_off];
+    let item_end = out_u32[r_off + 1u];
+    if (item_start >= item_end) {
+        return;
+    }
+    let w_first = item_start >> 6u;
+    let w_last = (item_end - 1u) >> 6u;
+
+    let f_off = u.out_edge_meta_off + w_first * 4u;
+    let f_lo = item_start & 63u;
+    let f_hi = min(item_end - (w_first << 6u), 64u);
+    let f_mask = mask_range64(f_lo, f_hi);
+    let c_lead = countOneBits(out_u32[f_off + 1u] & f_mask.x)
+        + countOneBits(out_u32[f_off + 2u] & f_mask.y);
+
+    var c_mid: u32 = 0u;
+    if (w_last >= w_first + 2u) {
+        let w_mid_last = w_last - 1u;
+        let m_off = u.out_edge_meta_off + w_mid_last * 4u;
+        let m_cnt = countOneBits(out_u32[m_off + 1u]) + countOneBits(out_u32[m_off + 2u]);
+        let m_blk = w_mid_last >> 8u;
+        let head_tag = out_u32[u.out_edge_meta_off + (m_blk << 8u) * 4u];
+        var blk_carry: u32 = 0u;
+        if (head_tag == b) {
+            blk_carry = out_u32[u.out_edge_meta_off + u.edge_wg_count * 4u + m_blk * 3u + 2u];
+        }
+        c_mid = blk_carry + out_u32[m_off + 3u] + m_cnt;
+    }
+
+    var c_trail: u32 = 0u;
+    if (w_last > w_first) {
+        let l_off = u.out_edge_meta_off + w_last * 4u;
+        let l_hi = min(item_end - (w_last << 6u), 64u);
+        let l_mask = mask_range64(0u, l_hi);
+        c_trail = countOneBits(out_u32[l_off + 1u] & l_mask.x)
+            + countOneBits(out_u32[l_off + 2u] & l_mask.y);
+    }
+
+    out_u32[r_off + 2u] = c_lead;
+    out_u32[r_off + 3u] = c_mid;
+    atomicStore(&bucket_counts[b], c_lead + c_mid + c_trail);
+}
+
+// Barrier-free O(1) deterministic scatter using full 32-bit slot indices and hardware popcount.
+@compute @workgroup_size(64, 1, 1)
+fn cull_phase2_edge_scatter(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wid: vec3<u32>,
+) {
+    let idx = gid.x;
+    if (wid.x >= u.edge_wg_count || idx >= u.item_count) {
+        return;
+    }
+    let wg_off = u.out_edge_meta_off + wid.x * 4u;
+    let mask_lo = out_u32[wg_off + 1u];
+    let mask_hi = out_u32[wg_off + 2u];
+    var emitted = false;
+    if (lid.x < 32u) {
+        emitted = ((mask_lo >> lid.x) & 1u) != 0u;
+    } else {
+        emitted = ((mask_hi >> (lid.x - 32u)) & 1u) != 0u;
+    }
+    if (!emitted) {
+        return;
+    }
+
+    let item = items[idx];
+    let tag = out_u32[wg_off];
+    var edge_slot: u32 = 0u;
+    if (tag != CULL_WG_BOUNDARY) {
+        let r_off = u.out_edge_ranges_off + tag * 4u;
+        let c_lead = out_u32[r_off + 2u];
+        let blk = wid.x >> 8u;
+        let head_tag = out_u32[u.out_edge_meta_off + (blk << 8u) * 4u];
+        var blk_carry: u32 = 0u;
+        if (head_tag == tag) {
+            blk_carry = out_u32[u.out_edge_meta_off + u.edge_wg_count * 4u + blk * 3u + 2u];
+        }
+        edge_slot = c_lead + blk_carry + out_u32[wg_off + 3u]
+            + popcnt_below64(mask_lo, mask_hi, lid.x);
+    } else {
+        let b = item.edge_bucket;
+        let r_off = u.out_edge_ranges_off + b * 4u;
+        let item_start = out_u32[r_off];
+        let item_end = out_u32[r_off + 1u];
+        let wg_base = wid.x << 6u;
+        var lo_lane: u32 = 0u;
+        if (item_start > wg_base) {
+            lo_lane = item_start - wg_base;
+        }
+        let hi_lane = min(item_end - wg_base, 64u);
+        let sm = mask_range64(lo_lane, hi_lane);
+        let local_rank = popcnt_below64(mask_lo & sm.x, mask_hi & sm.y, lid.x);
+        if (wid.x == (item_start >> 6u)) {
+            edge_slot = local_rank;
+        } else {
+            edge_slot = out_u32[r_off + 2u] + out_u32[r_off + 3u] + local_rank;
+        }
+    }
+
+    let wide_edge_indexed = u.edge_vertex_scale > 1u && (item.flags & FLAG_EDGE_INDEXED) == 0u;
+    if (wide_edge_indexed) {
+        let edge_idx_count = (item.edge_count >> 1u) * 6u;
+        if ((item.flags & FLAG_EDGE_REPEATED) != 0u) {
+            emit_repeated_at_slot(
+                edge_slot,
+                item.edge_bucket,
+                item.edge_indirect_base,
+                u.wide_edge_indexed_base + item.hidden_edge_base,
+                edge_idx_count,
+                item.chunk_index,
+                true,
+            );
+        } else {
+            // Encode the segment offset in `first_index` with `base_vertex = 0` so DX12
+            // `multi_draw_indexed_indirect_count` supplies exact `@builtin(vertex_index)`.
+            emit_draw_at_slot(
+                edge_slot,
+                u.wide_edge_indexed_base + item.hidden_edge_base,
+                (item.edge_first >> 1u) * 6u,
+                edge_idx_count,
+                0,
+                true,
+            );
+        }
+    } else {
+        let edge_scale = max(u.edge_vertex_scale, 1u);
+        if ((item.flags & FLAG_EDGE_REPEATED) != 0u) {
+            // `edge_first` is the argument index of a repeated bucket, not a vertex.
+            emit_repeated_at_slot(
+                edge_slot,
+                item.edge_bucket,
+                item.edge_indirect_base,
+                item.edge_first,
+                item.edge_count * edge_scale,
+                item.chunk_index,
+                (item.flags & FLAG_EDGE_INDEXED) != 0u,
+            );
+        } else {
+            emit_draw_at_slot(
+                edge_slot,
+                item.edge_indirect_base,
+                item.edge_first * edge_scale,
+                item.edge_count * edge_scale,
+                0,
+                (item.flags & FLAG_EDGE_INDEXED) != 0u,
+            );
+        }
+    }
+}
+
 @compute @workgroup_size(64, 1, 1)
 fn cull_phase2_finalize(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.x;
@@ -540,18 +826,19 @@ var<workgroup> wg_p2_bucket: atomic<u32>;
 var<workgroup> wg_p2_uniform: atomic<u32>;
 var<workgroup> wg_p2_count: atomic<u32>;
 var<workgroup> wg_p2_base: u32;
+var<workgroup> wg_p2_mask_lo: atomic<u32>;
+var<workgroup> wg_p2_mask_hi: atomic<u32>;
 
 @compute @workgroup_size(64, 1, 1)
 fn cull_phase2(
     @builtin(global_invocation_id) gid: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wid: vec3<u32>,
 ) {
     let idx = gid.x;
     var item: ChunkCullItem;
     var face_emit = false;
     var edge_emit = false;
-    var wide_edge_indexed = false;
-    var edge_idx_count: u32 = 0u;
 
     if (idx < u.item_count) {
         let state = out_u32[idx];
@@ -588,17 +875,17 @@ fn cull_phase2(
                 edge_vis = hiz_res.edge;
             }
 
-            out_u32[idx] = select(0u, CULL_VIS_PREV, face_vis && !translucent);
             face_emit = has_faces && face_vis && (state & CULL_VIS_DRAWN_P1) == 0u;
             if (has_edges && edge_vis) {
-                wide_edge_indexed = u.edge_vertex_scale > 1u && (item.flags & FLAG_EDGE_INDEXED) == 0u;
+                let wide_edge_indexed =
+                    u.edge_vertex_scale > 1u && (item.flags & FLAG_EDGE_INDEXED) == 0u;
                 if (wide_edge_indexed) {
-                    edge_idx_count = (item.edge_count >> 1u) * 6u;
-                    edge_emit = edge_idx_count != 0u;
+                    edge_emit = (item.edge_count >> 1u) != 0u;
                 } else {
                     edge_emit = true;
                 }
             }
+            out_u32[idx] = select(0u, CULL_VIS_PREV, face_vis && !translucent);
         }
     }
 
@@ -666,95 +953,28 @@ fn cull_phase2(
         }
     }
 
-    // Channel 2: workgroup-compacted edge draws (reusing the same LDS variables).
-    workgroupBarrier();
-    if (lid.x == 0u) {
-        atomicStore(&wg_p2_bucket, 0xffffffffu);
-        atomicStore(&wg_p2_uniform, 1u);
-        atomicStore(&wg_p2_count, 0u);
-        wg_p2_base = 0u;
-    }
-    workgroupBarrier();
-
-    if (edge_emit) {
-        atomicMin(&wg_p2_bucket, item.edge_bucket);
-    }
-    workgroupBarrier();
-
-    let shared_edge_bucket = atomicLoad(&wg_p2_bucket);
-    if (edge_emit && item.edge_bucket != shared_edge_bucket) {
-        atomicStore(&wg_p2_uniform, 0u);
-    }
-    workgroupBarrier();
-
-    let edge_uniform = atomicLoad(&wg_p2_uniform) != 0u && shared_edge_bucket != 0xffffffffu;
-    var edge_local_slot: u32 = 0u;
-    if (edge_uniform && edge_emit) {
-        edge_local_slot = atomicAdd(&wg_p2_count, 1u);
-    }
-    workgroupBarrier();
-
-    if (edge_uniform && lid.x == 0u) {
-        let c = atomicLoad(&wg_p2_count);
-        if (c > 0u) {
-            wg_p2_base = atomicAdd(&bucket_counts[shared_edge_bucket], c);
+    // Channel 2: record 64-bit per-workgroup edge visibility mask for deterministic 3-region
+    // hierarchical segmented prefix + barrier-free popcount scatter.
+    if (wid.x < u.edge_wg_count) {
+        if (lid.x == 0u) {
+            atomicStore(&wg_p2_mask_lo, 0u);
+            atomicStore(&wg_p2_mask_hi, 0u);
         }
-    }
-    workgroupBarrier();
+        workgroupBarrier();
 
-    if (edge_emit) {
-        var edge_slot: u32 = 0u;
-        if (edge_uniform) {
-            edge_slot = wg_p2_base + edge_local_slot;
-        } else {
-            edge_slot = atomicAdd(&bucket_counts[item.edge_bucket], 1u);
+        if (edge_emit) {
+            if (lid.x < 32u) {
+                atomicOr(&wg_p2_mask_lo, 1u << lid.x);
+            } else {
+                atomicOr(&wg_p2_mask_hi, 1u << (lid.x - 32u));
+            }
         }
-        if (wide_edge_indexed) {
-            if ((item.flags & FLAG_EDGE_REPEATED) != 0u) {
-                emit_repeated_at_slot(
-                    edge_slot,
-                    item.edge_bucket,
-                    item.edge_indirect_base,
-                    u.wide_edge_indexed_base + item.hidden_edge_base,
-                    edge_idx_count,
-                    item.chunk_index,
-                    true,
-                );
-            } else {
-                // Encode the segment offset in `first_index` with `base_vertex = 0` so DX12
-                // `multi_draw_indexed_indirect_count` supplies exact `@builtin(vertex_index)`.
-                emit_draw_at_slot(
-                    edge_slot,
-                    u.wide_edge_indexed_base + item.hidden_edge_base,
-                    (item.edge_first >> 1u) * 6u,
-                    edge_idx_count,
-                    0,
-                    true,
-                );
-            }
-        } else {
-            let edge_scale = max(u.edge_vertex_scale, 1u);
-            if ((item.flags & FLAG_EDGE_REPEATED) != 0u) {
-                // `edge_first` is the argument index of a repeated bucket, not a vertex.
-                emit_repeated_at_slot(
-                    edge_slot,
-                    item.edge_bucket,
-                    item.edge_indirect_base,
-                    item.edge_first,
-                    item.edge_count * edge_scale,
-                    item.chunk_index,
-                    (item.flags & FLAG_EDGE_INDEXED) != 0u,
-                );
-            } else {
-                emit_draw_at_slot(
-                    edge_slot,
-                    item.edge_indirect_base,
-                    item.edge_first * edge_scale,
-                    item.edge_count * edge_scale,
-                    0,
-                    (item.flags & FLAG_EDGE_INDEXED) != 0u,
-                );
-            }
+        workgroupBarrier();
+
+        if (lid.x == 0u) {
+            let wg_off = u.out_edge_meta_off + wid.x * 4u;
+            out_u32[wg_off + 1u] = atomicLoad(&wg_p2_mask_lo);
+            out_u32[wg_off + 2u] = atomicLoad(&wg_p2_mask_hi);
         }
     }
 }
@@ -786,15 +1006,19 @@ pub(crate) struct CullViewUniforms {
     pub(crate) out_indexed_off: u32,
     pub(crate) out_non_indexed_off: u32,
     pub(crate) out_repeated_off: u32,
-    pub(crate) _pad_out: [u32; 3],
+    pub(crate) out_edge_ranges_off: u32,
+    pub(crate) out_edge_meta_off: u32,
+    pub(crate) edge_wg_count: u32,
 }
 
-/// Word offsets of the four sub-regions packed inside a single `out_u32` GPU cull buffer.
+/// Word offsets of the sub-regions packed inside a single `out_u32` GPU cull buffer.
 #[derive(Clone, Copy)]
 struct CullOutLayout {
     indexed_off: u32,
     non_indexed_off: u32,
     repeated_off: u32,
+    edge_ranges_off: u32,
+    edge_meta_off: u32,
     total_bytes: u64,
 }
 
@@ -843,6 +1067,8 @@ impl CullViewUniforms {
             indexed_off: 4,
             non_indexed_off: 12,
             repeated_off: 16,
+            edge_ranges_off: 20,
+            edge_meta_off: 20,
             total_bytes: 80,
         });
 
@@ -869,7 +1095,9 @@ impl CullViewUniforms {
             out_indexed_off: layout.indexed_off,
             out_non_indexed_off: layout.non_indexed_off,
             out_repeated_off: layout.repeated_off,
-            _pad_out: [0; 3],
+            out_edge_ranges_off: layout.edge_ranges_off,
+            out_edge_meta_off: layout.edge_meta_off,
+            edge_wg_count: scene.edge_item_count.div_ceil(64),
         }
     }
 }
@@ -946,7 +1174,12 @@ pub(crate) fn edge_in_gpu_cull(ebuf: &VertexRange) -> bool {
 /// All GPU culling passes use at most four storage buffers per shader stage, matching
 /// `wgpu::Limits::downlevel_defaults()`.
 pub(crate) fn supports(device: &wgpu::Device) -> bool {
+    // The block scan and carry kernels each use 256 lanes and two shared u32 arrays.
+    let limits = device.limits();
     supports_indirect_count_cull(device, 4)
+        && limits.max_compute_workgroup_size_x >= 256
+        && limits.max_compute_invocations_per_workgroup >= 256
+        && limits.max_compute_workgroup_storage_size >= 2 * 256 * 4
 }
 
 /// Shared compute pipelines and bind group layouts for GPU culling.
@@ -957,6 +1190,10 @@ pub(crate) struct GpuCullPipelines {
     phase1_prefix_pipeline: wgpu::ComputePipeline,
     phase1_scatter_pipeline: wgpu::ComputePipeline,
     phase2_pipeline: wgpu::ComputePipeline,
+    phase2_edge_block_scan_pipeline: wgpu::ComputePipeline,
+    phase2_edge_block_carry_pipeline: wgpu::ComputePipeline,
+    phase2_edge_finalize_pipeline: wgpu::ComputePipeline,
+    phase2_edge_scatter_pipeline: wgpu::ComputePipeline,
     phase2_finalize_pipeline: wgpu::ComputePipeline,
     /// Made the first time a view draws hidden edges.
     hidden: Option<HiddenCullPipelines>,
@@ -1109,6 +1346,22 @@ impl GpuCullPipelines {
             make_p1("iletki-3d gpu cull phase1 prefix", "cull_phase1_prefix");
         let phase1_scatter_pipeline =
             make_p1("iletki-3d gpu cull phase1 scatter", "cull_phase1_scatter");
+        let phase2_edge_block_scan_pipeline = make_p1(
+            "iletki-3d gpu cull phase2 edge block scan",
+            "cull_phase2_edge_block_scan",
+        );
+        let phase2_edge_block_carry_pipeline = make_p1(
+            "iletki-3d gpu cull phase2 edge block carry",
+            "cull_phase2_edge_block_carry",
+        );
+        let phase2_edge_finalize_pipeline = make_p1(
+            "iletki-3d gpu cull phase2 edge finalize",
+            "cull_phase2_edge_finalize",
+        );
+        let phase2_edge_scatter_pipeline = make_p1(
+            "iletki-3d gpu cull phase2 edge scatter",
+            "cull_phase2_edge_scatter",
+        );
         let phase2_finalize_pipeline =
             make_p1("iletki-3d gpu cull phase2 finalize", "cull_phase2_finalize");
         let phase2_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -1127,6 +1380,10 @@ impl GpuCullPipelines {
             phase1_prefix_pipeline,
             phase1_scatter_pipeline,
             phase2_pipeline,
+            phase2_edge_block_scan_pipeline,
+            phase2_edge_block_carry_pipeline,
+            phase2_edge_finalize_pipeline,
+            phase2_edge_scatter_pipeline,
             phase2_finalize_pipeline,
             hidden: None,
         }
@@ -1174,7 +1431,15 @@ pub(crate) struct GpuCullScene {
     pub(crate) hidden_repeated_count: u32,
     pub(crate) hidden_instances: u32,
     pub(crate) has_edges: bool,
+    /// Number of leading items in `items_buf` that carry `FLAG_HAS_EDGES`.
+    pub(crate) edge_item_count: u32,
     pub(crate) extra_chunks: Vec<usize>,
+    /// Per-bucket static `[item_start, item_end, 0, 0]` spans in `items_buf` for O(1) 3-region
+    /// deterministic Phase-2 edge prefix + popcount scatter.
+    edge_bucket_ranges: Vec<[u32; 4]>,
+    /// Per-edged-workgroup static `[tag, 0, 0, 0]` metadata (`tag = bucket` for middle uniform
+    /// workgroups `w_first + 1 .. w_last`, `u32::MAX` for boundary workgroups).
+    edge_wg_init: Vec<[u32; 4]>,
     items_buf: wgpu::Buffer,
     /// Constant 1-draw indirect count buffer for repeated buckets so every indirect call in the
     /// pass uses `multi_draw_*_indirect_count` (works around Mesa Lavapipe leaking a previous
@@ -1197,25 +1462,84 @@ impl GpuCullScene {
     pub(crate) fn update_world_bounds(&mut self, bounds: Bounds3) {
         self.world_bounds = bounds;
     }
+}
 
+/// Maximum workgroups covered by the 2-level 256×256 hierarchical segmented edge scan
+/// (`65,536 × 64 = 4,194,304` edged items); scenes above this fall back cleanly to CPU culling.
+const MAX_EDGE_SCAN_WGS: u32 = 256 * 256;
+
+fn cull_dispatch_fits_limits(
+    item_count: u32,
+    bucket_count: u32,
+    edge_item_count: u32,
+    max_workgroups_per_dimension: u32,
+) -> bool {
+    let item_wgs = item_count.div_ceil(64);
+    let bucket_wgs = bucket_count.div_ceil(64);
+    let edge_wgs = edge_item_count.div_ceil(64);
+    item_wgs <= max_workgroups_per_dimension
+        && bucket_wgs <= max_workgroups_per_dimension
+        && edge_wgs <= max_workgroups_per_dimension
+        && edge_wgs <= MAX_EDGE_SCAN_WGS
+}
+
+fn compute_cull_out_layout(
+    item_count: u32,
+    bucket_count: u32,
+    edge_item_count: u32,
+    total_indexed: u32,
+    total_non_indexed: u32,
+    total_repeated_instances: u32,
+    hidden_draws: u32,
+) -> Option<CullOutLayout> {
+    let align4 = |n: u32| n.checked_add(3).map(|v| v & !3);
+    let vis_words = item_count.max(1);
+    let indexed_off = align4(vis_words)?;
+    let indexed_draws = total_indexed.checked_add(hidden_draws)?.max(1);
+    let indexed_words = indexed_draws.checked_mul(5)?;
+    let non_indexed_off = align4(indexed_off.checked_add(indexed_words)?)?;
+    let non_indexed_words = total_non_indexed.max(1).checked_mul(4)?;
+    let repeated_off = align4(non_indexed_off.checked_add(non_indexed_words)?)?;
+    let repeated_words = total_repeated_instances.max(1);
+    let edge_ranges_off = align4(repeated_off.checked_add(repeated_words)?)?;
+    let edge_ranges_words = if edge_item_count != 0 {
+        bucket_count.checked_mul(4)?
+    } else {
+        0
+    };
+    let edge_meta_off = align4(edge_ranges_off.checked_add(edge_ranges_words)?)?;
+    let edge_meta_words = if edge_item_count != 0 {
+        let edge_wgs = edge_item_count.div_ceil(64);
+        let num_blocks = edge_wgs.div_ceil(256);
+        edge_wgs
+            .checked_mul(4)?
+            .checked_add(num_blocks.checked_mul(3)?)?
+    } else {
+        0
+    };
+    let total_words = edge_meta_off.checked_add(edge_meta_words)?;
+    let total_bytes = u64::from(total_words).checked_mul(4)?;
+    Some(CullOutLayout {
+        indexed_off,
+        non_indexed_off,
+        repeated_off,
+        edge_ranges_off,
+        edge_meta_off,
+        total_bytes,
+    })
+}
+
+impl GpuCullScene {
     fn out_layout(&self) -> Option<CullOutLayout> {
-        let align4 = |n: u32| n.checked_add(3).map(|v| v & !3);
-        let vis_words = self.item_count.max(1);
-        let indexed_off = align4(vis_words)?;
-        let indexed_draws = self.total_indexed.checked_add(self.hidden_draws)?.max(1);
-        let indexed_words = indexed_draws.checked_mul(5)?;
-        let non_indexed_off = align4(indexed_off.checked_add(indexed_words)?)?;
-        let non_indexed_words = self.total_non_indexed.max(1).checked_mul(4)?;
-        let repeated_off = align4(non_indexed_off.checked_add(non_indexed_words)?)?;
-        let repeated_words = self.total_repeated_instances.max(1);
-        let total_words = repeated_off.checked_add(repeated_words)?;
-        let total_bytes = u64::from(total_words).checked_mul(4)?;
-        Some(CullOutLayout {
-            indexed_off,
-            non_indexed_off,
-            repeated_off,
-            total_bytes,
-        })
+        compute_cull_out_layout(
+            self.item_count,
+            self.bucket_count,
+            self.edge_item_count,
+            self.total_indexed,
+            self.total_non_indexed,
+            self.total_repeated_instances,
+            self.hidden_draws,
+        )
     }
 
     pub(crate) fn build<'a>(
@@ -1239,7 +1563,7 @@ impl GpuCullScene {
                                      repeated_elements: u32,
                                      draw_count: u32,
                                      world_bounds: Bounds3|
-         -> u32 {
+         -> Option<u32> {
             let key = (Arc::as_ptr(page) as usize, kind, closed_solid);
             let cache_slot = if kind == BucketKind::Edge {
                 &mut last_edge_bucket
@@ -1255,16 +1579,15 @@ impl GpuCullScene {
             };
             if let Some(id) = existing {
                 *cache_slot = Some((key, id));
-                if let Some(bucket) = buckets.get_mut(id as usize) {
-                    bucket.max_draws = bucket.max_draws.saturating_add(draw_count);
-                    if !world_bounds.is_empty() {
-                        bucket.world_bounds.include(world_bounds.min);
-                        bucket.world_bounds.include(world_bounds.max);
-                    }
+                let bucket = buckets.get_mut(id as usize)?;
+                bucket.max_draws = bucket.max_draws.checked_add(draw_count)?;
+                if !world_bounds.is_empty() {
+                    bucket.world_bounds.include(world_bounds.min);
+                    bucket.world_bounds.include(world_bounds.max);
                 }
-                return id;
+                return Some(id);
             }
-            let id = buckets.len() as u32;
+            let id = u32::try_from(buckets.len()).ok()?;
             buckets.push(GpuCullBucket {
                 page: Arc::clone(page),
                 kind,
@@ -1281,10 +1604,11 @@ impl GpuCullScene {
             });
             bucket_map.insert(key, id);
             *cache_slot = Some((key, id));
-            id
+            Some(id)
         };
 
         for input in chunks {
+            let chunk_index = u32::try_from(input.chunk_index).ok()?;
             let mut is_extra = false;
             let mut has_packed_item = false;
             let mut single_face_item: Option<usize> = None;
@@ -1342,14 +1666,13 @@ impl GpuCullScene {
                         let closed_flag = if bucket_closed { FLAG_CLOSED_SOLID } else { 0 };
                         has_packed_item = true;
                         if let Some(ranges) = input.face_ranges {
-                            let non_empty_clusters = ranges
-                                .iter_clusters()
-                                .filter(|c| {
-                                    let r = c.range();
-                                    r.end > r.start
-                                })
-                                .count()
-                                as u32;
+                            let non_empty_clusters = u32::try_from(
+                                ranges
+                                    .iter_clusters()
+                                    .filter(|c| !c.range().is_empty())
+                                    .count(),
+                            )
+                            .ok()?;
                             if non_empty_clusters > 0 {
                                 // Resolve the shared page bucket once per chunk instead of per cluster.
                                 let bucket = get_or_add_bucket(
@@ -1359,7 +1682,7 @@ impl GpuCullScene {
                                     0,
                                     non_empty_clusters,
                                     chunk_world_bounds,
-                                );
+                                )?;
                                 items.reserve(non_empty_clusters as usize);
                                 for cluster in ranges.iter_clusters() {
                                     let sub_range = cluster.range();
@@ -1377,7 +1700,7 @@ impl GpuCullScene {
                                         | if trusted { FLAG_TRUSTED } else { 0 };
                                     items.push(ChunkCullItem {
                                         local_min: sub_bounds.min.to_f32(),
-                                        chunk_index: input.chunk_index as u32,
+                                        chunk_index,
                                         local_max: sub_bounds.max.to_f32(),
                                         flags,
                                         face_bucket: bucket,
@@ -1405,7 +1728,7 @@ impl GpuCullScene {
                                     rep_elems,
                                     1,
                                     chunk_world_bounds,
-                                );
+                                )?;
                                 let trusted = input.trusted && !input.local_bounds.is_empty();
                                 let flags = FLAG_HAS_FACES
                                     | indexed_flag
@@ -1416,7 +1739,7 @@ impl GpuCullScene {
                                 single_face_item = Some(items.len());
                                 items.push(ChunkCullItem {
                                     local_min: input.local_bounds.min.to_f32(),
-                                    chunk_index: input.chunk_index as u32,
+                                    chunk_index,
                                     local_max: input.local_bounds.max.to_f32(),
                                     flags,
                                     face_bucket: bucket,
@@ -1460,7 +1783,7 @@ impl GpuCullScene {
                                 rep_elems,
                                 1,
                                 chunk_world_bounds,
-                            );
+                            )?;
                             let edge_idx_flag = if page.indices().is_some() {
                                 FLAG_EDGE_INDEXED
                             } else {
@@ -1486,7 +1809,7 @@ impl GpuCullScene {
                                     | if trusted { FLAG_TRUSTED } else { 0 };
                                 items.push(ChunkCullItem {
                                     local_min: input.local_bounds.min.to_f32(),
-                                    chunk_index: input.chunk_index as u32,
+                                    chunk_index,
                                     local_max: input.local_bounds.max.to_f32(),
                                     flags,
                                     edge_bucket: bucket,
@@ -1531,26 +1854,26 @@ impl GpuCullScene {
             if bucket.repeated_elements != 0 {
                 if bucket.indexed {
                     bucket.indirect_base = total_indexed;
-                    total_indexed = total_indexed.saturating_add(1);
-                    repeated_indexed_count = repeated_indexed_count.saturating_add(1);
+                    total_indexed = total_indexed.checked_add(1)?;
+                    repeated_indexed_count = repeated_indexed_count.checked_add(1)?;
                 } else {
                     bucket.indirect_base = total_non_indexed;
-                    total_non_indexed = total_non_indexed.saturating_add(1);
-                    repeated_non_indexed_count = repeated_non_indexed_count.saturating_add(1);
+                    total_non_indexed = total_non_indexed.checked_add(1)?;
+                    repeated_non_indexed_count = repeated_non_indexed_count.checked_add(1)?;
                 }
                 bucket.instance_base = total_repeated_instances;
                 total_repeated_instances =
-                    total_repeated_instances.saturating_add(bucket.max_draws);
+                    total_repeated_instances.checked_add(bucket.max_draws)?;
             }
         }
         for bucket in &mut buckets {
             if bucket.repeated_elements == 0 {
                 if bucket.indexed {
                     bucket.indirect_base = total_indexed;
-                    total_indexed = total_indexed.saturating_add(bucket.max_draws);
+                    total_indexed = total_indexed.checked_add(bucket.max_draws)?;
                 } else {
                     bucket.indirect_base = total_non_indexed;
-                    total_non_indexed = total_non_indexed.saturating_add(bucket.max_draws);
+                    total_non_indexed = total_non_indexed.checked_add(bucket.max_draws)?;
                 }
             }
         }
@@ -1563,16 +1886,16 @@ impl GpuCullScene {
         for bucket in &mut buckets {
             if bucket.kind == BucketKind::Edge && bucket.repeated_elements != 0 {
                 bucket.hidden_base = hidden_draws;
-                hidden_draws = hidden_draws.saturating_add(1);
-                hidden_repeated_count = hidden_repeated_count.saturating_add(1);
+                hidden_draws = hidden_draws.checked_add(1)?;
+                hidden_repeated_count = hidden_repeated_count.checked_add(1)?;
                 bucket.hidden_instance_base = hidden_instances;
-                hidden_instances = hidden_instances.saturating_add(bucket.max_draws);
+                hidden_instances = hidden_instances.checked_add(bucket.max_draws)?;
             }
         }
         for bucket in &mut buckets {
             if bucket.kind == BucketKind::Edge && bucket.repeated_elements == 0 {
                 bucket.hidden_base = hidden_draws;
-                hidden_draws = hidden_draws.saturating_add(bucket.max_draws);
+                hidden_draws = hidden_draws.checked_add(bucket.max_draws)?;
             }
         }
 
@@ -1601,20 +1924,87 @@ impl GpuCullScene {
             }
         }
 
-        // Group items by (face_bucket, edge_bucket) so 64-thread compute workgroups in Phase 1,
-        // Phase 2 and hidden-edge passes stay uniform-bucket and coalesce to 1 global atomic.
+        // Place all edged items first in contiguous `(edge_bucket, chunk_index)` order so Phase-2
+        // deterministic edge prefix scans touch one short workgroup run per bucket (at most 2
+        // mixed boundary workgroups) and `cull_phase2_edge_scatter` / `cull_hidden_edges` only
+        // dispatch edged workgroups; group remaining face-only clusters by `(face_bucket, chunk)`.
         items.sort_unstable_by_key(|item| {
-            (
-                (item.flags & FLAG_HAS_FACES) == 0,
-                item.face_bucket,
-                (item.flags & FLAG_HAS_EDGES) == 0,
-                item.edge_bucket,
-                item.chunk_index,
-            )
+            let no_edges = (item.flags & FLAG_HAS_EDGES) == 0;
+            if no_edges {
+                (true, item.face_bucket, item.chunk_index, item.face_first)
+            } else {
+                (false, item.edge_bucket, item.chunk_index, item.edge_first)
+            }
         });
 
         let bucket_count = u32::try_from(buckets.len()).ok()?;
         let item_count = u32::try_from(items.len()).ok()?;
+        let edge_item_count =
+            u32::try_from(items.partition_point(|item| (item.flags & FLAG_HAS_EDGES) != 0)).ok()?;
+        let limits = device.limits();
+        let max_ssbo = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size);
+        if !cull_dispatch_fits_limits(
+            item_count,
+            bucket_count,
+            edge_item_count,
+            limits.max_compute_workgroups_per_dimension,
+        ) {
+            return None;
+        }
+        let items_bytes =
+            (items.len() as u64).checked_mul(std::mem::size_of::<ChunkCullItem>() as u64)?;
+        let out_layout = compute_cull_out_layout(
+            item_count,
+            bucket_count,
+            edge_item_count,
+            total_indexed,
+            total_non_indexed,
+            total_repeated_instances,
+            hidden_draws,
+        )?;
+        let counts_bytes = u64::from(bucket_count.max(1))
+            .checked_mul(u64::from(1 + P1_DEPTH_BANDS))?
+            .checked_mul(4)?;
+        if items_bytes > max_ssbo || out_layout.total_bytes > max_ssbo || counts_bytes > max_ssbo {
+            return None;
+        }
+        let edge_wgs = edge_item_count.div_ceil(64);
+        let mut edge_bucket_ranges = if edge_item_count != 0 {
+            vec![[u32::MAX, 0u32, 0u32, 0u32]; buckets.len()]
+        } else {
+            Vec::new()
+        };
+        let mut edge_wg_init = if edge_wgs != 0 {
+            vec![[u32::MAX, 0u32, 0u32, 0u32]; edge_wgs as usize]
+        } else {
+            Vec::new()
+        };
+        if edge_item_count != 0 {
+            for (idx, item) in items.iter().take(edge_item_count as usize).enumerate() {
+                let i = idx as u32;
+                if let Some(r) = edge_bucket_ranges.get_mut(item.edge_bucket as usize) {
+                    r[0] = r[0].min(i);
+                    r[1] = r[1].max(i.saturating_add(1));
+                }
+            }
+            for (b_idx, r) in edge_bucket_ranges.iter_mut().enumerate() {
+                if r[0] == u32::MAX {
+                    *r = [0, 0, 0, 0];
+                } else if r[0] < r[1] {
+                    let w_first = r[0] >> 6;
+                    let w_last = (r[1] - 1) >> 6;
+                    if w_last >= w_first.saturating_add(2) {
+                        for w in (w_first + 1)..w_last {
+                            if let Some(meta) = edge_wg_init.get_mut(w as usize) {
+                                meta[0] = b_idx as u32;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let items_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("iletki-3d gpu cull items"),
             contents: bytemuck::cast_slice(&items),
@@ -1641,7 +2031,10 @@ impl GpuCullScene {
             hidden_repeated_count,
             hidden_instances,
             has_edges,
+            edge_item_count,
             extra_chunks,
+            edge_bucket_ranges,
+            edge_wg_init,
             items_buf,
             one_draw_count_buf,
         })
@@ -2189,6 +2582,20 @@ impl GpuCullView {
             // pop-in and converges immediately by frame 1.
             let init_vis = vec![1u32; (scene.item_count as usize).max(1)];
             queue.write_buffer(&out_buf, 0, bytemuck::cast_slice(&init_vis));
+            if !scene.edge_bucket_ranges.is_empty() {
+                queue.write_buffer(
+                    &out_buf,
+                    u64::from(layout.edge_ranges_off).saturating_mul(4),
+                    bytemuck::cast_slice(&scene.edge_bucket_ranges),
+                );
+            }
+            if !scene.edge_wg_init.is_empty() {
+                queue.write_buffer(
+                    &out_buf,
+                    u64::from(layout.edge_meta_off).saturating_mul(4),
+                    bytemuck::cast_slice(&scene.edge_wg_init),
+                );
+            }
             let group0_bg = make_group0_bg(
                 device,
                 &pipelines.group0_layout,
@@ -2368,7 +2775,10 @@ impl GpuCullView {
                 pass.dispatch_workgroups(item_wgs, 1, 1);
             }
         }
-        if let (Some(hidden), Some(hp)) = (&self.hidden, &pipelines.hidden) {
+        let edge_wgs = scene.edge_item_count.div_ceil(64);
+        if let (Some(hidden), Some(hp)) = (&self.hidden, &pipelines.hidden)
+            && edge_wgs != 0
+        {
             encoder.clear_buffer(&hidden.counts_buf, 0, None);
             if hidden.repeated_count != 0 {
                 encoder.clear_buffer(
@@ -2384,7 +2794,7 @@ impl GpuCullView {
                 });
                 pass.set_bind_group(0, &hidden.bind_group, &[]);
                 pass.set_pipeline(&hp.emit);
-                pass.dispatch_workgroups(item_wgs, 1, 1);
+                pass.dispatch_workgroups(edge_wgs, 1, 1);
                 if hidden.repeated_count != 0 {
                     pass.set_pipeline(&hp.finalize);
                     pass.dispatch_workgroups(hidden.repeated_count.div_ceil(64), 1, 1);
@@ -2403,7 +2813,7 @@ impl GpuCullView {
                     });
                     pass.set_pipeline(&hp.emit);
                     pass.set_bind_group(0, &hidden.bind_group, &[]);
-                    pass.dispatch_workgroups(item_wgs, 1, 1);
+                    pass.dispatch_workgroups(edge_wgs, 1, 1);
                 }
                 if hidden.repeated_count != 0 {
                     let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -2454,6 +2864,10 @@ impl GpuCullView {
             .repeated_indexed_count
             .max(scene.repeated_non_indexed_count)
             .max(scene.hidden_repeated_count);
+        let item_wgs = scene.item_count.div_ceil(64);
+        let edge_wgs = scene.edge_item_count.div_ceil(64);
+        let edge_blocks = edge_wgs.div_ceil(256);
+        let bucket_wgs = scene.bucket_count.div_ceil(64);
         if !profiling_active {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("iletki-3d gpu cull phase2"),
@@ -2462,7 +2876,19 @@ impl GpuCullView {
             pass.set_pipeline(&pipelines.phase2_pipeline);
             pass.set_bind_group(0, &self.group0_bg, &[]);
             pass.set_bind_group(1, hiz_bg, &[]);
-            pass.dispatch_workgroups(scene.item_count.div_ceil(64), 1, 1);
+            pass.dispatch_workgroups(item_wgs, 1, 1);
+            if edge_wgs != 0 {
+                pass.set_pipeline(&pipelines.phase2_edge_block_scan_pipeline);
+                pass.dispatch_workgroups(edge_blocks, 1, 1);
+                if edge_blocks > 1 {
+                    pass.set_pipeline(&pipelines.phase2_edge_block_carry_pipeline);
+                    pass.dispatch_workgroups(1, 1, 1);
+                }
+                pass.set_pipeline(&pipelines.phase2_edge_finalize_pipeline);
+                pass.dispatch_workgroups(bucket_wgs, 1, 1);
+                pass.set_pipeline(&pipelines.phase2_edge_scatter_pipeline);
+                pass.dispatch_workgroups(edge_wgs, 1, 1);
+            }
             if has_finalize {
                 pass.set_pipeline(&pipelines.phase2_finalize_pipeline);
                 pass.dispatch_workgroups(finalize_count.div_ceil(64), 1, 1);
@@ -2482,7 +2908,45 @@ impl GpuCullView {
                 pass.set_pipeline(&pipelines.phase2_pipeline);
                 pass.set_bind_group(0, &self.group0_bg, &[]);
                 pass.set_bind_group(1, hiz_bg, &[]);
-                pass.dispatch_workgroups(scene.item_count.div_ceil(64), 1, 1);
+                pass.dispatch_workgroups(item_wgs, 1, 1);
+            }
+            if edge_wgs != 0 {
+                {
+                    #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+                    let gpu_timer = iletki_wgpu::profiling::pass("iletki gpu cull p2 edge prefix");
+                    #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+                    let timestamp_writes = gpu_timer.as_ref().and_then(|t| t.compute_writes());
+                    #[cfg(not(all(feature = "profiling", not(target_arch = "wasm32"))))]
+                    let timestamp_writes = None;
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("iletki-3d gpu cull phase2 edge prefix"),
+                        timestamp_writes,
+                    });
+                    pass.set_bind_group(0, &self.group0_bg, &[]);
+                    pass.set_pipeline(&pipelines.phase2_edge_block_scan_pipeline);
+                    pass.dispatch_workgroups(edge_blocks, 1, 1);
+                    if edge_blocks > 1 {
+                        pass.set_pipeline(&pipelines.phase2_edge_block_carry_pipeline);
+                        pass.dispatch_workgroups(1, 1, 1);
+                    }
+                    pass.set_pipeline(&pipelines.phase2_edge_finalize_pipeline);
+                    pass.dispatch_workgroups(bucket_wgs, 1, 1);
+                }
+                {
+                    #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+                    let gpu_timer = iletki_wgpu::profiling::pass("iletki gpu cull p2 edge scatter");
+                    #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+                    let timestamp_writes = gpu_timer.as_ref().and_then(|t| t.compute_writes());
+                    #[cfg(not(all(feature = "profiling", not(target_arch = "wasm32"))))]
+                    let timestamp_writes = None;
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("iletki-3d gpu cull phase2 edge scatter"),
+                        timestamp_writes,
+                    });
+                    pass.set_bind_group(0, &self.group0_bg, &[]);
+                    pass.set_pipeline(&pipelines.phase2_edge_scatter_pipeline);
+                    pass.dispatch_workgroups(edge_wgs, 1, 1);
+                }
             }
             if has_finalize {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -2616,5 +3080,41 @@ mod tests {
         assert!(k_near.0 < k_far.0);
         assert_eq!(k_empty, (f64::INFINITY, f64::INFINITY));
         assert_eq!(k_nan, (f64::INFINITY, f64::INFINITY));
+    }
+
+    #[test]
+    fn edge_scan_dispatch_and_layout_enforce_capacity_and_32bit_overflow_guards() {
+        // Exact 2-level hierarchical scan ceiling: 65,536 WGs = 4,194,304 edged items.
+        let max_items = MAX_EDGE_SCAN_WGS * 64;
+        assert!(cull_dispatch_fits_limits(max_items, 64, max_items, 65_536));
+        assert!(!cull_dispatch_fits_limits(
+            max_items + 1,
+            64,
+            max_items + 1,
+            u32::MAX
+        ));
+        // WebGPU minimum max_compute_workgroups_per_dimension == 65,535 caps below 65,536.
+        assert!(!cull_dispatch_fits_limits(max_items, 64, max_items, 65_535));
+        assert!(cull_dispatch_fits_limits(
+            65_535 * 64,
+            64,
+            65_535 * 64,
+            65_535
+        ));
+        // Zero edged items adds zero edge metadata words.
+        let no_edge = compute_cull_out_layout(2048, 16, 0, 2048, 0, 0, 0);
+        assert!(no_edge.is_some());
+        if let Some(l) = no_edge {
+            assert_eq!(l.edge_ranges_off, l.edge_meta_off);
+            assert_eq!(l.total_bytes, u64::from(l.edge_meta_off) * 4);
+        }
+        // Full 4,194,304-item layout stays well within u32 word indexing (no 32-bit overflow).
+        let at_cap = compute_cull_out_layout(max_items, 64, max_items, 0, max_items, 0, max_items);
+        assert!(at_cap.is_some());
+        // Hostile 32-bit overflow inputs return None instead of wrapping or panicking.
+        assert!(compute_cull_out_layout(u32::MAX, 1, 0, 0, 0, 0, 0).is_none());
+        assert!(compute_cull_out_layout(1024, 1, 0, u32::MAX, 0, 0, 1).is_none());
+        assert!(compute_cull_out_layout(1024, 1, 0, u32::MAX / 4, 0, 0, 0).is_none());
+        assert!(compute_cull_out_layout(1024, u32::MAX / 2, 1024, 0, 0, 0, 0).is_none());
     }
 }
