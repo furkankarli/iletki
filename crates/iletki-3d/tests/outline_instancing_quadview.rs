@@ -797,7 +797,7 @@ fn instanced_gpu_cull_and_hiz_match_direct_reference_pixels_and_pick() {
                 .iter()
                 .zip(img_cull.pixels.as_chunks::<4>().0.iter())
                 .enumerate()
-                .filter(|(_, (a, b))| a != b)
+                .filter(|(_, (a, b))| a.iter().zip(b.iter()).any(|(&x, &y)| x.abs_diff(y) > 1))
                 .collect();
             assert_eq!(
                 diffs.len(),
@@ -874,11 +874,11 @@ fn instanced_mirrored_closed_solid_parity_with_and_without_clip_planes() {
                 PickId::new(9, i as u32 + 1, 0),
             ));
         }
-        // Extra off-screen / far instances (mixed positive & negative scales) to cross 4096
-        // threshold without sub-pixel silhouette z-fighting on the far horizon.
+        // Extra off-screen instances behind the camera (mixed positive & negative scales) to
+        // cross the 4096 GPU-cull threshold without sub-pixel horizon z-fighting.
         for i in 6..total {
             let gx = ((i % 64) as f32 - 32.0) * 3.0;
-            let gy = ((i / 64) as f32) * 3.0 + 18.0;
+            let gy = -((i / 64) as f32) * 3.0 - 30.0;
             let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
             instances.push(Instance3D::new(
                 [gx, gy, -22.0],

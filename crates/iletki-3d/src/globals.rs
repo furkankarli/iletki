@@ -35,7 +35,8 @@ const CUSTOM_MAT_BRANCH_END: &str = "    }\n    let n_raw = normalize(normal);";
 const CUSTOM_MAT_FN_START: &str = "\n// Host-configured lighting";
 
 fn strip_custom_mesh_lighting(src: &str) -> String {
-    let without_branch = src.replacen(CUSTOM_MESH_BRANCH, "", 1);
+    let normalized = src.replace("\r\n", "\n");
+    let without_branch = normalized.replacen(CUSTOM_MESH_BRANCH, "", 1);
     if let Some((head, tail)) = without_branch.split_once(CUSTOM_MESH_FN_START)
         && let Some((_, rest)) = tail.split_once(CUSTOM_MESH_FN_END)
     {
@@ -49,12 +50,13 @@ fn strip_custom_mesh_lighting(src: &str) -> String {
 }
 
 fn strip_custom_material_lighting(src: &str) -> String {
-    let without_branch = if let Some((head, tail)) = src.split_once(CUSTOM_MAT_BRANCH_START)
+    let normalized = src.replace("\r\n", "\n");
+    let without_branch = if let Some((head, tail)) = normalized.split_once(CUSTOM_MAT_BRANCH_START)
         && let Some((_, rest)) = tail.split_once(CUSTOM_MAT_BRANCH_END)
     {
         format!("{head}    let n_raw = normalize(normal);{rest}")
     } else {
-        src.to_string()
+        normalized
     };
     if let Some((head, _)) = without_branch.split_once(CUSTOM_MAT_FN_START) {
         head.to_string()
@@ -447,6 +449,16 @@ mod tests {
         let custom = mesh3d_with_globals(true);
         assert!(custom.contains("scene_lighting.params.x != 0u"));
         assert!(custom.contains("fn shade_mesh_custom("));
+
+        // Regression: Windows CRLF checkouts must strip custom lighting/IBL identically.
+        let crlf_mesh = MESH3D_WITH_GLOBALS.replace('\n', "\r\n");
+        let stripped_mesh = strip_custom_mesh_lighting(&crlf_mesh);
+        assert!(!stripped_mesh.contains("shade_mesh_custom"));
+        assert!(!stripped_mesh.contains("iletki_ibl_multi_scatter"));
+        let crlf_mat = MATERIAL3D_RAW.replace('\n', "\r\n");
+        let stripped_mat = strip_custom_material_lighting(&crlf_mat);
+        assert!(!stripped_mat.contains("iletki_shade_studio_ibl"));
+        assert!(!stripped_mat.contains("iletki_lighting_is_custom"));
     }
 
     #[test]

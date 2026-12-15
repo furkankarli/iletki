@@ -63,6 +63,30 @@ fn request_device(extra: wgpu::Features) -> Option<(wgpu::Adapter, wgpu::Device,
     Some((adapter, device, queue))
 }
 
+fn request_uniform_only_device() -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
+    let _guard = DEVICE_INIT_LOCK
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    let instance =
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::LowPower,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+        ..wgpu::RequestAdapterOptions::default()
+    }))
+    .ok()?;
+    let limits = wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits());
+    let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("iletki-3d prototype uniform-only fallback device"),
+        required_features: adapter.features() & wgpu::Features::DEPTH32FLOAT_STENCIL8,
+        required_limits: limits,
+        ..wgpu::DeviceDescriptor::default()
+    }))
+    .ok()?;
+    Some((adapter, device, queue))
+}
+
 fn make_host(
     device: &wgpu::Device,
     adapter: &wgpu::Adapter,
@@ -259,6 +283,22 @@ fn prototype_instances_match_regular_chunks_across_features() {
     let Some((adapter, device, queue)) = request_device(wgpu::Features::empty()) else {
         return;
     };
+    assert_prototype_feature_parity(&adapter, &device, &queue);
+}
+
+#[test]
+fn prototype_instances_match_regular_chunks_without_storage_buffers() {
+    let Some((adapter, device, queue)) = request_uniform_only_device() else {
+        return;
+    };
+    assert_prototype_feature_parity(&adapter, &device, &queue);
+}
+
+fn assert_prototype_feature_parity(
+    adapter: &wgpu::Adapter,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+) {
     let transforms = [
         RigidTransform3::new(Quat::IDENTITY, Vec3::new(-2.2, 0.0, 0.0)),
         RigidTransform3::new(
@@ -331,13 +371,13 @@ fn prototype_instances_match_regular_chunks_across_features() {
         )
         .unwrap()]);
 
-        let mut ref_host = make_host(&device, &adapter, 192, 192, msaa);
-        let mut proto_host = make_host(&device, &adapter, 192, 192, msaa);
+        let mut ref_host = make_host(device, adapter, 192, 192, msaa);
+        let mut proto_host = make_host(device, adapter, 192, 192, msaa);
         ref_host.set_camera(cam.clone());
         proto_host.set_camera(cam);
 
-        let ref_img = render(&device, &queue, &mut ref_host, &mut ref_scene);
-        let proto_img = render(&device, &queue, &mut proto_host, &mut proto_scene);
+        let ref_img = render(device, queue, &mut ref_host, &mut ref_scene);
+        let proto_img = render(device, queue, &mut proto_host, &mut proto_scene);
         let (diff_px, max_ch) = image_diff_stats(&ref_img, &proto_img);
         assert!(
             diff_px <= 8,

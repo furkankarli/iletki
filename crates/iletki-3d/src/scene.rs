@@ -6584,13 +6584,14 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                 chunk.edge_count = if edge_page.is_some() { edge_count } else { 0 };
                 let clip_exempt = chunk.clip_exempt;
                 let inst_pick = chunk.instance_pick();
+                let direct_proto = clip_exempt || !use_storage;
                 if let Some(page) = face_page {
                     if page.kind() == PageKind::IndexedFlat {
                         self.has_flat_faces = true;
                     } else {
                         self.has_smooth_faces = true;
                     }
-                    if clip_exempt {
+                    if direct_proto {
                         self.has_direct_faces = true;
                         chunk.vertex_buf = Some(VertexRange::DirectPage(Arc::clone(&page)));
                         if let Some(id) = inst_pick
@@ -6634,29 +6635,10 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                             base_vertex: 0,
                             slot: chunk_index,
                         });
-                        if !use_storage
-                            && let Some(id) = inst_pick
-                            && stored_vert_count > 0
-                        {
-                            let composed: Vec<[u32; 2]> = if let Some(vp) = proto_vert_picks {
-                                vp.iter()
-                                    .map(|&v| compose_pick_id(id, PickId::from_rg32u(v)).to_rg32u())
-                                    .collect()
-                            } else {
-                                vec![id.to_rg32u(); stored_vert_count]
-                            };
-                            chunk.pick_buf = Some(Box::new(ctx.device.create_buffer_init(
-                                &wgpu::util::BufferInitDescriptor {
-                                    label: Some("iletki-3d fallback prototype pick IDs"),
-                                    contents: bytemuck::cast_slice(&composed),
-                                    usage: wgpu::BufferUsages::VERTEX,
-                                },
-                            )));
-                        }
                     }
                 }
                 if let Some(page) = edge_page {
-                    if clip_exempt {
+                    if direct_proto {
                         self.has_direct_edges = true;
                         chunk.edge_buf = Some(VertexRange::DirectPage(page));
                     } else {
