@@ -3823,7 +3823,7 @@ fn clustered_gpu_culling_and_normal_cones_match_reference_and_respect_clip_plane
         | wgpu::Features::DEPTH32FLOAT_STENCIL8
         | wgpu::Features::CLIP_DISTANCES;
     let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("iletki-3d m8.1 cluster cull test"),
+        label: Some("iletki-3d cluster cull test"),
         required_features: adapter.features() & wanted,
         ..wgpu::DeviceDescriptor::default()
     })) else {

@@ -1393,7 +1393,7 @@ fn view_frame_lighting_tracks_orbit_and_isolates_multi_viewport_state_in_one_enc
     );
 
     // Part B: Two viewports sharing one Scene3DLayer with DIFFERENT World lightings submitted in
-    // ONE CommandEncoder must never clobber each other's lighting uniform (COR-001).
+    // ONE CommandEncoder must never clobber each other's lighting uniform.
     let mut dim_world = world_key;
     dim_world.key_intensity = 0.05;
     let mut h_a = host(&device, &adapter, 96, 1);
@@ -1423,7 +1423,7 @@ fn view_frame_lighting_tracks_orbit_and_isolates_multi_viewport_state_in_one_enc
     );
 
     // Part C: Per-viewport section AA + heterogeneous 1x vs 2x DPI sharing one Scene3DLayer in
-    // ONE CommandEncoder (COR-001 & PERF-005).
+    // ONE CommandEncoder.
     let mut h_cut = host(&device, &adapter, 96, 4);
     let mut h_whole = host(&device, &adapter, 96, 4);
     h_whole.resize(&device, [96, 96], 2.0);
