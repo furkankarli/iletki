@@ -158,12 +158,15 @@ fn cull_hidden_edges(
                 write_hidden_arg(item.hidden_edge_base, idx_count, 0u, 0u, 0, item.edge_bucket);
             }
         } else {
+            // Encode the segment offset in `first_index` with `base_vertex = 0`: DX12
+            // `multi_draw_indexed_indirect_count` does not forward `base_vertex` into
+            // `@builtin(vertex_index)`.
             write_hidden_arg(
                 item.hidden_edge_base + slot,
                 idx_count,
                 1u,
-                0u,
-                i32((item.edge_first >> 1u) * 4u),
+                (item.edge_first >> 1u) * 6u,
+                0,
                 0u,
             );
         }
@@ -718,12 +721,14 @@ fn cull_phase2(
                     true,
                 );
             } else {
+                // Encode the segment offset in `first_index` with `base_vertex = 0` so DX12
+                // `multi_draw_indexed_indirect_count` supplies exact `@builtin(vertex_index)`.
                 emit_draw_at_slot(
                     edge_slot,
                     u.wide_edge_indexed_base + item.hidden_edge_base,
-                    0u,
+                    (item.edge_first >> 1u) * 6u,
                     edge_idx_count,
-                    i32((item.edge_first >> 1u) * 4u),
+                    0,
                     true,
                 );
             }

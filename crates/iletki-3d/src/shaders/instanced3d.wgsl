@@ -49,7 +49,8 @@ struct PickOut {
 };
 
 fn instanced_vertex(v: VertIn, inst: InstIn) -> ColorOut {
-    let pos_rel = v.position * inst.inst_scale + inst.inst_offset + batch.offset_rel;
+    let inst_rel = inst.inst_offset + batch.offset_rel;
+    let pos_rel = v.position * inst.inst_scale + inst_rel;
     let raw_color = unpack4x8unorm(inst.inst_color);
     var out: ColorOut;
     out.clip_pos = iletki_project_3d(pos_rel);
@@ -60,7 +61,8 @@ fn instanced_vertex(v: VertIn, inst: InstIn) -> ColorOut {
 }
 
 fn instanced_vertex_fast(v: VertIn, inst: InstIn, is_front: bool) -> OpaqueFastOut {
-    let pos_rel = v.position * inst.inst_scale + inst.inst_offset + batch.offset_rel;
+    let inst_rel = inst.inst_offset + batch.offset_rel;
+    let pos_rel = v.position * inst.inst_scale + inst_rel;
     let n_raw = normalize(v.normal);
     let n = select(-n_raw, n_raw, is_front);
     let hemi = mix(0.22, 0.36, n.z * 0.5 + 0.5);
@@ -91,7 +93,8 @@ fn vs_inst_color_back(v: VertIn, inst: InstIn) -> OpaqueFastOut {
 
 @vertex
 fn vs_inst_pick(v: VertIn, inst: InstIn) -> PickOut {
-    let pos_rel = v.position * inst.inst_scale + inst.inst_offset + batch.offset_rel;
+    let inst_rel = inst.inst_offset + batch.offset_rel;
+    let pos_rel = v.position * inst.inst_scale + inst_rel;
     var out: PickOut;
     out.clip_pos = iletki_project_3d(pos_rel);
     out.pos_rel = pos_rel;

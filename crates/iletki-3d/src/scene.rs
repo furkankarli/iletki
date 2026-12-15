@@ -2742,10 +2742,11 @@ impl Scene3DLayer {
                         }
                         Some(VertexRange::Packed { page, elements, .. }) => {
                             wide.ensure_page(ctx.device, page);
-                            // Each GPU-culled draw spans one chunk; CPU coalescing slices across pattern_segments.
-                            let chunk_segs = elements.end.saturating_sub(elements.start) / 2;
-                            let page_segs_capped = (elements.end / 2).min(65_536);
-                            *max_segments = (*max_segments).max(chunk_segs).max(page_segs_capped);
+                            // Non-repeated edge pages stay within MAX_EDGE_PAGE_VERTICES (65,536
+                            // segments) so GPU-culled wide/hidden draws can index via `first_index`
+                            // with `base_vertex = 0` across every backend including DX12.
+                            let page_segs = elements.end / 2;
+                            *max_segments = (*max_segments).max(page_segs);
                         }
                         _ => {}
                     }

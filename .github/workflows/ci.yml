@@ -55,6 +55,9 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         run: |
+          # Mesa 25.0.7 in noble-updates has an llvmpipe subpixel-snap depth-extrapolation bug
+          # fixed upstream in Mesa 25.2+; install current stable Mesa for deterministic CI.
+          sudo add-apt-repository -y ppa:kisak/kisak-mesa
           sudo apt-get update
           sudo apt-get install -y libvulkan1 mesa-vulkan-drivers libfontconfig-dev \
             libxkbcommon-x11-0 xauth xvfb
@@ -104,6 +107,9 @@ jobs:
 
       - name: Install Mesa OpenGL runtime
         run: |
+          # Mesa 25.0.7 in noble-updates has an llvmpipe subpixel-snap depth-extrapolation bug
+          # fixed upstream in Mesa 25.2+; install current stable Mesa for deterministic CI.
+          sudo add-apt-repository -y ppa:kisak/kisak-mesa
           sudo apt-get update
           sudo apt-get install -y libegl1 libgl1-mesa-dri libgles2 mesa-utils
 

@@ -30,6 +30,11 @@ pub(crate) const MAX_VERTICES: usize = 65_536;
 // 100M-triangle scenes.
 const MAX_STORAGE_INDEXED_VERTICES: usize = 8_388_608;
 const MAX_STORAGE_INDEXED_INDICES: usize = 67_108_864;
+// Compact edge pages hold up to 65,536 segments (2 MiB compact vertices + 0.5 MiB slots) so the
+// shared quad pattern index buffer (1.5 MiB) covers every page segment via `first_index` with
+// `base_vertex = 0` (avoiding DX12 `multi_draw_indexed_indirect_count` dropping `base_vertex` from
+// `@builtin(vertex_index)`).
+const MAX_EDGE_PAGE_VERTICES: usize = 131_072;
 // Bound the extra vertex work in exchange for one fewer draw.
 const MAX_SECTION_GAP_VERTICES: u32 = 256;
 const UNIFORM_BLOCK_BYTES: usize = 1024 * 1024;
@@ -691,11 +696,25 @@ impl Default for PageBuilder {
 }
 
 impl PageBuilder {
-    fn compute_limits(kind: PageKind, global_slots: bool, max_buffer_size: u64) -> (usize, usize) {
+    fn compute_limits(
+        layout: VertexLayout,
+        kind: PageKind,
+        global_slots: bool,
+        max_buffer_size: u64,
+    ) -> (usize, usize) {
         if global_slots {
             // Separate layout max buffer is ShadeAttributes (16 B/vert); interleaved is 28 B/vert.
             let vert_budget = usize::try_from(max_buffer_size / 32).unwrap_or(MAX_VERTICES);
-            let max_verts = vert_budget.clamp(MAX_VERTICES, MAX_STORAGE_INDEXED_VERTICES);
+            let max_verts = if layout == VertexLayout::CompactEdge {
+                // Keep packed edge pages within the shared pattern index buffer (24 B/segment).
+                let pattern_vert_budget = usize::try_from((max_buffer_size / 24).saturating_mul(2))
+                    .unwrap_or(MAX_EDGE_PAGE_VERTICES);
+                vert_budget
+                    .min(pattern_vert_budget)
+                    .clamp(MAX_VERTICES, MAX_EDGE_PAGE_VERTICES)
+            } else {
+                vert_budget.clamp(MAX_VERTICES, MAX_STORAGE_INDEXED_VERTICES)
+            };
             let max_indices = if kind != PageKind::Unindexed {
                 let idx_budget = usize::try_from(max_buffer_size / 4).unwrap_or(MAX_VERTICES * 6);
                 idx_budget.clamp(MAX_VERTICES * 6, MAX_STORAGE_INDEXED_INDICES)
@@ -716,7 +735,7 @@ impl PageBuilder {
         max_buffer_size: u64,
     ) -> Self {
         let (max_page_vertices, max_page_indices) =
-            Self::compute_limits(kind, global_slots, max_buffer_size);
+            Self::compute_limits(layout, kind, global_slots, max_buffer_size);
         Self {
             vertices: Vec::new(),
             positions: Vec::new(),
@@ -749,7 +768,7 @@ impl PageBuilder {
         extra_usage: wgpu::BufferUsages,
     ) {
         let (max_page_vertices, max_page_indices) =
-            Self::compute_limits(kind, global_slots, max_buffer_size);
+            Self::compute_limits(layout, kind, global_slots, max_buffer_size);
         self.vertices.clear();
         self.positions.clear();
         self.attrs.clear();
@@ -1152,7 +1171,7 @@ fn plan_stream_pages(cfg: PackStreamConfig, inputs: &[PackChunkInput<'_>]) -> Ve
         return Vec::new();
     }
     let (max_page_vertices, max_page_indices) =
-        PageBuilder::compute_limits(cfg.kind, cfg.global_slots, cfg.max_buffer_size);
+        PageBuilder::compute_limits(cfg.layout, cfg.kind, cfg.global_slots, cfg.max_buffer_size);
     let max_objects = if cfg.global_slots {
         usize::MAX
     } else {
@@ -2223,11 +2242,19 @@ mod tests {
             PageKind::IndexedSmooth,
             PageKind::IndexedFlat,
         ] {
-            let (max_v, _) = PageBuilder::compute_limits(kind, true, large);
+            let (max_v, _) = PageBuilder::compute_limits(VertexLayout::Separate, kind, true, large);
             assert_eq!(max_v, MAX_STORAGE_INDEXED_VERTICES);
-            let (non_global_v, _) = PageBuilder::compute_limits(kind, false, large);
+            let (non_global_v, _) =
+                PageBuilder::compute_limits(VertexLayout::Separate, kind, false, large);
             assert_eq!(non_global_v, MAX_VERTICES);
         }
+        let (edge_max_v, _) = PageBuilder::compute_limits(
+            VertexLayout::CompactEdge,
+            PageKind::Unindexed,
+            true,
+            large,
+        );
+        assert_eq!(edge_max_v, MAX_EDGE_PAGE_VERTICES);
     }
 
     #[cfg(not(target_arch = "wasm32"))]

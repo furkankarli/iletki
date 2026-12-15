@@ -40,3 +40,27 @@ fn vs_inst_color_storage_front(v: VertIn, idx_in: InstIndexIn) -> OpaqueFastOut 
 fn vs_inst_color_storage_back(v: VertIn, idx_in: InstIndexIn) -> OpaqueFastOut {
     return instanced_vertex_fast(v, load_instance(idx_in.inst_idx), false);
 }
+
+@vertex
+fn vs_inst_color_direct_storage(
+    v: VertIn,
+    @builtin(instance_index) inst_idx: u32,
+) -> ColorOut {
+    return instanced_vertex(v, load_instance(inst_idx));
+}
+
+@vertex
+fn vs_inst_color_direct_storage_front(
+    v: VertIn,
+    @builtin(instance_index) inst_idx: u32,
+) -> OpaqueFastOut {
+    return instanced_vertex_fast(v, load_instance(inst_idx), true);
+}
+
+@vertex
+fn vs_inst_color_direct_storage_back(
+    v: VertIn,
+    @builtin(instance_index) inst_idx: u32,
+) -> OpaqueFastOut {
+    return instanced_vertex_fast(v, load_instance(inst_idx), false);
+}

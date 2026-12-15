@@ -513,11 +513,41 @@ struct InstLitVariants {
     section_lit: Option<wgpu::RenderPipeline>,
 }
 
+impl InstLitVariants {
+    fn select(
+        &self,
+        has_clips: bool,
+        use_antialiased_section: bool,
+        closed_solid: bool,
+        normal_count: u32,
+        mirrored_count: u32,
+    ) -> &wgpu::RenderPipeline {
+        if has_clips {
+            self.section_lit
+                .as_ref()
+                .filter(|_| use_antialiased_section)
+                .unwrap_or(&self.lit)
+        } else if closed_solid {
+            if mirrored_count == 0 {
+                &self.lit_cull_back
+            } else if normal_count == 0 {
+                &self.lit_cull_front
+            } else {
+                &self.lit_unclipped
+            }
+        } else {
+            &self.lit_unclipped
+        }
+    }
+}
+
 struct InstStoragePipelines {
     color_batch_layout: wgpu::BindGroupLayout,
     pick_batch_layout: wgpu::BindGroupLayout,
     opaque: InstLitVariants,
     blended: InstLitVariants,
+    opaque_direct: InstLitVariants,
+    blended_direct: InstLitVariants,
     pick: wgpu::RenderPipeline,
     pick_unclipped: wgpu::RenderPipeline,
     pick_direct: wgpu::RenderPipeline,
@@ -1473,6 +1503,30 @@ impl InstancedMesh3DLayer {
                 "vs_inst_raster_storage",
                 Some(wgpu::BlendState::ALPHA_BLENDING),
             );
+            let st_opaque_direct = make_lit_variants(
+                &st_color_pipeline_layout,
+                &st_direct_pick_buffers,
+                &st_shader,
+                st_sec_shader.as_ref(),
+                "vs_inst_color_direct_storage",
+                "vs_inst_color_direct_storage_front",
+                "vs_inst_color_direct_storage_back",
+                "vs_inst_sampled_direct_storage",
+                "vs_inst_raster_direct_storage",
+                None,
+            );
+            let st_blended_direct = make_lit_variants(
+                &st_color_pipeline_layout,
+                &st_direct_pick_buffers,
+                &st_shader,
+                st_sec_shader.as_ref(),
+                "vs_inst_color_direct_storage",
+                "vs_inst_color_direct_storage_front",
+                "vs_inst_color_direct_storage_back",
+                "vs_inst_sampled_direct_storage",
+                "vs_inst_raster_direct_storage",
+                Some(wgpu::BlendState::ALPHA_BLENDING),
+            );
             let st_pick = make_pick(
                 &st_pick_pipeline_layout,
                 &st_buffers,
@@ -1647,6 +1701,8 @@ impl InstancedMesh3DLayer {
                 pick_batch_layout,
                 opaque: st_opaque,
                 blended: st_blended,
+                opaque_direct: st_opaque_direct,
+                blended_direct: st_blended_direct,
                 pick: st_pick,
                 pick_unclipped: st_pick_unclipped,
                 pick_direct: st_pick_direct,
@@ -2169,11 +2225,16 @@ impl<W> ViewportLayer<W> for InstancedMesh3DLayer {
             let mut global_max = [f32::NEG_INFINITY; 3];
             let mut global_finite = self.proto_bounds.is_some();
 
-            let use_storage_layout =
-                has_storage_cull && self.instance_count >= MIN_GPU_CULL_INSTANCES;
+            let use_storage_layout = has_storage_cull && self.instance_count > 0;
+            let build_cull_tiles =
+                use_storage_layout && self.instance_count >= MIN_GPU_CULL_INSTANCES;
             if use_storage_layout {
                 let n = insts.len();
-                let t_count = n.div_ceil(WORKGROUP_SIZE as usize);
+                let t_count = if build_cull_tiles {
+                    n.div_ceil(WORKGROUP_SIZE as usize)
+                } else {
+                    0
+                };
                 let mut color_insts = Vec::with_capacity(n);
                 let mut pick_insts = Vec::with_capacity(n);
                 let mut tiles = Vec::with_capacity(t_count);
@@ -2201,7 +2262,7 @@ impl<W> ViewportLayer<W> for InstancedMesh3DLayer {
                             self.normal_count = self.normal_count.saturating_add(1);
                             has_normal = true;
                         }
-                        if let Some((pmin, pmax)) = pb {
+                        if build_cull_tiles && let Some((pmin, pmax)) = pb {
                             let ax = pmin[0] * inst.scale[0];
                             let ay = pmin[1] * inst.scale[1];
                             let az = pmin[2] * inst.scale[2];
@@ -2240,77 +2301,36 @@ impl<W> ViewportLayer<W> for InstancedMesh3DLayer {
                         pick_insts.push(inst.pick_id);
                     }
 
-                    let mut tflags = 0u32;
-                    if tfinite && tmin[0] <= tmax[0] {
-                        tflags |= TILE_FLAG_FINITE;
-                        global_min[0] = global_min[0].min(tmin[0]);
-                        global_min[1] = global_min[1].min(tmin[1]);
-                        global_min[2] = global_min[2].min(tmin[2]);
-                        global_max[0] = global_max[0].max(tmax[0]);
-                        global_max[1] = global_max[1].max(tmax[1]);
-                        global_max[2] = global_max[2].max(tmax[2]);
-                    } else {
-                        global_finite = false;
-                        tmin = [0.0; 3];
-                        tmax = [0.0; 3];
+                    if build_cull_tiles {
+                        let mut tflags = 0u32;
+                        if tfinite && tmin[0] <= tmax[0] {
+                            tflags |= TILE_FLAG_FINITE;
+                            global_min[0] = global_min[0].min(tmin[0]);
+                            global_min[1] = global_min[1].min(tmin[1]);
+                            global_min[2] = global_min[2].min(tmin[2]);
+                            global_max[0] = global_max[0].max(tmax[0]);
+                            global_max[1] = global_max[1].max(tmax[1]);
+                            global_max[2] = global_max[2].max(tmax[2]);
+                        } else {
+                            global_finite = false;
+                            tmin = [0.0; 3];
+                            tmax = [0.0; 3];
+                        }
+                        if has_normal {
+                            tflags |= TILE_FLAG_HAS_NORMAL;
+                        }
+                        if has_mirrored {
+                            tflags |= TILE_FLAG_HAS_MIRRORED;
+                        }
+                        tiles.push(InstTileGpu {
+                            bmin: tmin,
+                            flags: tflags,
+                            bmax: tmax,
+                            count: u32::try_from(chunk.len()).unwrap_or(0),
+                        });
                     }
-                    if has_normal {
-                        tflags |= TILE_FLAG_HAS_NORMAL;
-                    }
-                    if has_mirrored {
-                        tflags |= TILE_FLAG_HAS_MIRRORED;
-                    }
-                    tiles.push(InstTileGpu {
-                        bmin: tmin,
-                        flags: tflags,
-                        bmax: tmax,
-                        count: u32::try_from(chunk.len()).unwrap_or(0),
-                    });
                 }
 
-                // Compute linear-index covariance across tiles (primary progression axis, e.g. +Y
-                // for row-major grids) and wrap-safe normalized adjacent-step mean (lane axis, +X).
-                let t_len = tiles.len();
-                if t_len >= 2 {
-                    let denom = (t_len - 1) as f64;
-                    let mut cov = [0.0_f64; 3];
-                    for (ti, tile) in tiles.iter().enumerate() {
-                        if (tile.flags & TILE_FLAG_FINITE) != 0 {
-                            let w = (ti as f64 / denom) * 2.0 - 1.0;
-                            cov[0] += w * 0.5 * (f64::from(tile.bmin[0]) + f64::from(tile.bmax[0]));
-                            cov[1] += w * 0.5 * (f64::from(tile.bmin[1]) + f64::from(tile.bmax[1]));
-                            cov[2] += w * 0.5 * (f64::from(tile.bmin[2]) + f64::from(tile.bmax[2]));
-                        }
-                    }
-                    let ax = [cov[0] as f32, cov[1] as f32, cov[2] as f32];
-                    if ax.into_iter().all(f32::is_finite) {
-                        self.tile_axis = Some(ax);
-                    }
-                }
-                let sample_step = (insts.len() / 512).max(1);
-                let mut lane_sum = [0.0_f64; 3];
-                let mut k = 0usize;
-                while k + 1 < insts.len() {
-                    if let (Some(a), Some(b)) = (insts.get(k), insts.get(k + 1)) {
-                        let dx = f64::from(b.offset[0]) - f64::from(a.offset[0]);
-                        let dy = f64::from(b.offset[1]) - f64::from(a.offset[1]);
-                        let dz = f64::from(b.offset[2]) - f64::from(a.offset[2]);
-                        let len = (dx * dx + dy * dy + dz * dz).sqrt();
-                        if len.is_finite() && len > 1e-6 {
-                            let inv = 1.0 / len;
-                            lane_sum[0] += dx * inv;
-                            lane_sum[1] += dy * inv;
-                            lane_sum[2] += dz * inv;
-                        }
-                    }
-                    k = k.saturating_add(sample_step);
-                }
-                let lax = [lane_sum[0] as f32, lane_sum[1] as f32, lane_sum[2] as f32];
-                if lax.into_iter().all(f32::is_finite) {
-                    self.lane_axis = Some(lax);
-                }
-
-                self.tile_count = u32::try_from(tiles.len()).unwrap_or(0);
                 self.color_inst_buf = Some(ctx.device.create_buffer_init(
                     &wgpu::util::BufferInitDescriptor {
                         label: Some("iletki-3d instances color storage"),
@@ -2325,13 +2345,63 @@ impl<W> ViewportLayer<W> for InstancedMesh3DLayer {
                         usage: wgpu::BufferUsages::STORAGE,
                     },
                 ));
-                self.tile_bounds_buf = Some(ctx.device.create_buffer_init(
-                    &wgpu::util::BufferInitDescriptor {
-                        label: Some("iletki-3d instances tile bounds"),
-                        contents: bytemuck::cast_slice(&tiles),
-                        usage: wgpu::BufferUsages::STORAGE,
-                    },
-                ));
+                if build_cull_tiles {
+                    // Compute linear-index covariance across tiles (primary progression axis, e.g. +Y
+                    // for row-major grids) and wrap-safe normalized adjacent-step mean (lane axis, +X).
+                    let t_len = tiles.len();
+                    if t_len >= 2 {
+                        let denom = (t_len - 1) as f64;
+                        let mut cov = [0.0_f64; 3];
+                        for (ti, tile) in tiles.iter().enumerate() {
+                            if (tile.flags & TILE_FLAG_FINITE) != 0 {
+                                let w = (ti as f64 / denom) * 2.0 - 1.0;
+                                cov[0] +=
+                                    w * 0.5 * (f64::from(tile.bmin[0]) + f64::from(tile.bmax[0]));
+                                cov[1] +=
+                                    w * 0.5 * (f64::from(tile.bmin[1]) + f64::from(tile.bmax[1]));
+                                cov[2] +=
+                                    w * 0.5 * (f64::from(tile.bmin[2]) + f64::from(tile.bmax[2]));
+                            }
+                        }
+                        let ax = [cov[0] as f32, cov[1] as f32, cov[2] as f32];
+                        if ax.into_iter().all(f32::is_finite) {
+                            self.tile_axis = Some(ax);
+                        }
+                    }
+                    let sample_step = (insts.len() / 512).max(1);
+                    let mut lane_sum = [0.0_f64; 3];
+                    let mut k = 0usize;
+                    while k + 1 < insts.len() {
+                        if let (Some(a), Some(b)) = (insts.get(k), insts.get(k + 1)) {
+                            let dx = f64::from(b.offset[0]) - f64::from(a.offset[0]);
+                            let dy = f64::from(b.offset[1]) - f64::from(a.offset[1]);
+                            let dz = f64::from(b.offset[2]) - f64::from(a.offset[2]);
+                            let len = (dx * dx + dy * dy + dz * dz).sqrt();
+                            if len.is_finite() && len > 1e-6 {
+                                let inv = 1.0 / len;
+                                lane_sum[0] += dx * inv;
+                                lane_sum[1] += dy * inv;
+                                lane_sum[2] += dz * inv;
+                            }
+                        }
+                        k = k.saturating_add(sample_step);
+                    }
+                    let lax = [lane_sum[0] as f32, lane_sum[1] as f32, lane_sum[2] as f32];
+                    if lax.into_iter().all(f32::is_finite) {
+                        self.lane_axis = Some(lax);
+                    }
+
+                    self.tile_count = u32::try_from(tiles.len()).unwrap_or(0);
+                    self.tile_bounds_buf = Some(ctx.device.create_buffer_init(
+                        &wgpu::util::BufferInitDescriptor {
+                            label: Some("iletki-3d instances tile bounds"),
+                            contents: bytemuck::cast_slice(&tiles),
+                            usage: wgpu::BufferUsages::STORAGE,
+                        },
+                    ));
+                } else {
+                    global_finite = false;
+                }
             } else {
                 for inst in &insts {
                     if inst.color[3] < 255 {
@@ -2443,14 +2513,11 @@ impl<W> ViewportLayer<W> for InstancedMesh3DLayer {
             ctx.queue
                 .write_buffer(&binding.buf, 0, bytemuck::bytes_of(&batch_u));
 
-            if can_gpu_cull
-                && let (Some(st), Some(cbuf), Some(pbuf), Some(tbuf)) = (
-                    p.storage.as_ref(),
-                    self.color_inst_buf.as_ref(),
-                    self.pick_inst_buf.as_ref(),
-                    self.tile_bounds_buf.as_ref(),
-                )
-            {
+            if let (Some(st), Some(cbuf), Some(pbuf)) = (
+                p.storage.as_ref(),
+                self.color_inst_buf.as_ref(),
+                self.pick_inst_buf.as_ref(),
+            ) {
                 let need_color_bg = binding
                     .color_storage_bg
                     .as_ref()
@@ -2497,7 +2564,18 @@ impl<W> ViewportLayer<W> for InstancedMesh3DLayer {
                     });
                     binding.pick_storage_bg = Some((self.instance_generation, pbg));
                 }
+            } else {
+                binding.color_storage_bg = None;
+                binding.pick_storage_bg = None;
+            }
 
+            if can_gpu_cull
+                && let (Some(st), Some(cbuf), Some(tbuf)) = (
+                    p.storage.as_ref(),
+                    self.color_inst_buf.as_ref(),
+                    self.tile_bounds_buf.as_ref(),
+                )
+            {
                 let split_mirrored = picking.is_none()
                     && self.closed_solid
                     && !has_clip_planes
@@ -2651,6 +2729,33 @@ impl<W> ViewportLayer<W> for InstancedMesh3DLayer {
                     self.draw_indirect_color(pass, vbuf, st, binding);
                     return;
                 }
+                let has_clips = binding.color_has_clips;
+                if let (Some(st), Some((_, storage_bg))) =
+                    (p.storage.as_ref(), &binding.color_storage_bg)
+                {
+                    let variants = if self.all_opaque {
+                        &st.opaque_direct
+                    } else {
+                        &st.blended_direct
+                    };
+                    let lit = variants.select(
+                        has_clips,
+                        binding.use_antialiased_section,
+                        self.closed_solid,
+                        self.normal_count,
+                        self.mirrored_count,
+                    );
+                    pass.set_pipeline(lit);
+                    pass.set_bind_group(1, storage_bg, &[]);
+                    pass.set_vertex_buffer(0, vbuf.slice(..));
+                    if let Some(idx_buf) = &self.index_buf {
+                        pass.set_index_buffer(idx_buf.slice(..), self.index_format);
+                        pass.draw_indexed(0..self.index_count, 0, 0..self.instance_count);
+                    } else {
+                        pass.draw(0..self.vertex_count, 0..self.instance_count);
+                    }
+                    return;
+                }
                 let Some(ibuf) = &self.instance_buf else {
                     return;
                 };
@@ -2659,24 +2764,13 @@ impl<W> ViewportLayer<W> for InstancedMesh3DLayer {
                 } else {
                     &p.blended
                 };
-                let has_clips = binding.color_has_clips;
-                let lit = if has_clips {
-                    variants
-                        .section_lit
-                        .as_ref()
-                        .filter(|_| binding.use_antialiased_section)
-                        .unwrap_or(&variants.lit)
-                } else if self.closed_solid {
-                    if self.mirrored_count == 0 {
-                        &variants.lit_cull_back
-                    } else if self.normal_count == 0 {
-                        &variants.lit_cull_front
-                    } else {
-                        &variants.lit_unclipped
-                    }
-                } else {
-                    &variants.lit_unclipped
-                };
+                let lit = variants.select(
+                    has_clips,
+                    binding.use_antialiased_section,
+                    self.closed_solid,
+                    self.normal_count,
+                    self.mirrored_count,
+                );
                 pass.set_pipeline(lit);
                 pass.set_bind_group(1, &binding.bg, &[]);
                 pass.set_vertex_buffer(0, vbuf.slice(..));
