@@ -1,7 +1,41 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
 
+### New crates and features
+
+- Add `iletki-kit` (`kit`, `kit-viewcube`, `kit-snap`, `kit-annotations` features on `iletki`):
+  interactive ViewCube overlay, `f64` CAD object snapping (OSNAP) with single-pass `PickDisk`
+  acceleration, and screen-space/world-anchored SDF annotations and dimensioning.
+- Add `iletki-points` (`points` feature on `iletki`): `f64`-anchored chunked spatial octree
+  `PointCloud3DLayer` with GPU leaf culling, continuous screen-space LOD, 1D scientific colormap
+  LUTs, opt-in Eye-Dome Lighting (EDL), and 64-bit GPU point picking.
+- Add `iletki-pbr` (`pbr` feature on `iletki`): opt-in Metallic-Roughness Cook-Torrance GGX
+  `PbrScene3DLayer` with optional UV/tangent/texture streams, 3-cascade camera-relative
+  Directional Cascaded Shadow Maps (CSM), GPU occlusion culling, and 64-bit picking.
+- Add `iletki-io` (`io` feature on `iletki`): zero-dependency, GPU-free pure-Rust STL, OBJ,
+  glTF 2.0/GLB, and LAS 1.0–1.4 loaders with optional `threaded` parallel decoding.
+- Add shared procedural studio IBL and tone mapping in `iletki-wgpu` (`EnvironmentPreset`,
+  `ToneMap::{AgX, Aces, PbrNeutral, Linear}`, `TONEMAP_WGSL`, `STUDIO_IBL_WGSL`), shared by both
+  `iletki-pbr` and `iletki-3d`.
+- Add `iletki-2d` analytic anti-aliased strokes, Bezier curves, dashed styles, holed polygons,
+  and CAD hatch fills.
+
+### 3D rendering, visual quality, and scene APIs
+
+- Add deduplicated prototype instancing on `Scene3DLayer`: `register_prototype`,
+  `insert_instance`, `remove_prototype`, and `prototype_count` share one GPU geometry page across
+  thousands of instances with full GPU occlusion culling, wide/hidden edges, sections, picking,
+  marquee selection, and shared CPU-BVH support.
+- Add opt-in procedural studio IBL and tone mapping on `Scene3DLayer` (`set_studio_ibl` with
+  `StudioIblConfig`), disabled by default with zero shader or VRAM cost on the default path.
+- Add selectable transparency modes on `Scene3DLayer` (`TransparencyMode::{SortedAlpha, Wboit}`,
+  defaulting to depth-sorted alpha blending in `DrawPhase::Transparent` that preserves opaque
+  depth for GTAO and section caps; WBOIT remains available via `TransparencyMode::Wboit` or
+  `set_oit_enabled(true)`).
+- Add full-resolution depth-only GTAO (`GtaoConfig`), GPU stencil section caps with hatch
+  patterns (`SectionCapConfig`, `SectionCapColors::FromChunk`), visual styles, ghosting, and
+  per-chunk marquee selection preview.
 - Add per-chunk rigid transforms: `Scene3DLayer::set_transform` and `transform` take an
   `iletki_core::RigidTransform3` (rotation, then `f64` translation). The GPU rotates positions
   and normals in the vertex stage, so moving or rotating a chunk uploads no vertices. Culling
@@ -27,35 +61,30 @@
   other layers always cover them; `DrawOrder::Over` layers draw after the scene and its
   post-processing, over every other layer, in the same host and depth buffer. Picking follows
   the same order, in both viewport modes.
-- Add chunk-coloured section caps: `Scene3DLayer::set_section_cap_colors` with
-  `SectionCapColors::FromChunk { weight }` mixes the cut chunk's face colour (vertex or palette)
-  into each cap pixel, so sections are coloured by part. Palette recolouring updates the caps.
-- Add wide mesh edges: `Scene3DLayer::set_edge_style` takes an `EdgeStyle { width_px,
-  antialiased }`. Edges other than 1 px wide draw as screen-space quads with round ends and
-  analytic coverage, pulled from the existing edge buffers, on every render path including GPU
-  culling, and are cut by sections. While edges are wide, faces are pushed back by their own
-  slope so they never cover an edge's sides. OpenGL and WebGL2 keep 1 px edges.
-- Add hidden edges: `EdgeStyle::hidden` takes a `HiddenEdgeStyle { color, width_px, dash }`
-  (`EdgeDash` in screen pixels). A second edge pass after the layer's opaque faces draws the
-  parts of edges behind them, so every edge pixel is drawn once, visible or hidden; translucent
-  faces do not hide edges, and sections cut hidden edges too. With GPU occlusion culling, hidden
-  edges are drawn from their own list, culled only by the frustum and sections, after all faces.
-- Add silhouette outlines: `Scene3DLayer::set_silhouette` takes a `SilhouetteConfig { width_px,
-  color, depth_ratio }`. A pass after the scene is resolved draws an antialiased band of that
-  width on the near side of every depth jump of the viewport, around objects against the
-  background or against objects behind them. Picks are unchanged.
-- Add cached ground shadows: `Scene3DLayer::set_ground_shadow` takes a `GroundShadowConfig { up,
-  height, opacity, blur_texels, resolution }`. Visible opaque chunks render top-down into a cached
-  `R8Unorm` mask softened by a two-pass separable Gaussian blur and drawn as an unclipped
-  alpha-blended quad on `dot(p, up) = height` after opaque geometry. The mask is reused across
-  camera orbits, updates automatically when casters change and works on all backends including
-  OpenGL and WebGL2. Picks and colour-frame selection previews are unchanged.
-- Add screen-space contact shadows: `Scene3DLayer::set_contact_shadows` takes a
-  `ContactShadowConfig { strength, max_distance, steps, thickness, bias }`. A `PostSceneResolved`
-  pass marches over resolved scene depth toward `SceneLighting::key_direction` and multiplies
-  directional contact darkening onto surfaces after ambient occlusion. Background pixels and picks
-  are unchanged; backends without sampleable depth (OpenGL, WebGL2) degrade cleanly to a no-op.
-- Existing APIs and default rendering are unchanged.
+- Add wide mesh edges (`EdgeStyle { width_px, antialiased }`) drawn as screen-space quads with
+  compact 16-byte edge vertices and discard-free alpha coverage across all render paths including
+  GPU culling and sections, plus hidden edges (`HiddenEdgeStyle { color, width_px, dash }`)
+  composited via a max-coverage mask pass before visible edges.
+- Add silhouette outlines (`SilhouetteConfig`), cached ground shadows (`GroundShadowConfig`),
+  and screen-space contact shadows (`ContactShadowConfig`).
+
+### Performance and host architecture
+
+- Add two-phase Hi-Z GPU occlusion culling with multi-draw indirect count, 128-triangle spatial
+  cluster normal-cone culling, 4-storage-buffer packed cull bindings (working even on 4-storage
+  downlevel devices), and phase-2 / hidden-edge workgroup compaction.
+- Add `ViewportHost::recommended_limits` and `ViewportHost::set_pipeline_cache` /
+  `ViewportConfig::pipeline_cache` wired across all layer pipelines, plus lazy pipeline
+  compilation and optional `threaded` parallel zero-copy geometry packing for sub-second cold
+  starts on multi-million-triangle scenes.
+- Split scene shading revisions from geometry/camera revisions and isolate per-viewport caches
+  so multi-view editors and `OnDemand` redraws avoid redundant uploads, Hi-Z rebuilds, and
+  shadow re-renders.
+- Accelerate `iletki-core` BVH builds, raycasts, and `PickDisk` queries; unify GPU pick readback
+  staging and reuse decode buffers.
+- Existing APIs and default rendering remain compatible where preserved; `Scene3DLayer`'s
+  default transparency mode is now `TransparencyMode::SortedAlpha` (opt into
+  `TransparencyMode::Wboit` or `set_oit_enabled(true)` for weighted blended OIT).
 
 ## 0.1.1
 
