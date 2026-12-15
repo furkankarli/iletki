@@ -32,13 +32,15 @@ var<uniform> wide_params: WideEdgeParams;
 struct WideEdgeOut {
     @builtin(position) clip_pos: vec4<f32>,
     @location(0) color: vec4<f32>,
-    // Pixel coordinates along and across the segment, and the segment length in pixels.
-    @location(1) @interpolate(linear) local: vec3<f32>,
+    // Screen-space pixel coordinates (`along`, `across`, `len`) pre-multiplied by `clip_pos.w` so
+    // standard perspective interpolation + `* frag_pos.w` recovers exact screen-linear coordinates
+    // even across frustum clipping without relying on driver `@interpolate(linear)` clip paths.
+    @location(1) local_w: vec3<f32>,
 };
 
 struct WideHiddenOut {
     @builtin(position) clip_pos: vec4<f32>,
-    @location(0) @interpolate(linear) local: vec3<f32>,
+    @location(0) local_w: vec3<f32>,
 };
 
 fn wide_unpack_position(v: vec4<u32>) -> vec3<f32> {
@@ -65,24 +67,40 @@ fn wide_offscreen() -> WideEdgeOut {
     var out: WideEdgeOut;
     out.clip_pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
     out.color = vec4<f32>(0.0);
-    out.local = vec3<f32>(0.0);
+    out.local_w = vec3<f32>(0.0);
     return out;
 }
 
 fn wide_hidden_offscreen() -> WideHiddenOut {
     var out: WideHiddenOut;
     out.clip_pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
-    out.local = vec3<f32>(0.0);
+    out.local_w = vec3<f32>(0.0);
     return out;
 }
 
 struct WideQuadGeom {
     clip_pos: vec4<f32>,
-    local: vec3<f32>,
+    local_w: vec3<f32>,
     // Homogeneous parameter along the quad in [0, 1] for perspective-interpolated attributes.
     u: f32,
     valid: bool,
 };
+
+fn wide_is_finite(v: f32) -> bool {
+    // An all-ones exponent denotes NaN or infinity, regardless of the sign bit.
+    return (bitcast<u32>(v) & 0x7f800000u) != 0x7f800000u;
+}
+
+fn wide_is_finite3(v: vec3<f32>) -> bool {
+    return wide_is_finite(v.x) && wide_is_finite(v.y) && wide_is_finite(v.z);
+}
+
+fn wide_is_finite4(v: vec4<f32>) -> bool {
+    return wide_is_finite(v.x)
+        && wide_is_finite(v.y)
+        && wide_is_finite(v.z)
+        && wide_is_finite(v.w);
+}
 
 // Expands the segment `pa_local`..`pb_local` under `placement` into corner
 // `vertex_index & 3u` of its screen-space quad, `width_px` logical pixels wide.
@@ -97,7 +115,10 @@ fn wide_quad_geom(
     var g: WideQuadGeom;
     g.valid = false;
     let half_vp = iletki_camera.viewport_px * 0.5;
-    if (half_vp.x <= 0.0 || half_vp.y <= 0.0) {
+    if (!(half_vp.x > 0.0 && half_vp.y > 0.0 && wide_is_finite(half_vp.x) && wide_is_finite(half_vp.y))) {
+        return g;
+    }
+    if (!wide_is_finite3(pa_local) || !wide_is_finite3(pb_local)) {
         return g;
     }
     let corner = wide_corner(vertex_index);
@@ -105,26 +126,40 @@ fn wide_quad_geom(
     var pb = object_position(placement, pb_local);
     var ca = iletki_project_3d(pa);
     var cb = iletki_project_3d(pb);
+    if (!wide_is_finite4(ca) || !wide_is_finite4(cb)) {
+        return g;
+    }
     // Keep the part in front of the near plane (Reversed-Z: `z <= w`).
     let da = ca.w - ca.z;
     let db = cb.w - cb.z;
+    if (!wide_is_finite(da) || !wide_is_finite(db)) {
+        return g;
+    }
     if (da < 0.0 && db < 0.0) {
         return g;
     }
     if (da < 0.0) {
-        let t = da / (da - db);
+        let denom = da - db;
+        if (!(denom != 0.0 && wide_is_finite(denom))) {
+            return g;
+        }
+        let t = da / denom;
         ca = mix(ca, cb, t);
         if (apply_clip_planes) {
             pa = mix(pa, pb, t);
         }
     } else if (db < 0.0) {
-        let t = db / (db - da);
+        let denom = db - da;
+        if (!(denom != 0.0 && wide_is_finite(denom))) {
+            return g;
+        }
+        let t = db / denom;
         cb = mix(cb, ca, t);
         if (apply_clip_planes) {
             pb = mix(pb, pa, t);
         }
     }
-    if (ca.w <= 0.0 || cb.w <= 0.0) {
+    if (!(ca.w > 0.0 && cb.w > 0.0 && wide_is_finite4(ca) && wide_is_finite4(cb))) {
         return g;
     }
     // Tiny precision-safe pull-in; faces are already pushed back by `face_bias` so buried
@@ -138,13 +173,13 @@ fn wide_quad_geom(
     let sb = cb.xy / cb.w * half_vp;
     let delta = sb - sa;
     let len = length(delta);
-    if (len <= 1e-6) {
+    if (!(len > 1e-6 && wide_is_finite(len))) {
         return g;
     }
     let dir = delta / len;
     let normal = vec2<f32>(-dir.y, dir.x);
     let raw_w = max(width_px * iletki_camera.dpi_scale, 0.0);
-    if (raw_w <= 0.0) {
+    if (!(raw_w > 0.0 && wide_is_finite(raw_w))) {
         return g;
     }
     let draw_w = max(raw_w, 1.0);
@@ -193,10 +228,13 @@ fn wide_quad_geom(
         let v0 = vec4<f32>(ca.xy + off0 / half_vp * ca.w, ca.zw);
         let v1 = vec4<f32>(cb.xy + off1 / half_vp * cb.w, cb.zw);
         g.clip_pos = mix(v0, v1, u);
-        // `local` uses `@interpolate(linear)` (screen-space), so evaluate at screen fraction `s`.
-        let denom_w = (1.0 - u) * ca.w + u * cb.w;
-        let s = select(u, (u * cb.w) / denom_w, denom_w > 0.0);
-        g.local = vec3<f32>(mix(-reach, len + reach, s), corner.y * reach, len);
+        // Pre-multiply by `w` so standard perspective interpolation + `* frag_pos.w` recovers
+        // exact screen-linear `local`: `mix(a * ca.w, b * cb.w, u) / mix(ca.w, cb.w, u) == mix(a, b, s)`.
+        g.local_w = vec3<f32>(
+            mix(-reach * ca.w, (len + reach) * cb.w, u),
+            corner.y * reach * g.clip_pos.w,
+            len * g.clip_pos.w,
+        );
         g.u = u;
     } else {
         let along = select(-reach, reach, at_end);
@@ -204,10 +242,10 @@ fn wide_quad_geom(
         var clip = select(ca, cb, at_end);
         clip = vec4<f32>(clip.xy + offset / half_vp * clip.w, clip.zw);
         g.clip_pos = clip;
-        g.local = vec3<f32>(select(-reach, len + reach, at_end), corner.y * reach, len);
+        g.local_w = vec3<f32>(select(-reach, len + reach, at_end), corner.y * reach, len) * clip.w;
         g.u = select(0.0, 1.0, at_end);
     }
-    g.valid = true;
+    g.valid = wide_is_finite4(g.clip_pos) && wide_is_finite3(g.local_w);
     return g;
 }
 
@@ -242,7 +280,7 @@ fn wide_edge_vertex(
     var out: WideEdgeOut;
     out.clip_pos = g.clip_pos;
     out.color = object_color(placement, raw_color);
-    out.local = g.local;
+    out.local_w = g.local_w;
     return out;
 }
 
@@ -268,14 +306,14 @@ fn wide_hidden_vertex(
     }
     var out: WideHiddenOut;
     out.clip_pos = g.clip_pos;
-    out.local = g.local;
+    out.local_w = g.local_w;
     return out;
 }
 
 // Coverage of the wide edge `width_px` logical pixels wide around the segment, at this fragment.
 fn wide_edge_coverage(local: vec3<f32>, width_px: f32) -> f32 {
     let raw_w = max(width_px * iletki_camera.dpi_scale, 0.0);
-    if (raw_w <= 0.0) {
+    if (!(raw_w > 0.0 && wide_is_finite(raw_w))) {
         return 0.0;
     }
     let subpixel = min(raw_w, 1.0);
@@ -293,7 +331,8 @@ fn wide_edge_coverage(local: vec3<f32>, width_px: f32) -> f32 {
 // an edge bounds never cover its sides.
 @fragment
 fn fs_wide_edge(in: WideEdgeOut) -> @location(0) vec4<f32> {
-    let coverage = wide_edge_coverage(in.local, wide_params.width_px);
+    let local = in.local_w * in.clip_pos.w;
+    let coverage = wide_edge_coverage(local, wide_params.width_px);
     if (coverage <= 0.0) {
         discard;
     }
@@ -310,11 +349,12 @@ fn fs_wide_edge_hard(in: WideEdgeOut) -> @location(0) vec4<f32> {
 // Hidden edges: the style's colour and width, dashed from each segment's start.
 @fragment
 fn fs_wide_hidden(in: WideHiddenOut) -> @location(0) vec4<f32> {
-    var coverage = wide_edge_coverage(in.local, wide_params.hidden_width_px);
+    let local = in.local_w * in.clip_pos.w;
+    var coverage = wide_edge_coverage(local, wide_params.hidden_width_px);
     if (wide_params.dash_px > 0.0) {
         let dash = wide_params.dash_px * iletki_camera.dpi_scale;
         let period = dash + wide_params.gap_px * iletki_camera.dpi_scale;
-        let t = in.local.x - floor(in.local.x / period) * period;
+        let t = local.x - floor(local.x / period) * period;
         coverage = select(0.0, coverage, t < dash);
     }
     if (coverage <= 0.0) {
@@ -328,11 +368,12 @@ fn fs_wide_hidden(in: WideHiddenOut) -> @location(0) vec4<f32> {
 // overlapping occluded edges saturate at single-layer opacity instead of washing out the scene.
 @fragment
 fn fs_wide_hidden_mask(in: WideHiddenOut) -> @location(0) vec4<f32> {
-    var coverage = wide_edge_coverage(in.local, wide_params.hidden_width_px);
+    let local = in.local_w * in.clip_pos.w;
+    var coverage = wide_edge_coverage(local, wide_params.hidden_width_px);
     if (wide_params.dash_px > 0.0) {
         let dash = wide_params.dash_px * iletki_camera.dpi_scale;
         let period = dash + wide_params.gap_px * iletki_camera.dpi_scale;
-        let t = in.local.x - floor(in.local.x / period) * period;
+        let t = local.x - floor(local.x / period) * period;
         coverage = select(0.0, coverage, t < dash);
     }
     if (coverage <= 0.0) {
