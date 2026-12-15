@@ -41,7 +41,7 @@ fn object_color(placement: ObjectUniforms, c: vec4<f32>) -> vec4<f32> {
     if ((placement.flags & OBJECT_PALETTE) != 0u) {
         return iletki_palette_color(c);
     }
-    return c;
+    return round(c * 255.0) * (1.0 / 255.0);
 }
 
 @group(1) @binding(0)

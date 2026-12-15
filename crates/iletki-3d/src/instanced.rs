@@ -46,7 +46,7 @@ var<storage, read> pick_ids: array<vec2<u32>>;
 @vertex
 fn vs_inst_pick_storage(v: VertIn, idx_in: InstIndexIn) -> PickOut {
     let ci = color_insts[idx_in.inst_idx];
-    let pos_rel = v.position * ci.scale_pad.xyz + ci.offset_color.xyz + batch.offset_rel;
+    let pos_rel = v.position * ci.scale + ci.offset + batch.offset_rel;
     var out: PickOut;
     out.clip_pos = iletki_project_3d(pos_rel);
     out.pos_rel = pos_rel;
@@ -57,7 +57,7 @@ fn vs_inst_pick_storage(v: VertIn, idx_in: InstIndexIn) -> PickOut {
 @vertex
 fn vs_inst_pick_direct_storage(v: VertIn, @builtin(instance_index) inst_idx: u32) -> PickOut {
     let ci = color_insts[inst_idx];
-    let pos_rel = v.position * ci.scale_pad.xyz + ci.offset_color.xyz + batch.offset_rel;
+    let pos_rel = v.position * ci.scale + ci.offset + batch.offset_rel;
     var out: PickOut;
     out.clip_pos = iletki_project_3d(pos_rel);
     out.pos_rel = pos_rel;
@@ -163,11 +163,11 @@ fn cull_inst_tile_single(
             visible_indices[u.normal_capacity + wg_bases[1u] + lid.x] = idx;
         } else {
             let ci = color_insts[idx];
-            let scale = ci.scale_pad.xyz;
+            let scale = ci.scale;
             let a = u.proto_min * scale;
             let c = u.proto_max * scale;
-            let bmin = min(a, c) + ci.offset_color.xyz + u.batch_offset_rel;
-            let bmax = max(a, c) + ci.offset_color.xyz + u.batch_offset_rel;
+            let bmin = min(a, c) + ci.offset + u.batch_offset_rel;
+            let bmax = max(a, c) + ci.offset + u.batch_offset_rel;
             if (test_aabb_planes(u, bmin, bmax)) {
                 straddle_emit = true;
                 if ((u.flags & INST_FLAG_SPLIT_MIRRORED) != 0u
@@ -260,11 +260,11 @@ fn cull_inst_phase1(
     var bucket: u32 = 0u;
     if (idx < u.instance_count) {
         let ci = color_insts[idx];
-        let scale = ci.scale_pad.xyz;
+        let scale = ci.scale;
         let a = u.proto_min * scale;
         let c = u.proto_max * scale;
-        let bmin = min(a, c) + ci.offset_color.xyz + u.batch_offset_rel;
-        let bmax = max(a, c) + ci.offset_color.xyz + u.batch_offset_rel;
+        let bmin = min(a, c) + ci.offset + u.batch_offset_rel;
+        let bmax = max(a, c) + ci.offset + u.batch_offset_rel;
         if (!test_aabb_planes(u, bmin, bmax)) {
             vis_state[idx] = 0u;
         } else {
@@ -302,13 +302,13 @@ fn cull_inst_phase2(
         let state = vis_state[idx];
         if ((state & CULL_VIS_PASSED_FS) != 0u) {
             let ci = color_insts[idx];
-            let scale = ci.scale_pad.xyz;
+            let scale = ci.scale;
             var vis = true;
             if ((u.flags & INST_FLAG_BOUNDS_TRUSTED) != 0u) {
                 let a = u.proto_min * scale;
                 let c = u.proto_max * scale;
-                let bmin = min(a, c) + ci.offset_color.xyz + u.batch_offset_rel;
-                let bmax = max(a, c) + ci.offset_color.xyz + u.batch_offset_rel;
+                let bmin = min(a, c) + ci.offset + u.batch_offset_rel;
+                let bmax = max(a, c) + ci.offset + u.batch_offset_rel;
                 if (cull_bounds_finite(bmin, bmax)) {
                     vis = cull_test_hiz_aabb(
                         hiz_tex,
@@ -345,8 +345,10 @@ struct BatchUniforms {
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct ColorInstGpu {
-    offset_color: [f32; 4],
-    scale_pad: [f32; 4],
+    offset: [f32; 3],
+    color: u32,
+    scale: [f32; 3],
+    _pad: u32,
 }
 
 #[repr(C)]
@@ -2230,13 +2232,10 @@ impl<W> ViewportLayer<W> for InstancedMesh3DLayer {
                             }
                         }
                         color_insts.push(ColorInstGpu {
-                            offset_color: [
-                                inst.offset[0],
-                                inst.offset[1],
-                                inst.offset[2],
-                                f32::from_bits(u32::from_le_bytes(inst.color)),
-                            ],
-                            scale_pad: [inst.scale[0], inst.scale[1], inst.scale[2], 0.0],
+                            offset: inst.offset,
+                            color: u32::from_le_bytes(inst.color),
+                            scale: inst.scale,
+                            _pad: 0,
                         });
                         pick_insts.push(inst.pick_id);
                     }

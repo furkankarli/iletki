@@ -35,7 +35,7 @@ struct SceneLighting {
 var<uniform> scene_lighting: SceneLighting;
 
 @group(3) @binding(1)
-var scene_palette: texture_2d<f32>;
+var scene_palette: texture_2d<u32>;
 
 fn iletki_lighting_is_custom() -> bool {
     return scene_lighting.params.x != 0u;
@@ -58,5 +58,6 @@ fn iletki_palette_color(c: vec4<f32>) -> vec4<f32> {
         // Out-of-range indices draw opaque mid grey.
         return vec4<f32>(128.0 / 255.0, 128.0 / 255.0, 128.0 / 255.0, 1.0);
     }
-    return textureLoad(scene_palette, vec2<u32>(index % width, index / width), 0);
+    return vec4<f32>(textureLoad(scene_palette, vec2<u32>(index % width, index / width), 0))
+        * (1.0 / 255.0);
 }

@@ -21,8 +21,10 @@ const TILE_INSIDE_NORMAL: u32 = 2u;
 const TILE_INSIDE_MIRRORED: u32 = 3u;
 
 struct ColorInstGpu {
-    offset_color: vec4<f32>,
-    scale_pad: vec4<f32>,
+    offset: vec3<f32>,
+    color: u32,
+    scale: vec3<f32>,
+    _pad: u32,
 };
 
 struct InstTileGpu {

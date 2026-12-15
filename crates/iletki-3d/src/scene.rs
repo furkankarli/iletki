@@ -3747,7 +3747,8 @@ impl Scene3DLayer {
             } else {
                 self.has_direct_faces || self.has_packed_faces || self.has_repeated_faces
             };
-            let need_packed = !use_storage && has_packed && self.has_packed_faces;
+            let need_packed =
+                !use_storage && has_packed && (self.has_packed_faces || self.has_repeated_faces);
             let need_storage = use_storage && self.has_packed_faces;
             let need_storage_rep = use_storage && self.has_repeated_faces;
             cap_pl.ensure_stencils(

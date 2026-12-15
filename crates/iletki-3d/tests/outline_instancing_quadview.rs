@@ -797,7 +797,7 @@ fn instanced_gpu_cull_and_hiz_match_direct_reference_pixels_and_pick() {
                 .iter()
                 .zip(img_cull.pixels.as_chunks::<4>().0.iter())
                 .enumerate()
-                .filter(|(_, (a, b))| a.iter().zip(b.iter()).any(|(&x, &y)| x.abs_diff(y) > 1))
+                .filter(|(_, (a, b))| a != b)
                 .collect();
             assert_eq!(
                 diffs.len(),

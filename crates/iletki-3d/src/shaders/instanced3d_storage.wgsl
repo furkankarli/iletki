@@ -3,8 +3,10 @@
 // Uses 16-byte aligned 32-byte `ColorInstGpu` records (2x vec4 loads, zero pick_id traffic).
 
 struct ColorInstGpu {
-    offset_color: vec4<f32>,
-    scale_pad: vec4<f32>,
+    offset: vec3<f32>,
+    color: u32,
+    scale: vec3<f32>,
+    _pad: u32,
 };
 
 @group(1) @binding(1)
@@ -17,9 +19,9 @@ struct InstIndexIn {
 fn load_instance(idx: u32) -> InstIn {
     let ci = color_insts[idx];
     return InstIn(
-        ci.offset_color.xyz,
-        ci.scale_pad.xyz,
-        bitcast<u32>(ci.offset_color.w),
+        ci.offset,
+        ci.scale,
+        ci.color,
         vec2<u32>(0u, 0u),
     );
 }
