@@ -501,7 +501,10 @@ impl ModePipelines {
             bind_group_layouts: &[Some(shadow_cascade_layout), Some(obj_layout)],
             immediate_size: 0,
         });
+        // wgpu-hal 30's DX12 count-based indirect draws leave the shader's first-instance
+        // constant at zero. Use the page's vertex slots for indirect shadows there, too.
         let supports_shadow_instanced = is_storage
+            && device.adapter_info().backend != wgpu::Backend::Dx12
             && device
                 .features()
                 .contains(wgpu::Features::INDIRECT_FIRST_INSTANCE);

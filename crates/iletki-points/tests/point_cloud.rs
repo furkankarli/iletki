@@ -25,6 +25,7 @@ fn create_headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
     Some(
         block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("iletki-points test device"),
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
             required_features,
             ..wgpu::DeviceDescriptor::default()
         }))
@@ -353,6 +354,7 @@ fn point_and_edl_passes_report_gpu_timings_without_changing_the_image() {
     }
     let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("iletki-points profiling test device"),
+        memory_hints: wgpu::MemoryHints::MemoryUsage,
         required_features: timing,
         ..wgpu::DeviceDescriptor::default()
     }))
@@ -432,6 +434,7 @@ fn circle_and_square_gpu_cull_and_ortho_edl_resize_work_cleanly() {
         | wgpu::Features::DEPTH32FLOAT_STENCIL8;
     let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("iletki-points p4 regression device"),
+        memory_hints: wgpu::MemoryHints::MemoryUsage,
         required_features: adapter.features() & wanted,
         required_limits: adapter.limits(),
         ..wgpu::DeviceDescriptor::default()
@@ -532,15 +535,30 @@ fn circle_and_square_gpu_cull_and_ortho_edl_resize_work_cleanly() {
         let edl_img = render(&mut host, &mut layer);
         assert_eq!(base_img.pixel(3, 3), edl_img.pixel(3, 3));
         if !is_gl {
+            let hooks = ViewportLayer::<()>::pass_hooks(&layer, host.id());
+            assert!(
+                hooks.contains(iletki_wgpu::PassHookStage::PostSceneResolved),
+                "msaa={msaa} fmt={fmt:?}: missing EDL pass"
+            );
             let mut max_drop = 0i32;
             for x in 90..115 {
                 let b = base_img.pixel(x, 70).unwrap();
                 let e = edl_img.pixel(x, 70).unwrap();
                 max_drop = max_drop.max(i32::from(b[0]) - i32::from(e[0]));
             }
+            // Compare against the same depth step with direct draws. Equal base colours
+            // alone cannot reveal a missing foreground when both walls use the same tint.
+            layer.set_gpu_culling_enabled(false);
+            let direct_edl = render(&mut host, &mut layer);
+            layer.set_gpu_culling_enabled(true);
             assert!(
                 max_drop > 20,
-                "msaa={msaa} fmt={fmt:?}: Ortho3D EDL must darken depth step (max_drop={max_drop})"
+                "msaa={msaa} fmt={fmt:?}: Ortho3D EDL must darken depth step (max_drop={max_drop}, hooks={hooks:?}, matches direct EDL={})",
+                direct_edl.pixels == edl_img.pixels
+            );
+            assert!(
+                direct_edl.pixels == edl_img.pixels,
+                "msaa={msaa} fmt={fmt:?}: EDL differs between GPU and CPU culling"
             );
         }
 

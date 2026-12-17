@@ -378,12 +378,12 @@ fn pbr_csm_shadows_cast_clear_shadow_at_utm_and_zero_tax_when_disabled() {
 }
 
 #[allow(clippy::expect_used)]
-fn create_headless_device_with_mdi() -> Option<(wgpu::Device, wgpu::Queue)> {
+fn create_headless_device_with_mdi(first_instance: bool) -> Option<(wgpu::Device, wgpu::Queue)> {
     let adapter = headless_adapter()?;
-    let required_features = adapter.features()
-        & (wgpu::Features::DEPTH32FLOAT_STENCIL8
-            | wgpu::Features::MULTI_DRAW_INDIRECT_COUNT
-            | wgpu::Features::INDIRECT_FIRST_INSTANCE);
+    let mut wanted =
+        wgpu::Features::DEPTH32FLOAT_STENCIL8 | wgpu::Features::MULTI_DRAW_INDIRECT_COUNT;
+    wanted.set(wgpu::Features::INDIRECT_FIRST_INSTANCE, first_instance);
+    let required_features = adapter.features() & wanted;
     Some(
         block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("iletki-pbr mdi test device"),
@@ -396,10 +396,70 @@ fn create_headless_device_with_mdi() -> Option<(wgpu::Device, wgpu::Queue)> {
 
 #[test]
 fn pbr_gpu_cull_hiz_and_csm_match_direct_reference_with_zero_wrong_culls() {
-    let Some((device, queue)) = create_headless_device_with_mdi() else {
+    let Some((device, queue)) = create_headless_device_with_mdi(true) else {
         return;
     };
 
+    check_shadow_culling(device, queue);
+}
+
+#[test]
+fn pbr_csm_uses_vertex_slots_without_indirect_first_instance() {
+    let Some((device, queue)) = create_headless_device_with_mdi(false) else {
+        return;
+    };
+    assert!(
+        !device
+            .features()
+            .contains(wgpu::Features::INDIRECT_FIRST_INSTANCE)
+    );
+    check_shadow_culling(device, queue);
+}
+
+// Keep failures readable even when thousands of pixels differ in an entire cascade.
+#[track_caller]
+fn assert_shadow_image(
+    expected: &iletki_wgpu::RgbaImage,
+    actual: &iletki_wgpu::RgbaImage,
+    case: &str,
+) {
+    let size = (expected.width, expected.height);
+    assert_eq!((actual.width, actual.height), size, "{case}");
+    assert!(size.0 > 0 && size.1 > 0, "{case}: empty image");
+    assert_eq!(
+        expected.pixels.len() as u128,
+        u128::from(size.0) * u128::from(size.1) * 4,
+        "{case}"
+    );
+    assert_eq!(actual.pixels.len(), expected.pixels.len(), "{case}");
+    let mut diff_px = 0usize;
+    let mut max_diff = 0u8;
+    let mut first = None;
+    let width = size.0 as usize;
+    for (i, (a, b)) in expected
+        .pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(actual.pixels.as_chunks::<4>().0.iter())
+        .enumerate()
+    {
+        if a != b {
+            first.get_or_insert((i % width, i / width, a, b));
+            diff_px += 1;
+            for (ca, cb) in a.iter().zip(b) {
+                max_diff = max_diff.max(ca.abs_diff(*cb));
+            }
+        }
+    }
+    assert_eq!(
+        diff_px, 0,
+        "{case}: {diff_px} px, max_diff={max_diff}, first (x,y,expected,actual)={first:?}"
+    );
+}
+
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+fn check_shadow_culling(device: wgpu::Device, queue: wgpu::Queue) {
     let build_scene = |gpu_cull: bool| -> PbrScene3DLayer {
         let mut layer = PbrScene3DLayer::new(11);
         layer.set_backface_culling(true);
@@ -519,26 +579,21 @@ fn pbr_gpu_cull_hiz_and_csm_match_direct_reference_with_zero_wrong_culls() {
 
         let img_gpu = render(&mut gpu_host, &mut gpu_layer);
         let img_ref = render(&mut ref_host, &mut ref_layer);
-
-        let mut diff_px = 0usize;
-        let mut max_ch_diff = 0u8;
-        for (a, b) in img_gpu
-            .pixels
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(img_ref.pixels.as_chunks::<4>().0)
-        {
-            if a != b {
-                diff_px += 1;
-                for (ca, cb) in a.iter().zip(b) {
-                    max_ch_diff = max_ch_diff.max(ca.abs_diff(*cb));
-                }
-            }
+        if iletki_wgpu::cull::supports_indirect_count_cull(&device, 4) {
+            assert!(ViewportLayer::<()>::uses_gpu_culling(
+                &gpu_layer,
+                gpu_host.id()
+            ));
         }
-        assert_eq!(
-            diff_px, 0,
-            "frame {frame_idx} (clipped={clipped}): GPU Hi-Z + CSM cull diverged from reference ({diff_px} px, max_diff={max_ch_diff})"
+        assert!(!ViewportLayer::<()>::uses_gpu_culling(
+            &ref_layer,
+            ref_host.id()
+        ));
+
+        assert_shadow_image(
+            &img_ref,
+            &img_gpu,
+            &format!("frame {frame_idx} (clipped={clipped}): GPU Hi-Z + CSM cull"),
         );
     }
 
@@ -804,7 +859,7 @@ fn csm_shadow_pass_reports_gpu_timing_without_changing_the_image() {
 
 #[test]
 fn pbr_csm_cascade_cache_partial_refresh_invalidation_and_empty_bounds_match_reference() {
-    let Some((device, queue)) = create_headless_device_with_mdi() else {
+    let Some((device, queue)) = create_headless_device_with_mdi(true) else {
         return;
     };
 
@@ -924,9 +979,12 @@ fn pbr_csm_cascade_cache_partial_refresh_invalidation_and_empty_bounds_match_ref
             let mut fresh_host = ViewportHost::new(&device, cfg).unwrap();
             *fresh_host.camera_mut() = cam.clone();
             let img_fresh = render(&mut fresh_host, &mut fresh_layer);
-            assert_eq!(
-                img_mat.pixels, img_fresh.pixels,
-                "gpu_cull={gpu_cull}: material edit with cached CSM diverged from fresh render"
+            assert_shadow_image(
+                &img_fresh,
+                &img_mat,
+                &format!(
+                    "gpu_cull={gpu_cull}: material edit with cached CSM diverged from fresh render"
+                ),
             );
         }
 
@@ -946,9 +1004,12 @@ fn pbr_csm_cascade_cache_partial_refresh_invalidation_and_empty_bounds_match_ref
             let mut fresh_host = ViewportHost::new(&device, cfg).unwrap();
             *fresh_host.camera_mut() = cam.clone();
             let img_fresh = render(&mut fresh_host, &mut fresh_layer);
-            assert_eq!(
-                img_partial.pixels, img_fresh.pixels,
-                "gpu_cull={gpu_cull}: partial CSM cache refresh diverged from fresh render"
+            assert_shadow_image(
+                &img_fresh,
+                &img_partial,
+                &format!(
+                    "gpu_cull={gpu_cull}: partial CSM cache refresh diverged from fresh render"
+                ),
             );
         }
 
@@ -968,9 +1029,12 @@ fn pbr_csm_cascade_cache_partial_refresh_invalidation_and_empty_bounds_match_ref
             let mut fresh_host = ViewportHost::new(&device, cfg).unwrap();
             *fresh_host.camera_mut() = cam.clone();
             let img_fresh = render(&mut fresh_host, &mut fresh_layer);
-            assert_eq!(
-                img_moved.pixels, img_fresh.pixels,
-                "gpu_cull={gpu_cull}: set_origin cache invalidation diverged from fresh render"
+            assert_shadow_image(
+                &img_fresh,
+                &img_moved,
+                &format!(
+                    "gpu_cull={gpu_cull}: set_origin cache invalidation diverged from fresh render"
+                ),
             );
         }
 
@@ -988,9 +1052,10 @@ fn pbr_csm_cascade_cache_partial_refresh_invalidation_and_empty_bounds_match_ref
             let mut fresh_host = ViewportHost::new(&device, cfg).unwrap();
             *fresh_host.camera_mut() = cam.clone();
             let img_fresh = render(&mut fresh_host, &mut fresh_layer);
-            assert_eq!(
-                img_hidden.pixels, img_fresh.pixels,
-                "gpu_cull={gpu_cull}: set_visible(false) cache invalidation diverged"
+            assert_shadow_image(
+                &img_fresh,
+                &img_hidden,
+                &format!("gpu_cull={gpu_cull}: set_visible(false) cache invalidation diverged"),
             );
         }
     }

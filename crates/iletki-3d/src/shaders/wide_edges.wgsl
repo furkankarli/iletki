@@ -32,15 +32,15 @@ var<uniform> wide_params: WideEdgeParams;
 struct WideEdgeOut {
     @builtin(position) clip_pos: vec4<f32>,
     @location(0) color: vec4<f32>,
-    // Screen-space pixel coordinates (`along`, `across`, `len`) pre-multiplied by `clip_pos.w` so
-    // standard perspective interpolation + `* frag_pos.w` recovers exact screen-linear coordinates
-    // even across frustum clipping without relying on driver `@interpolate(linear)` clip paths.
-    @location(1) local_w: vec3<f32>,
+    // Carry both numerator and denominator through the same perspective interpolation.
+    // This keeps pixel widths and dash lengths independent of depth even after clipping,
+    // without relying on the fragment position's reciprocal W on DX12.
+    @location(1) local_w: vec4<f32>,
 };
 
 struct WideHiddenOut {
     @builtin(position) clip_pos: vec4<f32>,
-    @location(0) local_w: vec3<f32>,
+    @location(0) local_w: vec4<f32>,
 };
 
 fn wide_unpack_position(v: vec4<u32>) -> vec3<f32> {
@@ -67,14 +67,14 @@ fn wide_offscreen() -> WideEdgeOut {
     var out: WideEdgeOut;
     out.clip_pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
     out.color = vec4<f32>(0.0);
-    out.local_w = vec3<f32>(0.0);
+    out.local_w = vec4<f32>(0.0, 0.0, 0.0, 1.0);
     return out;
 }
 
 fn wide_hidden_offscreen() -> WideHiddenOut {
     var out: WideHiddenOut;
     out.clip_pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
-    out.local_w = vec3<f32>(0.0);
+    out.local_w = vec4<f32>(0.0, 0.0, 0.0, 1.0);
     return out;
 }
 
@@ -228,7 +228,7 @@ fn wide_quad_geom(
         let v0 = vec4<f32>(ca.xy + off0 / half_vp * ca.w, ca.zw);
         let v1 = vec4<f32>(cb.xy + off1 / half_vp * cb.w, cb.zw);
         g.clip_pos = mix(v0, v1, u);
-        // Pre-multiply by `w` so standard perspective interpolation + `* frag_pos.w` recovers
+        // Pre-multiply by `w` so dividing by the interpolated clip W recovers
         // exact screen-linear `local`: `mix(a * ca.w, b * cb.w, u) / mix(ca.w, cb.w, u) == mix(a, b, s)`.
         g.local_w = vec3<f32>(
             mix(-reach * ca.w, (len + reach) * cb.w, u),
@@ -280,7 +280,7 @@ fn wide_edge_vertex(
     var out: WideEdgeOut;
     out.clip_pos = g.clip_pos;
     out.color = object_color(placement, raw_color);
-    out.local_w = g.local_w;
+    out.local_w = vec4<f32>(g.local_w, g.clip_pos.w);
     return out;
 }
 
@@ -306,7 +306,7 @@ fn wide_hidden_vertex(
     }
     var out: WideHiddenOut;
     out.clip_pos = g.clip_pos;
-    out.local_w = g.local_w;
+    out.local_w = vec4<f32>(g.local_w, g.clip_pos.w);
     return out;
 }
 
@@ -331,7 +331,7 @@ fn wide_edge_coverage(local: vec3<f32>, width_px: f32) -> f32 {
 // an edge bounds never cover its sides.
 @fragment
 fn fs_wide_edge(in: WideEdgeOut) -> @location(0) vec4<f32> {
-    let local = in.local_w * in.clip_pos.w;
+    let local = in.local_w.xyz / in.local_w.w;
     let coverage = wide_edge_coverage(local, wide_params.width_px);
     if (coverage <= 0.0) {
         discard;
@@ -349,7 +349,7 @@ fn fs_wide_edge_hard(in: WideEdgeOut) -> @location(0) vec4<f32> {
 // Hidden edges: the style's colour and width, dashed from each segment's start.
 @fragment
 fn fs_wide_hidden(in: WideHiddenOut) -> @location(0) vec4<f32> {
-    let local = in.local_w * in.clip_pos.w;
+    let local = in.local_w.xyz / in.local_w.w;
     var coverage = wide_edge_coverage(local, wide_params.hidden_width_px);
     if (wide_params.dash_px > 0.0) {
         let dash = wide_params.dash_px * iletki_camera.dpi_scale;
@@ -368,7 +368,7 @@ fn fs_wide_hidden(in: WideHiddenOut) -> @location(0) vec4<f32> {
 // overlapping occluded edges saturate at single-layer opacity instead of washing out the scene.
 @fragment
 fn fs_wide_hidden_mask(in: WideHiddenOut) -> @location(0) vec4<f32> {
-    let local = in.local_w * in.clip_pos.w;
+    let local = in.local_w.xyz / in.local_w.w;
     var coverage = wide_edge_coverage(local, wide_params.hidden_width_px);
     if (wide_params.dash_px > 0.0) {
         let dash = wide_params.dash_px * iletki_camera.dpi_scale;

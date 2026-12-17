@@ -83,7 +83,8 @@ jobs:
         if: failure() && runner.os == 'Windows' && steps.gate.outcome == 'failure'
         run: >-
           cargo test --locked --workspace --all-features --no-fail-fast
-          --test profiling_spans --test wide_edges --test wide_edge_safety --test pbr
+          --test profiling_spans --test prototype_instancing --test scene3d
+          --test wide_edges --test wide_edge_safety --test pbr
           -- --test-threads=1 --nocapture
 
       - name: Test serial CPU implementations and the minimal facade

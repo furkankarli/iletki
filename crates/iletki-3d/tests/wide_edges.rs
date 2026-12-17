@@ -123,6 +123,46 @@ fn top_down(perspective: bool) -> Camera {
 }
 
 #[test]
+fn antialiased_width_is_constant_along_a_receding_edge() {
+    let Some(adapter) = adapter() else {
+        return;
+    };
+    if !wide_capable(&adapter) {
+        return;
+    }
+    let (device, queue) = device_with(&adapter, wgpu::Features::empty());
+    let mut h = host(&device, &adapter, 128, 1);
+    *h.camera_mut() = Camera::perspective_3d(
+        ORIGIN,
+        ORIGIN - Vec3::Z,
+        Vec3::Y,
+        90.0_f64.to_radians(),
+        0.05,
+    );
+    // Both endpoints project to the centre row, at x=16 and x=112. Their clip W
+    // differs by 256x. Every interior column must still integrate to 3.5 pixels.
+    for (left, right) in [(0.5, 128.0), (128.0, 0.5)] {
+        let mut mesh = Mesh3D::at_origin(ORIGIN);
+        mesh.push_edge_line(
+            Vec3::new(-0.75 * left, 0.0, -left),
+            Vec3::new(0.75 * right, 0.0, -right),
+            [255, 0, 0, 255],
+        );
+        let mut scene = Scene3DLayer::new(1);
+        scene.insert(mesh);
+        scene.set_edge_style(EdgeStyle::new(3.5).antialiased(true));
+        let image = render(&device, &queue, &mut h, &mut scene);
+        for x in 20..108 {
+            let width = column_width(&image, x);
+            assert!(
+                (width - 3.5).abs() < 0.05,
+                "depths {left}..{right}, column {x}: expected 3.5 px, got {width}"
+            );
+        }
+    }
+}
+
+#[test]
 fn wide_edges_cover_their_width_in_perspective_and_orthographic() {
     let Some(adapter) = adapter() else {
         return;

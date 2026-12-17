@@ -70,16 +70,29 @@ pub(super) fn adapter(preference: wgpu::PowerPreference) -> Option<wgpu::Adapter
 }
 
 #[track_caller]
-#[allow(clippy::panic)]
+#[allow(clippy::panic, clippy::print_stderr)]
 pub(super) fn device(
     adapter: &wgpu::Adapter,
     desc: &wgpu::DeviceDescriptor<'_>,
 ) -> (wgpu::Device, wgpu::Queue) {
     let _guard = INIT.lock().unwrap_or_else(|err| err.into_inner());
-    wait(adapter.request_device(desc)).unwrap_or_else(|err| {
+    // A parallel test can own two independent devices for GPU/reference parity. Avoid
+    // reserving performance-sized heaps for every small offscreen viewport.
+    let desc = wgpu::DeviceDescriptor {
+        memory_hints: wgpu::MemoryHints::MemoryUsage,
+        ..desc.clone()
+    };
+    let (device, queue) = wait(adapter.request_device(&desc)).unwrap_or_else(|err| {
         panic!(
             "device request {desc:?} failed on {:?}: {err}",
             adapter.get_info()
         )
-    })
+    });
+    let info = adapter.get_info();
+    device.set_device_lost_callback(move |reason, message| {
+        if reason != wgpu::DeviceLostReason::Destroyed {
+            eprintln!("GPU device lost on {info:?} ({reason:?}): {message}");
+        }
+    });
+    (device, queue)
 }
