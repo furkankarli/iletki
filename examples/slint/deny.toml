@@ -39,39 +39,39 @@ unused-allowed-license = "allow"
 
 # The desktop demo qualifies under Slint’s attribution license. See its README.
 [[licenses.exceptions]]
-crate = "slint@=1.19.0"
+crate = "slint@1.19.0"
 allow = ["LicenseRef-Slint-Royalty-free-2.0"]
 
 [[licenses.exceptions]]
-crate = "slint-macros@=1.19.0"
+crate = "slint-macros@1.19.0"
 allow = ["LicenseRef-Slint-Royalty-free-2.0"]
 
 [[licenses.exceptions]]
-crate = "i-slint-backend-selector@=1.19.0"
+crate = "i-slint-backend-selector@1.19.0"
 allow = ["LicenseRef-Slint-Royalty-free-2.0"]
 
 [[licenses.exceptions]]
-crate = "i-slint-backend-winit@=1.19.0"
+crate = "i-slint-backend-winit@1.19.0"
 allow = ["LicenseRef-Slint-Royalty-free-2.0"]
 
 [[licenses.exceptions]]
-crate = "i-slint-common@=1.19.0"
+crate = "i-slint-common@1.19.0"
 allow = ["LicenseRef-Slint-Royalty-free-2.0"]
 
 [[licenses.exceptions]]
-crate = "i-slint-compiler@=1.19.0"
+crate = "i-slint-compiler@1.19.0"
 allow = ["LicenseRef-Slint-Royalty-free-2.0"]
 
 [[licenses.exceptions]]
-crate = "i-slint-core@=1.19.0"
+crate = "i-slint-core@1.19.0"
 allow = ["LicenseRef-Slint-Royalty-free-2.0"]
 
 [[licenses.exceptions]]
-crate = "i-slint-core-macros@=1.19.0"
+crate = "i-slint-core-macros@1.19.0"
 allow = ["LicenseRef-Slint-Royalty-free-2.0"]
 
 [[licenses.exceptions]]
-crate = "i-slint-renderer-femtovg@=1.19.0"
+crate = "i-slint-renderer-femtovg@1.19.0"
 allow = ["LicenseRef-Slint-Royalty-free-2.0"]
 
 [bans]

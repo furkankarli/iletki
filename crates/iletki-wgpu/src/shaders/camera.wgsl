@@ -13,7 +13,8 @@ struct CameraUniforms {
     flags: u32,
     clip_planes: array<vec4<f32>, 6>,
     clip_plane_count: u32,
-    _pad0: u32,
+    // Always 1.0. A runtime value the shader compiler cannot fold (see iletki_to_clip_2d).
+    exact_one: f32,
     _pad1: u32,
     _pad2: u32,
 };
@@ -23,7 +24,12 @@ var<uniform> iletki_camera: CameraUniforms;
 
 // Converts a split hi/lo 2D world coordinate into NDC clip space.
 fn iletki_to_clip_2d(hi: vec2<f32>, lo: vec2<f32>) -> vec2<f32> {
-    return ((hi - iletki_camera.camera_hi) + (lo - iletki_camera.camera_lo)) * iletki_camera.scale_2d;
+    // Metal compiles with fast math by default, which may reassociate
+    // (hi - camera_hi) + (lo - camera_lo) into (hi + lo) - (camera_hi + camera_lo) and lose
+    // the low parts at large coordinates. Multiplying the high difference by a runtime 1.0
+    // keeps it a separate value the compiler cannot merge with the low terms.
+    let d_hi = (hi - iletki_camera.camera_hi) * iletki_camera.exact_one;
+    return (d_hi + (lo - iletki_camera.camera_lo)) * iletki_camera.scale_2d;
 }
 
 // Projects a camera-relative 3D point into Reversed-Z clip space.

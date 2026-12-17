@@ -34,7 +34,7 @@ pub struct CameraUniformsGpu {
     pub clip_planes: [[f32; 4]; MAX_CLIP_PLANES],
     /// Active clip plane count (`0..=6`).
     pub clip_plane_count: u32,
-    /// Padding to 16-byte WGSL uniform alignment.
+    /// `_pad[0]` holds the bits of `1.0_f32` (`exact_one` in WGSL); the rest pad to 16 bytes.
     pub _pad: [u32; 3],
 }
 
@@ -52,7 +52,8 @@ impl From<CameraUniformData> for CameraUniformsGpu {
             flags: d.flags,
             clip_planes: d.clip_planes,
             clip_plane_count: d.clip_plane_count,
-            _pad: d._pad,
+            // `exact_one` in `CAMERA_WGSL`: must stay 1.0 (see `iletki_to_clip_2d`).
+            _pad: [1.0f32.to_bits(), d._pad[1], d._pad[2]],
         }
     }
 }
