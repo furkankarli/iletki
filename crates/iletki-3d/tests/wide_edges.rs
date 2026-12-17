@@ -13,68 +13,25 @@ use iletki_3d::{
 };
 use iletki_core::{Camera, PickId, Plane, Quat, RigidTransform3, Vec3};
 use iletki_wgpu::{RgbaImage, ViewportConfig, ViewportHost, wgpu};
-use std::future::Future;
-use std::pin::Pin;
-use std::task::{Context, Poll, Waker};
-
-fn block_on<F: Future>(fut: F) -> F::Output {
-    let mut cx = Context::from_waker(Waker::noop());
-    let mut boxed: Pin<Box<F>> = Box::pin(fut);
-    loop {
-        if let Poll::Ready(v) = boxed.as_mut().poll(&mut cx) {
-            return v;
-        }
-        std::thread::yield_now();
-    }
-}
-
-static DEVICE_INIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+#[path = "support/image.rs"]
+mod image;
+mod support;
+use image::assert_same_image;
 
 fn adapter() -> Option<wgpu::Adapter> {
-    let _guard = DEVICE_INIT_LOCK
-        .lock()
-        .unwrap_or_else(|err| err.into_inner());
-    let instance =
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-    let options = wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::LowPower,
-        compatible_surface: None,
-        force_fallback_adapter: false,
-        ..wgpu::RequestAdapterOptions::default()
-    };
-    let adapter = block_on(instance.request_adapter(&options))
-        .or_else(|_| {
-            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                force_fallback_adapter: true,
-                ..options
-            }))
-        })
-        .ok();
-    if let Ok(expected) = std::env::var("ILETKI_EXPECT_BACKEND") {
-        let actual = adapter.as_ref().map(|a| a.get_info().backend);
-        assert_eq!(
-            actual.map(|b| format!("{b:?}").to_ascii_lowercase()),
-            Some(expected.to_ascii_lowercase()),
-            "requested wide_edges test backend is missing"
-        );
-    }
-    adapter
+    support::adapter(wgpu::PowerPreference::LowPower)
 }
 
-fn device_with(
-    adapter: &wgpu::Adapter,
-    extra: wgpu::Features,
-) -> Option<(wgpu::Device, wgpu::Queue)> {
-    let _guard = DEVICE_INIT_LOCK
-        .lock()
-        .unwrap_or_else(|err| err.into_inner());
+fn device_with(adapter: &wgpu::Adapter, extra: wgpu::Features) -> (wgpu::Device, wgpu::Queue) {
     let wanted = wgpu::Features::DEPTH32FLOAT_STENCIL8 | wgpu::Features::CLIP_DISTANCES | extra;
-    block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("iletki-3d wide edge test device"),
-        required_features: adapter.features() & wanted,
-        ..wgpu::DeviceDescriptor::default()
-    }))
-    .ok()
+    support::device(
+        adapter,
+        &wgpu::DeviceDescriptor {
+            label: Some("iletki-3d wide edge test device"),
+            required_features: adapter.features() & wanted,
+            ..wgpu::DeviceDescriptor::default()
+        },
+    )
 }
 
 /// Wide edges need non-GL vertex-stage storage buffers (`supports_vertex_storage`, >= 4 bindings);
@@ -170,9 +127,7 @@ fn wide_edges_cover_their_width_in_perspective_and_orthographic() {
     let Some(adapter) = adapter() else {
         return;
     };
-    let Some((device, queue)) = device_with(&adapter, wgpu::Features::empty()) else {
-        return;
-    };
+    let (device, queue) = device_with(&adapter, wgpu::Features::empty());
     if !wide_capable(&adapter) {
         return;
     }
@@ -214,9 +169,7 @@ fn one_pixel_edges_are_unchanged_by_the_style() {
     let Some(adapter) = adapter() else {
         return;
     };
-    let Some((device, queue)) = device_with(&adapter, wgpu::Features::empty()) else {
-        return;
-    };
+    let (device, queue) = device_with(&adapter, wgpu::Features::empty());
     let mut h = host(&device, &adapter, 64, 4);
     *h.camera_mut() = top_down(true);
     let mut scene = boxes(6, ChunkOptions::new(), |i| {
@@ -283,9 +236,7 @@ fn wide_edges_draw_the_same_from_own_buffers_packed_and_repeated_pages() {
     let Some(adapter) = adapter() else {
         return;
     };
-    let Some((device, queue)) = device_with(&adapter, wgpu::Features::empty()) else {
-        return;
-    };
+    let (device, queue) = device_with(&adapter, wgpu::Features::empty());
     if !wide_capable(&adapter) {
         return;
     }
@@ -345,9 +296,7 @@ fn wide_edges_are_cut_by_sections_and_hidden_by_faces() {
     let Some(adapter) = adapter() else {
         return;
     };
-    let Some((device, queue)) = device_with(&adapter, wgpu::Features::empty()) else {
-        return;
-    };
+    let (device, queue) = device_with(&adapter, wgpu::Features::empty());
     if !wide_capable(&adapter) {
         return;
     }
@@ -418,14 +367,8 @@ fn gpu_culling_draws_the_same_wide_edges_as_cpu_culling() {
     {
         return;
     }
-    let Some((gpu_device, gpu_queue)) =
-        device_with(&adapter, wgpu::Features::MULTI_DRAW_INDIRECT_COUNT)
-    else {
-        return;
-    };
-    let Some((cpu_device, cpu_queue)) = device_with(&adapter, wgpu::Features::empty()) else {
-        return;
-    };
+    let (gpu_device, gpu_queue) = device_with(&adapter, wgpu::Features::MULTI_DRAW_INDIRECT_COUNT);
+    let (cpu_device, cpu_queue) = device_with(&adapter, wgpu::Features::empty());
     if !wide_capable(&adapter) {
         return;
     }
@@ -533,9 +476,7 @@ fn hidden_and_visible_edges_together_are_every_edge() {
     let Some(adapter) = adapter() else {
         return;
     };
-    let Some((device, queue)) = device_with(&adapter, wgpu::Features::empty()) else {
-        return;
-    };
+    let (device, queue) = device_with(&adapter, wgpu::Features::empty());
     if !wide_capable(&adapter) {
         return;
     }
@@ -601,9 +542,7 @@ fn hidden_edges_follow_their_occluder_and_sections() {
     let Some(adapter) = adapter() else {
         return;
     };
-    let Some((device, queue)) = device_with(&adapter, wgpu::Features::empty()) else {
-        return;
-    };
+    let (device, queue) = device_with(&adapter, wgpu::Features::empty());
     if !wide_capable(&adapter) {
         return;
     }
@@ -677,9 +616,7 @@ fn hidden_edges_dash_along_each_segment() {
     let Some(adapter) = adapter() else {
         return;
     };
-    let Some((device, queue)) = device_with(&adapter, wgpu::Features::empty()) else {
-        return;
-    };
+    let (device, queue) = device_with(&adapter, wgpu::Features::empty());
     if !wide_capable(&adapter) {
         return;
     }
@@ -731,14 +668,8 @@ fn gpu_culling_devices_draw_the_same_hidden_edges() {
     {
         return;
     }
-    let Some((gpu_device, gpu_queue)) =
-        device_with(&adapter, wgpu::Features::MULTI_DRAW_INDIRECT_COUNT)
-    else {
-        return;
-    };
-    let Some((cpu_device, cpu_queue)) = device_with(&adapter, wgpu::Features::empty()) else {
-        return;
-    };
+    let (gpu_device, gpu_queue) = device_with(&adapter, wgpu::Features::MULTI_DRAW_INDIRECT_COUNT);
+    let (cpu_device, cpu_queue) = device_with(&adapter, wgpu::Features::empty());
     // 1200 boxes behind a wall: GPU occlusion would drop them; their hidden edges must show.
     let grid = || {
         let mut scene = Scene3DLayer::new(1);
@@ -806,20 +737,17 @@ fn constrained_vertex_storage_limit_degrades_wide_edges_cleanly() {
     {
         return;
     }
-    let _guard = DEVICE_INIT_LOCK
-        .lock()
-        .unwrap_or_else(|err| err.into_inner());
     let mut limits = wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits());
     limits.max_storage_buffers_per_shader_stage = 2;
-    let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("iletki-3d constrained storage limit test device"),
-        required_features: wgpu::Features::empty(),
-        required_limits: limits,
-        ..wgpu::DeviceDescriptor::default()
-    })) else {
-        return;
-    };
-    drop(_guard);
+    let (device, queue) = support::device(
+        &adapter,
+        &wgpu::DeviceDescriptor {
+            label: Some("iletki-3d constrained storage limit test device"),
+            required_features: wgpu::Features::empty(),
+            required_limits: limits,
+            ..wgpu::DeviceDescriptor::default()
+        },
+    );
     let mut h = host(&device, &adapter, 64, 1);
     *h.camera_mut() = top_down(true);
     let mut scene = boxes(4, ChunkOptions::new(), |_| [80, 120, 180, 255]);
@@ -828,9 +756,10 @@ fn constrained_vertex_storage_limit_degrades_wide_edges_cleanly() {
         EdgeStyle::new(4.0).hidden(Some(HiddenEdgeStyle::new([255, 0, 0, 255]).width(3.0))),
     );
     let degraded = render(&device, &queue, &mut h, &mut scene);
-    assert_eq!(
-        degraded.pixels, baseline.pixels,
-        "devices with fewer than 4 vertex storage buffers must stay on 1 px edges without error"
+    assert_same_image(
+        &baseline,
+        &degraded,
+        "devices with fewer than 4 vertex storage buffers must stay on 1 px edges without error",
     );
 }
 
@@ -846,22 +775,21 @@ fn culling_devices(
     {
         return None;
     }
-    let _guard = DEVICE_INIT_LOCK
-        .lock()
-        .unwrap_or_else(|err| err.into_inner());
     let make = |extra: wgpu::Features| {
         let wanted = wgpu::Features::DEPTH32FLOAT_STENCIL8 | wgpu::Features::CLIP_DISTANCES | extra;
-        block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("iletki-3d hidden edge culling test device"),
-            required_features: adapter.features() & wanted,
-            required_limits: adapter.limits(),
-            ..wgpu::DeviceDescriptor::default()
-        }))
-        .ok()
+        support::device(
+            adapter,
+            &wgpu::DeviceDescriptor {
+                label: Some("iletki-3d hidden edge culling test device"),
+                required_features: adapter.features() & wanted,
+                required_limits: adapter.limits(),
+                ..wgpu::DeviceDescriptor::default()
+            },
+        )
     };
     Some((
-        make(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT)?,
-        make(wgpu::Features::empty())?,
+        make(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT),
+        make(wgpu::Features::empty()),
     ))
 }
 
@@ -978,15 +906,7 @@ fn preview_slots(
     host.render_to_texture(device, queue, &mut enc, &(), &mut [scene]);
     queue.submit([enc.finish()]);
     let mut pending = host.take_color_frame_selection_preview(device).unwrap();
-    let mut slots = loop {
-        match pending.try_read() {
-            Poll::Ready(slots) => break slots.unwrap(),
-            Poll::Pending => {
-                let _ = device.poll(wgpu::PollType::Poll);
-                std::thread::yield_now();
-            }
-        }
-    };
+    let mut slots = support::wait(std::future::poll_fn(|_| pending.try_read())).unwrap();
     host.set_color_frame_selection_rect(None);
     slots.sort_unstable();
     Some(slots)
@@ -1176,9 +1096,7 @@ fn wide_and_hidden_edges_clip_against_near_plane() {
     let Some(adapter) = adapter() else {
         return;
     };
-    let Some((device, queue)) = device_with(&adapter, wgpu::Features::empty()) else {
-        return;
-    };
+    let (device, queue) = device_with(&adapter, wgpu::Features::empty());
     if !wide_capable(&adapter) {
         return;
     }
@@ -1279,9 +1197,7 @@ fn section_clipped_wide_edges_interpolate_color_and_preserve_dash_phase() {
     let Some(adapter) = adapter() else {
         return;
     };
-    let Some((device, queue)) = device_with(&adapter, wgpu::Features::empty()) else {
-        return;
-    };
+    let (device, queue) = device_with(&adapter, wgpu::Features::empty());
     if !wide_capable(&adapter) {
         return;
     }
@@ -1492,9 +1408,7 @@ fn wide_and_hidden_edges_handle_rotated_mirrored_and_degenerate_geometry() {
     let Some(adapter) = adapter() else {
         return;
     };
-    let Some((device, queue)) = device_with(&adapter, wgpu::Features::empty()) else {
-        return;
-    };
+    let (device, queue) = device_with(&adapter, wgpu::Features::empty());
     if !wide_capable(&adapter) {
         return;
     }
@@ -1609,9 +1523,7 @@ fn buried_subfloor_edges_do_not_bleed_through_thin_slabs_at_distance() {
     let Some(adapter) = adapter() else {
         return;
     };
-    let Some((device, queue)) = device_with(&adapter, wgpu::Features::empty()) else {
-        return;
-    };
+    let (device, queue) = device_with(&adapter, wgpu::Features::empty());
     if !wide_capable(&adapter) {
         return;
     }
@@ -1690,9 +1602,7 @@ fn msaa_hard_edges_produce_partial_subpixel_coverage() {
     let Some(adapter) = adapter() else {
         return;
     };
-    let Some((device, queue)) = device_with(&adapter, wgpu::Features::empty()) else {
-        return;
-    };
+    let (device, queue) = device_with(&adapter, wgpu::Features::empty());
     if !wide_capable(&adapter) {
         return;
     }
@@ -1729,9 +1639,7 @@ fn stacked_hidden_edges_never_saturate_or_erase_visible_edges() {
     let Some(adapter) = adapter() else {
         return;
     };
-    let Some((device, queue)) = device_with(&adapter, wgpu::Features::empty()) else {
-        return;
-    };
+    let (device, queue) = device_with(&adapter, wgpu::Features::empty());
     if !wide_capable(&adapter) {
         return;
     }
@@ -1834,14 +1742,8 @@ fn gpu_cull_phase2_and_hidden_compaction_match_cpu_for_hard_and_solid_edges() {
     {
         return;
     }
-    let Some((gpu_device, gpu_queue)) =
-        device_with(&adapter, wgpu::Features::MULTI_DRAW_INDIRECT_COUNT)
-    else {
-        return;
-    };
-    let Some((cpu_device, cpu_queue)) = device_with(&adapter, wgpu::Features::empty()) else {
-        return;
-    };
+    let (gpu_device, gpu_queue) = device_with(&adapter, wgpu::Features::MULTI_DRAW_INDIRECT_COUNT);
+    let (cpu_device, cpu_queue) = device_with(&adapter, wgpu::Features::empty());
     if !wide_capable(&adapter) {
         return;
     }

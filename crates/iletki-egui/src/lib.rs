@@ -409,4 +409,46 @@ mod tests {
         assert!(commands.contains(&egui::ViewportCommand::CursorGrab(egui::CursorGrab::Locked)));
         assert!(commands.contains(&egui::ViewportCommand::CursorGrab(egui::CursorGrab::None)));
     }
+
+    #[test]
+    fn two_viewports_route_relative_motion_to_the_grab_owner_only() {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            events: vec![egui::Event::MouseMoved(egui::vec2(-3.5, 2.25))],
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            let (_, a) = ui.allocate_exact_size(egui::vec2(120.0, 80.0), egui::Sense::drag());
+            let (_, b) = ui.allocate_exact_size(egui::vec2(90.0, 60.0), egui::Sense::drag());
+            for (owner, other) in [(&a, &b), (&b, &a)] {
+                apply_viewport_commands_for_response(
+                    &ctx,
+                    owner,
+                    &[ViewportCommand::GrabPointer(true)],
+                );
+                let motion = |widget: &egui::Response| {
+                    translate_egui_input(&ctx, widget, widget.rect)
+                        .into_iter()
+                        .filter_map(|input| match input {
+                            ViewportInput::PointerMove { pos, delta, .. } => Some((pos, delta)),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let center = Vec2::new(
+                    f64::from(owner.rect.width()) / 2.0,
+                    f64::from(owner.rect.height()) / 2.0,
+                );
+                assert_eq!(motion(owner), [(center, Vec2::new(-3.5, 2.25))]);
+                assert!(motion(other).is_empty());
+                apply_viewport_commands_for_response(
+                    &ctx,
+                    owner,
+                    &[ViewportCommand::GrabPointer(false)],
+                );
+                assert!(motion(owner).is_empty());
+            }
+        });
+        output.textures_delta.clear();
+    }
 }

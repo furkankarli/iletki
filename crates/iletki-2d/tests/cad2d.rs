@@ -16,10 +16,16 @@ use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll, Waker};
 
+#[track_caller]
 fn block_on<F: Future>(fut: F) -> F::Output {
     let mut cx = Context::from_waker(Waker::noop());
     let mut boxed: Pin<Box<F>> = Box::pin(fut);
+    let start = std::time::Instant::now();
     loop {
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(60),
+            "GPU operation timed out"
+        );
         match boxed.as_mut().poll(&mut cx) {
             Poll::Ready(val) => return val,
             Poll::Pending => std::thread::yield_now(),
@@ -27,13 +33,7 @@ fn block_on<F: Future>(fut: F) -> F::Output {
     }
 }
 
-fn create_headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
-    create_headless_device_with_limits(wgpu::Limits::default())
-}
-
-fn create_headless_device_with_limits(
-    required_limits: wgpu::Limits,
-) -> Option<(wgpu::Device, wgpu::Queue)> {
+fn headless_adapter() -> Option<wgpu::Adapter> {
     let instance =
         wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
     let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
@@ -49,14 +49,43 @@ fn create_headless_device_with_limits(
             force_fallback_adapter: true,
             ..wgpu::RequestAdapterOptions::default()
         }))
-    })
-    .ok()?;
-    block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("iletki-2d test device"),
-        required_limits,
-        ..wgpu::DeviceDescriptor::default()
-    }))
-    .ok()
+    });
+    if let Some(expected) = std::env::var_os("ILETKI_EXPECT_BACKEND") {
+        assert!(
+            adapter.is_ok(),
+            "required {expected:?} adapter: {:?}",
+            adapter.as_ref().err()
+        );
+        if let Ok(adapter) = &adapter {
+            let info = adapter.get_info();
+            assert_eq!(
+                info.backend.to_str(),
+                expected,
+                "unexpected adapter: {info:?}"
+            );
+        }
+    }
+    adapter.ok()
+}
+
+#[allow(clippy::expect_used)]
+fn create_headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
+    create_headless_device_with_limits(wgpu::Limits::default())
+}
+
+#[allow(clippy::expect_used)]
+fn create_headless_device_with_limits(
+    required_limits: wgpu::Limits,
+) -> Option<(wgpu::Device, wgpu::Queue)> {
+    let adapter = headless_adapter()?;
+    Some(
+        block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("iletki-2d test device"),
+            required_limits,
+            ..wgpu::DeviceDescriptor::default()
+        }))
+        .expect("headless GPU device"),
+    )
 }
 
 #[test]
@@ -668,4 +697,72 @@ fn curves_dashes_caps_joins_analytic_aa_and_holed_hatches_at_utm() {
         "picking inside polygon hole must return empty"
     );
     assert_eq!(hit_wall.first().map(|h| h.id), Some(poly_id));
+}
+
+#[test]
+fn submillimeter_rectangles_keep_exact_coverage_and_ids_after_large_translations() {
+    let Some((device, queue)) = create_headless_device() else {
+        return;
+    };
+    // One texel is 1/8192 world units. Integer pixel boundaries keep all centers
+    // half a pixel away from the edges, even at the largest translation.
+    let id = PickId::new(0xff01, 0xfedc_ba98, 0xabcd);
+    for center in [
+        Vec2::ZERO,
+        Vec2::new(661_858.125, 4_491_159.875),
+        Vec2::new(-4_491_159.875, -661_858.125),
+    ] {
+        let mut host = ViewportHost::new(
+            &device,
+            ViewportConfig {
+                color_format: wgpu::TextureFormat::Rgba8Unorm,
+                clear_color: [0.0, 0.0, 0.0, 1.0],
+                initial_px: [128, 64],
+                msaa_samples: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        *host.camera_mut() = Camera::ortho_2d(center, 8192.0);
+        let mut mesh = Mesh2D::default();
+        let green = [0, 255, 0, 255];
+        mesh.push_rect_fill(
+            center + Vec2::new(-3.0, -2.0) / 8192.0,
+            center + Vec2::new(4.0, 3.0) / 8192.0,
+            DrawStyle2D::new(green, false, 0.5, id),
+        );
+        let mut scene = Scene2DLayer::new(id.layer);
+        scene.insert_chunk(&mesh);
+        for shift in [0, 13, -7] {
+            *host.camera_mut() =
+                Camera::ortho_2d(center + Vec2::new(f64::from(shift) / 8192.0, 0.0), 8192.0);
+            let mut enc = device.create_command_encoder(&Default::default());
+            host.render_to_texture(&device, &queue, &mut enc, &(), &mut [&mut scene]);
+            queue.submit([enc.finish()]);
+            let image = host.readback_rgba_blocking(&device, &queue).unwrap();
+            let left = (61 - shift) as u32;
+            for y in 0..64 {
+                for x in 0..128 {
+                    let inside = (left..left + 7).contains(&x) && (29..34).contains(&y);
+                    let expected = if inside { green } else { [0, 0, 0, 255] };
+                    assert_eq!(
+                        image.pixel(x, y),
+                        Some(expected),
+                        "{center:?}, shift={shift}, pixel=({x},{y})"
+                    );
+                }
+            }
+            for x in [left - 1, left, left + 6, left + 7] {
+                let hits = host
+                    .pick_rect_blocking(&device, &queue, &(), &mut [&mut scene], [x, 31, 1, 1])
+                    .unwrap();
+                if (left..left + 7).contains(&x) {
+                    assert_eq!(hits.len(), 1);
+                    assert_eq!(hits[0].id, id);
+                } else {
+                    assert!(hits.is_empty());
+                }
+            }
+        }
+    }
 }

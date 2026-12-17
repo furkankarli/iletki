@@ -61,13 +61,28 @@ jobs:
           lavapipe_icd=$(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -print -quit)
           test -n "$lavapipe_icd"
           echo "VK_DRIVER_FILES=$lavapipe_icd" >> "$GITHUB_ENV"
+          echo "ILETKI_REQUIRE_GPU_CULL=1" >> "$GITHUB_ENV"
 
       - name: Verify rendered pixels and 64-bit picking
         run: >-
           cargo test --locked --workspace --all-features --test headless
           on_demand_caches_static_scene_and_picks_64bit_id -- --exact --nocapture
 
-      - run: cargo xtask ci
+      - name: Run the workspace quality gate
+        id: gate
+        run: cargo xtask ci
+
+      # Preserve the original failure and the parallel run. A native process
+      # crash can otherwise leave several tests unnamed in the log.
+      - name: Diagnose DX12 profiling failures one test at a time
+        if: failure() && runner.os == 'Windows' && steps.gate.outcome == 'failure'
+        run: >-
+          cargo test --locked --workspace --all-features --test profiling_spans
+          -- --test-threads=1 --nocapture
+
+      - name: Test serial CPU implementations and the minimal facade
+        if: runner.os == 'Linux'
+        run: cargo test --locked --no-default-features -p iletki-core -p iletki-io -p iletki
 
       - name: Verify the release archives with the standalone egui example
         if: runner.os == 'Linux'
@@ -105,12 +120,12 @@ jobs:
       - name: Install Mesa OpenGL runtime
         run: |
           sudo apt-get update
-          sudo apt-get install -y libegl1 libgl1-mesa-dri libgles2 mesa-utils
+          sudo apt-get install -y libegl1 libgl1-mesa-dri libgles2 mesa-utils libfontconfig-dev
 
-      - name: Verify OpenGL fallback, provoking-vertex self-test and depth copy
+      - name: Run the workspace on Mesa OpenGL
         run: >-
-          cargo test --locked -p iletki-wgpu -p iletki-2d -p iletki-3d --all-features
-          -- --test-threads=1
+          cargo test --locked --workspace --all-features
+          --no-fail-fast -- --test-threads=1
 
   webgpu:
     name: Browser WebGPU (headless Chrome)

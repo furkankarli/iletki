@@ -42,8 +42,12 @@ profiling = [
 ]
 
 [[example]]
+name = "showcase"
+required-features = ["cad2d", "cad3d"]
+
+[[example]]
 name = "webgpu_smoke"
-required-features = ["cad2d"]
+required-features = ["cad2d", "cad3d"]
 
 [[example]]
 name = "assembly_bench"

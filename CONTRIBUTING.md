@@ -13,6 +13,8 @@ cargo xtask ci
 
 `cargo xtask ci` runs formatting, clippy, tests, documentation, the dependency policy and a web
 build. It must pass before a pull request is reviewed.
+See the [testing guide](docs/testing.md) for backend selection, precision checks and
+how to investigate a pixel mismatch.
 
 ## Branches
 

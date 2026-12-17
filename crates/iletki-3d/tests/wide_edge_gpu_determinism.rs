@@ -8,47 +8,10 @@
 use iletki_3d::{EdgeStyle, Mesh3D, Scene3DLayer};
 use iletki_core::{Camera, UploadBudget, Vec3, ViewportMode};
 use iletki_wgpu::{ViewportConfig, ViewportHost, ViewportLayer, wgpu};
-use std::future::Future;
-use std::pin::Pin;
-use std::task::{Context, Poll, Waker};
-
-fn block_on<F: Future>(fut: F) -> F::Output {
-    let mut cx = Context::from_waker(Waker::noop());
-    let mut boxed: Pin<Box<F>> = Box::pin(fut);
-    loop {
-        if let Poll::Ready(v) = boxed.as_mut().poll(&mut cx) {
-            return v;
-        }
-        std::thread::yield_now();
-    }
-}
+mod support;
 
 fn adapter() -> Option<wgpu::Adapter> {
-    let instance =
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-    let options = wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::LowPower,
-        compatible_surface: None,
-        force_fallback_adapter: false,
-        ..wgpu::RequestAdapterOptions::default()
-    };
-    let adapter = block_on(instance.request_adapter(&options))
-        .or_else(|_| {
-            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                force_fallback_adapter: true,
-                ..options
-            }))
-        })
-        .ok();
-    if let Ok(expected) = std::env::var("ILETKI_EXPECT_BACKEND") {
-        let actual = adapter.as_ref().map(|a| a.get_info().backend);
-        assert_eq!(
-            actual.map(|b| format!("{b:?}").to_ascii_lowercase()),
-            Some(expected.to_ascii_lowercase()),
-            "requested wide_edge_gpu_determinism test backend is missing"
-        );
-    }
-    adapter
+    support::adapter(wgpu::PowerPreference::LowPower)
 }
 
 fn build_multi_block_edge_scene(solid_color: Option<[u8; 4]>) -> Scene3DLayer {
@@ -93,12 +56,14 @@ fn multi_block_gpu_wide_edge_culling_is_bit_exact_and_matches_cpu_fallback() {
     let wanted = wgpu::Features::DEPTH32FLOAT_STENCIL8
         | wgpu::Features::CLIP_DISTANCES
         | wgpu::Features::MULTI_DRAW_INDIRECT_COUNT;
-    let (gpu_device, gpu_queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("iletki-3d wide_edge_gpu_determinism gpu"),
-        required_features: adapter.features() & wanted,
-        ..wgpu::DeviceDescriptor::default()
-    }))
-    .unwrap();
+    let (gpu_device, gpu_queue) = support::device(
+        &adapter,
+        &wgpu::DeviceDescriptor {
+            label: Some("iletki-3d wide_edge_gpu_determinism gpu"),
+            required_features: adapter.features() & wanted,
+            ..wgpu::DeviceDescriptor::default()
+        },
+    );
     let host = |device: &wgpu::Device| {
         ViewportHost::new_with_adapter(
             device,
@@ -141,13 +106,15 @@ fn multi_block_gpu_wide_edge_culling_is_bit_exact_and_matches_cpu_fallback() {
         ),
     ]
     .map(|(label, required_limits)| {
-        let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some(label),
-            required_features: adapter.features() & wanted,
-            required_limits,
-            ..wgpu::DeviceDescriptor::default()
-        }))
-        .unwrap();
+        let (device, queue) = support::device(
+            &adapter,
+            &wgpu::DeviceDescriptor {
+                label: Some(label),
+                required_features: adapter.features() & wanted,
+                required_limits,
+                ..wgpu::DeviceDescriptor::default()
+            },
+        );
         let cpu_host = host(&device);
         let mut scene = build_multi_block_edge_scene(Some([255, 128, 64, 255]));
         scene.set_edge_style(EdgeStyle::new(3.0).antialiased(false));

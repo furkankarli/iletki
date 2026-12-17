@@ -4842,6 +4842,7 @@ impl Scene3DLayer {
         {
             return;
         }
+        let needs_cull_pipeline = backface_cull || view.retained_mixed_culling;
         let storage_set = if use_materials {
             let mat_bg = view
                 .storage_binding
@@ -4857,7 +4858,7 @@ impl Scene3DLayer {
                         (
                             pl.select_color(has_clip_planes, section_aa),
                             pl.select_repeated(has_clip_planes, section_aa),
-                            pl.select_cull_faces(has_clip_planes, backface_cull),
+                            pl.select_cull_faces(has_clip_planes, needs_cull_pipeline),
                             bg,
                         )
                     })
@@ -4870,7 +4871,7 @@ impl Scene3DLayer {
                         (
                             pl.select_color(has_clip_planes, section_aa),
                             pl.select_repeated(has_clip_planes, section_aa),
-                            pl.select_cull_faces(has_clip_planes, backface_cull),
+                            pl.select_cull_faces(has_clip_planes, needs_cull_pipeline),
                             bg,
                         )
                     })
@@ -4889,7 +4890,7 @@ impl Scene3DLayer {
                         (
                             pl.select_color(has_clip_planes, section_aa),
                             pl.select_repeated(has_clip_planes, section_aa),
-                            pl.select_cull_faces(has_clip_planes, backface_cull),
+                            pl.select_cull_faces(has_clip_planes, needs_cull_pipeline),
                             bg,
                         )
                     })
@@ -4899,7 +4900,7 @@ impl Scene3DLayer {
                         pl.select_color(has_clip_planes, section_aa),
                         pl.select_repeated(has_clip_planes, section_aa)
                             .map(|(c, f, _)| (c, f)),
-                        pl.select_cull_faces(has_clip_planes, backface_cull),
+                        pl.select_cull_faces(has_clip_planes, needs_cull_pipeline),
                         bg,
                     )
                 })
@@ -4936,24 +4937,15 @@ impl Scene3DLayer {
             enc.set_bind_group(3, globals_bg, &[]);
         }
         if view.storage_faces.has_packed() {
-            let face_pipelines = match cull_faces {
-                Some(c) => PaintPipelines {
-                    smooth: c.smooth,
-                    flat: c.flat,
-                    repeated_smooth: c.repeated_smooth,
-                    repeated_flat: c.repeated_flat,
-                    repeated_slots: None,
-                    cull: None,
-                },
-                None => PaintPipelines {
-                    smooth: color.and_then(|c| c.faces.as_ref()),
-                    flat,
-                    repeated_smooth: rep.and_then(|(c, _)| c.and_then(|c| c.faces.as_ref())),
-                    repeated_flat: rep.and_then(|(_, f)| f),
-                    repeated_slots: None,
-                    cull: None,
-                },
-            };
+            let face_pipelines = PaintPipelines {
+                smooth: color.and_then(|c| c.faces.as_ref()),
+                flat,
+                repeated_smooth: rep.and_then(|(c, _)| c.and_then(|c| c.faces.as_ref())),
+                repeated_flat: rep.and_then(|(_, f)| f),
+                repeated_slots: None,
+                cull: cull_faces,
+            }
+            .for_faces(backface_cull);
             view.storage_faces
                 .record_bundle(&mut enc, storage_bg, &face_pipelines);
         }
@@ -8167,6 +8159,23 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
         #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
         let profiling = iletki_wgpu::profiling::active();
 
+        // A single page can contain both closed solids and two-sided shells.
+        // Keep contiguous runs batched, but never merge across a change in
+        // rasterizer culling. The GPU-driven path already separates buckets.
+        let mixed_culling = picking.is_none()
+            && self.backface_culling
+            && ctx.camera.clip_planes().is_empty()
+            && self.closed_solid_chunks != 0
+            && (self.open_solid_chunks != 0
+                || (!skip_translucent_opaque && self.has_translucent_faces));
+        let mut previous_cull = false;
+        let mut face_switch = |chunk: &ChunkEntry| {
+            let cull = chunk.closed_solid && !Self::chunk_is_translucent(chunk, &self.materials);
+            let changed = cull != previous_cull;
+            previous_cull = cull;
+            changed.then_some(cull)
+        };
+
         if use_storage {
             view.faces.clear();
             view.edges.clear();
@@ -8447,8 +8456,11 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
 
                 if can_retain_full {
                     let rebuilt = !view.retained_full_scene
+                        || view.retained_mixed_culling != mixed_culling
                         || view.retained_geometry_rev != self.geometry_revision;
                     if rebuilt {
+                        view.opaque_bundle = None;
+                        view.retained_mixed_culling = mixed_culling;
                         view.draws.clear();
                         view.direct_uniforms.clear();
                         view.storage_faces.clear();
@@ -8465,6 +8477,12 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                             let face_buf =
                                 (!skip_face).then_some(chunk.vertex_buf.as_ref()).flatten();
                             let edge_buf = chunk.edge_buf.as_ref();
+                            if mixed_culling
+                                && face_buf.is_some()
+                                && let Some(enabled) = face_switch(chunk)
+                            {
+                                view.storage_faces.switch_face_culling(enabled);
+                            }
                             let face_direct = face_buf.is_some_and(VertexRange::is_direct);
                             let edge_direct = edge_buf.is_some_and(VertexRange::is_direct);
                             if face_direct || edge_direct {
@@ -8708,6 +8726,12 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                         view.has_edges |= chunk.edge_count != 0 && !section_culled;
                         let face_buf = (!skip_face).then_some(chunk.vertex_buf.as_ref()).flatten();
                         let edge_buf = chunk.edge_buf.as_ref();
+                        if mixed_culling
+                            && face_buf.is_some()
+                            && let Some(enabled) = face_switch(chunk)
+                        {
+                            view.storage_faces.switch_face_culling(enabled);
+                        }
                         let face_direct = face_buf.is_some_and(VertexRange::is_direct);
                         let edge_direct = edge_buf.is_some_and(VertexRange::is_direct);
                         let chunk_slot = group_index * SECTION_GROUP_SIZE + slot;
@@ -9439,6 +9463,9 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                             || (skip_translucent_opaque
                                 && Self::chunk_is_translucent(chunk, &self.materials)));
                     if !skip_face && let Some(geometry) = &chunk.vertex_buf {
+                        if mixed_culling && let Some(enabled) = face_switch(chunk) {
+                            view.faces.switch_face_culling(enabled);
+                        }
                         let custom_mat =
                             picking.is_none() && chunk.material_id != MaterialId::DEFAULT;
                         // A direct face can still be selected even when its opaque draw is culled.
@@ -10395,13 +10422,14 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                             .map(|pl| pl.select_color(has_clip_planes, aa))
                     })
                     .flatten();
-                let packed_cull = (!use_select && all_closed_cull)
+                let packed_cull = (!use_select && bf_cull)
                     .then(|| {
                         p.packed
                             .as_ref()
                             .and_then(|pl| pl.select_cull_faces(has_clip_planes, true))
                     })
                     .flatten();
+                let all_packed_cull = packed_cull.filter(|_| all_closed_cull);
                 let repeated = (!use_select)
                     .then(|| {
                         p.packed
@@ -10413,10 +10441,10 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                     (
                         lit,
                         lit_flat,
-                        packed_cull
+                        all_packed_cull
                             .and_then(|c| c.smooth)
                             .or_else(|| packed.and_then(|(c, _)| c.and_then(|c| c.faces.as_ref()))),
-                        packed_cull.map_or_else(|| packed.and_then(|(_, f)| f), |c| c.flat),
+                        all_packed_cull.map_or_else(|| packed.and_then(|(_, f)| f), |c| c.flat),
                         &view.faces,
                         &view.storage_faces,
                         false,
@@ -10545,46 +10573,33 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                     if let Some(((color, flat), rep, cull_faces, storage_bg)) = storage_set
                         && storage_draws.has_packed()
                     {
-                        let paint_pipelines = if !edges
-                            && all_closed_cull
-                            && let Some(c) = cull_faces
-                        {
-                            PaintPipelines {
-                                smooth: c.smooth,
-                                flat: c.flat,
-                                repeated_smooth: c.repeated_smooth,
-                                repeated_flat: c.repeated_flat,
-                                repeated_slots: None,
-                                cull: None,
-                            }
-                        } else {
-                            PaintPipelines {
-                                smooth: color.and_then(|c| {
+                        let paint_pipelines = PaintPipelines {
+                            smooth: color.and_then(|c| {
+                                if edges {
+                                    c.edges.as_ref()
+                                } else {
+                                    c.faces.as_ref()
+                                }
+                            }),
+                            flat: if edges { None } else { flat },
+                            repeated_smooth: rep.and_then(|(c, _)| {
+                                c.and_then(|c| {
                                     if edges {
                                         c.edges.as_ref()
                                     } else {
                                         c.faces.as_ref()
                                     }
-                                }),
-                                flat: if edges { None } else { flat },
-                                repeated_smooth: rep.and_then(|(c, _)| {
-                                    c.and_then(|c| {
-                                        if edges {
-                                            c.edges.as_ref()
-                                        } else {
-                                            c.faces.as_ref()
-                                        }
-                                    })
-                                }),
-                                repeated_flat: if edges {
-                                    None
-                                } else {
-                                    rep.and_then(|(_, f)| f)
-                                },
-                                repeated_slots: None,
-                                cull: None,
-                            }
-                        };
+                                })
+                            }),
+                            repeated_flat: if edges {
+                                None
+                            } else {
+                                rep.and_then(|(_, f)| f)
+                            },
+                            repeated_slots: None,
+                            cull: if edges { None } else { cull_faces },
+                        }
+                        .for_faces(!edges && all_closed_cull);
                         storage_draws.paint(
                             pass,
                             storage_bg,
@@ -10604,7 +10619,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                             smooth: packed_pipeline,
                             flat: packed_flat,
                             repeated_smooth: if !edges {
-                                packed_cull.and_then(|c| c.repeated_smooth).or_else(|| {
+                                all_packed_cull.and_then(|c| c.repeated_smooth).or_else(|| {
                                     repeated.and_then(|(c, _, _)| c.and_then(|c| c.faces.as_ref()))
                                 })
                             } else {
@@ -10613,12 +10628,12 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                             repeated_flat: if edges {
                                 None
                             } else {
-                                packed_cull
+                                all_packed_cull
                                     .and_then(|c| c.repeated_flat)
                                     .or_else(|| repeated.and_then(|(_, f, _)| f))
                             },
                             repeated_slots: repeated.map(|(_, _, slots)| slots),
-                            cull: None,
+                            cull: if edges { None } else { packed_cull },
                         };
                         draws.paint(pass, &paint_pipelines, false, |pass, index| {
                             let mut active_direct = None;

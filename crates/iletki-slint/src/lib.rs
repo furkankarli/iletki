@@ -179,4 +179,25 @@ mod tests {
         assert_eq!(texel_at(f64::INFINITY, 2.0, 400, 256), None);
         assert_eq!(texel_at(0.0, 2.0, 0, 1), None);
     }
+
+    #[test]
+    fn every_physical_pixel_maps_to_the_displayed_texel_at_fractional_dpi() {
+        for scale in [1.0, 1.25, 1.5, 2.0, 2.75] {
+            for (widget, active) in [(1, 1), (257, 257), (401, 256), (1023, 500)] {
+                for i in 0..widget {
+                    let point = (f64::from(i) + 0.5) / scale;
+                    let expected = (2 * i + 1) * active / (2 * widget);
+                    assert_eq!(
+                        texel_at(point, scale, widget, active),
+                        Some(expected),
+                        "scale {scale}, widget {widget}, active {active}, pixel {i}"
+                    );
+                }
+                assert_eq!(
+                    texel_at((f64::from(widget) + 0.5) / scale, scale, widget, active),
+                    None
+                );
+            }
+        }
+    }
 }

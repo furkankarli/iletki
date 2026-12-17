@@ -175,7 +175,16 @@ fn ci() -> Result {
         )
     })?;
     step("test", || {
-        cargo(&["test", "--workspace", "--all-features", "--locked"], &[])
+        cargo(
+            &[
+                "test",
+                "--workspace",
+                "--all-features",
+                "--locked",
+                "--no-fail-fast",
+            ],
+            &[],
+        )
     })?;
     step("doc", doc)?;
     step("deny", deny)?;

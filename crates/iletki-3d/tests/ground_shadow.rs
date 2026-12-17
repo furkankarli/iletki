@@ -7,28 +7,14 @@ use iletki_3d::{GroundShadowConfig, Mesh3D, Scene3DLayer};
 use iletki_core::{Camera, PickId, Plane, Quat, RigidTransform3, UploadBudget, Vec3, ViewportMode};
 use iletki_wgpu::{PassHookStage, RgbaImage, ViewportConfig, ViewportHost, ViewportLayer, wgpu};
 use std::collections::BTreeSet;
-use std::future::Future;
-use std::pin::Pin;
-use std::sync::Mutex;
-use std::task::{Context, Poll, Waker};
+#[path = "support/image.rs"]
+mod image;
+mod support;
+use image::assert_same_image;
 
 const BG_COLOR: [f64; 4] = [0.85, 0.85, 0.85, 1.0];
 const WIDTH: u32 = 160;
 const HEIGHT: u32 = 120;
-
-static DEVICE_INIT_LOCK: Mutex<()> = Mutex::new(());
-
-fn block_on<F: Future>(future: F) -> F::Output {
-    let waker = Waker::noop();
-    let mut cx = Context::from_waker(waker);
-    let mut boxed: Pin<Box<F>> = Box::pin(future);
-    loop {
-        match boxed.as_mut().poll(&mut cx) {
-            Poll::Ready(v) => return v,
-            Poll::Pending => std::thread::yield_now(),
-        }
-    }
-}
 
 fn gpu_device() -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
     gpu_device_with(false)
@@ -37,56 +23,23 @@ fn gpu_device() -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
 /// `full_limits` asks for the adapter's own limits, which the compute selection preview needs;
 /// otherwise the device keeps WebGL2 limits so the tests cover the most restricted backend.
 fn gpu_device_with(full_limits: bool) -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
-    let _guard = DEVICE_INIT_LOCK
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
-    let instance =
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-    let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::HighPerformance,
-        compatible_surface: None,
-        force_fallback_adapter: false,
-        ..Default::default()
-    }))
-    .or_else(|_| {
-        block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
-            compatible_surface: None,
-            force_fallback_adapter: true,
-            ..Default::default()
-        }))
-    })
-    .ok();
-    let expected_backend = std::env::var("ILETKI_EXPECT_BACKEND").ok();
-    let Some(adapter) = adapter else {
-        assert!(
-            expected_backend.is_none(),
-            "ILETKI_EXPECT_BACKEND={expected_backend:?} was set, but no wgpu adapter was available"
-        );
-        return None;
-    };
-    if let Some(expected) = expected_backend.as_deref() {
-        let actual = adapter.get_info().backend.to_str();
-        assert!(
-            actual.eq_ignore_ascii_case(expected),
-            "expected wgpu backend {expected:?}, got {actual:?} ({:?})",
-            adapter.get_info().name
-        );
-    }
+    let adapter = support::adapter(wgpu::PowerPreference::HighPerformance)?;
     let wanted = wgpu::Features::DEPTH32FLOAT_STENCIL8
         | wgpu::Features::CLIP_DISTANCES
         | wgpu::Features::MULTI_DRAW_INDIRECT_COUNT;
-    let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("iletki-3d ground_shadow test"),
-        required_features: adapter.features() & wanted,
-        required_limits: if full_limits {
-            adapter.limits()
-        } else {
-            wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits())
+    let (device, queue) = support::device(
+        &adapter,
+        &wgpu::DeviceDescriptor {
+            label: Some("iletki-3d ground_shadow test"),
+            required_features: adapter.features() & wanted,
+            required_limits: if full_limits {
+                adapter.limits()
+            } else {
+                wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits())
+            },
+            ..Default::default()
         },
-        ..Default::default()
-    }))
-    .ok()?;
+    );
     Some((adapter, device, queue))
 }
 
@@ -254,9 +207,12 @@ fn ground_shadow_darkens_plane_with_blur_and_preserves_defaults_and_picks() {
         // Turning ground shadow back off restores exact default output.
         scene.set_ground_shadow(None);
         let restored = render(&device, &queue, &mut host, &mut scene);
-        assert_eq!(
-            plain.pixels, restored.pixels,
-            "msaa={msaa}: disabling ground shadow must restore default output bit-for-bit"
+        assert_same_image(
+            &restored,
+            &plain,
+            &format!(
+                "msaa={msaa}: disabling ground shadow must restore default output bit-for-bit"
+            ),
         );
     }
 }
@@ -468,30 +424,14 @@ fn select(
     let mut pending = host
         .begin_pick_rect(device, queue, &(), &mut [&mut *scene], [x, y, 1, 1])
         .unwrap();
-    let hover = loop {
-        match pending.try_read() {
-            Poll::Ready(hits) => break ids(hits.unwrap()),
-            Poll::Pending => {
-                let _ = device.poll(wgpu::PollType::Poll);
-                std::thread::yield_now();
-            }
-        }
-    };
+    let hover = ids(support::wait(std::future::poll_fn(|_| pending.try_read())).unwrap());
     let preview = host.supports_color_frame_selection(device).then(|| {
         host.set_color_frame_selection_rect(Some(rect));
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         host.render_to_texture(device, queue, &mut enc, &(), &mut [&mut *scene]);
         queue.submit([enc.finish()]);
         let mut pending = host.take_color_frame_selection_preview(device).unwrap();
-        let slots = loop {
-            match pending.try_read() {
-                Poll::Ready(slots) => break slots.unwrap(),
-                Poll::Pending => {
-                    let _ = device.poll(wgpu::PollType::Poll);
-                    std::thread::yield_now();
-                }
-            }
-        };
+        let slots = support::wait(std::future::poll_fn(|_| pending.try_read())).unwrap();
         host.set_color_frame_selection_rect(None);
         slots.into_iter().collect()
     });

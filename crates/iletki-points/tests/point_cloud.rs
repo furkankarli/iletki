@@ -14,46 +14,22 @@ use iletki_points::{
     PointCloudPlugin, PointShape, PointSizeMode,
 };
 use iletki_wgpu::{PassHookMask, Viewport, ViewportConfig, ViewportHost, ViewportLayer, wgpu};
-use std::future::Future;
-use std::pin::Pin;
-use std::task::{Context, Poll, Waker};
 
-fn block_on<F: Future>(fut: F) -> F::Output {
-    let mut cx = Context::from_waker(Waker::noop());
-    let mut boxed: Pin<Box<F>> = Box::pin(fut);
-    loop {
-        match boxed.as_mut().poll(&mut cx) {
-            Poll::Ready(val) => return val,
-            Poll::Pending => std::thread::yield_now(),
-        }
-    }
-}
+mod support;
+use support::{block_on, headless_adapter};
 
+#[allow(clippy::expect_used)]
 fn create_headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
-    let instance =
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-    let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::LowPower,
-        compatible_surface: None,
-        force_fallback_adapter: false,
-        ..wgpu::RequestAdapterOptions::default()
-    }))
-    .or_else(|_| {
-        block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
-            compatible_surface: None,
-            force_fallback_adapter: true,
-            ..wgpu::RequestAdapterOptions::default()
-        }))
-    })
-    .ok()?;
+    let adapter = headless_adapter()?;
     let required_features = adapter.features() & wgpu::Features::DEPTH32FLOAT_STENCIL8;
-    block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("iletki-points test device"),
-        required_features,
-        ..wgpu::DeviceDescriptor::default()
-    }))
-    .ok()
+    Some(
+        block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("iletki-points test device"),
+            required_features,
+            ..wgpu::DeviceDescriptor::default()
+        }))
+        .expect("headless GPU device"),
+    )
 }
 
 #[test]
@@ -368,25 +344,19 @@ fn eye_dome_lighting_darkens_depth_discontinuities_and_preserves_background() {
 fn point_and_edl_passes_report_gpu_timings_without_changing_the_image() {
     use iletki_wgpu::profiling;
 
-    let instance =
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-    let Ok(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::LowPower,
-        ..wgpu::RequestAdapterOptions::default()
-    })) else {
+    let Some(adapter) = headless_adapter() else {
         return;
     };
     let timing = wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES;
     if !adapter.features().contains(timing) || adapter.get_info().backend == wgpu::Backend::Gl {
         return;
     }
-    let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+    let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("iletki-points profiling test device"),
         required_features: timing,
         ..wgpu::DeviceDescriptor::default()
-    })) else {
-        return;
-    };
+    }))
+    .expect("advertised device configuration");
 
     let mut cloud = PointCloud::at_origin(Vec3::ZERO);
     for iy in 0..40 {
@@ -454,25 +424,19 @@ fn point_and_edl_passes_report_gpu_timings_without_changing_the_image() {
 
 #[test]
 fn circle_and_square_gpu_cull_and_ortho_edl_resize_work_cleanly() {
-    let instance =
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-    let Ok(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::LowPower,
-        ..wgpu::RequestAdapterOptions::default()
-    })) else {
+    let Some(adapter) = headless_adapter() else {
         return;
     };
     let wanted = wgpu::Features::MULTI_DRAW_INDIRECT_COUNT
         | wgpu::Features::INDIRECT_FIRST_INSTANCE
         | wgpu::Features::DEPTH32FLOAT_STENCIL8;
-    let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+    let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("iletki-points p4 regression device"),
         required_features: adapter.features() & wanted,
         required_limits: adapter.limits(),
         ..wgpu::DeviceDescriptor::default()
-    })) else {
-        return;
-    };
+    }))
+    .expect("advertised device configuration");
     let is_gl = adapter.get_info().backend == wgpu::Backend::Gl;
 
     // Step wall split across 6 chunks (>32 octree leaves total) so GPU `multi_draw_indirect_count`

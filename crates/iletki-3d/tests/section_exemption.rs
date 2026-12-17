@@ -11,68 +11,22 @@ use iletki_3d::{
 };
 use iletki_core::{Camera, PickId, Plane, Ray, Vec3};
 use iletki_wgpu::{RgbaImage, ViewportConfig, ViewportHost, wgpu};
-use std::future::Future;
-use std::pin::Pin;
-use std::task::{Context, Poll, Waker};
-
-fn block_on<F: Future>(fut: F) -> F::Output {
-    let mut cx = Context::from_waker(Waker::noop());
-    let mut boxed: Pin<Box<F>> = Box::pin(fut);
-    loop {
-        if let Poll::Ready(v) = boxed.as_mut().poll(&mut cx) {
-            return v;
-        }
-        std::thread::yield_now();
-    }
-}
-
-static DEVICE_INIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+mod support;
 
 fn adapter() -> Option<wgpu::Adapter> {
-    let _guard = DEVICE_INIT_LOCK
-        .lock()
-        .unwrap_or_else(|err| err.into_inner());
-    let instance =
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-    let options = wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::LowPower,
-        compatible_surface: None,
-        force_fallback_adapter: false,
-        ..wgpu::RequestAdapterOptions::default()
-    };
-    let adapter = block_on(instance.request_adapter(&options))
-        .or_else(|_| {
-            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                force_fallback_adapter: true,
-                ..options
-            }))
-        })
-        .ok();
-    if let Ok(expected) = std::env::var("ILETKI_EXPECT_BACKEND") {
-        let actual = adapter.as_ref().map(|a| a.get_info().backend);
-        assert_eq!(
-            actual.map(|b| format!("{b:?}").to_ascii_lowercase()),
-            Some(expected.to_ascii_lowercase()),
-            "requested section_exemption test backend is missing"
-        );
-    }
-    adapter
+    support::adapter(wgpu::PowerPreference::LowPower)
 }
 
-fn device_with(
-    adapter: &wgpu::Adapter,
-    extra: wgpu::Features,
-) -> Option<(wgpu::Device, wgpu::Queue)> {
-    let _guard = DEVICE_INIT_LOCK
-        .lock()
-        .unwrap_or_else(|err| err.into_inner());
+fn device_with(adapter: &wgpu::Adapter, extra: wgpu::Features) -> (wgpu::Device, wgpu::Queue) {
     let wanted = wgpu::Features::DEPTH32FLOAT_STENCIL8 | wgpu::Features::CLIP_DISTANCES | extra;
-    block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("iletki-3d section exemption test device"),
-        required_features: adapter.features() & wanted,
-        ..wgpu::DeviceDescriptor::default()
-    }))
-    .ok()
+    support::device(
+        adapter,
+        &wgpu::DeviceDescriptor {
+            label: Some("iletki-3d section exemption test device"),
+            required_features: adapter.features() & wanted,
+            ..wgpu::DeviceDescriptor::default()
+        },
+    )
 }
 
 const ORIGIN: Vec3 = Vec3::new(661_858.0, 4_491_159.0, 120.0);
@@ -233,9 +187,7 @@ fn unclipped_chunks_are_drawn_whole_on_every_path_while_others_stay_cut() {
         } else {
             wgpu::Features::empty()
         };
-        let Some((device, queue)) = device_with(&adapter, extra) else {
-            return;
-        };
+        let (device, queue) = device_with(&adapter, extra);
         for msaa in [1, 4] {
             for caps in [false, true] {
                 let label = format!("gpu_cull={gpu_cull} msaa={msaa} caps={caps}");
@@ -313,9 +265,7 @@ fn unclipped_translucent_and_palette_chunks_ignore_the_section() {
     let Some(adapter) = adapter() else {
         return;
     };
-    let Some((device, queue)) = device_with(&adapter, wgpu::Features::empty()) else {
-        return;
-    };
+    let (device, queue) = device_with(&adapter, wgpu::Features::empty());
     let mut h = host(&device, &adapter, 4);
     // Translucent through vertex alpha (OIT path).
     let mut translucent = scene_with(reference_meshes([60, 200, 90, 110]), Vec::new(), false);
@@ -352,9 +302,7 @@ fn picking_and_cpu_queries_find_unclipped_chunks_behind_the_plane() {
     let Some(adapter) = adapter() else {
         return;
     };
-    let Some((device, queue)) = device_with(&adapter, wgpu::Features::empty()) else {
-        return;
-    };
+    let (device, queue) = device_with(&adapter, wgpu::Features::empty());
     let mut h = host(&device, &adapter, 1);
     let (mut scene, ids) = scene_with_ids(
         reference_meshes([60, 200, 90, 255]),
@@ -411,9 +359,7 @@ fn unclipped_chunks_keep_styles_and_selection_outlines() {
     let Some(adapter) = adapter() else {
         return;
     };
-    let Some((device, queue)) = device_with(&adapter, wgpu::Features::empty()) else {
-        return;
-    };
+    let (device, queue) = device_with(&adapter, wgpu::Features::empty());
     for msaa in [1, 4] {
         let mut h = host(&device, &adapter, msaa);
         for style in [

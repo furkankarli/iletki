@@ -5,66 +5,29 @@
 use iletki_3d::{Instance3D, InstancedMesh3DLayer, Mesh3D, Scene3DLayer};
 use iletki_core::{Camera, PickId, Plane, Vec3, ViewportMode};
 use iletki_wgpu::{RgbaImage, ViewportConfig, ViewportError, ViewportHost, ViewportLayer, wgpu};
-use std::future::Future;
-use std::pin::pin;
-use std::sync::Mutex;
-use std::task::{Context, Poll, Waker};
-
-// Serialize `wgpu::Instance` / `Adapter` / `Device` initialization across parallel test threads so
-// Vulkan/EGL ICD loaders never race during concurrent instance teardown and creation.
-static DEVICE_INIT_LOCK: Mutex<()> = Mutex::new(());
+#[path = "support/image.rs"]
+mod image;
+mod support;
+use image::assert_same_image;
 
 const SIZE: u32 = 128;
 const COLOR: [u8; 4] = [0, 255, 0, 255];
 const PICK_ID: PickId = PickId::new(1, 99, 7);
 
-fn block_on<F: Future>(future: F) -> F::Output {
-    let mut context = Context::from_waker(Waker::noop());
-    let mut future = pin!(future);
-    loop {
-        match future.as_mut().poll(&mut context) {
-            Poll::Ready(value) => return value,
-            Poll::Pending => std::thread::yield_now(),
-        }
-    }
-}
-
 fn adapter() -> Option<wgpu::Adapter> {
-    let _guard = DEVICE_INIT_LOCK
-        .lock()
-        .unwrap_or_else(|err| err.into_inner());
-    let instance =
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-    let adapter = block_on(instance.request_adapter(&Default::default())).ok();
-    if let Ok(expected) = std::env::var("ILETKI_EXPECT_BACKEND") {
-        let actual = adapter.as_ref().map(|adapter| adapter.get_info().backend);
-        assert_eq!(
-            actual.map(|backend| format!("{backend:?}").to_ascii_lowercase()),
-            Some(expected.to_ascii_lowercase()),
-            "requested section test backend is missing"
-        );
-    }
-    adapter
+    support::adapter(wgpu::PowerPreference::None)
 }
 
 fn open_device(
     shared: Option<&wgpu::Adapter>,
     desc: &wgpu::DeviceDescriptor<'_>,
-) -> Result<Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)>, wgpu::RequestDeviceError> {
+) -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
     let adapter = match shared {
         Some(a) => a.clone(),
-        None => {
-            let Some(a) = adapter() else {
-                return Ok(None);
-            };
-            a
-        }
+        None => adapter()?,
     };
-    let _guard = DEVICE_INIT_LOCK
-        .lock()
-        .unwrap_or_else(|err| err.into_inner());
-    let (device, queue) = block_on(adapter.request_device(desc))?;
-    Ok(Some((adapter, device, queue)))
+    let (device, queue) = support::device(&adapter, desc);
+    Some((adapter, device, queue))
 }
 
 fn device_features(adapter: &wgpu::Adapter) -> impl Iterator<Item = wgpu::Features> {
@@ -119,8 +82,7 @@ fn packed_live_cut_matches_direct_faces_edges_selection_and_pick() {
                 },
                 ..Default::default()
             },
-        )
-        .unwrap() else {
+        ) else {
             return;
         };
         let mut settings = config(4, ViewportMode::OnDemand);
@@ -262,30 +224,34 @@ fn packed_live_cut_matches_direct_faces_edges_selection_and_pick() {
             .unwrap();
         scene.set_profile_section_bridging(false);
         let unbridged = render(&device, &queue, &mut host, &mut scene, camera.clone()).unwrap();
-        assert!(
-            image.pixels == unbridged.pixels,
-            "bridged section differs with {features:?} and dynamic uniform limit {limit}"
+        assert_same_image(
+            &unbridged,
+            &image,
+            &format!("bridged section differs with {features:?} and dynamic uniform limit {limit}"),
         );
         scene.set_profile_section_bridging(true);
         scene.set_profile_section_groups(false);
         let per_chunk = render(&device, &queue, &mut host, &mut scene, camera.clone()).unwrap();
-        assert!(
-            image.pixels == per_chunk.pixels,
-            "grouped section differs with {features:?} and dynamic uniform limit {limit}"
+        assert_same_image(
+            &per_chunk,
+            &image,
+            &format!("grouped section differs with {features:?} and dynamic uniform limit {limit}"),
         );
         scene.set_profile_section_culling(false);
         let unculled = render(&device, &queue, &mut host, &mut scene, camera.clone()).unwrap();
-        assert!(
-            image.pixels == unculled.pixels,
-            "culled section differs with {features:?} and dynamic uniform limit {limit}"
+        assert_same_image(
+            &unculled,
+            &image,
+            &format!("culled section differs with {features:?} and dynamic uniform limit {limit}"),
         );
         scene.set_profile_section_culling(true);
         scene.set_profile_section_groups(true);
         scene.set_profile_batch_geometry(false);
         let direct = render(&device, &queue, &mut host, &mut scene, camera).unwrap();
-        assert!(
-            image.pixels == direct.pixels,
-            "packed section differs with {features:?} and dynamic uniform limit {limit}"
+        assert_same_image(
+            &direct,
+            &image,
+            &format!("packed section differs with {features:?} and dynamic uniform limit {limit}"),
         );
         let picks = host
             .pick_rect_blocking(&device, &queue, &(), &mut [&mut scene], area)
@@ -437,8 +403,7 @@ fn section_coverage_matches_geometry_in_four_views() {
                 required_features: features,
                 ..Default::default()
             },
-        )
-        .unwrap() else {
+        ) else {
             return;
         };
         let antialiased = info.backend != wgpu::Backend::Gl && (sampled || !features.is_empty());
@@ -459,14 +424,11 @@ fn section_coverage_matches_geometry_in_four_views() {
                 if antialiased {
                     assert_reference(&uncut, &base, &aa, &expected);
                 } else {
-                    assert_eq!(aa.pixels, base.pixels);
+                    assert_same_image(&base, &aa, "aa vs base");
                 }
                 let restored =
                     render(&device, &queue, &mut active, &mut stock, view.clone()).unwrap();
-                assert_eq!(
-                    restored.pixels, uncut.pixels,
-                    "clip toggle left stale pixels"
-                );
+                assert_same_image(&uncut, &restored, "clip toggle left stale pixels");
             }
         }
         let mut pixel = ViewportHost::new(&device, config(1, ViewportMode::OnDemand)).unwrap();
@@ -507,8 +469,7 @@ fn section_clips_cad_lines_and_instances() {
                 required_features: features,
                 ..Default::default()
             },
-        )
-        .unwrap() else {
+        ) else {
             return;
         };
         let mut host =

@@ -8,66 +8,23 @@
 use iletki_3d::{ChunkOptions, Mesh3D, Scene3DLayer, VisualStyle};
 use iletki_core::{Camera, PickId, Plane, Vec3, ViewportMode};
 use iletki_wgpu::{DrawOrder, RgbaImage, ViewportConfig, ViewportHost, ViewportLayer, wgpu};
-use std::future::Future;
-use std::pin::Pin;
-use std::task::{Context, Poll, Waker};
-
-fn block_on<F: Future>(fut: F) -> F::Output {
-    let mut cx = Context::from_waker(Waker::noop());
-    let mut boxed: Pin<Box<F>> = Box::pin(fut);
-    loop {
-        if let Poll::Ready(v) = boxed.as_mut().poll(&mut cx) {
-            return v;
-        }
-        std::thread::yield_now();
-    }
-}
-
-static DEVICE_INIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+mod support;
 
 fn adapter() -> Option<wgpu::Adapter> {
-    let _guard = DEVICE_INIT_LOCK
-        .lock()
-        .unwrap_or_else(|err| err.into_inner());
-    let instance =
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-    let options = wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::LowPower,
-        compatible_surface: None,
-        force_fallback_adapter: false,
-        ..wgpu::RequestAdapterOptions::default()
-    };
-    let adapter = block_on(instance.request_adapter(&options))
-        .or_else(|_| {
-            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                force_fallback_adapter: true,
-                ..options
-            }))
-        })
-        .ok();
-    if let Ok(expected) = std::env::var("ILETKI_EXPECT_BACKEND") {
-        let actual = adapter.as_ref().map(|a| a.get_info().backend);
-        assert_eq!(
-            actual.map(|b| format!("{b:?}").to_ascii_lowercase()),
-            Some(expected.to_ascii_lowercase()),
-            "requested draw_order test backend is missing"
-        );
-    }
-    adapter
+    support::adapter(wgpu::PowerPreference::LowPower)
 }
 
 fn device_with(extra: wgpu::Features) -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
     let adapter = adapter()?;
-    let _guard = DEVICE_INIT_LOCK
-        .lock()
-        .unwrap_or_else(|err| err.into_inner());
     let wanted = wgpu::Features::DEPTH32FLOAT_STENCIL8 | wgpu::Features::CLIP_DISTANCES | extra;
-    let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("iletki-3d draw order test device"),
-        required_features: adapter.features() & wanted,
-        ..wgpu::DeviceDescriptor::default()
-    }))
-    .ok()?;
+    let (device, queue) = support::device(
+        &adapter,
+        &wgpu::DeviceDescriptor {
+            label: Some("iletki-3d draw order test device"),
+            required_features: adapter.features() & wanted,
+            ..wgpu::DeviceDescriptor::default()
+        },
+    );
     Some((adapter, device, queue))
 }
 

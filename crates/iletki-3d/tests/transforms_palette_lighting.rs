@@ -18,68 +18,22 @@ use iletki_core::{
     Bounds3, Camera, PickId, Plane, Quat, RigidTransform3, SpatialQuery, Vec2, Vec3,
 };
 use iletki_wgpu::{RgbaImage, ViewportConfig, ViewportHost, wgpu};
-use std::future::Future;
-use std::pin::Pin;
-use std::task::{Context, Poll, Waker};
-
-fn block_on<F: Future>(fut: F) -> F::Output {
-    let mut cx = Context::from_waker(Waker::noop());
-    let mut boxed: Pin<Box<F>> = Box::pin(fut);
-    loop {
-        match boxed.as_mut().poll(&mut cx) {
-            Poll::Ready(val) => return val,
-            Poll::Pending => std::thread::yield_now(),
-        }
-    }
-}
-
-static DEVICE_INIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+mod support;
 
 fn adapter() -> Option<wgpu::Adapter> {
-    let _guard = DEVICE_INIT_LOCK
-        .lock()
-        .unwrap_or_else(|err| err.into_inner());
-    let instance =
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-    let options = wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::LowPower,
-        compatible_surface: None,
-        force_fallback_adapter: false,
-        ..wgpu::RequestAdapterOptions::default()
-    };
-    let adapter = block_on(instance.request_adapter(&options))
-        .or_else(|_| {
-            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                force_fallback_adapter: true,
-                ..options
-            }))
-        })
-        .ok();
-    if let Ok(expected) = std::env::var("ILETKI_EXPECT_BACKEND") {
-        let actual = adapter.as_ref().map(|a| a.get_info().backend);
-        assert_eq!(
-            actual.map(|b| format!("{b:?}").to_ascii_lowercase()),
-            Some(expected.to_ascii_lowercase()),
-            "requested transforms_palette_lighting test backend is missing"
-        );
-    }
-    adapter
+    support::adapter(wgpu::PowerPreference::LowPower)
 }
 
-fn device_with(
-    adapter: &wgpu::Adapter,
-    extra: wgpu::Features,
-) -> Option<(wgpu::Device, wgpu::Queue)> {
-    let _guard = DEVICE_INIT_LOCK
-        .lock()
-        .unwrap_or_else(|err| err.into_inner());
+fn device_with(adapter: &wgpu::Adapter, extra: wgpu::Features) -> (wgpu::Device, wgpu::Queue) {
     let wanted = wgpu::Features::DEPTH32FLOAT_STENCIL8 | wgpu::Features::CLIP_DISTANCES | extra;
-    block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("iletki-3d transform test device"),
-        required_features: adapter.features() & wanted,
-        ..wgpu::DeviceDescriptor::default()
-    }))
-    .ok()
+    support::device(
+        adapter,
+        &wgpu::DeviceDescriptor {
+            label: Some("iletki-3d transform test device"),
+            required_features: adapter.features() & wanted,
+            ..wgpu::DeviceDescriptor::default()
+        },
+    )
 }
 
 fn host(device: &wgpu::Device, adapter: &wgpu::Adapter, px: u32, msaa: u32) -> ViewportHost {
@@ -425,9 +379,7 @@ fn rotated_chunks_match_cpu_baked_geometry_across_render_paths_sections_and_pick
     let Some(adapter) = adapter() else {
         return;
     };
-    let Some((device, queue)) = device_with(&adapter, wgpu::Features::empty()) else {
-        return;
-    };
+    let (device, queue) = device_with(&adapter, wgpu::Features::empty());
     let px = 320;
     let set = parts(72);
     let (mut rotated, _) = build(&set, false);
@@ -513,9 +465,7 @@ fn rotated_chunks_match_baked_geometry_on_the_uniform_fallback_path() {
     let Some(adapter) = adapter() else {
         return;
     };
-    let Some((device, queue)) = device_with(&adapter, wgpu::Features::empty()) else {
-        return;
-    };
+    let (device, queue) = device_with(&adapter, wgpu::Features::empty());
     let set = parts(40);
     for (storage, batch) in [(false, true), (false, false), (true, false)] {
         let (mut rotated, _) = build(&set, false);
@@ -545,14 +495,8 @@ fn gpu_culling_and_hiz_keep_rotated_chunks_identical_to_cpu_culling() {
     {
         return;
     }
-    let Some((gpu_device, gpu_queue)) =
-        device_with(&adapter, wgpu::Features::MULTI_DRAW_INDIRECT_COUNT)
-    else {
-        return;
-    };
-    let Some((ref_device, ref_queue)) = device_with(&adapter, wgpu::Features::empty()) else {
-        return;
-    };
+    let (gpu_device, gpu_queue) = device_with(&adapter, wgpu::Features::MULTI_DRAW_INDIRECT_COUNT);
+    let (ref_device, ref_queue) = device_with(&adapter, wgpu::Features::empty());
     // 1100 rotated parts (above the GPU culling activation threshold) behind a rotated wall.
     let build_scene = || {
         let mut scene = Scene3DLayer::new(1);
@@ -651,9 +595,7 @@ fn transforms_update_after_upload_across_viewports_and_match_cpu_bvh_queries() {
     let Some(adapter) = adapter() else {
         return;
     };
-    let Some((device, queue)) = device_with(&adapter, wgpu::Features::empty()) else {
-        return;
-    };
+    let (device, queue) = device_with(&adapter, wgpu::Features::empty());
     let set = parts(24);
     let (mut rotated, ids) = build(&set, false);
     rotated.set_cpu_bvh_enabled(true);
@@ -783,9 +725,7 @@ fn identity_transform_is_pixel_identical_to_plain_insert() {
     let Some(adapter) = adapter() else {
         return;
     };
-    let Some((device, queue)) = device_with(&adapter, wgpu::Features::empty()) else {
-        return;
-    };
+    let (device, queue) = device_with(&adapter, wgpu::Features::empty());
     let mk = |with_transform: bool| {
         let mut scene = Scene3DLayer::new(1);
         for (i, p) in parts(30).iter().enumerate() {
@@ -859,9 +799,7 @@ fn palette_colors_match_rgba_and_recolor_without_reupload() {
     let Some(adapter) = adapter() else {
         return;
     };
-    let Some((device, queue)) = device_with(&adapter, wgpu::Features::empty()) else {
-        return;
-    };
+    let (device, queue) = device_with(&adapter, wgpu::Features::empty());
     let mut colors: Vec<[u8; 4]> = (0..36u32)
         .map(|i| {
             [
@@ -944,9 +882,7 @@ fn palette_handles_growth_out_of_range_indices_and_rotation_together() {
     let Some(adapter) = adapter() else {
         return;
     };
-    let Some((device, queue)) = device_with(&adapter, wgpu::Features::empty()) else {
-        return;
-    };
+    let (device, queue) = device_with(&adapter, wgpu::Features::empty());
     let cam = camera();
     // Entry 2500 lives on the third palette texture row.
     let mut big = vec![[0u8, 0, 0, 255]; 3000];
@@ -992,9 +928,7 @@ fn lighting_defaults_are_bit_exact_and_custom_lighting_is_reversible() {
     let Some(adapter) = adapter() else {
         return;
     };
-    let Some((device, queue)) = device_with(&adapter, wgpu::Features::empty()) else {
-        return;
-    };
+    let (device, queue) = device_with(&adapter, wgpu::Features::empty());
     let mk = || {
         let (mut scene, ids) = build(&parts(30), false);
         // Mix default shading, a custom material and a translucent chunk.
@@ -1062,9 +996,7 @@ fn display_space_lighting_scales_stored_colours_on_srgb_targets() {
     let Some(adapter) = adapter() else {
         return;
     };
-    let Some((device, queue)) = device_with(&adapter, wgpu::Features::empty()) else {
-        return;
-    };
+    let (device, queue) = device_with(&adapter, wgpu::Features::empty());
     let color = [200u8, 120, 40, 255];
     let mut mesh = Mesh3D::at_origin(ORIGIN);
     mesh.push_box(
@@ -1150,9 +1082,7 @@ fn view_axis_headlight_is_one_direction_per_view() {
     let Some(adapter) = adapter() else {
         return;
     };
-    let Some((device, queue)) = device_with(&adapter, wgpu::Features::empty()) else {
-        return;
-    };
+    let (device, queue) = device_with(&adapter, wgpu::Features::empty());
     // A wide plate facing up, seen from above: in perspective each fragment's direction to the
     // eye differs across it, the view axis does not.
     let mut mesh = Mesh3D::at_origin(ORIGIN);
@@ -1225,9 +1155,7 @@ fn zero_normals_are_drawn_unlit_under_custom_lighting() {
     let Some(adapter) = adapter() else {
         return;
     };
-    let Some((device, queue)) = device_with(&adapter, wgpu::Features::empty()) else {
-        return;
-    };
+    let (device, queue) = device_with(&adapter, wgpu::Features::empty());
     // An opaque quad and a translucent one beside it, both with zero normals, facing the camera.
     let quad = |x0: f64, color: [u8; 4]| {
         let v = |x: f64, y: f64| Vertex3D::new([x as f32, y as f32, 0.0], [0.0; 3], color);
@@ -1299,9 +1227,7 @@ fn view_frame_lighting_tracks_orbit_and_isolates_multi_viewport_state_in_one_enc
     let Some(adapter) = adapter() else {
         return;
     };
-    let Some((device, queue)) = device_with(&adapter, wgpu::Features::empty()) else {
-        return;
-    };
+    let (device, queue) = device_with(&adapter, wgpu::Features::empty());
     let mut mesh = Mesh3D::at_origin(ORIGIN);
     mesh.push_box_with_edges(
         Vec3::new(-1.5, -1.5, -1.5),
@@ -1464,9 +1390,7 @@ fn place_chunk_outlier_roundtrip_tightens_bounds_and_keeps_section_accurate() {
     let Some(adapter) = adapter() else {
         return;
     };
-    let Some((device, queue)) = device_with(&adapter, wgpu::Features::empty()) else {
-        return;
-    };
+    let (device, queue) = device_with(&adapter, wgpu::Features::empty());
     let mut scene = Scene3DLayer::new(1);
     let mut ids = Vec::new();
     for i in 0..64 {

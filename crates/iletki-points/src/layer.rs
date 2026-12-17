@@ -1763,41 +1763,28 @@ impl<W> ViewportPlugin<W> for PointCloudPlugin {
 }
 
 #[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+mod test_gpu;
+
+#[cfg(test)]
 mod tests {
+    use super::test_gpu::{block_on, headless_adapter};
     use super::*;
     use iletki_core::{PickId, Plane, UploadBudget};
     use iletki_wgpu::{ViewportConfig, ViewportHost};
-    use std::future::Future;
-    use std::pin::pin;
-    use std::task::{Context, Poll, Waker};
 
-    fn block_on<F: Future>(future: F) -> F::Output {
-        let mut future = pin!(future);
-        let mut cx = Context::from_waker(Waker::noop());
-        loop {
-            if let Poll::Ready(v) = future.as_mut().poll(&mut cx) {
-                return v;
-            }
-            std::thread::yield_now();
-        }
-    }
-
-    /// Device with `INDIRECT_FIRST_INSTANCE` so the GPU path can run (`None` without a GPU).
+    #[allow(clippy::expect_used)]
     fn gpu_device() -> Option<(wgpu::Device, wgpu::Queue)> {
-        let instance =
-            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
-            ..Default::default()
-        }))
-        .ok()?;
+        let adapter = headless_adapter()?;
         let wanted =
             wgpu::Features::INDIRECT_FIRST_INSTANCE | wgpu::Features::DEPTH32FLOAT_STENCIL8;
-        block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            required_features: adapter.features() & wanted,
-            ..Default::default()
-        }))
-        .ok()
+        Some(
+            block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                required_features: adapter.features() & wanted,
+                ..Default::default()
+            }))
+            .expect("point cloud GPU device"),
+        )
     }
 
     fn mix(mut x: u32) -> u32 {
@@ -1915,8 +1902,19 @@ mod tests {
             let mut enc = self.device.create_command_encoder(&Default::default());
             enc.copy_buffer_to_buffer(vc.args(), 0, &staging, 0, size);
             self.queue.submit([enc.finish()]);
-            staging.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-            let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+            let (tx, rx) = std::sync::mpsc::channel();
+            staging
+                .slice(..)
+                .map_async(wgpu::MapMode::Read, move |result| {
+                    let _ = tx.send(result);
+                });
+            self.device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: Some(std::time::Duration::from_secs(60)),
+                })
+                .unwrap();
+            rx.try_recv().unwrap().unwrap();
             let data = staging.slice(..).get_mapped_range().unwrap();
             let args: &[[u32; 4]] = bytemuck::cast_slice(&data);
             args.iter().map(|a| u64::from(a[1])).sum()

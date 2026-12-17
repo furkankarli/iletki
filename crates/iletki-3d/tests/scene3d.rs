@@ -19,51 +19,27 @@ use iletki_wgpu::{
     DEPTH_FORMAT, DEPTH_STENCIL_FORMAT, PaintCtx, PrepareCtx, ViewportConfig, ViewportHost,
     ViewportLayer, wgpu,
 };
-use std::future::Future;
-use std::pin::Pin;
-use std::task::{Context, Poll, Waker};
-
-fn block_on<F: Future>(fut: F) -> F::Output {
-    let mut cx = Context::from_waker(Waker::noop());
-    let mut boxed: Pin<Box<F>> = Box::pin(fut);
-    loop {
-        match boxed.as_mut().poll(&mut cx) {
-            Poll::Ready(val) => return val,
-            Poll::Pending => std::thread::yield_now(),
-        }
-    }
-}
+#[path = "support/image.rs"]
+mod image;
+mod support;
+use image::assert_same_image;
 
 fn create_headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
     create_device_with_limits(wgpu::Limits::default())
 }
 
 fn create_device_with_limits(limits: wgpu::Limits) -> Option<(wgpu::Device, wgpu::Queue)> {
-    let instance =
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-    let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::LowPower,
-        compatible_surface: None,
-        force_fallback_adapter: false,
-        ..wgpu::RequestAdapterOptions::default()
-    }))
-    .or_else(|_| {
-        block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
-            compatible_surface: None,
-            force_fallback_adapter: true,
-            ..wgpu::RequestAdapterOptions::default()
-        }))
-    })
-    .ok()?;
+    let adapter = support::adapter(wgpu::PowerPreference::LowPower)?;
     let required_features = adapter.features() & wgpu::Features::DEPTH32FLOAT_STENCIL8;
-    block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("iletki-3d test device"),
-        required_features,
-        required_limits: limits,
-        ..wgpu::DeviceDescriptor::default()
-    }))
-    .ok()
+    Some(support::device(
+        &adapter,
+        &wgpu::DeviceDescriptor {
+            label: Some("iletki-3d test device"),
+            required_features,
+            required_limits: limits,
+            ..wgpu::DeviceDescriptor::default()
+        },
+    ))
 }
 
 #[test]
@@ -808,7 +784,6 @@ fn storage_transforms_match_uniform_fallback_and_handle_edits() {
 #[test]
 fn color_frame_selection_preview_matches_exact_marquee_pick() {
     use std::collections::{BTreeSet, HashMap};
-    use std::task::Poll;
 
     let Some((device, queue)) = create_headless_device() else {
         return;
@@ -885,12 +860,7 @@ fn color_frame_selection_preview_matches_exact_marquee_pick() {
             .expect("expected color-frame selection preview");
         assert_eq!(pending.snapshot().rect_px, rect);
         assert_eq!(pending.snapshot().viewport_id, host.viewport_id());
-        let slots = loop {
-            match pending.try_read() {
-                Poll::Ready(res) => break res.unwrap(),
-                Poll::Pending => std::thread::yield_now(),
-            }
-        };
+        let slots = support::wait(std::future::poll_fn(|_| pending.try_read())).unwrap();
         let chunks: BTreeSet<_> = slots
             .into_iter()
             .filter_map(|s| scene.chunk_id_at_slot(s as usize))
@@ -944,14 +914,7 @@ fn color_frame_selection_preview_matches_exact_marquee_pick() {
 
 #[test]
 fn gpu_culling_and_hiz_match_cpu_reference_across_views_sections_and_edits() {
-    let instance =
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-    let Ok(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::LowPower,
-        compatible_surface: None,
-        force_fallback_adapter: false,
-        ..wgpu::RequestAdapterOptions::default()
-    })) else {
+    let Some(adapter) = support::adapter(wgpu::PowerPreference::LowPower) else {
         return;
     };
     if !adapter
@@ -961,20 +924,22 @@ fn gpu_culling_and_hiz_match_cpu_reference_across_views_sections_and_edits() {
         return;
     }
     let clip_feat = adapter.features() & wgpu::Features::CLIP_DISTANCES;
-    let Ok((gpu_device, gpu_queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("iletki-3d gpu cull test"),
-        required_features: wgpu::Features::MULTI_DRAW_INDIRECT_COUNT | clip_feat,
-        ..wgpu::DeviceDescriptor::default()
-    })) else {
-        return;
-    };
-    let Ok((ref_device, ref_queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("iletki-3d cpu cull reference"),
-        required_features: clip_feat,
-        ..wgpu::DeviceDescriptor::default()
-    })) else {
-        return;
-    };
+    let (gpu_device, gpu_queue) = support::device(
+        &adapter,
+        &wgpu::DeviceDescriptor {
+            label: Some("iletki-3d gpu cull test"),
+            required_features: wgpu::Features::MULTI_DRAW_INDIRECT_COUNT | clip_feat,
+            ..wgpu::DeviceDescriptor::default()
+        },
+    );
+    let (ref_device, ref_queue) = support::device(
+        &adapter,
+        &wgpu::DeviceDescriptor {
+            label: Some("iletki-3d cpu cull reference"),
+            required_features: clip_feat,
+            ..wgpu::DeviceDescriptor::default()
+        },
+    );
 
     let origin = Vec3::new(100_000.0, 200_000.0, 10.0);
     let build_scene = || {
@@ -1288,12 +1253,7 @@ fn gpu_culling_and_hiz_match_cpu_reference_across_views_sections_and_edits() {
     let mut pending = gpu_front
         .take_color_frame_selection_preview(&gpu_device)
         .expect("MRT selection preview must compose with two-phase GPU culling");
-    let preview_slots = loop {
-        match pending.try_read() {
-            std::task::Poll::Ready(res) => break res.unwrap(),
-            std::task::Poll::Pending => std::thread::yield_now(),
-        }
-    };
+    let preview_slots = support::wait(std::future::poll_fn(|_| pending.try_read())).unwrap();
     assert!(!preview_slots.is_empty());
     gpu_front.set_color_frame_selection_rect(None);
 
@@ -1308,14 +1268,7 @@ fn gpu_culling_and_hiz_match_cpu_reference_across_views_sections_and_edits() {
 #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
 #[test]
 fn profiling_splits_phase1_and_phase2_pipeline_statistics() {
-    let instance =
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-    let Ok(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::LowPower,
-        compatible_surface: None,
-        force_fallback_adapter: false,
-        ..wgpu::RequestAdapterOptions::default()
-    })) else {
+    let Some(adapter) = support::adapter(wgpu::PowerPreference::LowPower) else {
         return;
     };
     let required =
@@ -1323,13 +1276,14 @@ fn profiling_splits_phase1_and_phase2_pipeline_statistics() {
     if !adapter.features().contains(required) {
         return;
     }
-    let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("iletki-3d p2 stats test"),
-        required_features: required,
-        ..wgpu::DeviceDescriptor::default()
-    })) else {
-        return;
-    };
+    let (device, queue) = support::device(
+        &adapter,
+        &wgpu::DeviceDescriptor {
+            label: Some("iletki-3d p2 stats test"),
+            required_features: required,
+            ..wgpu::DeviceDescriptor::default()
+        },
+    );
 
     let mut scene = Scene3DLayer::new(1);
     for i in 0..1030u32 {
@@ -1402,14 +1356,7 @@ fn profiling_splits_phase1_and_phase2_pipeline_statistics() {
 
 #[test]
 fn operational_resilience_optional_features_block_resizes_and_teardown() {
-    let instance =
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-    let Ok(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::LowPower,
-        compatible_surface: None,
-        force_fallback_adapter: false,
-        ..wgpu::RequestAdapterOptions::default()
-    })) else {
+    let Some(adapter) = support::adapter(wgpu::PowerPreference::LowPower) else {
         return;
     };
     let is_gl = adapter.get_info().backend == wgpu::Backend::Gl;
@@ -1448,13 +1395,14 @@ fn operational_resilience_optional_features_block_resizes_and_teardown() {
 
     // 1. Optional features explicitly disabled (CLIP_DISTANCES and MULTI_DRAW_INDIRECT_COUNT off).
     {
-        let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("iletki-3d resilience minimal features"),
-            required_features: wgpu::Features::empty(),
-            ..wgpu::DeviceDescriptor::default()
-        })) else {
-            return;
-        };
+        let (device, queue) = support::device(
+            &adapter,
+            &wgpu::DeviceDescriptor {
+                label: Some("iletki-3d resilience minimal features"),
+                required_features: wgpu::Features::empty(),
+                ..wgpu::DeviceDescriptor::default()
+            },
+        );
         let (mut scene, ids) = build_scene();
         scene.set_selected(ids[528], true);
         let mut host = ViewportHost::new_with_adapter(
@@ -1490,14 +1438,7 @@ fn operational_resilience_optional_features_block_resizes_and_teardown() {
     // 2. Repeated resize across 256 px block boundaries with active Hi-Z, MRT selection & JFA outline,
     //    plus multi-viewport teardown and `prune_closed_viewports()` memory recovery.
     let adapter2 = if is_gl {
-        let inst =
-            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-        let Ok(a) = block_on(inst.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
-            compatible_surface: None,
-            force_fallback_adapter: false,
-            ..wgpu::RequestAdapterOptions::default()
-        })) else {
+        let Some(a) = support::adapter(wgpu::PowerPreference::LowPower) else {
             return;
         };
         a
@@ -1506,13 +1447,14 @@ fn operational_resilience_optional_features_block_resizes_and_teardown() {
     };
     let optional = adapter2.features()
         & (wgpu::Features::MULTI_DRAW_INDIRECT_COUNT | wgpu::Features::CLIP_DISTANCES);
-    let Ok((device, queue)) = block_on(adapter2.request_device(&wgpu::DeviceDescriptor {
-        label: Some("iletki-3d resilience full features"),
-        required_features: optional,
-        ..wgpu::DeviceDescriptor::default()
-    })) else {
-        return;
-    };
+    let (device, queue) = support::device(
+        &adapter2,
+        &wgpu::DeviceDescriptor {
+            label: Some("iletki-3d resilience full features"),
+            required_features: optional,
+            ..wgpu::DeviceDescriptor::default()
+        },
+    );
 
     let (mut scene, ids) = build_scene();
     scene.set_selected(ids[528], true);
@@ -1574,12 +1516,7 @@ fn operational_resilience_optional_features_block_resizes_and_teardown() {
             let mut pending = host
                 .take_color_frame_selection_preview(&device)
                 .expect("expected MRT preview after resize");
-            let slots = loop {
-                match pending.try_read() {
-                    Poll::Ready(res) => break res.unwrap(),
-                    Poll::Pending => std::thread::yield_now(),
-                }
-            };
+            let slots = support::wait(std::future::poll_fn(|_| pending.try_read())).unwrap();
             assert!(
                 !slots.is_empty(),
                 "expected non-empty MRT preview at {w}x{h}"
@@ -1763,12 +1700,7 @@ fn material_ssbo_and_fallback_shade_update_section_and_pick() {
     );
     if supports_mrt {
         let mut pending = host.take_color_frame_selection_preview(&device).unwrap();
-        let slots = loop {
-            match pending.try_read() {
-                Poll::Ready(res) => break res.unwrap(),
-                Poll::Pending => std::thread::yield_now(),
-            }
-        };
+        let slots = support::wait(std::future::poll_fn(|_| pending.try_read())).unwrap();
         assert_eq!(
             slots.len(),
             3,
@@ -1913,37 +1845,24 @@ fn lazy_stencil_depth_format_works_with_3d_scene_grid_and_gizmo() {
 }
 
 fn create_device_with_clip_distances() -> Option<(wgpu::Device, wgpu::Queue)> {
-    let instance =
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-    let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::LowPower,
-        compatible_surface: None,
-        force_fallback_adapter: false,
-        ..wgpu::RequestAdapterOptions::default()
-    }))
-    .or_else(|_| {
-        block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
-            compatible_surface: None,
-            force_fallback_adapter: true,
-            ..wgpu::RequestAdapterOptions::default()
-        }))
-    })
-    .ok()?;
+    let adapter = support::adapter(wgpu::PowerPreference::LowPower)?;
     if !adapter.features().contains(wgpu::Features::CLIP_DISTANCES) {
         return None;
     }
     let required_features = wgpu::Features::CLIP_DISTANCES
         | (adapter.features() & wgpu::Features::DEPTH32FLOAT_STENCIL8);
-    block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("iletki-3d clip_distances test device"),
-        required_features,
-        required_limits: wgpu::Limits::default(),
-        ..wgpu::DeviceDescriptor::default()
-    }))
-    .ok()
+    Some(support::device(
+        &adapter,
+        &wgpu::DeviceDescriptor {
+            label: Some("iletki-3d clip_distances test device"),
+            required_features,
+            required_limits: wgpu::Limits::default(),
+            ..wgpu::DeviceDescriptor::default()
+        },
+    ))
 }
 
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 fn verify_section_caps_on_device(device: &wgpu::Device, queue: &wgpu::Queue, label: &str) {
     let mut host = ViewportHost::new(
         device,
@@ -1956,12 +1875,7 @@ fn verify_section_caps_on_device(device: &wgpu::Device, queue: &wgpu::Queue, lab
             ..ViewportConfig::default()
         },
     )
-    .ok()
-    .into_iter()
-    .next();
-    let Some(mut host) = host.take() else {
-        return;
-    };
+    .expect("section viewport");
     if !host.supports_stencil(device) {
         return;
     }
@@ -1981,7 +1895,14 @@ fn verify_section_caps_on_device(device: &wgpu::Device, queue: &wgpu::Queue, lab
         let mut enc = device.create_command_encoder(&Default::default());
         host.render_to_texture(device, queue, &mut enc, &(), &mut [scene]);
         queue.submit([enc.finish()]);
-        host.readback_rgba_blocking(device, queue).ok()
+        let image = host
+            .readback_rgba_blocking(device, queue)
+            .expect("section readback");
+        assert_eq!(
+            (image.width, image.height, image.pixels.len()),
+            (200, 200, 200 * 200 * 4)
+        );
+        image
     };
 
     // View from +Z looking down into a Z <= 0 cut plane (kept side is -Z).
@@ -1992,16 +1913,15 @@ fn verify_section_caps_on_device(device: &wgpu::Device, queue: &wgpu::Queue, lab
         50_f64.to_radians(),
         0.1,
     );
-    if let Some(plane_top) = Plane::from_normal_point(-Vec3::Z, Vec3::ZERO) {
-        host.camera_mut().set_clip_planes(&[plane_top]);
-    }
+    let plane_top = Plane::from_normal_point(-Vec3::Z, Vec3::ZERO).unwrap();
+    host.camera_mut().set_clip_planes(&[plane_top]);
 
     // 1. Caps disabled (zero-tax default): stays Depth32Float and interior shows neutral gray.
     let img_off = render(&mut host, &mut scene);
     assert_eq!(host.depth_format(), DEPTH_FORMAT, "{label}: caps off depth");
-    if let Some(img) = img_off
-        && let Some(px) = img.pixel(100, 100)
     {
+        let img = img_off;
+        let px = img.pixel(100, 100).unwrap();
         assert!(
             px[0].abs_diff(px[1]) <= 8 && px[1].abs_diff(px[2]) <= 8 && px[0] > 50,
             "{label}: uncapped cut interior must show neutral gray back-face, got {px:?}"
@@ -2016,14 +1936,17 @@ fn verify_section_caps_on_device(device: &wgpu::Device, queue: &wgpu::Queue, lab
         DEPTH_STENCIL_FORMAT,
         "{label}: caps on depth"
     );
-    if let Some(img) = img_solid {
-        if let Some(center) = img.pixel(100, 100) {
+    {
+        let img = img_solid;
+        {
+            let center = img.pixel(100, 100).unwrap();
             assert!(
                 center[0] > 200 && center[1] < 55 && center[2] < 55,
                 "{label}: solid red cap must fill cut center, got {center:?}"
             );
         }
-        if let Some(corner) = img.pixel(5, 5) {
+        {
+            let corner = img.pixel(5, 5).unwrap();
             assert!(
                 corner[0] < 30 && corner[1] < 30 && corner[2] < 35,
                 "{label}: background outside solid must stay dark, got {corner:?}"
@@ -2039,12 +1962,11 @@ fn verify_section_caps_on_device(device: &wgpu::Device, queue: &wgpu::Queue, lab
         50_f64.to_radians(),
         0.1,
     );
-    if let Some(plane_top) = Plane::from_normal_point(-Vec3::Z, Vec3::ZERO) {
-        host.camera_mut().set_clip_planes(&[plane_top]);
-    }
-    if let Some(img_back) = render(&mut host, &mut scene)
-        && let Some(center) = img_back.pixel(100, 100)
+    let plane_top = Plane::from_normal_point(-Vec3::Z, Vec3::ZERO).unwrap();
+    host.camera_mut().set_clip_planes(&[plane_top]);
     {
+        let img_back = render(&mut host, &mut scene);
+        let center = img_back.pixel(100, 100).unwrap();
         assert!(
             center[0].abs_diff(center[2]) <= 12 && center[0] > 60,
             "{label}: kept-side exterior face must not be capped red, got {center:?}"
@@ -2060,15 +1982,12 @@ fn verify_section_caps_on_device(device: &wgpu::Device, queue: &wgpu::Queue, lab
         50_f64.to_radians(),
         0.1,
     );
-    if let (Some(p_hi), Some(p_lo)) = (
-        Plane::from_normal_point(-Vec3::Z, Vec3::new(0.0, 0.0, 0.5)),
-        Plane::from_normal_point(Vec3::Z, Vec3::new(0.0, 0.0, -0.5)),
-    ) {
-        host.camera_mut().set_clip_planes(&[p_hi, p_lo]);
-    }
-    if let Some(img_slab) = render(&mut host, &mut scene)
-        && let Some(center) = img_slab.pixel(100, 100)
+    let p_hi = Plane::from_normal_point(-Vec3::Z, Vec3::new(0.0, 0.0, 0.5)).unwrap();
+    let p_lo = Plane::from_normal_point(Vec3::Z, Vec3::new(0.0, 0.0, -0.5)).unwrap();
+    host.camera_mut().set_clip_planes(&[p_hi, p_lo]);
     {
+        let img_slab = render(&mut host, &mut scene);
+        let center = img_slab.pixel(100, 100).unwrap();
         assert!(
             center[0] > 200 && center[1] < 55 && center[2] < 55,
             "{label}: opposing parallel slab cut must still cap cleanly, got {center:?}"
@@ -2083,13 +2002,11 @@ fn verify_section_caps_on_device(device: &wgpu::Device, queue: &wgpu::Queue, lab
         55_f64.to_radians(),
         0.1,
     );
-    if let (Some(px_plane), Some(py_plane)) = (
-        Plane::from_normal_point(Vec3::X, Vec3::ZERO),
-        Plane::from_normal_point(Vec3::Y, Vec3::ZERO),
-    ) {
-        host.camera_mut().set_clip_planes(&[px_plane, py_plane]);
-    }
-    if let Some(img_corner) = render(&mut host, &mut scene) {
+    let px_plane = Plane::from_normal_point(Vec3::X, Vec3::ZERO).unwrap();
+    let py_plane = Plane::from_normal_point(Vec3::Y, Vec3::ZERO).unwrap();
+    host.camera_mut().set_clip_planes(&[px_plane, py_plane]);
+    {
+        let img_corner = render(&mut host, &mut scene);
         let mut red_left = 0usize;
         let mut red_right = 0usize;
         for y in 70..130 {
@@ -2126,15 +2043,15 @@ fn verify_section_caps_on_device(device: &wgpu::Device, queue: &wgpu::Queue, lab
         50_f64.to_radians(),
         0.1,
     );
-    if let Some(plane_top) = Plane::from_normal_point(-Vec3::Z, Vec3::ZERO) {
-        host.camera_mut().set_clip_planes(&[plane_top]);
-    }
+    let plane_top = Plane::from_normal_point(-Vec3::Z, Vec3::ZERO).unwrap();
+    host.camera_mut().set_clip_planes(&[plane_top]);
     let count_white_and_blue = |img: &iletki_wgpu::RgbaImage| -> (usize, usize) {
         let mut white = 0usize;
         let mut blue = 0usize;
         for y in 60..140 {
             for x in 60..140 {
-                if let Some(p) = img.pixel(x, y) {
+                {
+                    let p = img.pixel(x, y).unwrap();
                     if p[0] > 210 && p[1] > 210 && p[2] > 210 {
                         white += 1;
                     } else if p[2] > p[0].saturating_add(80) && p[2] > 150 {
@@ -2149,9 +2066,7 @@ fn verify_section_caps_on_device(device: &wgpu::Device, queue: &wgpu::Queue, lab
         hatch_width_px: 2.5,
         ..SectionCapConfig::hatch([0.96, 0.96, 0.96, 1.0], [0.05, 0.1, 0.96, 1.0], 0.35)
     });
-    let (hatch_white, hatch_blue) = render(&mut host, &mut scene)
-        .map(|img| count_white_and_blue(&img))
-        .unwrap_or((0, 0));
+    let (hatch_white, hatch_blue) = count_white_and_blue(&render(&mut host, &mut scene));
     assert!(
         hatch_white > 1000 && hatch_blue > 150,
         "{label}: hatch cap must show both white base ({hatch_white}) and blue hatch lines ({hatch_blue})"
@@ -2162,9 +2077,7 @@ fn verify_section_caps_on_device(device: &wgpu::Device, queue: &wgpu::Queue, lab
         ..SectionCapConfig::cross_hatch([0.96, 0.96, 0.96, 1.0], [0.05, 0.1, 0.96, 1.0], 0.35)
     });
     assert_eq!(scene.section_caps().pattern, SectionCapPattern::CrossHatch);
-    let (cross_white, cross_blue) = render(&mut host, &mut scene)
-        .map(|img| count_white_and_blue(&img))
-        .unwrap_or((0, 0));
+    let (cross_white, cross_blue) = count_white_and_blue(&render(&mut host, &mut scene));
     assert!(
         cross_white > 500 && cross_blue > hatch_blue,
         "{label}: cross-hatch must add perpendicular blue lines ({cross_blue} > {hatch_blue}, white={cross_white})"
@@ -2189,7 +2102,8 @@ fn verify_section_caps_on_device(device: &wgpu::Device, queue: &wgpu::Queue, lab
         false,
     );
     // Flip inner cavity triangles to inward-facing (hollow void inside solid shell).
-    if let Some(inner) = hollow.vertices.get_mut(inner_start..) {
+    {
+        let inner = hollow.vertices.get_mut(inner_start..).unwrap();
         for tri in inner.as_chunks_mut::<3>().0 {
             tri.swap(1, 2);
             for v in tri.iter_mut() {
@@ -2200,9 +2114,11 @@ fn verify_section_caps_on_device(device: &wgpu::Device, queue: &wgpu::Queue, lab
     scene.remove(chunk);
     let hollow_chunk = scene.insert(hollow);
     scene.set_section_caps(SectionCapConfig::solid([0.95, 0.1, 0.1, 1.0]));
-    if let Some(img_hollow) = render(&mut host, &mut scene) {
+    {
+        let img_hollow = render(&mut host, &mut scene);
         // Center (x=0, y=0) is inside the hollow cavity -> stencil == 0 -> NOT capped red.
-        if let Some(cavity) = img_hollow.pixel(100, 100) {
+        {
+            let cavity = img_hollow.pixel(100, 100).unwrap();
             assert!(
                 cavity[0].abs_diff(cavity[2]) <= 15 && cavity[0] < 200,
                 "{label}: hollow cavity interior must stay uncapped gray, got {cavity:?}"
@@ -2233,9 +2149,8 @@ fn verify_section_caps_on_device(device: &wgpu::Device, queue: &wgpu::Queue, lab
     let _utm_chunk = scene.insert(utm_mesh);
     scene.set_section_caps(SectionCapConfig::solid([0.1, 0.92, 0.2, 1.0]));
     *host.camera_mut() = Camera::ortho_3d(utm + Vec3::Z * 10.0, utm, Vec3::Y, 6.0, 0.1, 50.0);
-    if let Some(utm_plane) = Plane::from_normal_point(-Vec3::Z, utm) {
-        host.camera_mut().set_clip_planes(&[utm_plane]);
-    }
+    let utm_plane = Plane::from_normal_point(-Vec3::Z, utm).unwrap();
+    host.camera_mut().set_clip_planes(&[utm_plane]);
     let mut grid = InfiniteGrid3DLayer::new(2, Grid3DConfig::default());
     let supports_mrt = host.supports_color_frame_selection(device);
     if supports_mrt {
@@ -2247,34 +2162,33 @@ fn verify_section_caps_on_device(device: &wgpu::Device, queue: &wgpu::Queue, lab
         host.render_to_texture(device, queue, &mut enc, &(), &mut layers);
         queue.submit([enc.finish()]);
     }
-    if let Ok(img_utm) = host.readback_rgba_blocking(device, queue)
-        && let Some(center) = img_utm.pixel(100, 100)
     {
+        let img_utm = host.readback_rgba_blocking(device, queue).unwrap();
+        let center = img_utm.pixel(100, 100).unwrap();
         assert!(
             center[1] > 190 && center[0] < 60 && center[2] < 80,
             "{label}: UTM Ortho3D cap must fill cut center green, got {center:?}"
         );
     }
     if supports_mrt {
-        if let Some(mut pending) = host.take_color_frame_selection_preview(device) {
-            let slots = loop {
-                match pending.try_read() {
-                    Poll::Ready(res) => break res.ok(),
-                    Poll::Pending => std::thread::yield_now(),
-                }
-            };
+        {
+            let mut pending = host
+                .take_color_frame_selection_preview(device)
+                .expect("MRT preview");
+            let slots = support::wait(std::future::poll_fn(|_| pending.try_read())).unwrap();
             assert!(
-                slots.as_ref().is_some_and(|s| !s.is_empty()),
+                !slots.is_empty(),
                 "{label}: MRT preview with active section caps must still report visible chunk"
             );
         }
         host.set_color_frame_selection_rect(None);
     }
-    if let Ok(hits) =
-        host.pick_rect_blocking(device, queue, &(), &mut [&mut scene], [80, 80, 40, 40])
     {
+        let hits = host
+            .pick_rect_blocking(device, queue, &(), &mut [&mut scene], [80, 80, 40, 40])
+            .expect("section pick");
         assert!(
-            hits.iter().any(|h| h.id.object == 777),
+            hits.iter().any(|h| h.id == PickId::new(1, 777, 0)),
             "{label}: exact 64-bit pick must still hit UTM box under active section caps"
         );
     }
@@ -3093,9 +3007,10 @@ fn gtao_darkens_concave_corners_preserves_background_and_coexists_with_caps_and_
                 "{label}: open flat floor must remain bright without false self-shadowing (open_drop={open_drop:.1}, corner_drop={corner_drop:.1})"
             );
         } else {
-            assert_eq!(
-                img_base.pixels, img_ao.pixels,
-                "{label}: GL fallback must gracefully no-op without corrupting output"
+            assert_same_image(
+                &img_ao,
+                &img_base,
+                &format!("{label}: GL fallback must gracefully no-op without corrupting output"),
             );
         }
 
@@ -3113,9 +3028,10 @@ fn gtao_darkens_concave_corners_preserves_background_and_coexists_with_caps_and_
         scene.set_gtao(GtaoConfig::default());
         assert!(!scene.gtao().enabled);
         let img_off = render(&mut host, &mut scene);
-        assert_eq!(
-            img_base.pixels, img_off.pixels,
-            "{label}: disabling GTAO must restore baseline pixels exactly"
+        assert_same_image(
+            &img_off,
+            &img_base,
+            &format!("{label}: disabling GTAO must restore baseline pixels exactly"),
         );
     }
 
@@ -3487,6 +3403,7 @@ fn gtao_cut_cavity_preserves_msaa_edges_and_monotonic_falloff() {
     }
 }
 
+#[allow(clippy::expect_used)]
 fn verify_antialiased_section_styles_on_device(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -3504,15 +3421,9 @@ fn verify_antialiased_section_styles_on_device(
             ..ViewportConfig::default()
         },
     );
-    assert!(host.is_ok(), "{label}: viewport host creation must succeed");
-    let Ok(mut host) = host else {
-        return;
-    };
+    let mut host = host.expect("antialiased section viewport");
     let clip = Plane::from_normal_point(Vec3::new(0.22, 1.0, 0.0), Vec3::new(0.0, -0.35, 0.0));
-    assert!(clip.is_some(), "{label}: clip plane must be valid");
-    let Some(clip) = clip else {
-        return;
-    };
+    let clip = clip.expect("section plane");
     let mut cam = Camera::perspective_3d(
         Vec3::new(4.8, -5.8, 3.8),
         Vec3::new(0.0, 0.2, 1.1),
@@ -3552,21 +3463,16 @@ fn verify_antialiased_section_styles_on_device(
         let mut enc = device.create_command_encoder(&Default::default());
         host.render_to_texture(device, queue, &mut enc, &(), &mut [scene]);
         queue.submit([enc.finish()]);
-        let img = host.readback_rgba_blocking(device, queue);
-        assert!(img.is_ok(), "{label}: readback must succeed");
-        img.ok()
+        host.readback_rgba_blocking(device, queue)
+            .expect("antialiased section readback")
     };
 
     // 1. Clipped Technical + GTAO: exercises `vs_style_*_section` + `fs_style_section` +
     //    `fs_style_edge_section` + 4x MSAA `technical_edges.wgsl` + full-res XeGTAO.
     scene.set_visual_style(VisualStyle::Technical);
     scene.set_gtao(GtaoConfig::with_radius(1.0));
-    let Some(img_tech) = render(&mut host, &mut scene) else {
-        return;
-    };
-    let Some(bg) = img_tech.pixel(4, 4) else {
-        return;
-    };
+    let img_tech = render(&mut host, &mut scene);
+    let bg = img_tech.pixel(4, 4).expect("background pixel");
     let paper_px = img_tech
         .pixels
         .as_chunks::<4>()
@@ -3602,9 +3508,7 @@ fn verify_antialiased_section_styles_on_device(
     // 2. Clipped Facets (`dpdx`/`dpdy` uniform control flow in `fs_style_section`) + Overdraw + Wireframe.
     scene.set_gtao(GtaoConfig::default());
     scene.set_diagnostic_view(DiagnosticView::Facets);
-    let Some(img_facets) = render(&mut host, &mut scene) else {
-        return;
-    };
+    let img_facets = render(&mut host, &mut scene);
     let facets_lit = img_facets
         .pixels
         .as_chunks::<4>()
@@ -3618,9 +3522,7 @@ fn verify_antialiased_section_styles_on_device(
     );
 
     scene.set_diagnostic_view(DiagnosticView::Overdraw);
-    let Some(img_overdraw) = render(&mut host, &mut scene) else {
-        return;
-    };
+    let img_overdraw = render(&mut host, &mut scene);
     let overdraw_lit = img_overdraw
         .pixels
         .as_chunks::<4>()
@@ -3635,9 +3537,7 @@ fn verify_antialiased_section_styles_on_device(
 
     scene.set_diagnostic_view(DiagnosticView::None);
     scene.set_visual_style(VisualStyle::Wireframe);
-    let Some(img_wire) = render(&mut host, &mut scene) else {
-        return;
-    };
+    let img_wire = render(&mut host, &mut scene);
     let wire_lit = img_wire
         .pixels
         .as_chunks::<4>()
@@ -3653,15 +3553,19 @@ fn verify_antialiased_section_styles_on_device(
     // 3. Toggling clip plane off and back on must reuse cached style pipelines without errors.
     host.camera_mut().clear_clip_planes();
     scene.set_visual_style(VisualStyle::Technical);
-    let Some(img_unclipped) = render(&mut host, &mut scene) else {
-        return;
-    };
+    let img_unclipped = render(&mut host, &mut scene);
     assert_ne!(
         img_unclipped.pixels, img_tech.pixels,
         "{label}: clearing clip plane must reveal full unclipped Technical geometry"
     );
     host.camera_mut().set_clip_planes(&[clip]);
-    let _img_reclipped = render(&mut host, &mut scene);
+    scene.set_gtao(GtaoConfig::with_radius(1.0));
+    let reclipped = render(&mut host, &mut scene);
+    assert_same_image(
+        &img_tech,
+        &reclipped,
+        "restore Technical, GTAO and section plane",
+    );
 }
 
 #[test]
@@ -3801,48 +3705,58 @@ fn opt_in_cpu_bvh_and_spatial_query_match_gpu_picks_at_utm_coordinates() {
 
 #[test]
 fn clustered_gpu_culling_and_normal_cones_match_reference_and_respect_clip_planes() {
-    let instance =
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-    let Ok(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::LowPower,
-        compatible_surface: None,
-        force_fallback_adapter: false,
-        ..wgpu::RequestAdapterOptions::default()
-    }))
-    .or_else(|_| {
-        block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
-            compatible_surface: None,
-            force_fallback_adapter: true,
-            ..wgpu::RequestAdapterOptions::default()
-        }))
-    }) else {
+    let Some(adapter) = support::adapter(wgpu::PowerPreference::LowPower) else {
         return;
     };
     let wanted = wgpu::Features::MULTI_DRAW_INDIRECT_COUNT
         | wgpu::Features::DEPTH32FLOAT_STENCIL8
         | wgpu::Features::CLIP_DISTANCES;
-    let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("iletki-3d cluster cull test"),
-        required_features: adapter.features() & wanted,
-        ..wgpu::DeviceDescriptor::default()
-    })) else {
-        return;
-    };
+    #[cfg(feature = "profiling")]
+    let wanted = wanted | wgpu::Features::PIPELINE_STATISTICS_QUERY;
+    let (device, queue) = support::device(
+        &adapter,
+        &wgpu::DeviceDescriptor {
+            label: Some("iletki-3d cluster cull test"),
+            required_features: adapter.features() & wanted,
+            ..Default::default()
+        },
+    );
     let is_gl = device.adapter_info().backend == wgpu::Backend::Gl;
     let expect_gpu_cull = !is_gl
         && device
             .features()
             .contains(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT);
 
+    if std::env::var_os("ILETKI_REQUIRE_GPU_CULL").is_some() {
+        assert!(
+            expect_gpu_cull,
+            "GPU culling required on {:?}",
+            adapter.get_info()
+        );
+        #[cfg(feature = "profiling")]
+        assert!(
+            device
+                .features()
+                .contains(wgpu::Features::PIPELINE_STATISTICS_QUERY),
+            "vertex invocation counters required on {:?}",
+            adapter.get_info()
+        );
+    }
+
+    // At grazing angles the rasterizer can cover a sample with both faces of a
+    // silhouette edge. Depth interpolation can then select the back face in a
+    // two-sided draw. Build the expected one-sided surface from triangle winding
+    // in f64, independent of cluster bounds, normal cones and rasterizer culling.
+    let eye = Vec3::new(0.0, 0.0, 18.0);
+    let mut front_scene = Scene3DLayer::new(1);
     let make_uv_sphere = |origin: Vec3,
                           lat_steps: usize,
                           lon_steps: usize,
                           radius: f64,
                           obj_id: u32,
-                          color: [u8; 4]|
-     -> Mesh3D {
+                          color: [u8; 4]| {
         let mut mesh = Mesh3D::at_origin(origin).with_closed_solid(true);
+        let mut front = Mesh3D::at_origin(origin);
         let pt = |i: usize, j: usize| -> Vec3 {
             let phi = std::f64::consts::PI * (i as f64) / (lat_steps as f64);
             let theta = 2.0 * std::f64::consts::PI * (j as f64) / (lon_steps as f64);
@@ -3853,6 +3767,12 @@ fn clustered_gpu_culling_and_normal_cones_match_reference_and_respect_clip_plane
             )
         };
         let pid = PickId::new(1, obj_id, 0);
+        let mut triangle = |a: Vec3, b: Vec3, c: Vec3| {
+            mesh.push_triangle(a, b, c, color, pid);
+            if (b - a).cross(c - a).dot(eye - origin - a) > 0.0 {
+                front.push_triangle(a, b, c, color, pid);
+            }
+        };
         for i in 0..lat_steps {
             for j in 0..lon_steps {
                 let p00 = pt(i, j);
@@ -3860,14 +3780,15 @@ fn clustered_gpu_culling_and_normal_cones_match_reference_and_respect_clip_plane
                 let p11 = pt(i + 1, (j + 1) % lon_steps);
                 let p01 = pt(i, (j + 1) % lon_steps);
                 if i + 1 < lat_steps {
-                    mesh.push_triangle(p00, p10, p11, color, pid);
+                    triangle(p00, p10, p11);
                 }
                 if i > 0 {
-                    mesh.push_triangle(p00, p11, p01, color, pid);
+                    triangle(p00, p11, p01);
                 }
             }
         }
-        mesh
+        assert!(!front.vertices.is_empty() && front.vertices.len() < mesh.vertices.len());
+        (mesh, front)
     };
 
     // 18 closed-solid spheres (~7,920 tris = 62 128-tri clusters each -> 1,116 cluster cull items
@@ -3883,7 +3804,9 @@ fn clustered_gpu_culling_and_normal_cones_match_reference_and_respect_clip_plane
             210u8,
             255,
         ];
-        scene.insert(make_uv_sphere(origin, 56, 72, 1.5, 100 + idx, color));
+        let (sphere, front) = make_uv_sphere(origin, 56, 72, 1.5, 100 + idx, color);
+        scene.insert(sphere);
+        front_scene.insert(front);
     }
 
     // Open-shell back-facing sheet (outward normal points -Z, AWAY from camera at +Z) with 512 tris
@@ -3910,6 +3833,7 @@ fn clustered_gpu_culling_and_normal_cones_match_reference_and_respect_clip_plane
             );
         }
     }
+    front_scene.insert(open_shell.clone());
     let open_id = scene.insert(open_shell);
     assert!(!scene.is_chunk_closed_solid(open_id));
 
@@ -3921,6 +3845,7 @@ fn clustered_gpu_culling_and_normal_cones_match_reference_and_respect_clip_plane
             clear_color: [0.05, 0.07, 0.11, 1.0],
             upload_budget: iletki_core::UploadBudget::UNLIMITED,
             initial_px: [256, 160],
+            mode: ViewportMode::Continuous,
             ..ViewportConfig::default()
         },
     )
@@ -3938,14 +3863,13 @@ fn clustered_gpu_culling_and_normal_cones_match_reference_and_respect_clip_plane
 
     // 1. Perspective view: verify few-chunk clustered GPU culling activates and normal-cone
     //    backface culling produces a pixel-identical render while keeping the open shell visible.
-    let persp_cam = Camera::perspective_3d(
-        Vec3::new(0.0, 0.0, 18.0),
-        Vec3::ZERO,
-        Vec3::Y,
-        45.0_f64.to_radians(),
-        0.1,
-    );
+    let persp_cam = Camera::perspective_3d(eye, Vec3::ZERO, Vec3::Y, 45.0_f64.to_radians(), 0.1);
     *host.camera_mut() = persp_cam.clone();
+    let front_ref = render_two(&mut host, &mut front_scene);
+    assert!(!<Scene3DLayer as ViewportLayer<()>>::uses_gpu_culling(
+        &front_scene,
+        host.id()
+    ));
     scene.set_backface_culling(false);
     let persp_ref = render_two(&mut host, &mut scene);
 
@@ -3959,29 +3883,59 @@ fn clustered_gpu_culling_and_normal_cones_match_reference_and_respect_clip_plane
     scene.set_backface_culling(true);
     assert!(scene.backface_culling());
     let persp_bf = render_two(&mut host, &mut scene);
-    let diff_count = persp_ref
-        .pixels
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .zip(persp_bf.pixels.as_chunks::<4>().0)
-        .filter(|(a, b)| a != b)
-        .count();
-    let sample_diffs: Vec<_> = persp_ref
-        .pixels
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .zip(persp_bf.pixels.as_chunks::<4>().0)
-        .enumerate()
-        .filter(|(_, (a, b))| a != b)
-        .take(8)
-        .map(|(idx, (a, b))| (idx % 256, idx / 256, a.to_vec(), b.to_vec()))
-        .collect();
-    assert_eq!(
-        diff_count, 0,
-        "perspective normal-cone culling on closed solids must match reference pixel-for-pixel (diffs={diff_count}, samples={sample_diffs:?})"
-    );
+    if expect_gpu_cull {
+        assert!(
+            <Scene3DLayer as ViewportLayer<()>>::uses_gpu_culling(&scene, host.id()),
+            "enabling normal cones must keep GPU culling active"
+        );
+    }
+    assert_same_image(&front_ref, &persp_bf, "perspective vs CPU front faces");
+    // Also require exact coverage relative to the original two-sided draw.
+    let background = persp_ref.pixel(0, 0).unwrap();
+    for y in 0..160 {
+        for x in 0..256 {
+            assert_eq!(
+                persp_ref.pixel(x, y).unwrap() == background,
+                persp_bf.pixel(x, y).unwrap() == background,
+                "culling changed coverage at ({x}, {y})"
+            );
+        }
+    }
+
+    // Pixel equality alone would also pass if the GPU silently stopped rejecting
+    // back-facing clusters. Measure submitted work before rasterization on devices
+    // with pipeline statistics, summing both Hi-Z phases.
+    #[cfg(feature = "profiling")]
+    if expect_gpu_cull
+        && device
+            .features()
+            .contains(wgpu::Features::PIPELINE_STATISTICS_QUERY)
+    {
+        let mut vertex_work = |enabled| {
+            scene.set_backface_culling(enabled);
+            render_two(&mut host, &mut scene);
+            iletki_wgpu::profiling::begin(&device);
+            let mut enc = device.create_command_encoder(&Default::default());
+            host.render_to_texture(&device, &queue, &mut enc, &(), &mut [&mut scene]);
+            queue.submit([enc.finish()]);
+            let capture = iletki_wgpu::profiling::finish(&device, &queue).unwrap();
+            let phase = |name: &str| {
+                capture
+                    .counters
+                    .iter()
+                    .find(|(key, _)| *key == name)
+                    .unwrap_or_else(|| panic!("missing {name}: {:?}", capture.counters))
+                    .1
+            };
+            phase("gpu.scene.vs_invocations") + phase("gpu.scene_p2.vs_invocations")
+        };
+        let two_sided = vertex_work(false);
+        let culled = vertex_work(true);
+        assert!(
+            culled > 0 && culled < two_sided,
+            "vertex invocations: two-sided={two_sided}, culled={culled}"
+        );
+    }
 
     // Center pixel hits the open back-facing red shell (must NOT have been culled!).
     let center_px = persp_bf.pixel(128, 80).unwrap();
@@ -3994,11 +3948,36 @@ fn clustered_gpu_culling_and_normal_cones_match_reference_and_respect_clip_plane
     let picks = host
         .pick_rect_blocking(&device, &queue, &(), &mut [&mut scene], [0, 0, 256, 160])
         .unwrap();
-    let pick_objs: std::collections::HashSet<u32> = picks.iter().map(|h| h.id.object).collect();
-    assert!(
-        pick_objs.contains(&999) && pick_objs.contains(&108),
-        "GPU pick must hit open shell and clustered closed solids, got {pick_objs:?}"
+    let picked: std::collections::BTreeSet<_> = picks.iter().map(|h| h.id.to_u64()).collect();
+    let expected = (100..118)
+        .chain([999])
+        .map(|object| PickId::new(1, object, 0).to_u64())
+        .collect();
+    assert_eq!(
+        picked, expected,
+        "full IDs of every sphere and the open shell"
     );
+
+    // Isolate the compute pass from the rasterizer. Keep the face mode fixed
+    // when comparing indirect and direct draws, including at all silhouettes.
+    #[cfg(feature = "profiling")]
+    if expect_gpu_cull {
+        for (one_sided, indirect) in [(false, &persp_ref), (true, &persp_bf)] {
+            scene.set_backface_culling(one_sided);
+            scene.set_profile_gpu_culling(false);
+            let direct = render_two(&mut host, &mut scene);
+            assert!(!<Scene3DLayer as ViewportLayer<()>>::uses_gpu_culling(
+                &scene,
+                host.id()
+            ));
+            assert_same_image(
+                &direct,
+                indirect,
+                &format!("direct vs indirect, backface culling={one_sided}"),
+            );
+        }
+        scene.set_profile_gpu_culling(true);
+    }
 
     // 2. Orthographic view: normal-cone culling also matches reference pixel-for-pixel.
     let ortho_cam = Camera::ortho_3d(
@@ -4014,10 +3993,7 @@ fn clustered_gpu_culling_and_normal_cones_match_reference_and_respect_clip_plane
     let ortho_ref = render_two(&mut host, &mut scene);
     scene.set_backface_culling(true);
     let ortho_bf = render_two(&mut host, &mut scene);
-    assert_eq!(
-        ortho_ref.pixels, ortho_bf.pixels,
-        "orthographic normal-cone culling on closed solids must match reference pixel-for-pixel"
-    );
+    assert_same_image(&ortho_ref, &ortho_bf, "orthographic");
 
     // 3. Section clip plane slicing right through the spheres MUST auto-suspend normal-cone
     //    culling so interior back faces remain completely visible!
@@ -4033,9 +4009,16 @@ fn clustered_gpu_culling_and_normal_cones_match_reference_and_respect_clip_plane
     scene.set_backface_culling(true);
     let cut_bf = render_two(&mut host, &mut scene);
     assert_eq!(
-        cut_ref.pixels, cut_bf.pixels,
-        "active section clip planes must suspend normal-cone culling so cut solid interiors stay visible"
+        cut_ref.pixel(128, 80),
+        Some(background),
+        "section must remove the shell"
     );
+    assert_ne!(
+        cut_ref.pixel(105, 80),
+        Some(background),
+        "section must expose a sphere interior"
+    );
+    assert_same_image(&cut_ref, &cut_bf, "clipped interiors");
 }
 
 #[test]
@@ -4125,9 +4108,10 @@ fn render_bundle_cache_matches_across_orbit_grid_and_invalidations() {
     // Return to cam_a: cached RenderBundle must reproduce frame_a bit-for-bit!
     *host.camera_mut() = cam_a.clone();
     let frame_a_again = render(&mut host, &mut scene, &mut grid);
-    assert_eq!(
-        frame_a.pixels, frame_a_again.pixels,
-        "returning to cam_a with cached RenderBundle must reproduce exact pixels"
+    assert_same_image(
+        &frame_a_again,
+        &frame_a,
+        "returning to cam_a with cached RenderBundle must reproduce exact pixels",
     );
 
     // Style toggle (Shaded hides authored edges) must invalidate bundle cleanly.
@@ -4167,35 +4151,20 @@ fn render_bundle_cache_matches_across_orbit_grid_and_invalidations() {
 
 #[test]
 fn pick_bvh_matches_linear_scan_across_sections_transforms_visibility_and_async() {
-    let instance =
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-    let Some(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::LowPower,
-        compatible_surface: None,
-        force_fallback_adapter: false,
-        ..wgpu::RequestAdapterOptions::default()
-    }))
-    .or_else(|_| {
-        block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
-            compatible_surface: None,
-            force_fallback_adapter: true,
-            ..wgpu::RequestAdapterOptions::default()
-        }))
-    })
-    .ok() else {
+    let Some(adapter) = support::adapter(wgpu::PowerPreference::LowPower) else {
         return;
     };
     let required_features = adapter.features()
         & (wgpu::Features::DEPTH32FLOAT_STENCIL8 | wgpu::Features::MULTI_DRAW_INDIRECT_COUNT);
-    let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("iletki-3d pick_bvh test device"),
-        required_features,
-        required_limits: adapter.limits(),
-        ..Default::default()
-    })) else {
-        return;
-    };
+    let (device, queue) = support::device(
+        &adapter,
+        &wgpu::DeviceDescriptor {
+            label: Some("iletki-3d pick_bvh test device"),
+            required_features,
+            required_limits: adapter.limits(),
+            ..Default::default()
+        },
+    );
 
     let mut host = ViewportHost::new(
         &device,
@@ -4276,12 +4245,7 @@ fn pick_bvh_matches_linear_scan_across_sections_transforms_visibility_and_async(
     let mut pending = host
         .begin_pick_rect(&device, &queue, &(), &mut [&mut scene], marquee_rect)
         .unwrap();
-    let async_marquee = loop {
-        match pending.try_read() {
-            Poll::Ready(res) => break res.unwrap(),
-            Poll::Pending => std::thread::yield_now(),
-        }
-    };
+    let async_marquee = support::wait(std::future::poll_fn(|_| pending.try_read())).unwrap();
     assert_eq!(
         blocking_marquee
             .iter()
@@ -4435,15 +4399,7 @@ fn wboit_cubic_depth_order_post_gtao_composite_and_marquee_selection() {
         host.render_to_texture(&device, &queue, &mut enc, &(), &mut [&mut scene]);
         queue.submit([enc.finish()]);
         let mut pending = host.take_color_frame_selection_preview(&device).unwrap();
-        let slots = loop {
-            match pending.try_read() {
-                std::task::Poll::Ready(s) => break s.unwrap(),
-                std::task::Poll::Pending => {
-                    let _ = device.poll(wgpu::PollType::Poll);
-                    std::thread::yield_now();
-                }
-            }
-        };
+        let slots = support::wait(std::future::poll_fn(|_| pending.try_read())).unwrap();
         host.set_color_frame_selection_rect(None);
         assert!(
             slots
@@ -4593,4 +4549,103 @@ fn retained_direct_chunk_rotation_and_non_oit_translucent_backface_parity() {
         center[1] > 100 && center[1] > center[0].saturating_add(40),
         "non-OIT translucent closed solid must keep interior backfaces visible (center={center:?})"
     );
+}
+
+#[test]
+fn an_open_shell_cannot_change_the_sidedness_of_a_closed_solid() {
+    let Some((device, queue)) = create_headless_device() else {
+        return;
+    };
+    // From inside the box every visible face is back-facing. A separate,
+    // back-facing sheet behind it must stay visible when the box is culled.
+    let mut host = ViewportHost::new(
+        &device,
+        ViewportConfig {
+            initial_px: [64, 64],
+            color_format: wgpu::TextureFormat::Rgba8Unorm,
+            clear_color: [0.0, 0.0, 0.0, 1.0],
+            msaa_samples: 1,
+            upload_budget: iletki_core::UploadBudget::UNLIMITED,
+            mode: ViewportMode::Continuous,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    *host.camera_mut() = Camera::perspective_3d(Vec3::ZERO, -Vec3::Z, Vec3::Y, 1.0, 0.1);
+    let mut scene = Scene3DLayer::new(1);
+    let mut solid = Mesh3D::at_origin(Vec3::ZERO).with_closed_solid(true);
+    solid.push_box(
+        -Vec3::new(1.0, 1.0, 1.0),
+        Vec3::new(1.0, 1.0, 1.0),
+        [0, 255, 0, 255],
+        PickId::new(1, 1, 0),
+        false,
+    );
+    let id = scene.insert(solid.clone());
+    let frame = |host: &mut ViewportHost, scene: &mut Scene3DLayer| {
+        let mut enc = device.create_command_encoder(&Default::default());
+        host.render_to_texture(&device, &queue, &mut enc, &(), &mut [scene]);
+        queue.submit([enc.finish()]);
+        host.readback_rgba_blocking(&device, &queue).unwrap()
+    };
+    let interior = frame(&mut host, &mut scene);
+    assert!(interior.pixel(32, 32).unwrap()[1] > 0);
+    scene.set_backface_culling(true);
+    assert_eq!(
+        frame(&mut host, &mut scene).pixel(32, 32),
+        Some([0, 0, 0, 255])
+    );
+    let mut sheet = Mesh3D::at_origin(Vec3::ZERO);
+    sheet.push_quad(
+        Vec3::new(-0.5, -0.5, -2.0),
+        Vec3::new(-0.5, 0.5, -2.0),
+        Vec3::new(0.5, 0.5, -2.0),
+        Vec3::new(0.5, -0.5, -2.0),
+        [255, 0, 0, 255],
+        PickId::new(1, 2, 0),
+    );
+    scene.insert(sheet.clone());
+    scene.set_visible(id, false);
+    let shell = frame(&mut host, &mut scene);
+    assert!(shell.pixel(32, 32).unwrap()[0] > 0);
+    assert_eq!(shell.pixel(0, 0), Some([0, 0, 0, 255]));
+    scene.set_visible(id, true);
+    for enabled in [true, false, true] {
+        scene.set_backface_culling(enabled);
+        assert_same_image(
+            if enabled { &shell } else { &interior },
+            &frame(&mut host, &mut scene),
+            &format!("mixed, culling={enabled}"),
+        );
+    }
+    scene.set_chunk_closed_solid(id, false);
+    assert_same_image(
+        &interior,
+        &frame(&mut host, &mut scene),
+        "reclassified as open",
+    );
+    scene.set_chunk_closed_solid(id, true);
+    assert_same_image(
+        &shell,
+        &frame(&mut host, &mut scene),
+        "reclassified as closed",
+    );
+
+    // Cross the uniform batching threshold with repeated geometry. Keep the
+    // visible sheet between two runs of closed solids in submission order.
+    let mut many = Scene3DLayer::new(1);
+    for i in 0..130 {
+        if i == 65 {
+            many.insert(sheet.clone());
+        }
+        many.insert(solid.clone());
+    }
+    for enabled in [true, false, true] {
+        many.set_backface_culling(enabled);
+        assert_same_image(
+            if enabled { &shell } else { &interior },
+            &frame(&mut host, &mut many),
+            &format!("repeated pages, culling={enabled}"),
+        );
+    }
 }

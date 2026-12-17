@@ -23,6 +23,9 @@
 
 ### 3D rendering, visual quality, and scene APIs
 
+- Fix backface culling when a batch contains both closed solids and open shells. With
+  culling enabled, closed opaque solids keep their one-sided rendering while open
+  shells remain visible from either side.
 - Add deduplicated prototype instancing on `Scene3DLayer`: `register_prototype`,
   `insert_instance`, `remove_prototype`, and `prototype_count` share one GPU geometry page across
   thousands of instances with full GPU occlusion culling, wide/hidden edges, sections, picking,

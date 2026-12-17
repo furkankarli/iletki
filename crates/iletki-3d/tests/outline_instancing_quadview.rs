@@ -15,44 +15,20 @@ use iletki_3d::{
 };
 use iletki_core::{Camera, DirtyFlags, OutlineConfig, PickId, Plane, Vec3, ViewportMode};
 use iletki_wgpu::{ViewportConfig, ViewportHost, ViewportLayer, wgpu};
-use std::future::Future;
-use std::pin::Pin;
-use std::task::{Context, Poll, Waker};
-
-fn block_on<F: Future>(fut: F) -> F::Output {
-    let mut cx = Context::from_waker(Waker::noop());
-    let mut boxed: Pin<Box<F>> = Box::pin(fut);
-    loop {
-        match boxed.as_mut().poll(&mut cx) {
-            Poll::Ready(val) => return val,
-            Poll::Pending => std::thread::yield_now(),
-        }
-    }
-}
+#[path = "support/image.rs"]
+mod image;
+mod support;
+use image::assert_same_image;
 
 fn create_headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
-    let instance =
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-    let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::HighPerformance,
-        compatible_surface: None,
-        force_fallback_adapter: false,
-        ..wgpu::RequestAdapterOptions::default()
-    }))
-    .or_else(|_| {
-        block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
-            compatible_surface: None,
-            force_fallback_adapter: true,
-            ..wgpu::RequestAdapterOptions::default()
-        }))
-    })
-    .ok()?;
-    block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("iletki-3d advanced rendering test device"),
-        ..wgpu::DeviceDescriptor::default()
-    }))
-    .ok()
+    let adapter = support::adapter(wgpu::PowerPreference::HighPerformance)?;
+    Some(support::device(
+        &adapter,
+        &wgpu::DeviceDescriptor {
+            label: Some("iletki-3d advanced rendering test device"),
+            ..wgpu::DeviceDescriptor::default()
+        },
+    ))
 }
 
 #[test]
@@ -661,9 +637,10 @@ fn multisampled_outline_preserves_edge_coverage_at_large_screen_coordinates() {
         );
         queue.submit([encoder.finish()]);
         let full_screen = host.readback_rgba_blocking(&device, &queue).unwrap();
-        assert!(
-            image.pixels == full_screen.pixels,
-            "{mode:?}: scissor changed rendered pixels"
+        assert_same_image(
+            &full_screen,
+            &image,
+            &format!("{mode:?}: scissor changed rendered pixels"),
         );
     }
 }

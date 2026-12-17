@@ -16,10 +16,16 @@ use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll, Waker};
 
+#[track_caller]
 fn block_on<F: Future>(fut: F) -> F::Output {
     let mut cx = Context::from_waker(Waker::noop());
     let mut boxed: Pin<Box<F>> = Box::pin(fut);
+    let start = std::time::Instant::now();
     loop {
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(60),
+            "GPU operation timed out"
+        );
         match boxed.as_mut().poll(&mut cx) {
             Poll::Ready(val) => return val,
             Poll::Pending => std::thread::yield_now(),
@@ -31,24 +37,32 @@ fn create_headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
     create_headless_device_with_limits(wgpu::Limits::default())
 }
 
+#[allow(clippy::expect_used)]
 fn create_headless_device_with_limits(
     required_limits: wgpu::Limits,
 ) -> Option<(wgpu::Device, wgpu::Queue)> {
     let expected = std::env::var_os("ILETKI_EXPECT_BACKEND");
-    let result = request_headless_device(required_limits, expected.as_deref());
+    let result = request_adapter(expected.as_deref());
     assert!(
         expected.is_none() || result.is_ok(),
         "could not use the expected {expected:?} backend: {:?}",
         result.as_ref().err()
     );
-    result.ok()
+    let adapter = result.ok()?;
+    let required_features = adapter.features() & wgpu::Features::DEPTH32FLOAT_STENCIL8;
+    Some(
+        block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("iletki test device"),
+            required_features,
+            required_limits,
+            ..wgpu::DeviceDescriptor::default()
+        }))
+        .expect("headless GPU device"),
+    )
 }
 
 #[allow(clippy::print_stderr)] // Include the selected adapter in the CI smoke test output.
-fn request_headless_device(
-    required_limits: wgpu::Limits,
-    expected: Option<&std::ffi::OsStr>,
-) -> Result<(wgpu::Device, wgpu::Queue), String> {
+fn request_adapter(expected: Option<&std::ffi::OsStr>) -> Result<wgpu::Adapter, String> {
     let instance =
         wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
     let options = wgpu::RequestAdapterOptions {
@@ -71,14 +85,7 @@ fn request_headless_device(
             info.backend, info.name, info.device_type
         );
     }
-    let required_features = adapter.features() & wgpu::Features::DEPTH32FLOAT_STENCIL8;
-    block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("iletki test device"),
-        required_features,
-        required_limits,
-        ..wgpu::DeviceDescriptor::default()
-    }))
-    .map_err(|error| error.to_string())
+    Ok(adapter)
 }
 
 #[test]
@@ -972,14 +979,12 @@ fn set_camera_dedup_shading_revision_and_resize_preserve_caches() {
 
 #[test]
 fn recommended_features_and_limits_create_valid_device_and_host() {
-    let instance =
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-    let Ok(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::LowPower,
-        compatible_surface: None,
-        force_fallback_adapter: false,
-        ..wgpu::RequestAdapterOptions::default()
-    })) else {
+    let expected = std::env::var_os("ILETKI_EXPECT_BACKEND");
+    let Ok(adapter) = request_adapter(expected.as_deref()) else {
+        assert!(
+            expected.is_none(),
+            "required adapter {expected:?} unavailable"
+        );
         return;
     };
     let required_features = ViewportHost::recommended_features(&adapter);
@@ -1015,4 +1020,77 @@ fn recommended_features_and_limits_create_valid_device_and_host() {
     queue.submit([enc.finish()]);
     let img = host.readback_rgba_blocking(&device, &queue).unwrap();
     assert_eq!((img.width, img.height), (64, 64));
+}
+
+#[test]
+fn odd_readback_rows_and_clipped_picks_survive_resize_and_dpi_changes() {
+    let Some((device, queue)) = create_headless_device() else {
+        return;
+    };
+    let mut host = ViewportHost::new(
+        &device,
+        ViewportConfig {
+            color_format: wgpu::TextureFormat::Rgba8Unorm,
+            clear_color: [0.0, 0.0, 0.0, 1.0],
+            msaa_samples: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let id = PickId::new(0xfedc, 0xabcd_9876, 0x8123);
+    let mut layer = SolidQuadLayer::new(id);
+    for ([w, h], dpi) in [
+        ([63, 33], 1.0),
+        ([67, 31], 1.25),
+        ([257, 129], 2.0),
+        ([63, 33], 1.5),
+    ] {
+        host.resize(&device, [w, h], dpi);
+        let mut enc = device.create_command_encoder(&Default::default());
+        let out = host.render_to_texture(&device, &queue, &mut enc, &(), &mut [&mut layer]);
+        assert_eq!(out.active_px, [w, h]);
+        queue.submit([enc.finish()]);
+        let img = host.readback_rgba_blocking(&device, &queue).unwrap();
+        assert_eq!(
+            (img.width, img.height, img.pixels.len()),
+            (w, h, (w * h * 4) as usize)
+        );
+        // The probe occupies the central 80% on both axes. No sample lies on an edge.
+        for y in 0..h {
+            for x in 0..w {
+                let inside = |i: u32, n: u32| (n..9 * n).contains(&(10 * i + 5));
+                let expected = if inside(x, w) && inside(y, h) {
+                    [0, 255, 0, 255]
+                } else {
+                    [0, 0, 0, 255]
+                };
+                assert_eq!(
+                    img.pixel(x, y),
+                    Some(expected),
+                    "{w}x{h} @ {dpi}: ({x},{y})"
+                );
+            }
+        }
+        for rect in [
+            [0, 0, 0, h],
+            [0, 0, w, 0],
+            [w, 0, 1, 1],
+            [u32::MAX, u32::MAX, 2, 2],
+        ] {
+            assert_eq!(
+                host.pick_rect_blocking(&device, &queue, &(), &mut [&mut layer], rect),
+                Err(ViewportError::ZeroSize)
+            );
+        }
+        let rect = [w / 2, h / 2, u32::MAX, u32::MAX];
+        let hits = host
+            .pick_rect_blocking(&device, &queue, &(), &mut [&mut layer], rect)
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, id);
+        assert_eq!(hits[0].depth.to_bits(), 0.5_f32.to_bits());
+        let async_hits =
+            block_on(host.pick_rect_async(&device, &queue, &(), &mut [&mut layer], rect)).unwrap();
+        assert_eq!(hits, async_hits);
+    }
 }

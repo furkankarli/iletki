@@ -17,6 +17,10 @@
 //! - [`instanced`]: [`InstancedMesh3DLayer`] GPU-instanced 3D batching (100k+ instances in 1 draw
 //!   call) with per-instance 64-bit GPU picking and multi-viewport support.
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "../tests/support/mod.rs"]
+mod test_gpu;
+
 pub mod bvh;
 mod cluster;
 mod contact_shadow;

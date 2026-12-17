@@ -26,10 +26,16 @@ use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll, Waker};
 
+#[track_caller]
 fn block_on<F: Future>(fut: F) -> F::Output {
     let mut cx = Context::from_waker(Waker::noop());
     let mut boxed: Pin<Box<F>> = Box::pin(fut);
+    let start = std::time::Instant::now();
     loop {
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(60),
+            "GPU operation timed out"
+        );
         match boxed.as_mut().poll(&mut cx) {
             Poll::Ready(val) => return val,
             Poll::Pending => std::thread::yield_now(),
@@ -37,7 +43,7 @@ fn block_on<F: Future>(fut: F) -> F::Output {
     }
 }
 
-fn create_headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
+fn headless_adapter() -> Option<wgpu::Adapter> {
     let instance =
         wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
     let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
@@ -53,15 +59,37 @@ fn create_headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
             force_fallback_adapter: true,
             ..wgpu::RequestAdapterOptions::default()
         }))
-    })
-    .ok()?;
+    });
+    if let Some(expected) = std::env::var_os("ILETKI_EXPECT_BACKEND") {
+        assert!(
+            adapter.is_ok(),
+            "required {expected:?} adapter: {:?}",
+            adapter.as_ref().err()
+        );
+        if let Ok(adapter) = &adapter {
+            let info = adapter.get_info();
+            assert_eq!(
+                info.backend.to_str(),
+                expected,
+                "unexpected adapter: {info:?}"
+            );
+        }
+    }
+    adapter.ok()
+}
+
+#[allow(clippy::expect_used)]
+fn create_headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
+    let adapter = headless_adapter()?;
     let required_features = adapter.features() & wgpu::Features::DEPTH32FLOAT_STENCIL8;
-    block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("iletki-io roundtrip test device"),
-        required_features,
-        ..wgpu::DeviceDescriptor::default()
-    }))
-    .ok()
+    Some(
+        block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("iletki-io roundtrip test device"),
+            required_features,
+            ..wgpu::DeviceDescriptor::default()
+        }))
+        .expect("headless GPU device"),
+    )
 }
 
 fn make_binary_stl_quad() -> Vec<u8> {
@@ -509,4 +537,40 @@ fn custom_mesh_sink_and_point_sink_streaming_contracts() {
     assert_eq!(psink.count, 64);
     let avg = psink.sum * (1.0 / psink.count as f64);
     assert!((avg - utm).length() < 1e-2);
+}
+
+#[test]
+fn binary_imports_reject_every_truncated_prefix_and_overstated_counts() {
+    // Use the same valid fixtures as the rendering tests. Every prefix is shorter
+    // than the payload promised by its header, including partial final records.
+    let mut stl = make_binary_stl_quad();
+    let mut glb = make_glb_textured_quad();
+    let mut las = make_utm_las_grid(Vec3::new(661_858.125, 4_491_159.875, 120.0), 3, 2);
+    assert!(load_stl_bytes(&stl).is_ok());
+    assert!(load_glb_bytes(&glb).is_ok());
+    assert_eq!(load_las_bytes(&las).unwrap().points.len(), 6);
+    for n in 0..stl.len() {
+        assert!(
+            load_stl_bytes(&stl[..n]).is_err(),
+            "accepted STL prefix {n}"
+        );
+    }
+    for n in 0..glb.len() {
+        assert!(
+            load_glb_bytes(&glb[..n]).is_err(),
+            "accepted GLB prefix {n}"
+        );
+    }
+    for n in 0..las.len() {
+        assert!(
+            load_las_bytes(&las[..n]).is_err(),
+            "accepted LAS prefix {n}"
+        );
+    }
+    stl[80..84].copy_from_slice(&u32::MAX.to_le_bytes());
+    glb[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+    las[107..111].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(load_stl_bytes(&stl).is_err());
+    assert!(load_glb_bytes(&glb).is_err());
+    assert!(load_las_bytes(&las).is_err());
 }

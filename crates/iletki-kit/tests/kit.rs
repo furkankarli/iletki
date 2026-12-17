@@ -25,10 +25,16 @@ use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll, Waker};
 
+#[track_caller]
 fn block_on<F: Future>(fut: F) -> F::Output {
     let mut cx = Context::from_waker(Waker::noop());
     let mut boxed: Pin<Box<F>> = Box::pin(fut);
+    let start = std::time::Instant::now();
     loop {
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(60),
+            "GPU operation timed out"
+        );
         match boxed.as_mut().poll(&mut cx) {
             Poll::Ready(val) => return val,
             Poll::Pending => std::thread::yield_now(),
@@ -36,7 +42,7 @@ fn block_on<F: Future>(fut: F) -> F::Output {
     }
 }
 
-fn create_headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
+fn headless_adapter() -> Option<wgpu::Adapter> {
     let instance =
         wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
     let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
@@ -44,13 +50,35 @@ fn create_headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
         compatible_surface: None,
         force_fallback_adapter: false,
         ..wgpu::RequestAdapterOptions::default()
-    }))
-    .ok()?;
-    block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("iletki-kit headless test device"),
-        ..wgpu::DeviceDescriptor::default()
-    }))
-    .ok()
+    }));
+    if let Some(expected) = std::env::var_os("ILETKI_EXPECT_BACKEND") {
+        assert!(
+            adapter.is_ok(),
+            "required {expected:?} adapter: {:?}",
+            adapter.as_ref().err()
+        );
+        if let Ok(adapter) = &adapter {
+            let info = adapter.get_info();
+            assert_eq!(
+                info.backend.to_str(),
+                expected,
+                "unexpected adapter: {info:?}"
+            );
+        }
+    }
+    adapter.ok()
+}
+
+#[allow(clippy::expect_used)]
+fn create_headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
+    let adapter = headless_adapter()?;
+    Some(
+        block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("iletki-kit headless test device"),
+            ..wgpu::DeviceDescriptor::default()
+        }))
+        .expect("headless GPU device"),
+    )
 }
 
 fn count_lit_in_rect(img: &iletki_wgpu::RgbaImage, x0: u32, y0: u32, x1: u32, y1: u32) -> usize {

@@ -582,9 +582,12 @@ pub(crate) struct StorageDraws {
     proto_pick_buf: Option<(wgpu::Buffer, usize)>,
     #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
     section_gap_vertices: usize,
+    #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+    face_switches: usize,
 }
 
 enum StorageDraw {
+    CullFaces(bool),
     Direct(usize),
     Packed {
         geometry: Arc<GeometryPage>,
@@ -613,6 +616,7 @@ impl StorageDraws {
         #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
         {
             self.section_gap_vertices = 0;
+            self.face_switches = 0;
         }
     }
 
@@ -650,7 +654,7 @@ impl StorageDraws {
                 .len()
                 .saturating_add(self.indirect.groups.len())
         } else {
-            self.commands.len()
+            self.commands.len().saturating_sub(self.face_switches)
         };
         base.saturating_add(self.indirect.rep_groups.len())
     }
@@ -702,6 +706,14 @@ impl StorageDraws {
             self.push_inner(geometry, draw_index, repeat);
         } else if bridge_sections {
             self.stage_section_gap(geometry);
+        }
+    }
+
+    pub(crate) fn switch_face_culling(&mut self, enabled: bool) {
+        self.commands.push(StorageDraw::CullFaces(enabled));
+        #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+        {
+            self.face_switches = self.face_switches.saturating_add(1);
         }
     }
 
@@ -1494,7 +1506,14 @@ impl StorageDraws {
         }
         let mut group_bound = false;
         let mut bound_page: Option<(*const GeometryPage, bool)> = None;
+        let base = *pipelines;
+        let mut pipelines = base;
         for command in &self.commands {
+            if let StorageDraw::CullFaces(enabled) = command {
+                pipelines = base.for_faces(*enabled);
+                bound_page = None;
+                continue;
+            }
             let StorageDraw::Packed {
                 geometry,
                 elements,
@@ -1572,6 +1591,7 @@ impl StorageDraws {
         let mut bound_page: Option<(*const GeometryPage, bool)> = None;
         for command in &self.commands {
             match command {
+                StorageDraw::CullFaces(_) => continue,
                 StorageDraw::Direct(index) => {
                     group_bound = false;
                     bound_page = None;
@@ -1825,8 +1845,14 @@ impl StorageDraws {
         let mut group_bound = false;
         let mut bound_page: Option<(*const GeometryPage, bool)> = None;
 
+        let base = *pipelines;
+        let mut pipelines = base;
         for command in &self.commands {
             match command {
+                StorageDraw::CullFaces(enabled) => {
+                    pipelines = base.for_faces(*enabled);
+                    bound_page = None;
+                }
                 StorageDraw::Direct(index) => {
                     group_bound = false;
                     bound_page = None;

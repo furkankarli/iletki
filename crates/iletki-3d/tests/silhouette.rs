@@ -9,59 +9,22 @@
 use iletki_3d::{Mesh3D, Scene3DLayer, SilhouetteConfig};
 use iletki_core::{Camera, PickId, Vec3};
 use iletki_wgpu::{RgbaImage, ViewportConfig, ViewportHost, wgpu};
-use std::future::Future;
-use std::pin::Pin;
-use std::task::{Context, Poll, Waker};
-
-fn block_on<F: Future>(fut: F) -> F::Output {
-    let mut cx = Context::from_waker(Waker::noop());
-    let mut boxed: Pin<Box<F>> = Box::pin(fut);
-    loop {
-        if let Poll::Ready(v) = boxed.as_mut().poll(&mut cx) {
-            return v;
-        }
-        std::thread::yield_now();
-    }
-}
-
-static DEVICE_INIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+#[path = "support/image.rs"]
+mod image;
+mod support;
+use image::assert_same_image;
 
 fn device() -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
-    let _guard = DEVICE_INIT_LOCK
-        .lock()
-        .unwrap_or_else(|err| err.into_inner());
-    let instance =
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-    let options = wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::LowPower,
-        compatible_surface: None,
-        force_fallback_adapter: false,
-        ..wgpu::RequestAdapterOptions::default()
-    };
-    let adapter = block_on(instance.request_adapter(&options))
-        .or_else(|_| {
-            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                force_fallback_adapter: true,
-                ..options
-            }))
-        })
-        .ok();
-    if let Ok(expected) = std::env::var("ILETKI_EXPECT_BACKEND") {
-        let actual = adapter.as_ref().map(|a| a.get_info().backend);
-        assert_eq!(
-            actual.map(|b| format!("{b:?}").to_ascii_lowercase()),
-            Some(expected.to_ascii_lowercase()),
-            "requested silhouette test backend is missing"
-        );
-    }
-    let adapter = adapter?;
-    let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("iletki-3d silhouette test device"),
-        required_features: adapter.features()
-            & (wgpu::Features::DEPTH32FLOAT_STENCIL8 | wgpu::Features::CLIP_DISTANCES),
-        ..wgpu::DeviceDescriptor::default()
-    }))
-    .ok()?;
+    let adapter = support::adapter(wgpu::PowerPreference::LowPower)?;
+    let (device, queue) = support::device(
+        &adapter,
+        &wgpu::DeviceDescriptor {
+            label: Some("iletki-3d silhouette test device"),
+            required_features: adapter.features()
+                & (wgpu::Features::DEPTH32FLOAT_STENCIL8 | wgpu::Features::CLIP_DISTANCES),
+            ..wgpu::DeviceDescriptor::default()
+        },
+    );
     Some((adapter, device, queue))
 }
 
@@ -161,9 +124,10 @@ fn outlines_lie_on_objects_with_their_width() {
                 scene.set_silhouette(Some(SilhouetteConfig::new(GREEN).width(width)));
                 let outlined = render(&device, &queue, &mut h, &mut scene);
                 if !silhouette_capable(&adapter) {
-                    assert_eq!(
-                        outlined.pixels, plain.pixels,
-                        "{label}: OpenGL degrades silhouettes cleanly to a no-op"
+                    assert_same_image(
+                        &plain,
+                        &outlined,
+                        &format!("{label}: OpenGL degrades silhouettes cleanly to a no-op"),
                     );
                     continue;
                 }
@@ -211,9 +175,10 @@ fn objects_in_front_of_others_are_outlined() {
     scene.set_silhouette(Some(SilhouetteConfig::new(GREEN).width(2.0)));
     let outlined = render(&device, &queue, &mut h, &mut scene);
     if !silhouette_capable(&adapter) {
-        assert_eq!(
-            outlined.pixels, plain.pixels,
-            "OpenGL degrades silhouettes cleanly to a no-op"
+        assert_same_image(
+            &plain,
+            &outlined,
+            "OpenGL degrades silhouettes cleanly to a no-op",
         );
         return;
     }
@@ -283,7 +248,7 @@ fn orthographic_silhouettes_work_with_negative_near_and_hostile_dpi() {
     scene.set_silhouette(Some(SilhouetteConfig::new(GREEN).width(2.0)));
     let outlined = render(&device, &queue, &mut h, &mut scene);
     if !silhouette_capable(&adapter) {
-        assert_eq!(outlined.pixels, plain.pixels);
+        assert_same_image(&plain, &outlined, "outlined vs plain");
         return;
     }
     // Flat interior of the negative-depth face must stay untouched (no sign-flip solid fill).

@@ -13,77 +13,37 @@ use iletki_3d::{
 use iletki_core::{Camera, PickId, Plane, Quat, Ray, RigidTransform3, UploadBudget, Vec3};
 use iletki_wgpu::{RgbaImage, ViewportConfig, ViewportHost, wgpu};
 use std::collections::HashSet;
-use std::future::Future;
-use std::pin::Pin;
-use std::task::{Context, Poll, Waker};
-
-fn block_on<F: Future>(fut: F) -> F::Output {
-    let mut cx = Context::from_waker(Waker::noop());
-    let mut boxed: Pin<Box<F>> = Box::pin(fut);
-    loop {
-        if let Poll::Ready(v) = boxed.as_mut().poll(&mut cx) {
-            return v;
-        }
-        std::thread::yield_now();
-    }
-}
-
-static DEVICE_INIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+mod support;
 
 fn request_device(extra: wgpu::Features) -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
-    let _guard = DEVICE_INIT_LOCK
-        .lock()
-        .unwrap_or_else(|err| err.into_inner());
-    let instance =
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-    let options = wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::LowPower,
-        compatible_surface: None,
-        force_fallback_adapter: false,
-        ..wgpu::RequestAdapterOptions::default()
-    };
-    let adapter = block_on(instance.request_adapter(&options))
-        .or_else(|_| {
-            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                force_fallback_adapter: true,
-                ..options
-            }))
-        })
-        .ok()?;
+    let adapter = support::adapter(wgpu::PowerPreference::LowPower)?;
     let wanted = wgpu::Features::DEPTH32FLOAT_STENCIL8
         | wgpu::Features::CLIP_DISTANCES
         | wgpu::Features::MULTI_DRAW_INDIRECT_COUNT
         | extra;
-    let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("iletki-3d prototype instancing test device"),
-        required_features: adapter.features() & wanted,
-        ..wgpu::DeviceDescriptor::default()
-    }))
-    .ok()?;
+    let (device, queue) = support::device(
+        &adapter,
+        &wgpu::DeviceDescriptor {
+            label: Some("iletki-3d prototype instancing test device"),
+            required_features: adapter.features() & wanted,
+            ..wgpu::DeviceDescriptor::default()
+        },
+    );
     Some((adapter, device, queue))
 }
 
 fn request_uniform_only_device() -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
-    let _guard = DEVICE_INIT_LOCK
-        .lock()
-        .unwrap_or_else(|err| err.into_inner());
-    let instance =
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-    let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::LowPower,
-        compatible_surface: None,
-        force_fallback_adapter: false,
-        ..wgpu::RequestAdapterOptions::default()
-    }))
-    .ok()?;
+    let adapter = support::adapter(wgpu::PowerPreference::LowPower)?;
     let limits = wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits());
-    let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("iletki-3d prototype uniform-only fallback device"),
-        required_features: adapter.features() & wgpu::Features::DEPTH32FLOAT_STENCIL8,
-        required_limits: limits,
-        ..wgpu::DeviceDescriptor::default()
-    }))
-    .ok()?;
+    let (device, queue) = support::device(
+        &adapter,
+        &wgpu::DeviceDescriptor {
+            label: Some("iletki-3d prototype uniform-only fallback device"),
+            required_features: adapter.features() & wgpu::Features::DEPTH32FLOAT_STENCIL8,
+            required_limits: limits,
+            ..wgpu::DeviceDescriptor::default()
+        },
+    );
     Some((adapter, device, queue))
 }
 
@@ -571,15 +531,7 @@ fn prototype_gpu_picking_marquee_and_cpu_bvh_raycast() {
         let mut pending = host
             .take_color_frame_selection_preview(&device)
             .expect("marquee preview ready");
-        let preview_slots = loop {
-            match pending.try_read() {
-                std::task::Poll::Ready(s) => break s.unwrap(),
-                std::task::Poll::Pending => {
-                    let _ = device.poll(wgpu::PollType::Poll);
-                    std::thread::yield_now();
-                }
-            }
-        };
+        let preview_slots = support::wait(std::future::poll_fn(|_| pending.try_read())).unwrap();
         host.set_color_frame_selection_rect(None);
         let preview_chunks: HashSet<_> = preview_slots
             .into_iter()

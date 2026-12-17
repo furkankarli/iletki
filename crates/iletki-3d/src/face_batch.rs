@@ -1806,6 +1806,7 @@ pub(crate) struct CullFacePipelines<'a> {
     pub(crate) repeated_flat: Option<&'a wgpu::RenderPipeline>,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct PaintPipelines<'a> {
     pub(crate) smooth: Option<&'a wgpu::RenderPipeline>,
     pub(crate) flat: Option<&'a wgpu::RenderPipeline>,
@@ -1813,6 +1814,23 @@ pub(crate) struct PaintPipelines<'a> {
     pub(crate) repeated_flat: Option<&'a wgpu::RenderPipeline>,
     pub(crate) repeated_slots: Option<&'a wgpu::Buffer>,
     pub(crate) cull: Option<CullFacePipelines<'a>>,
+}
+
+impl PaintPipelines<'_> {
+    /// Switch only the face pipelines. Other passes may replay the same list
+    /// without supplying a culling variant.
+    pub(crate) fn for_faces(self, cull: bool) -> Self {
+        if cull && let Some(faces) = self.cull {
+            return Self {
+                smooth: faces.smooth,
+                flat: faces.flat,
+                repeated_smooth: faces.repeated_smooth,
+                repeated_flat: faces.repeated_flat,
+                ..self
+            };
+        }
+        self
+    }
 }
 
 struct ViewUniforms {
@@ -1835,9 +1853,12 @@ pub(crate) struct PackedDraws {
     section_gap_end: Option<u32>,
     #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
     section_gap_vertices: usize,
+    #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+    face_switches: usize,
 }
 
 enum Draw {
+    CullFaces(bool),
     Direct(usize),
     Packed {
         geometry: Arc<GeometryPage>,
@@ -1856,6 +1877,7 @@ impl PackedDraws {
         #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
         {
             self.section_gap_vertices = 0;
+            self.face_switches = 0;
         }
     }
 
@@ -1915,6 +1937,14 @@ impl PackedDraws {
         draw_index: usize,
     ) {
         self.push_inner(geometry, offset, draw_index, false);
+    }
+
+    pub(crate) fn switch_face_culling(&mut self, enabled: bool) {
+        self.commands.push(Draw::CullFaces(enabled));
+        #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+        {
+            self.face_switches = self.face_switches.saturating_add(1);
+        }
     }
 
     pub(crate) fn push_direct(&mut self, draw_index: usize) {
@@ -2105,7 +2135,7 @@ impl PackedDraws {
     #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
     pub(crate) fn counts(&self) -> (usize, usize) {
         (
-            self.commands.len(),
+            self.commands.len().saturating_sub(self.face_switches),
             self.used_pages.div_ceil(self.pages_per_buffer.max(1)),
         )
     }
@@ -2151,8 +2181,14 @@ impl PackedDraws {
         mut direct: impl FnMut(&mut wgpu::RenderPass<'_>, usize),
     ) {
         let mut bound: Option<(usize, bool)> = None;
+        let base = *pipelines;
+        let mut pipelines = base;
         for command in &self.commands {
             match command {
+                Draw::CullFaces(enabled) => {
+                    pipelines = base.for_faces(*enabled);
+                    bound = None;
+                }
                 Draw::Direct(index) => {
                     bound = None;
                     direct(pass, *index);
@@ -2261,38 +2297,17 @@ mod tests {
     #[test]
     #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
     fn page_builder_preserves_repeated_pages_without_shattering_heterogeneous_megapages() {
-        use std::future::Future;
-        use std::pin::Pin;
-        use std::task::{Context, Poll, Waker};
-
-        fn block_on<F: Future>(fut: F) -> F::Output {
-            let mut boxed: Pin<Box<F>> = Box::pin(fut);
-            let mut cx = Context::from_waker(Waker::noop());
-            loop {
-                if let Poll::Ready(v) = boxed.as_mut().poll(&mut cx) {
-                    return v;
-                }
-                std::thread::yield_now();
-            }
-        }
-
-        let instance =
-            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-        let Ok(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
-            compatible_surface: None,
-            force_fallback_adapter: false,
-            ..Default::default()
-        })) else {
+        let Some(adapter) = crate::test_gpu::adapter(wgpu::PowerPreference::LowPower) else {
             return;
         };
-        let Ok((device, _queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("face_batch page_builder test"),
-            required_limits: adapter.limits(),
-            ..Default::default()
-        })) else {
-            return;
-        };
+        let (device, _queue) = crate::test_gpu::device(
+            &adapter,
+            &wgpu::DeviceDescriptor {
+                label: Some("face_batch page_builder test"),
+                required_limits: adapter.limits(),
+                ..Default::default()
+            },
+        );
 
         let max_buf = device.limits().max_buffer_size;
 
@@ -2399,21 +2414,6 @@ mod tests {
     #[test]
     #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
     fn pack_and_upload_stream_matches_page_builder_for_serial_and_parallel_strips() {
-        use std::future::Future;
-        use std::pin::Pin;
-        use std::task::{Context, Poll, Waker};
-
-        fn block_on<F: Future>(fut: F) -> F::Output {
-            let mut boxed: Pin<Box<F>> = Box::pin(fut);
-            let mut cx = Context::from_waker(Waker::noop());
-            loop {
-                if let Poll::Ready(v) = boxed.as_mut().poll(&mut cx) {
-                    return v;
-                }
-                std::thread::yield_now();
-            }
-        }
-
         fn read_gpu_bytes(
             device: &wgpu::Device,
             queue: &wgpu::Queue,
@@ -2434,30 +2434,29 @@ mod tests {
             slice.map_async(wgpu::MapMode::Read, move |res| {
                 let _ = tx.send(res);
             });
-            let _ = device.poll(wgpu::PollType::wait_indefinitely());
-            rx.recv().unwrap().unwrap();
+            device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: Some(std::time::Duration::from_secs(60)),
+                })
+                .unwrap();
+            rx.try_recv().unwrap().unwrap();
             let data = slice.get_mapped_range().unwrap().to_vec();
             dst.unmap();
             data
         }
 
-        let instance =
-            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-        let Ok(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
-            compatible_surface: None,
-            force_fallback_adapter: false,
-            ..Default::default()
-        })) else {
+        let Some(adapter) = crate::test_gpu::adapter(wgpu::PowerPreference::LowPower) else {
             return;
         };
-        let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("face_batch pack_and_upload_stream test"),
-            required_limits: adapter.limits(),
-            ..Default::default()
-        })) else {
-            return;
-        };
+        let (device, queue) = crate::test_gpu::device(
+            &adapter,
+            &wgpu::DeviceDescriptor {
+                label: Some("face_batch pack_and_upload_stream test"),
+                required_limits: adapter.limits(),
+                ..Default::default()
+            },
+        );
 
         let max_buf = device.limits().max_buffer_size;
 

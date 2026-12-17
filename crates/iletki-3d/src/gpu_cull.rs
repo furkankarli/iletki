@@ -3118,3 +3118,7 @@ mod tests {
         assert!(compute_cull_out_layout(1024, u32::MAX / 2, 1024, 0, 0, 0, 0).is_none());
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "../tests/support/edge_scan.rs"]
+mod edge_scan;

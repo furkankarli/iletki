@@ -8,77 +8,30 @@ use iletki_3d::{
 };
 use iletki_core::{Camera, PickId, Plane, UploadBudget, Vec3, ViewportMode};
 use iletki_wgpu::{RgbaImage, ViewportConfig, ViewportHost, ViewportLayer, wgpu};
-use std::future::Future;
-use std::pin::Pin;
-use std::sync::Mutex;
-use std::task::{Context, Poll, Waker};
+#[path = "support/image.rs"]
+mod image;
+mod support;
+use image::assert_same_image;
 
 const BG_COLOR: [f64; 4] = [0.22, 0.28, 0.36, 1.0];
 const WIDTH: u32 = 160;
 const HEIGHT: u32 = 120;
 
-static DEVICE_INIT_LOCK: Mutex<()> = Mutex::new(());
-
-fn block_on<F: Future>(future: F) -> F::Output {
-    let waker = Waker::noop();
-    let mut cx = Context::from_waker(waker);
-    let mut boxed: Pin<Box<F>> = Box::pin(future);
-    loop {
-        match boxed.as_mut().poll(&mut cx) {
-            Poll::Ready(v) => return v,
-            Poll::Pending => std::thread::yield_now(),
-        }
-    }
-}
-
 fn gpu_device() -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
-    let _guard = DEVICE_INIT_LOCK
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
-    let instance =
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-    let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::HighPerformance,
-        compatible_surface: None,
-        force_fallback_adapter: false,
-        ..Default::default()
-    }))
-    .or_else(|_| {
-        block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
-            compatible_surface: None,
-            force_fallback_adapter: true,
-            ..Default::default()
-        }))
-    })
-    .ok();
-    let expected_backend = std::env::var("ILETKI_EXPECT_BACKEND").ok();
-    let Some(adapter) = adapter else {
-        assert!(
-            expected_backend.is_none(),
-            "ILETKI_EXPECT_BACKEND={expected_backend:?} was set, but no wgpu adapter was available"
-        );
-        return None;
-    };
-    if let Some(expected) = expected_backend.as_deref() {
-        let actual = adapter.get_info().backend.to_str();
-        assert!(
-            actual.eq_ignore_ascii_case(expected),
-            "expected wgpu backend {expected:?}, got {actual:?} ({:?})",
-            adapter.get_info().name
-        );
-    }
+    let adapter = support::adapter(wgpu::PowerPreference::HighPerformance)?;
     let wanted = wgpu::Features::DEPTH32FLOAT_STENCIL8
         | wgpu::Features::CLIP_DISTANCES
         | wgpu::Features::MULTI_DRAW_INDIRECT_COUNT;
-    let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("iletki-3d contact_shadow test"),
-        required_features: adapter.features() & wanted,
-        required_limits:
-            wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits()),
-        ..Default::default()
-    }))
-    .ok()?;
+    let (device, queue) = support::device(
+        &adapter,
+        &wgpu::DeviceDescriptor {
+            label: Some("iletki-3d contact_shadow test"),
+            required_features: adapter.features() & wanted,
+            required_limits: wgpu::Limits::downlevel_webgl2_defaults()
+                .using_resolution(adapter.limits()),
+            ..Default::default()
+        },
+    );
     Some((adapter, device, queue))
 }
 
@@ -214,9 +167,12 @@ fn contact_shadows_follow_key_light_preserve_background_and_picks_and_degrade_on
         let shadowed_left = render(&device, &queue, &mut host, &mut scene);
 
         if !depth_sampleable(&adapter) {
-            assert_eq!(
-                plain.pixels, shadowed_left.pixels,
-                "msaa={msaa}: OpenGL without sampleable depth must degrade contact shadows cleanly to a no-op"
+            assert_same_image(
+                &shadowed_left,
+                &plain,
+                &format!(
+                    "msaa={msaa}: OpenGL without sampleable depth must degrade contact shadows cleanly to a no-op"
+                ),
             );
             continue;
         }
@@ -271,7 +227,7 @@ fn contact_shadows_follow_key_light_preserve_background_and_picks_and_degrade_on
         // Disabling contact shadows restores default pixels bit-for-bit.
         scene.set_contact_shadows(None);
         let restored = render(&device, &queue, &mut host, &mut scene);
-        assert_eq!(plain.pixels, restored.pixels);
+        assert_same_image(&restored, &plain, "plain vs restored");
     }
 }
 
@@ -304,7 +260,7 @@ fn contact_shadows_are_monotonic_coexist_with_gtao_and_handle_ortho_and_hostile_
                 .thickness(0.8),
         ));
         let s0 = render(&device, &queue, &mut host, &mut scene);
-        assert_eq!(plain.pixels, s0.pixels);
+        assert_same_image(&s0, &plain, "plain vs s0");
 
         scene.set_contact_shadows(Some(
             ContactShadowConfig::new(1.2)

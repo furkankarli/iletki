@@ -11,50 +11,22 @@ use iletki_3d::{
 };
 use iletki_core::{Camera, PickId, Plane, RigidTransform3, UploadBudget, Vec3};
 use iletki_wgpu::{RgbaImage, ViewportConfig, ViewportHost, wgpu};
-use std::future::Future;
-use std::pin::Pin;
-use std::task::{Context, Poll, Waker};
-
-fn block_on<F: Future>(fut: F) -> F::Output {
-    let mut cx = Context::from_waker(Waker::noop());
-    let mut boxed: Pin<Box<F>> = Box::pin(fut);
-    loop {
-        if let Poll::Ready(v) = boxed.as_mut().poll(&mut cx) {
-            return v;
-        }
-        std::thread::yield_now();
-    }
-}
-
-static DEVICE_INIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+#[path = "support/image.rs"]
+mod image;
+mod support;
+use image::assert_same_image;
 
 fn request_device() -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
-    let _guard = DEVICE_INIT_LOCK
-        .lock()
-        .unwrap_or_else(|err| err.into_inner());
-    let instance =
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-    let options = wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::LowPower,
-        compatible_surface: None,
-        force_fallback_adapter: false,
-        ..wgpu::RequestAdapterOptions::default()
-    };
-    let adapter = block_on(instance.request_adapter(&options))
-        .or_else(|_| {
-            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                force_fallback_adapter: true,
-                ..options
-            }))
-        })
-        .ok()?;
+    let adapter = support::adapter(wgpu::PowerPreference::LowPower)?;
     let wanted = wgpu::Features::DEPTH32FLOAT_STENCIL8 | wgpu::Features::CLIP_DISTANCES;
-    let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("iletki-3d studio ibl and transparency test device"),
-        required_features: adapter.features() & wanted,
-        ..wgpu::DeviceDescriptor::default()
-    }))
-    .ok()?;
+    let (device, queue) = support::device(
+        &adapter,
+        &wgpu::DeviceDescriptor {
+            label: Some("iletki-3d studio ibl and transparency test device"),
+            required_features: adapter.features() & wanted,
+            ..wgpu::DeviceDescriptor::default()
+        },
+    );
     Some((adapter, device, queue))
 }
 
@@ -171,9 +143,10 @@ fn studio_ibl_is_zero_diff_when_disabled_and_enhances_metals_and_tonemaps() {
     scene.set_studio_ibl(Some(StudioIblConfig::DISABLED));
     assert_eq!(scene.studio_ibl(), None);
     let img_disabled = render(&device, &queue, &mut host, &mut scene);
-    assert_eq!(
-        img_none.pixels, img_disabled.pixels,
-        "disabled StudioIblConfig must stay bit-exact with default fixed shading"
+    assert_same_image(
+        &img_disabled,
+        &img_none,
+        "disabled StudioIblConfig must stay bit-exact with default fixed shading",
     );
 
     // 2. Enabling Studio IBL + PBR Neutral visibly shifts metallic reflections and keeps hues clean.
@@ -349,15 +322,7 @@ fn sorted_alpha_sorts_back_to_front_disables_depth_write_and_toggles_with_wboit(
         host.render_to_texture(&device, &queue, &mut enc, &(), &mut [&mut scene]);
         queue.submit([enc.finish()]);
         let mut pending = host.take_color_frame_selection_preview(&device).unwrap();
-        let slots = loop {
-            match pending.try_read() {
-                std::task::Poll::Ready(s) => break s.unwrap(),
-                std::task::Poll::Pending => {
-                    let _ = device.poll(wgpu::PollType::Poll);
-                    std::thread::yield_now();
-                }
-            }
-        };
+        let slots = support::wait(std::future::poll_fn(|_| pending.try_read())).unwrap();
         host.set_color_frame_selection_rect(None);
         assert!(
             slots

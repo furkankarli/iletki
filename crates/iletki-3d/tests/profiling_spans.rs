@@ -12,55 +12,50 @@ use iletki_3d::{
 };
 use iletki_core::{Camera, PickId, Plane, Vec3};
 use iletki_wgpu::{RgbaImage, ViewportConfig, ViewportHost, profiling, wgpu};
-use std::future::Future;
-use std::pin::Pin;
-use std::task::{Context, Poll, Waker};
-
-fn block_on<F: Future>(fut: F) -> F::Output {
-    let mut cx = Context::from_waker(Waker::noop());
-    let mut boxed: Pin<Box<F>> = Box::pin(fut);
-    loop {
-        if let Poll::Ready(v) = boxed.as_mut().poll(&mut cx) {
-            return v;
-        }
-        std::thread::yield_now();
-    }
-}
-
-static DEVICE_INIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+#[path = "support/image.rs"]
+mod image;
+mod support;
+use image::assert_same_image;
 
 /// A device with in-pass timestamps, or `None` where the adapter cannot time inside passes or
 /// pull edge vertices from storage buffers.
-fn timing_device() -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
-    let _guard = DEVICE_INIT_LOCK
-        .lock()
-        .unwrap_or_else(|err| err.into_inner());
-    let instance =
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-    let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::LowPower,
-        compatible_surface: None,
-        force_fallback_adapter: false,
-        ..wgpu::RequestAdapterOptions::default()
-    }))
-    .ok()?;
+#[allow(clippy::print_stderr)]
+fn timing_device(indirect: bool) -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
+    let adapter = support::adapter(wgpu::PowerPreference::LowPower)?;
     let timing = wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES;
+    let required = if indirect {
+        timing | wgpu::Features::MULTI_DRAW_INDIRECT_COUNT
+    } else {
+        timing
+    };
     let wide_capable = adapter.get_info().backend != wgpu::Backend::Gl
         && adapter
             .get_downlevel_capabilities()
             .flags
             .contains(wgpu::DownlevelFlags::VERTEX_STORAGE)
         && adapter.limits().max_storage_buffers_per_shader_stage >= 4;
-    if !adapter.features().contains(timing) || !wide_capable {
+    if !adapter.features().contains(required) || !wide_capable {
+        eprintln!(
+            "{}: missing {:?}, vertex storage available: {wide_capable}",
+            adapter.get_info().name,
+            required - adapter.features()
+        );
         return None;
     }
-    let wanted = timing | wgpu::Features::DEPTH32FLOAT_STENCIL8 | wgpu::Features::CLIP_DISTANCES;
-    let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("iletki-3d profiling span test device"),
-        required_features: adapter.features() & wanted,
-        ..wgpu::DeviceDescriptor::default()
-    }))
-    .ok()?;
+    // Keep the indirect test on the shader clipping path.
+    let optional = if indirect {
+        wgpu::Features::DEPTH32FLOAT_STENCIL8
+    } else {
+        wgpu::Features::DEPTH32FLOAT_STENCIL8 | wgpu::Features::CLIP_DISTANCES
+    };
+    let (device, queue) = support::device(
+        &adapter,
+        &wgpu::DeviceDescriptor {
+            label: Some("iletki-3d profiling span test device"),
+            required_features: required | (adapter.features() & optional),
+            ..wgpu::DeviceDescriptor::default()
+        },
+    );
     Some((adapter, device, queue))
 }
 
@@ -141,7 +136,7 @@ fn settle(
 
 #[test]
 fn cad_passes_report_gpu_timings_without_changing_the_image() {
-    let Some((adapter, device, queue)) = timing_device() else {
+    let Some((adapter, device, queue)) = timing_device(false) else {
         return;
     };
     let mut scene = cad_scene();
@@ -173,8 +168,7 @@ fn cad_passes_report_gpu_timings_without_changing_the_image() {
         "implausible GPU timings: {:?}",
         capture.gpu
     );
-    assert_eq!(before.width, after.width);
-    assert!(before.pixels == after.pixels, "a capture changed the image");
+    assert_same_image(&before, &after, "CAD profiling capture");
 
     // The ground shadow mask is cached: a scene edit draws and times it again.
     scene.set_ground_shadow(Some(GroundShadowConfig::new(ORIGIN.z - 0.02)));
@@ -198,29 +192,8 @@ fn spans_record_nothing_outside_a_capture() {
 /// hidden edges are drawn.
 #[test]
 fn gpu_culled_hidden_edges_report_their_list_and_timings() {
-    let Some((adapter, _, _)) = timing_device() else {
+    let Some((adapter, device, queue)) = timing_device(true) else {
         return;
-    };
-    let wanted = wgpu::Features::TIMESTAMP_QUERY
-        | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES
-        | wgpu::Features::MULTI_DRAW_INDIRECT_COUNT
-        | wgpu::Features::DEPTH32FLOAT_STENCIL8;
-    if !adapter
-        .features()
-        .contains(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT)
-    {
-        return;
-    }
-    let (device, queue) = {
-        let _guard = DEVICE_INIT_LOCK
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
-        block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("iletki-3d gpu cull profiling test device"),
-            required_features: adapter.features() & wanted,
-            ..wgpu::DeviceDescriptor::default()
-        }))
-        .unwrap()
     };
     // Enough chunks for GPU culling, a wall hiding most of them.
     let mut scene = Scene3DLayer::new(1);
@@ -350,7 +323,7 @@ fn gpu_culled_hidden_edges_report_their_list_and_timings() {
 
 #[test]
 fn shading_updates_and_heterogeneous_dpi_skip_visibility_and_pipeline_rebuilds() {
-    let Some((adapter, device, queue)) = timing_device() else {
+    let Some((adapter, device, queue)) = timing_device(false) else {
         return;
     };
     let mut scene = Scene3DLayer::new(1);
@@ -453,14 +426,7 @@ fn shading_updates_and_heterogeneous_dpi_skip_visibility_and_pipeline_rebuilds()
 
 #[test]
 fn downlevel_four_storage_buffers_activates_gpu_culling_and_hidden_edges() {
-    let instance =
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-    let Ok(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::LowPower,
-        compatible_surface: None,
-        force_fallback_adapter: false,
-        ..wgpu::RequestAdapterOptions::default()
-    })) else {
+    let Some(adapter) = support::adapter(wgpu::PowerPreference::LowPower) else {
         return;
     };
     let wanted = wgpu::Features::MULTI_DRAW_INDIRECT_COUNT
@@ -474,14 +440,15 @@ fn downlevel_four_storage_buffers_activates_gpu_culling_and_hidden_edges() {
     }
     let mut limits = wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits());
     limits.max_storage_buffers_per_shader_stage = 4;
-    let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("iletki-3d 4-ssbo gpu cull test"),
-        required_features: wanted,
-        required_limits: limits,
-        ..wgpu::DeviceDescriptor::default()
-    })) else {
-        return;
-    };
+    let (device, queue) = support::device(
+        &adapter,
+        &wgpu::DeviceDescriptor {
+            label: Some("iletki-3d 4-ssbo gpu cull test"),
+            required_features: wanted,
+            required_limits: limits,
+            ..wgpu::DeviceDescriptor::default()
+        },
+    );
     assert_eq!(device.limits().max_storage_buffers_per_shader_stage, 4);
 
     let mut scene = Scene3DLayer::new(1);
@@ -526,6 +493,11 @@ fn downlevel_four_storage_buffers_activates_gpu_culling_and_hidden_edges() {
     profiling::begin(&device);
     frame(&device, &queue, &mut h, &mut scene);
     let cap = profiling::finish(&device, &queue).unwrap();
+    let captured = h.readback_rgba_blocking(&device, &queue).unwrap();
+    let _ = h.camera_mut();
+    frame(&device, &queue, &mut h, &mut scene);
+    let uncaptured = h.readback_rgba_blocking(&device, &queue).unwrap();
+    assert_same_image(&uncaptured, &captured, "four storage buffers, hidden edges");
     assert!(
         iletki_wgpu::ViewportLayer::<()>::uses_gpu_culling(&scene, h.viewport_id()),
         "uses_gpu_culling must be true on max_storage_buffers_per_shader_stage == 4"

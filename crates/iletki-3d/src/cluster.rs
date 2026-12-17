@@ -196,100 +196,60 @@ mod tests {
         )
         .expect("sphere must cluster");
 
-        // Camera at (0, 0, 20) looking toward origin along (0, 0, -1).
-        let cam_pos = Vec3::new(0.0, 0.0, 20.0);
-        let offset_rel = (Vec3::ZERO - cam_pos).to_f32();
-        let cam_fwd = [0.0_f32, 0.0, -1.0];
-
-        let mut culled_persp = 0usize;
-        let mut culled_ortho = 0usize;
-        for c in clusters.iter() {
-            let slice = &sphere.vertices[c.start as usize..(c.start + c.count) as usize];
-            let has_front_persp = slice.as_chunks::<3>().0.iter().any(|tri| {
-                let p0 = Vec3::new(
-                    f64::from(tri[0].position[0]),
-                    f64::from(tri[0].position[1]),
-                    f64::from(tri[0].position[2]),
-                );
-                let p1 = Vec3::new(
-                    f64::from(tri[1].position[0]),
-                    f64::from(tri[1].position[1]),
-                    f64::from(tri[1].position[2]),
-                );
-                let p2 = Vec3::new(
-                    f64::from(tri[2].position[0]),
-                    f64::from(tri[2].position[1]),
-                    f64::from(tri[2].position[2]),
-                );
-                let n = (p1 - p0).cross(p2 - p0);
-                // Any corner with dot(p - cam_pos, n) <= 0 could be front-facing.
-                (p0 - cam_pos).dot(n) <= 0.0
-                    || (p1 - cam_pos).dot(n) <= 0.0
-                    || (p2 - cam_pos).dot(n) <= 0.0
-            });
-            let is_culled_p = c.is_backfacing(offset_rel, cam_fwd, true);
-            if is_culled_p {
-                assert!(
-                    !has_front_persp,
-                    "FALSE CULL in perspective on cluster with front-facing triangle!"
-                );
-                culled_persp += 1;
-            }
-
-            let has_front_ortho = slice.as_chunks::<3>().0.iter().any(|tri| {
-                let p0 = Vec3::new(
-                    f64::from(tri[0].position[0]),
-                    f64::from(tri[0].position[1]),
-                    f64::from(tri[0].position[2]),
-                );
-                let p1 = Vec3::new(
-                    f64::from(tri[1].position[0]),
-                    f64::from(tri[1].position[1]),
-                    f64::from(tri[1].position[2]),
-                );
-                let p2 = Vec3::new(
-                    f64::from(tri[2].position[0]),
-                    f64::from(tri[2].position[1]),
-                    f64::from(tri[2].position[2]),
-                );
-                let n = (p1 - p0).cross(p2 - p0);
-                Vec3::new(0.0, 0.0, -1.0).dot(n) <= 0.0
-            });
-            let is_culled_o = c.is_backfacing(offset_rel, cam_fwd, false);
-            if is_culled_o {
-                assert!(
-                    !has_front_ortho,
-                    "FALSE CULL in orthographic on cluster with front-facing triangle!"
-                );
-                culled_ortho += 1;
+        // Check every discarded triangle directly, independently of the cone math.
+        for eye in [
+            Vec3::new(0.0, 0.0, 20.0),
+            Vec3::new(0.0, 0.0, -20.0),
+            Vec3::new(20.0, 0.0, 0.0),
+            Vec3::new(-11.0, 15.0, -8.0),
+            Vec3::new(8.0, -12.0, 14.0),
+        ] {
+            let offset = Vec3::ZERO - eye;
+            let forward = offset.normalized().expect("nonzero direction");
+            for perspective in [true, false] {
+                let mut culled = 0;
+                for (idx, cluster) in clusters.iter().enumerate() {
+                    if !cluster.is_backfacing(offset.to_f32(), forward.to_f32(), perspective) {
+                        continue;
+                    }
+                    culled += 1;
+                    let start = cluster.start as usize;
+                    let vertices = &sphere.vertices[start..start + cluster.count as usize];
+                    let (triangles, tail) = vertices.as_chunks::<3>();
+                    assert!(tail.is_empty() && !triangles.is_empty());
+                    for (tri, vertices) in triangles.iter().enumerate() {
+                        let [a, b, c] = vertices.map(|v| {
+                            let [x, y, z] = v.position.map(f64::from);
+                            Vec3::new(x, y, z)
+                        });
+                        let normal = (b - a).cross(c - a);
+                        for corner in [a, b, c] {
+                            let ray = if perspective { corner - eye } else { forward };
+                            assert!(
+                                ray.dot(normal) > 0.0,
+                                "false cull at {eye:?}, perspective={perspective}, cluster={idx}, triangle={tri}"
+                            );
+                        }
+                    }
+                }
+                assert!(culled > 0, "no culls at {eye:?}, perspective={perspective}");
+                if eye == Vec3::new(0.0, 0.0, 20.0) {
+                    assert!(
+                        culled * 4 >= clusters.len(),
+                        "expected >=25% rejection at {eye:?}, perspective={perspective}, got {culled}/{}",
+                        clusters.len()
+                    );
+                }
             }
         }
 
-        // On a fine UV sphere, roughly 30-45% of clusters lie strictly on the far hemisphere.
-        assert!(
-            culled_persp * 4 >= clusters.len(),
-            "expected >=25% perspective normal-cone culling on sphere, got {culled_persp}/{}",
-            clusters.len()
-        );
-        assert!(
-            culled_ortho * 4 >= clusters.len(),
-            "expected >=25% ortho normal-cone culling on sphere, got {culled_ortho}/{}",
-            clusters.len()
-        );
-
-        // Camera INSIDE the sphere must NEVER cull a cluster whose sphere encloses it.
-        let inside_offset = [0.0_f32, 0.0, 0.0];
-        for c in clusters.iter() {
-            // Every triangle on the sphere faces AWAY from origin (0,0,0)! So from inside the
-            // sphere, every triangle IS strictly backfacing with outward CCW normals; verify
-            // instead a camera right ON a cluster center is NEVER culled.
-            let center = c.bounds.center().unwrap_or(Vec3::ZERO);
+        for cluster in clusters.iter() {
+            let center = cluster.bounds.center().expect("finite cluster");
             let on_center = (Vec3::ZERO - center).to_f32();
             assert!(
-                !c.is_backfacing(on_center, cam_fwd, true),
+                !cluster.is_backfacing(on_center, [0.0, 0.0, -1.0], true),
                 "camera inside cluster bounding sphere must never cull that cluster"
             );
-            let _ = inside_offset;
         }
     }
 
