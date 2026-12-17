@@ -4,7 +4,9 @@
 
 use iletki_3d::{Instance3D, InstancedMesh3DLayer, Mesh3D, Scene3DLayer};
 use iletki_core::{Camera, PickId, Plane, Vec3, ViewportMode};
-use iletki_wgpu::{RgbaImage, ViewportConfig, ViewportError, ViewportHost, ViewportLayer, wgpu};
+use iletki_wgpu::{
+    FrameStats, RgbaImage, ViewportConfig, ViewportError, ViewportHost, ViewportLayer, wgpu,
+};
 #[path = "support/image.rs"]
 mod image;
 mod support;
@@ -47,6 +49,18 @@ fn config(samples: u32, mode: ViewportMode) -> ViewportConfig {
     }
 }
 
+fn submit_frame(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    host: &mut ViewportHost,
+    layer: &mut dyn ViewportLayer<()>,
+) -> FrameStats {
+    let mut encoder = device.create_command_encoder(&Default::default());
+    let frame = host.render_to_texture(device, queue, &mut encoder, &(), &mut [layer]);
+    queue.submit([encoder.finish()]);
+    frame.stats
+}
+
 fn render(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -55,9 +69,15 @@ fn render(
     camera: Camera,
 ) -> Result<RgbaImage, ViewportError> {
     *host.camera_mut() = camera;
-    let mut encoder = device.create_command_encoder(&Default::default());
-    host.render_to_texture(device, queue, &mut encoder, &(), &mut [layer]);
-    queue.submit([encoder.finish()]);
+    // The budgeted fixtures need at most two uploads (prototype and instances).
+    // Each frame admits at least one, even if it consumes the entire time budget.
+    if submit_frame(device, queue, host, layer).streaming_pending {
+        let next = submit_frame(device, queue, host, layer);
+        assert!(
+            !next.streaming_pending,
+            "section upload still pending after two frames: {next:?}"
+        );
+    }
     host.readback_rgba_blocking(device, queue)
 }
 
@@ -448,6 +468,78 @@ fn section_coverage_matches_geometry_in_four_views() {
     }
 }
 
+fn instanced_quad() -> InstancedMesh3DLayer {
+    let mut proto = Mesh3D::at_origin(Vec3::ZERO);
+    proto.push_quad(
+        Vec3::new(-3.0, 0.0, -3.0),
+        Vec3::new(3.0, 0.0, -3.0),
+        Vec3::new(3.0, 0.0, 3.0),
+        Vec3::new(-3.0, 0.0, 3.0),
+        COLOR,
+        PICK_ID,
+    );
+    let mut instances = InstancedMesh3DLayer::new(PICK_ID.layer, Vec3::ZERO, proto);
+    instances.set_instances(vec![Instance3D::new([0.0; 3], [1.0; 3], COLOR, PICK_ID)]);
+    instances
+}
+
+fn section_camera(offset: f64) -> Camera {
+    let mut camera = head_on_camera();
+    camera.set_clip_planes(&[Plane {
+        normal: Vec3::X,
+        d: -offset,
+    }]);
+    camera
+}
+
+#[test]
+fn deferred_section_instance_matches_single_frame_upload() {
+    fn slow_clock_ms() -> f64 {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static TICKS: AtomicU32 = AtomicU32::new(0);
+        // Charge 5 ms per upload against the default 4 ms budget.
+        5.0 * f64::from(TICKS.fetch_add(1, Ordering::Relaxed))
+    }
+
+    let Some(adapter) = adapter() else { return };
+    let (device, queue) = support::device(&adapter, &Default::default());
+    let settings = config(4, ViewportMode::OnDemand);
+    let camera = section_camera(4.0 / f64::from(SIZE));
+    let mut host = ViewportHost::new_with_adapter(&device, &adapter, settings).unwrap();
+    *host.camera_mut() = camera.clone();
+    host.set_upload_clock(Some(slow_clock_ms));
+    let mut instances = instanced_quad();
+
+    let first = submit_frame(&device, &queue, &mut host, &mut instances);
+    assert!(first.streaming_pending);
+    assert_eq!(instances.instance_count(), 0);
+
+    // The upload itself must invalidate the on-demand cache, without a camera edit.
+    let second = submit_frame(&device, &queue, &mut host, &mut instances);
+    assert!(
+        !second.streaming_pending && second.static_rebuilt,
+        "{second:?}"
+    );
+    assert_eq!(instances.instance_count(), 1);
+    let actual = host.readback_rgba_blocking(&device, &queue).unwrap();
+    assert_eq!(green(&actual, SIZE / 4, SIZE / 2), 0);
+    assert!(green(&actual, 3 * SIZE / 4, SIZE / 2) > 0);
+
+    let mut reference = ViewportHost::new_with_adapter(&device, &adapter, settings).unwrap();
+    *reference.camera_mut() = camera.clone();
+    reference.set_upload_clock(Some(|| 0.0));
+    let single = submit_frame(&device, &queue, &mut reference, &mut instanced_quad());
+    assert!(!single.streaming_pending);
+    let expected = reference.readback_rgba_blocking(&device, &queue).unwrap();
+    assert_same_image(&expected, &actual, "deferred section instance");
+
+    // Exercise the readback helper under the same delay even on fast adapters.
+    let mut delayed = ViewportHost::new_with_adapter(&device, &adapter, settings).unwrap();
+    delayed.set_upload_clock(Some(slow_clock_ms));
+    let image = render(&device, &queue, &mut delayed, &mut instanced_quad(), camera).unwrap();
+    assert_same_image(&expected, &image, "section readback before upload finished");
+}
+
 #[test]
 fn section_clips_cad_lines_and_instances() {
     let Some(probe) = adapter() else { return };
@@ -478,21 +570,8 @@ fn section_clips_cad_lines_and_instances() {
         let mid = SIZE / 2;
         let pixel_width = 8.0 / f64::from(SIZE);
         let offset = 0.5 * pixel_width;
-        let mut camera = head_on_camera();
-        let plane = Plane::from_normal_point(Vec3::X, Vec3::new(offset, 0.0, 0.0)).unwrap();
-        camera.set_clip_planes(&[plane]);
-
-        let mut proto = Mesh3D::at_origin(Vec3::ZERO);
-        proto.push_quad(
-            Vec3::new(-3.0, 0.0, -3.0),
-            Vec3::new(3.0, 0.0, -3.0),
-            Vec3::new(3.0, 0.0, 3.0),
-            Vec3::new(-3.0, 0.0, 3.0),
-            COLOR,
-            PICK_ID,
-        );
-        let mut instances = InstancedMesh3DLayer::new(PICK_ID.layer, Vec3::ZERO, proto);
-        instances.set_instances(vec![Instance3D::new([0.0; 3], [1.0; 3], COLOR, PICK_ID)]);
+        let mut camera = section_camera(offset);
+        let mut instances = instanced_quad();
         let image = render(&device, &queue, &mut host, &mut instances, camera.clone()).unwrap();
         let [left, partial, full] = [mid - 1, mid, mid + 1].map(|x| green(&image, x, mid));
         assert!(
