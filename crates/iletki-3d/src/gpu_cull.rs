@@ -953,24 +953,23 @@ fn cull_phase2(
         }
     }
 
-    // Channel 2: record 64-bit per-workgroup edge visibility mask for deterministic 3-region
-    // hierarchical segmented prefix + barrier-free popcount scatter.
+    // Keep both barriers outside the edge-group branch. DX12 WARP can crash
+    // when they are conditional, even though wid.x is uniform within a group.
+    // Only groups with allocated edge metadata may publish a visibility mask.
+    if (lid.x == 0u) {
+        atomicStore(&wg_p2_mask_lo, 0u);
+        atomicStore(&wg_p2_mask_hi, 0u);
+    }
+    workgroupBarrier();
+    if (edge_emit) {
+        if (lid.x < 32u) {
+            atomicOr(&wg_p2_mask_lo, 1u << lid.x);
+        } else {
+            atomicOr(&wg_p2_mask_hi, 1u << (lid.x - 32u));
+        }
+    }
+    workgroupBarrier();
     if (wid.x < u.edge_wg_count) {
-        if (lid.x == 0u) {
-            atomicStore(&wg_p2_mask_lo, 0u);
-            atomicStore(&wg_p2_mask_hi, 0u);
-        }
-        workgroupBarrier();
-
-        if (edge_emit) {
-            if (lid.x < 32u) {
-                atomicOr(&wg_p2_mask_lo, 1u << lid.x);
-            } else {
-                atomicOr(&wg_p2_mask_hi, 1u << (lid.x - 32u));
-            }
-        }
-        workgroupBarrier();
-
         if (lid.x == 0u) {
             let wg_off = u.out_edge_meta_off + wid.x * 4u;
             out_u32[wg_off + 1u] = atomicLoad(&wg_p2_mask_lo);

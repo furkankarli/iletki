@@ -7,11 +7,9 @@ use wgpu::BufferUsages as Usage;
 
 use crate::test_gpu as support;
 
-#[test]
-fn segmented_edge_draws_match_serial_filter_across_word_workgroup_and_block_boundaries() {
-    let Some(adapter) = support::adapter(wgpu::PowerPreference::LowPower) else {
-        return;
-    };
+#[allow(clippy::print_stderr)]
+fn edge_device() -> Option<(wgpu::Device, wgpu::Queue)> {
+    let adapter = support::adapter(wgpu::PowerPreference::LowPower)?;
     if adapter.get_info().backend == wgpu::Backend::Gl
         || !adapter
             .get_downlevel_capabilities()
@@ -23,16 +21,168 @@ fn segmented_edge_draws_match_serial_filter_across_word_workgroup_and_block_boun
             std::env::var_os("ILETKI_REQUIRE_GPU_CULL").is_none(),
             "edge scan requires compute and four storage buffers"
         );
-        return;
+        eprintln!("Skipping GPU edge tests on {:?}", adapter.get_info());
+        return None;
     }
-    let (device, queue) = support::device(
+    Some(support::device(
         &adapter,
         &wgpu::DeviceDescriptor {
             label: Some("edge scan readback"),
             required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
             ..Default::default()
         },
+    ))
+}
+
+fn edge_buffers(
+    device: &wgpu::Device,
+    pipelines: &GpuCullPipelines,
+    uniforms: &CullViewUniforms,
+    items: &[ChunkCullItem],
+    packed: &[u32],
+) -> (wgpu::BindGroup, wgpu::Buffer, wgpu::Buffer) {
+    let buffer = |contents: &[u8], usage| {
+        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("edge scan fixture"),
+            contents,
+            usage,
+        })
+    };
+    let output = buffer(
+        bytemuck::cast_slice(packed),
+        Usage::STORAGE | Usage::COPY_SRC,
     );
+    let counts = buffer(
+        bytemuck::cast_slice(&vec![0u32; uniforms.bucket_count as usize]),
+        Usage::STORAGE | Usage::COPY_SRC,
+    );
+    let bind = make_group0_bg(
+        device,
+        &pipelines.group0_layout,
+        &buffer(bytemuck::bytes_of(uniforms), Usage::UNIFORM),
+        &buffer(
+            bytemuck::bytes_of(&ChunkTransformGpu::default()),
+            Usage::STORAGE,
+        ),
+        &buffer(bytemuck::cast_slice(items), Usage::STORAGE),
+        &counts,
+        &output,
+    );
+    (bind, output, counts)
+}
+
+// DX12 WARP crashed in cull_phase2 before the scan ran. Exercise the real producer
+// with no edge groups, a partial edge prefix, and edges up to the final partial group.
+#[test]
+fn phase2_writes_visibility_masks_only_for_edge_groups() {
+    let Some((device, queue)) = edge_device() else {
+        return;
+    };
+    let pipelines = GpuCullPipelines::new(&device, None);
+    let depth = device.create_texture_with_data(
+        &queue,
+        &wgpu::TextureDescriptor {
+            label: Some("phase 2 constant Hi-Z"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R32Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        },
+        wgpu::util::TextureDataOrder::LayerMajor,
+        bytemuck::bytes_of(&0.5f32),
+    );
+    let hiz = create_hiz_sample_bind_group(
+        &device,
+        &pipelines.hiz_layout,
+        &depth.create_view(&Default::default()),
+        "phase 2 test Hi-Z",
+    );
+    const N: u32 = 18 * 64 + 1;
+    const CANARY: u32 = 0xdead_beef;
+    const PASSED_FS_AND_DRAWN_P1: u32 = 4 | 2;
+    for edges in [0, 65, N] {
+        let groups = edges.div_ceil(64);
+        let layout = compute_cull_out_layout(N, 1, edges, 0, 0, 0, 0).unwrap();
+        let mut uniforms = CullViewUniforms {
+            active_w: 1,
+            active_h: 1,
+            item_count: N,
+            bucket_count: 1,
+            edge_wg_count: groups,
+            edge_vertex_scale: 2,
+            out_edge_meta_off: layout.edge_meta_off,
+            ..CullViewUniforms::zeroed()
+        };
+        for (i, column) in uniforms.view_proj.iter_mut().enumerate() {
+            column[i] = 1.0;
+        }
+        // Extra words make even a stray mask write by the last face-only group observable.
+        let meta = layout.edge_meta_off as usize;
+        let mut packed = vec![CANARY; meta + N.div_ceil(64) as usize * 4];
+        packed[..N as usize].fill(PASSED_FS_AND_DRAWN_P1);
+        let mut expected = packed.clone();
+        for group in 0..groups as usize {
+            let start = meta + group * 4 + 1;
+            expected[start..start + 2].fill(0);
+        }
+        let mut items = Vec::new();
+        for i in 0..N as usize {
+            let visible = i % 5 != 2;
+            let z = if visible { 0.75 } else { 0.25 };
+            let edged = i < edges as usize;
+            items.push(ChunkCullItem {
+                local_min: [-0.1, -0.1, z],
+                local_max: [0.1, 0.1, z],
+                flags: FLAG_TRUSTED | FLAG_HAS_FACES | if edged { FLAG_HAS_EDGES } else { 0 },
+                edge_count: if edged { 2 } else { 0 },
+                ..Default::default()
+            });
+            expected[i] = u32::from(visible);
+            if visible && edged {
+                expected[meta + (i / 64) * 4 + 1 + (i % 64) / 32] |= 1 << (i % 32);
+            }
+        }
+        let (bind, output, _) = edge_buffers(&device, &pipelines, &uniforms, &items, &packed);
+        let mut enc = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&pipelines.phase2_pipeline);
+            pass.set_bind_group(0, &bind, &[]);
+            pass.set_bind_group(1, &hiz, &[]);
+            pass.dispatch_workgroups(N.div_ceil(64), 1, 1);
+        }
+        queue.submit([enc.finish()]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        wgpu::util::DownloadBuffer::read_buffer(&device, &queue, &output.slice(..), move |r| {
+            tx.send(r).unwrap()
+        });
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(Duration::from_secs(60)),
+            })
+            .unwrap();
+        let data = rx.try_recv().unwrap().unwrap();
+        let words: &[u32] = bytemuck::cast_slice(&data);
+        assert_eq!(words.len(), expected.len());
+        for (i, (actual, want)) in words.iter().zip(expected).enumerate() {
+            assert_eq!(*actual, want, "edges={edges}, word={i}");
+        }
+    }
+}
+
+#[test]
+fn segmented_edge_draws_match_serial_filter_across_word_workgroup_and_block_boundaries() {
+    let Some((device, queue)) = edge_device() else {
+        return;
+    };
     let pipelines = GpuCullPipelines::new(&device, None);
     // The first bucket is repeated, others have individual indexed draws. Include
     // shared boundary groups, a completely hidden bucket and a run spanning 3 blocks.
@@ -100,33 +250,8 @@ fn segmented_edge_draws_match_serial_filter_across_word_workgroup_and_block_boun
                     }
                 }
             }
-            let buffer = |contents: &[u8], usage| {
-                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("edge scan fixture"),
-                    contents,
-                    usage,
-                })
-            };
-            let output = buffer(
-                bytemuck::cast_slice(&packed),
-                Usage::STORAGE | Usage::COPY_SRC,
-            );
-            let counts = buffer(
-                bytemuck::cast_slice(&vec![0u32; lengths.len()]),
-                Usage::STORAGE | Usage::COPY_SRC,
-            );
-            let bind = make_group0_bg(
-                &device,
-                &pipelines.group0_layout,
-                &buffer(bytemuck::bytes_of(&uniforms), Usage::UNIFORM),
-                &buffer(
-                    bytemuck::bytes_of(&ChunkTransformGpu::default()),
-                    Usage::STORAGE,
-                ),
-                &buffer(bytemuck::cast_slice(&items), Usage::STORAGE),
-                &counts,
-                &output,
-            );
+            let (bind, output, counts) =
+                edge_buffers(&device, &pipelines, &uniforms, &items, &packed);
             let read = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("edge scan arguments"),
                 size: output.size() + counts.size(),
