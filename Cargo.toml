@@ -16,7 +16,7 @@ iletki-core = { version = "0.2.0", path = "crates/iletki-core" }
 iletki-wgpu = { version = "0.2.0", path = "crates/iletki-wgpu" }
 iletki-2d = { version = "0.2.0", path = "crates/iletki-2d" }
 iletki-3d = { version = "0.2.0", path = "crates/iletki-3d" }
-iletki-kit = { version = "0.2.0", path = "crates/iletki-kit" }
+iletki-kit = { version = "0.2.0", path = "crates/iletki-kit", default-features = false }
 iletki-points = { version = "0.2.0", path = "crates/iletki-points" }
 iletki-pbr = { version = "0.2.0", path = "crates/iletki-pbr" }
 iletki-io = { version = "0.2.0", path = "crates/iletki-io" }

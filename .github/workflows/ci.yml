@@ -63,6 +63,11 @@ jobs:
           echo "VK_DRIVER_FILES=$lavapipe_icd" >> "$GITHUB_ENV"
           echo "ILETKI_REQUIRE_GPU_CULL=1" >> "$GITHUB_ENV"
 
+      - name: Enable DX12 validation
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: '"WGPU_VALIDATION=1" >> $env:GITHUB_ENV'
+
       - name: Verify rendered pixels and 64-bit picking
         run: >-
           cargo test --locked --workspace --all-features --test headless
@@ -74,10 +79,11 @@ jobs:
 
       # Preserve the original failure and the parallel run. A native process
       # crash can otherwise leave several tests unnamed in the log.
-      - name: Diagnose DX12 profiling failures one test at a time
+      - name: Diagnose DX12 failures one test at a time
         if: failure() && runner.os == 'Windows' && steps.gate.outcome == 'failure'
         run: >-
-          cargo test --locked --workspace --all-features --test profiling_spans
+          cargo test --locked --workspace --all-features --no-fail-fast
+          --test profiling_spans --test wide_edges --test wide_edge_safety --test pbr
           -- --test-threads=1 --nocapture
 
       - name: Test serial CPU implementations and the minimal facade

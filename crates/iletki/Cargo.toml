@@ -62,7 +62,7 @@ iletki-core.workspace = true
 iletki-wgpu = { workspace = true, optional = true }
 iletki-2d = { workspace = true, optional = true }
 iletki-3d = { workspace = true, optional = true }
-iletki-kit = { workspace = true, default-features = false, optional = true }
+iletki-kit = { workspace = true, optional = true }
 iletki-points = { workspace = true, optional = true }
 iletki-pbr = { workspace = true, optional = true }
 iletki-io = { workspace = true, optional = true }
