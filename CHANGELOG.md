@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.1
+
+- Add `iletki-gpui` for GPUI 0.3.0 applications. The adapter delivers asynchronous BGRA
+  images, coalesces redraws, discards stale transfers on resize and maps logical points
+  to 64-bit GPU picks. It uses CPU readback and keeps UI dependencies outside the renderer.
+- Verify frame delivery on padded render targets and include the new adapter in the
+  archive consumer and WebAssembly build checks.
+
 ## 0.2.0
 
 ### New crates and features

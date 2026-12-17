@@ -22,6 +22,7 @@ CRATES = (
     "iletki-pbr",
     "iletki-egui",
     "iletki-slint",
+    "iletki-gpui",
     "iletki",
 )
 LICENSES = ("LICENSE-MIT", "LICENSE-APACHE")
@@ -63,10 +64,11 @@ def main():
             f'iletki = {{ version = "={version}", features = ["full"] }}',
         )
         manifest_text += f'\niletki-slint = "={version}"\n'
+        manifest_text += f'iletki-gpui = "={version}"\n'
         manifest_text += "\n[patch.crates-io]\n" + "\n".join(patches) + "\n"
         manifest_path.write_text(manifest_text, encoding="utf-8")
         with (consumer / "src" / "main.rs").open("a", encoding="utf-8") as source:
-            source.write("\nuse iletki_slint as _;\n")
+            source.write("\nuse iletki_slint as _;\nuse iletki_gpui as _;\n")
         cargo("generate-lockfile", cwd=consumer)
         lock = tomllib.loads((consumer / "Cargo.lock").read_text(encoding="utf-8"))
         for name in CRATES:

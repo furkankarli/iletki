@@ -100,6 +100,9 @@ package verification command below runs it against locally built archives.
 The [Slint desktop example](examples/slint) uses the `iletki-slint` adapter to display a shared
 `wgpu 30` texture and demonstrate panning, zooming, resizing, and picking.
 
+The [GPUI adapter](crates/iletki-gpui) delivers BGRA images asynchronously for GPUI 0.3.0
+and maps logical points to 64-bit GPU picks. It copies pixels through CPU memory on redraw.
+
 ## Which crate should I use?
 
 | Crate | Use it when |
@@ -111,6 +114,7 @@ The [Slint desktop example](examples/slint) uses the `iletki-slint` adapter to d
 | [`iletki-3d`](crates/iletki-3d) | You need 3D meshes, instancing, selection outlines, section planes, or transform gizmos. |
 | [`iletki-egui`](crates/iletki-egui) | You use `egui` or `eframe` and want a paint callback and input translation for your viewport. |
 | [`iletki-slint`](crates/iletki-slint) | You use Slint and want GPU texture import, image cropping, DPI handling, and picking. |
+| [`iletki-gpui`](crates/iletki-gpui) | You use GPUI and need on-demand images, resizing and asynchronous picking. |
 
 The workspace also contains the unpublished `iletki-demo` desktop app and `xtask` development tool.
 See the [architecture guide](docs/architecture.md) for crate layering and renderer integration.
@@ -128,9 +132,9 @@ cargo install --locked cargo-deny
 cargo xtask ci
 ```
 
-Run `python3 .github/scripts/package-smoke.py` with Python 3.12 or later to build all seven
+Run `python3 .github/scripts/package-smoke.py` with Python 3.12 or later to build all
 publishable archives, verify their license files, and run the standalone egui example as a
-consumer of those archives. The test consumer also compiles the packaged Slint adapter.
+consumer of those archives. The test consumer also compiles the packaged Slint and GPUI adapters.
 The example needs a working `wgpu` adapter.
 
 ## Platform tests

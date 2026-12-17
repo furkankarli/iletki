@@ -52,7 +52,7 @@ and `python3 .github/scripts/package-smoke.py` before publishing.
 
 Publish the crates with `cargo publish --locked -p <crate>` from the release commit.
 Publish `iletki-core` first, then `iletki-wgpu` and `iletki-io`. Next publish `iletki-2d`,
-`iletki-3d`, `iletki-kit`, `iletki-points`, `iletki-pbr`, `iletki-egui`, and `iletki-slint`.
+`iletki-3d`, `iletki-kit`, `iletki-points`, `iletki-pbr`, `iletki-egui`, `iletki-slint`, and `iletki-gpui`.
 Publish the `iletki` facade last. Wait for each dependency to be visible in the registry before
 publishing a crate that uses it.
 

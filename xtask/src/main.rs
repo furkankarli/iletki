@@ -10,7 +10,7 @@ use std::process::{Command, ExitCode};
 type Result<T = ()> = std::result::Result<T, String>;
 
 /// The crates published to crates.io; they must also build for the web.
-const LIBRARIES: [&str; 11] = [
+const LIBRARIES: [&str; 12] = [
     "iletki",
     "iletki-core",
     "iletki-io",
@@ -22,16 +22,19 @@ const LIBRARIES: [&str; 11] = [
     "iletki-pbr",
     "iletki-egui",
     "iletki-slint",
+    "iletki-gpui",
 ];
 
 /// Forbidden UI/windowing dependencies for framework-agnostic core, GPU, scene, and kit crates.
-const BANNED_UI_DEPS: [&str; 10] = [
+const BANNED_UI_DEPS: [&str; 12] = [
     "egui",
     "eframe",
     "egui-wgpu",
     "winit",
     "iced",
     "slint",
+    "gpui",
+    "gpui_platform",
     "gtk",
     "gtk4",
     "tauri",
@@ -46,7 +49,7 @@ struct LayerRule {
     forbid_ui_deps: bool,
 }
 
-const LAYER_RULES: [LayerRule; 11] = [
+const LAYER_RULES: [LayerRule; 12] = [
     LayerRule {
         crate_name: "iletki-core",
         allowed_workspace_deps: &[],
@@ -97,6 +100,12 @@ const LAYER_RULES: [LayerRule; 11] = [
     },
     LayerRule {
         crate_name: "iletki-egui",
+        allowed_workspace_deps: &["iletki-core", "iletki-wgpu"],
+        forbid_external_deps: false,
+        forbid_ui_deps: false,
+    },
+    LayerRule {
+        crate_name: "iletki-gpui",
         allowed_workspace_deps: &["iletki-core", "iletki-wgpu"],
         forbid_external_deps: false,
         forbid_ui_deps: false,

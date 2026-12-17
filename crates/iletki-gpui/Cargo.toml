@@ -1,0 +1,19 @@
+[package]
+name = "iletki-gpui"
+description = "Asynchronous viewport images and logical picking for GPUI applications using iletki"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+documentation = "https://docs.rs/iletki-gpui"
+keywords = ["gpui", "viewport", "wgpu", "picking"]
+
+[dependencies]
+iletki-core.workspace = true
+iletki-wgpu.workspace = true
+
+[lints]
+workspace = true

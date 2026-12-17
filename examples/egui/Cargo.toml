@@ -7,5 +7,5 @@ publish = false
 [workspace]
 
 [dependencies]
-iletki = "=0.2.0"
-iletki-egui = "=0.2.0"
+iletki = "=0.2.1"
+iletki-egui = "=0.2.1"

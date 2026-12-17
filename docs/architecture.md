@@ -17,6 +17,7 @@ every CI run by `cargo xtask layers`.
 | 2 | `iletki-pbr` | ready | Optional physically based rendering plugin (`PbrScene3DLayer`, `PbrPlugin`): glTF 2.0 Metallic-Roughness GGX BRDF, normal/emissive/MR textures, procedural HDR IBL (`Studio`, `OutdoorSky`, `Warehouse`, `Custom`), opt-in 3-cascade camera-relative Directional CSM (`PreScene` pass hook), AgX / ACES / Khronos PBR Neutral / Linear tone mapping, 6 section clip planes, and 64-bit GPU picking |
 | 3 | `iletki-egui` | ready | Optional thin `egui` / `eframe` adapter (`ViewportPaintCallback`, input & command translation) |
 | 3 | `iletki-slint` | ready | Optional Slint adapter using an application-supplied image importer, with viewport sizing and picking in logical coordinates |
+| 3 | `iletki-gpui` | ready | GPUI adapter with one asynchronous BGRA readback at a time, logical sizing and 64-bit picking |
 | 3 | `iletki` | ready | Top-level facade re-exporting workspace crates behind granular features (`wgpu`, `cad2d`, `cad3d`, `kit-viewcube`, `kit-snap`, `kit-annotations`, `kit`, `points`, `pbr`, `io`, `full`) plus 3-line `io_bridge` helpers and headless visual/benchmark showcase (`examples/showcase.rs`) |
 | app | `iletki-demo` | ready | Standalone interactive desktop test app (`winit` + `wgpu`, unpublished) exercising 3D Arch, 4-Way Quad-View, 2D 500k UTM CAD, 100k 3D Instancing, 3D PBR Studio (GGX + IBL + 3-Cascade CSM + AgX), UTM LiDAR Point Cloud (EDL + Colormap LUTs), `iletki-io` STL/OBJ/GLB/LAS import, Section Clips, ViewCube, CAD Snapping, SDF Dimensioning and 64-bit GPU Picking |
 
