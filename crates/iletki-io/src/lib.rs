@@ -10,6 +10,7 @@ mod json;
 pub mod las;
 pub mod obj;
 mod par;
+mod solid;
 pub mod stl;
 pub mod types;
 

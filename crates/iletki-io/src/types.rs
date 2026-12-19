@@ -55,7 +55,9 @@ pub struct ImportedMaterial {
     pub roughness: f32,
     /// Linear emissive RGB radiance factor.
     pub emissive: [f32; 3],
-    /// Whether the material is rendered double-sided.
+    /// Whether the material is rendered double-sided (glTF `doubleSided`, default `false`).
+    /// Meshes using a double-sided glTF material are never marked
+    /// [`ImportedMesh::closed_solid`].
     pub double_sided: bool,
 }
 
@@ -93,7 +95,18 @@ pub struct ImportedMesh {
     pub local_bounds: Bounds3,
     /// Optional index into [`ImportedScene::materials`].
     pub material_index: Option<usize>,
-    /// Hint indicating watertight outward-wound closed solid geometry.
+    /// Watertight, outward-wound (CCW) closed solid: back faces are never visible from outside,
+    /// so the renderer may cull them when back-face culling is enabled on the scene.
+    ///
+    /// The STL, OBJ and glTF loaders set it by an exact test: after welding corners with
+    /// bit-identical positions, every edge must join exactly two triangles with opposite winding,
+    /// and every connected shell must enclose a positive volume. Anything else (open shells,
+    /// non-manifold edges, flipped or flat shells, inward cavity walls, double-sided glTF
+    /// materials) leaves it `false`. Set it to `false` before inserting the mesh to opt out.
+    ///
+    /// The flag changes nothing unless back-face culling is enabled on the scene. With culling,
+    /// the image matches two-sided rendering except on samples where a front face and a back
+    /// face tie in depth along a silhouette; there the front face is shown.
     pub closed_solid: bool,
 }
 

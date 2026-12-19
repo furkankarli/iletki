@@ -1,7 +1,7 @@
 //! Clean-room Binary & ASCII STL loader with `f64` centroid anchoring.
 
-use crate::par;
 use crate::types::{ImportedMesh, ImportedScene, IoError, MAX_IMPORT_VERTICES, read_u32_le};
+use crate::{par, solid};
 use iletki_core::{Bounds3, Vec3};
 
 /// Loads a Binary or ASCII STL byte slice into an `f64`-anchored [`ImportedScene`].
@@ -291,7 +291,7 @@ fn scene(
     normals: Vec<[f32; 3]>,
     local_bounds: Bounds3,
 ) -> ImportedScene {
-    let mesh = ImportedMesh {
+    let mut mesh = ImportedMesh {
         name,
         origin,
         positions,
@@ -303,6 +303,7 @@ fn scene(
         material_index: None,
         closed_solid: false,
     };
+    mesh.closed_solid = solid::is_closed_solid(&mesh.positions, &mesh.indices);
     ImportedScene {
         meshes: vec![mesh],
         materials: Vec::new(),

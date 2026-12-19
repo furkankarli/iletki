@@ -2,11 +2,11 @@
 //! Metallic-Roughness PBR material extraction.
 
 use crate::json::{JsonValue, parse_json};
-use crate::par;
 use crate::types::{
     ImportedMaterial, ImportedMesh, ImportedScene, IoError, MAX_IMPORT_INDICES,
     MAX_IMPORT_VERTICES, read_u32_le,
 };
+use crate::{par, solid};
 use iletki_core::{Bounds3, Mat4, Quat, Vec3, Vec4};
 
 const GLB_MAGIC: u32 = 0x4654_6C67; // "glTF"
@@ -119,6 +119,13 @@ pub fn load_gltf_bytes(json_bytes: &[u8], bin_buffer: &[u8]) -> Result<ImportedS
         }
     }
 
+    // Materials marked `doubleSided` are meant to show their back faces: never cull them.
+    solid::mark_closed_solids(&mut out_meshes, |m| {
+        m.material_index
+            .and_then(|i| materials.get(i))
+            .is_none_or(|mat| !mat.double_sided)
+    });
+
     Ok(ImportedScene {
         meshes: out_meshes,
         materials,
@@ -203,7 +210,8 @@ fn parse_materials(root: &JsonValue) -> Vec<ImportedMaterial> {
                 double_sided: m
                     .get("doubleSided")
                     .and_then(JsonValue::as_bool)
-                    .unwrap_or(true),
+                    // glTF 2.0 default (5.19): single-sided.
+                    .unwrap_or(false),
                 ..ImportedMaterial::default()
             };
             if let Some(pbr) = m.get("pbrMetallicRoughness") {
@@ -807,6 +815,62 @@ mod tests {
         glb.extend_from_slice(&CHUNK_BIN.to_le_bytes());
         glb.extend_from_slice(&bin);
         glb
+    }
+
+    #[test]
+    fn closed_solid_detection_respects_double_sided_and_mirroring() {
+        // Outward (CCW) tetrahedron shared by four meshes.
+        let mut bin = Vec::new();
+        for p in [
+            [0.0_f32, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ] {
+            for f in p {
+                bin.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        for idx in [0_u16, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3] {
+            bin.extend_from_slice(&idx.to_le_bytes());
+        }
+        let prim = |material: &str| {
+            format!(
+                r#"{{"primitives": [{{"attributes": {{"POSITION": 0}}, "indices": 1{material}}}]}}"#
+            )
+        };
+        let json = format!(
+            r#"{{
+            "asset": {{"version": "2.0"}},
+            "scenes": [{{"nodes": [0, 1, 2, 3]}}],
+            "nodes": [
+                {{"mesh": 0}}, {{"mesh": 1}}, {{"mesh": 2}},
+                {{"mesh": 1, "scale": [-1.0, 1.0, 1.0]}}
+            ],
+            "materials": [{{"doubleSided": true}}, {{"name": "default_single_sided"}}],
+            "meshes": [{}, {}, {}],
+            "bufferViews": [
+                {{"buffer": 0, "byteOffset": 0, "byteLength": 48}},
+                {{"buffer": 0, "byteOffset": 48, "byteLength": 24}}
+            ],
+            "accessors": [
+                {{"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3"}},
+                {{"bufferView": 1, "componentType": 5123, "count": 12, "type": "SCALAR"}}
+            ]
+        }}"#,
+            prim(r#", "material": 0"#),
+            prim(r#", "material": 1"#),
+            prim(""),
+        );
+        let scene = load_glb_bytes(&glb(&json, &bin)).unwrap();
+        assert!(scene.materials[0].double_sided);
+        assert!(
+            !scene.materials[1].double_sided,
+            "glTF default is single-sided"
+        );
+        let closed: Vec<bool> = scene.meshes.iter().map(|m| m.closed_solid).collect();
+        // Double-sided material, single-sided material, no material, mirrored (inward) node.
+        assert_eq!(closed, [false, true, true, false]);
     }
 
     /// Packs `json` and `bin` into a GLB container (4-byte padded chunks).

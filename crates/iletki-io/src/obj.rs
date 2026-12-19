@@ -7,8 +7,8 @@
 //! whitespace splitting so Unicode whitespace keeps its meaning. All floating-point coordinates
 //! are parsed by the standard library for bit-exact results.
 
-use crate::par;
 use crate::types::{ImportedMaterial, ImportedMesh, ImportedScene, IoError, MAX_IMPORT_VERTICES};
+use crate::{par, solid};
 use iletki_core::{Bounds3, Vec3};
 use std::collections::HashMap;
 use std::ops::Range;
@@ -984,6 +984,7 @@ pub fn load_obj_bytes(bytes: &[u8]) -> Result<ImportedScene, IoError> {
         });
     }
 
+    solid::mark_closed_solids(&mut meshes, |_| true);
     Ok(ImportedScene { meshes, materials })
 }
 

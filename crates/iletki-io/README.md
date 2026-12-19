@@ -8,9 +8,15 @@ Zero-dependency, GPU-free, `wasm32`-ready CPU loaders and streaming adapters for
 - **LAS 1.0–1.4** (`load_las_bytes`): LiDAR point clouds with exact `f64` scale/offset precision, RGB, intensity, and classification (formats `0, 1, 2, 3, 6, 7, 8`).
 - **Neutral Streaming Sinks** (`MeshSink`, `PointSink`): Zero-copy hooks for external STEP / IFC / B-Rep tessellators.
 
-The optional `threaded` feature decodes and transforms large glTF/GLB and binary STL imports on
-scoped worker threads (native only; a no-op on `wasm32`). Results are identical to the
-single-threaded path.
+The STL, OBJ and glTF loaders mark each mesh that is an exact closed solid
+(`ImportedMesh::closed_solid`): after welding bit-identical corners, every edge joins two
+triangles with opposite winding and every shell encloses a positive volume. Such meshes become
+eligible for back-face culling once the application enables it on the scene; glTF meshes with a
+`doubleSided` material are never marked. Clear the flag before inserting a mesh to opt out.
+
+The optional `threaded` feature decodes and transforms large glTF/GLB and binary STL imports,
+and runs the closed-solid test, on scoped worker threads (native only; a no-op on `wasm32`).
+Results are identical to the single-threaded path.
 
 ## Invalid input and sanitization
 
