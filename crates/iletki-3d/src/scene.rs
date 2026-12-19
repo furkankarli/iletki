@@ -7760,15 +7760,16 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
         let draws_edges = self.draws_edges();
         let wide_visible_ready = self.wide_visible_ready();
         let defer_edges_post_opaque = self.defer_edges_to_post_opaque();
-        // The depth prepass covers opaque faces, clipped or not, without section caps, custom
-        // materials or styles. Clipped faces run the same clip test (`discard` or clip distances)
-        // in both passes, since both passes run the same shaders.
+        // The depth prepass covers opaque faces without custom materials or styles. Clipped faces
+        // run the same clip test (`discard` or clip distances) in both passes, since both passes
+        // run the same shaders. Section caps need nothing more: they run after the opaque passes,
+        // read only the depth those leave, which the prepass keeps exact, and clear the stencil
+        // themselves, which no face pipeline writes.
         let prepass_wanted = picking.is_none()
             && ctx.depth_prepass_requested()
             && self.draw_order == DrawOrder::Normal
             && !uses_style
             && !is_xray
-            && !self.section_caps.enabled
             && !has_custom_materials
             && (skip_translucent_opaque || !self.has_translucent_faces)
             && self.pipelines.as_ref().is_some_and(|p| p.depth_write);

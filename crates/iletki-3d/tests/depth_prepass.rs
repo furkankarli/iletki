@@ -13,7 +13,7 @@
 
 use iletki_3d::{
     ChunkOptions, EdgeStyle, Grid3DConfig, HiddenEdgeStyle, InfiniteGrid3DLayer, Material3D,
-    Mesh3D, Scene3DLayer, TransparencyMode,
+    Mesh3D, Scene3DLayer, SectionCapConfig, TransparencyMode,
 };
 use iletki_core::{Camera, DrawPhase, DrawPhaseMask, PickId, Plane, Vec3, ViewportMode};
 use iletki_wgpu::{
@@ -576,7 +576,7 @@ fn materials_and_translucency_render_the_same_with_and_without_prepass() {
 }
 
 #[test]
-fn edge_styles_and_clip_planes_render_the_same_with_and_without_prepass() {
+fn edge_styles_render_the_same_with_and_without_prepass() {
     assert_exact("wide hidden edges", BASE, true, false, &[], &|| {
         let mut layer = tie_layer(1, 0.0, true);
         layer.set_edge_style(
@@ -662,6 +662,154 @@ fn gpu_culled_scenes_render_the_same_with_and_without_prepass() {
     for (case, planes) in [("gpu cull", &[][..]), ("gpu cull, sections", &section[..])] {
         assert_exact(case, features | BASE, true, gpu_cull, planes, &packed_boxes);
     }
+}
+
+#[test]
+fn section_caps_render_the_same_with_and_without_prepass() {
+    let plane = |n: Vec3, p: Vec3| Plane::from_normal_point(n, ORIGIN + p).unwrap();
+    let slab = [
+        plane(Vec3::new(0.0, 1.0, 0.1), Vec3::new(0.0, -0.7, 0.0)),
+        plane(Vec3::new(0.0, -1.0, -0.1), Vec3::new(0.0, 0.6, 0.0)),
+        plane(Vec3::new(-0.3, 0.0, 1.0), Vec3::new(0.0, 0.0, -0.4)),
+    ];
+    let patterns = [
+        ("solid", SectionCapConfig::solid([0.85, 0.55, 0.2, 1.0])),
+        (
+            "hatch",
+            SectionCapConfig::hatch([0.8, 0.3, 0.2, 1.0], [0.1, 0.1, 0.1, 1.0], 0.15),
+        ),
+        (
+            "cross hatch",
+            SectionCapConfig::cross_hatch([0.2, 0.5, 0.8, 1.0], [0.9, 0.9, 0.9, 1.0], 0.1),
+        ),
+    ];
+    let capped = |caps: SectionCapConfig| {
+        let mut layer = section_layer();
+        layer.set_section_caps(caps);
+        layer
+    };
+    for (_, caps) in patterns {
+        assert_caps_draw(&slab[..1], caps, &|caps| vec![Box::new(capped(caps))]);
+    }
+    // Caps draw after the opaque passes, with clip distances or per-sample discard on the faces.
+    for (path, features) in [
+        ("clip distances", BASE),
+        ("sample discard", wgpu::Features::DEPTH32FLOAT_STENCIL8),
+    ] {
+        for (case, planes) in [("one plane", &slab[..1]), ("three planes", &slab[..])] {
+            for (pattern, caps) in patterns {
+                assert_exact(
+                    &format!("caps, {path}, {case}, {pattern}"),
+                    features,
+                    true,
+                    false,
+                    planes,
+                    &|| vec![Box::new(capped(caps))],
+                );
+            }
+        }
+    }
+    // Mixed: capped and uncapped layers, wide edges, a translucent chunk and the grid, which
+    // depth-test against the cap depth.
+    let solid = SectionCapConfig::solid([0.85, 0.55, 0.2, 1.0]);
+    for mode in [TransparencyMode::SortedAlpha, TransparencyMode::Wboit] {
+        let mixed = |caps| -> Vec<Box<dyn ViewportLayer<()>>> {
+            let mut layer = capped(caps);
+            layer.set_edge_style(
+                EdgeStyle::new(2.5).hidden(Some(HiddenEdgeStyle::new([200, 200, 220, 140]))),
+            );
+            let mut glass = Mesh3D::at_origin(ORIGIN);
+            glass.push_box(
+                Vec3::new(-2.0, -0.4, -1.0),
+                Vec3::new(2.0, 0.4, 0.8),
+                [90, 200, 230, 120],
+                PickId::new(1, 60, 0),
+                true,
+            );
+            layer.insert(glass);
+            layer.set_transparency_mode(mode);
+            let mut back = tie_layer(2, 0.6, false);
+            back.set_backface_culling(true);
+            vec![
+                Box::new(layer),
+                Box::new(back),
+                Box::new(InfiniteGrid3DLayer::new(7, Grid3DConfig::default())),
+            ]
+        };
+        assert_caps_draw(&slab[..2], solid, &mixed);
+        assert_exact(
+            &format!("caps, mixed, {mode:?}"),
+            BASE,
+            true,
+            false,
+            &slab[..2],
+            &|| mixed(solid),
+        );
+    }
+    // Caps on a GPU-culled scene.
+    let features = wgpu::Features::MULTI_DRAW_INDIRECT_COUNT;
+    let gpu_cull = support::adapter(wgpu::PowerPreference::LowPower)
+        .is_some_and(|adapter| adapter.features().contains(features));
+    let cut = [plane(Vec3::new(0.7, 1.0, 0.0), Vec3::new(0.0, 0.0, 0.0))];
+    let culled = |caps| {
+        let mut layers = packed_boxes();
+        let mut capped = Scene3DLayer::new(2);
+        capped.set_section_caps(caps);
+        let mut m = Mesh3D::at_origin(ORIGIN);
+        m.push_box(
+            Vec3::new(-1.0, -1.0, -1.2),
+            Vec3::new(1.0, 1.0, 0.3),
+            [200, 120, 60, 255],
+            PickId::new(2, 10, 0),
+            true,
+        );
+        m.set_closed_solid(true);
+        capped.insert(m);
+        layers.push(Box::new(capped));
+        layers
+    };
+    assert_caps_draw(&cut, solid, &culled);
+    assert_exact(
+        "caps, gpu cull",
+        features | BASE,
+        true,
+        gpu_cull,
+        &cut,
+        &|| culled(solid),
+    );
+}
+
+/// Asserts that enabled `caps` change the image: a cap config that is not enabled would
+/// otherwise compare two uncapped frames.
+fn assert_caps_draw(
+    clip: &[Plane],
+    caps: SectionCapConfig,
+    make: &dyn Fn(SectionCapConfig) -> Vec<Box<dyn ViewportLayer<()>>>,
+) {
+    let Some((adapter, device, queue)) = device_with(BASE) else {
+        return;
+    };
+    let run = |config| {
+        let mut owned = make(config);
+        let mut layers: Vec<&mut dyn ViewportLayer<()>> =
+            owned.iter_mut().map(|l| &mut **l as _).collect();
+        capture(
+            &adapter,
+            &device,
+            &queue,
+            SETUPS[0],
+            DepthPrepass::Off,
+            clip,
+            &mut layers,
+        )
+        .0
+    };
+    let (capped, plain) = (run(caps), run(SectionCapConfig::default()));
+    assert!(caps.enabled && !SectionCapConfig::default().enabled);
+    assert!(
+        capped.iter().zip(&plain).any(|(a, b)| a.color != b.color),
+        "section caps change the image"
+    );
 }
 
 /// More packed boxes than the GPU culling threshold, many hidden behind a wall.

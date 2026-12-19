@@ -23,8 +23,8 @@
 - Add `ViewportHost::set_depth_prepass` with `DepthPrepass::{Auto, On, Off}`. `On` draws opaque
   depth in a prepass, then shades each sample once with depth `Equal`; the image, depth, selection
   preview and picks are the same as the single pass, depth ties included. It covers
-  `Scene3DLayer` faces, clip planes included, without section caps, custom materials, styles or
-  X-ray; other frames, and `Auto` (the default), keep the single pass. The prepass helps where shading
+  `Scene3DLayer` faces, clip planes and section caps included, without custom materials, styles
+  or X-ray; other frames, and `Auto` (the default), keep the single pass. The prepass helps where shading
   dominates (a 1M-triangle mesh at 4x MSAA: 19.1 to 12.3 ms on a Radeon 680M) and costs time
   where vertex work dominates (3.6 to 4.5 ms on an RTX 4050), so it stays opt-in.
 - `ViewportLayer` gains `depth_prepass_ready`, `paint_depth_prepass` and
