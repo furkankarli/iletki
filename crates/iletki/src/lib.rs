@@ -8,6 +8,8 @@
 //! - `cad3d`: `iletki-3d` camera-relative Reversed-Z 3D scene, grid, gizmo, and instancing kit.
 //! - `kit-viewcube` / `kit-snap` / `kit-annotations` (or combined `kit` / `full`): optional
 //!   first-party plugins from `iletki-kit` (`ViewCubePlugin`, `CadSnapPlugin`, `AnnotationPlugin`).
+//! - `threaded` (default): large imports, BVH builds and geometry packing use worker threads on
+//!   native targets. Results are identical without it; on `wasm32` it runs single-threaded.
 
 pub use iletki_core as core;
 pub use iletki_core::*;

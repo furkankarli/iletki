@@ -14,7 +14,7 @@ triangles with opposite winding and every shell encloses a positive volume. Such
 eligible for back-face culling once the application enables it on the scene; glTF meshes with a
 `doubleSided` material are never marked. Clear the flag before inserting a mesh to opt out.
 
-The optional `threaded` feature decodes and transforms large glTF/GLB and binary STL imports,
+The `threaded` feature (enabled by default through the `iletki` facade) decodes and transforms large glTF/GLB and binary STL imports,
 and runs the closed-solid test, on scoped worker threads (native only; a no-op on `wasm32`).
 Results are identical to the single-threaded path.
 

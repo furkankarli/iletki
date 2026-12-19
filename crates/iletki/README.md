@@ -19,9 +19,11 @@ The STEP captures use tessellated, recolored NIST CTC-02 and CTC-04 parts spaced
 cargo add iletki
 ```
 
-The default features include the `wgpu` 30 host and the 2D and 3D scene layers. Choose `cad2d` or
-`cad3d` with default features disabled to include a single scene layer. Disable all default
-features to use the cameras, math, and viewport contracts on their own.
+The default features include the `wgpu` 30 host, the 2D and 3D scene layers, and `threaded`, which
+spreads large imports, BVH builds and geometry packing over worker threads on native targets (on
+`wasm32` the same code runs single-threaded). Choose `cad2d` or `cad3d` with default features
+disabled to include a single scene layer. Disable all default features to use the cameras, math,
+and viewport contracts on their own.
 
 Create a host with your existing device, then render your scene layers into a resolved
 `TextureView`. Use `FrameOutput::uv_max` to sample the active area of the texture. To composite

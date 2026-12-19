@@ -13,7 +13,7 @@ keywords = ["viewport", "wgpu", "cad", "gis", "picking"]
 categories = ["graphics", "rendering"]
 
 [features]
-default = ["wgpu", "cad2d", "cad3d"]
+default = ["wgpu", "cad2d", "cad3d", "threaded"]
 wgpu = ["dep:iletki-wgpu"]
 cad2d = ["wgpu", "dep:iletki-2d"]
 cad3d = ["wgpu", "dep:iletki-3d"]
@@ -25,6 +25,8 @@ points = ["wgpu", "dep:iletki-points"]
 pbr = ["wgpu", "dep:iletki-pbr"]
 io = ["dep:iletki-io"]
 full = ["wgpu", "cad2d", "cad3d", "kit", "points", "pbr", "io"]
+# Native builds spread large imports, BVH builds and geometry packing over worker threads. On
+# `wasm32` every such path compiles to the single-threaded code, so the feature is harmless there.
 threaded = [
     "iletki-core/threaded",
     "iletki-3d?/threaded",
