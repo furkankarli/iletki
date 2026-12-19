@@ -167,12 +167,18 @@ impl UploadTracker {
 
 /// How a [`crate::ViewportHost`] draws opaque scene depth.
 ///
-/// With a depth prepass, a depth-only pass first draws every depth-writing opaque fragment
-/// (layers may reorder it front to back), and the color pass then shades only the fragments at
-/// each sample's frontmost depth. The image is the same as the single pass draws, ties included:
-/// opaque depth writers test `GreaterEqual`, so the last fragment at the frontmost depth wins, and
-/// with `Equal` (no depth writes) the color pass keeps exactly that fragment. Shading runs once per
-/// sample instead of once per overlapping layer, which pays off on scenes with heavy overdraw.
+/// With a depth prepass, a depth-only pass first draws every depth-writing opaque fragment (in
+/// any order), and the color pass then shades only the fragments at each sample's frontmost
+/// depth. Opaque depth writers test `GreaterEqual`, so the last fragment at the frontmost depth
+/// wins, and with `Equal` (no depth writes) the color pass keeps exactly that fragment, ties
+/// included. Both passes run the same shaders and differ only in write masks and the depth
+/// compare function, so the result matches the single pass wherever the backend keeps fragment
+/// generation invariant across those states, as the Vulkan invariance rules require. The tests
+/// check bit-exact color, depth, selection and picks on the Vulkan drivers they run on.
+///
+/// The prepass saves shading and costs a second geometry pass: it pays off where fragment
+/// shading dominates (heavy overdraw at 4x MSAA on integrated GPUs) and loses where vertex and
+/// rasterization work dominates (large meshes on discrete GPUs).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum DepthPrepass {
