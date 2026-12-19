@@ -91,5 +91,8 @@ columns `library,version,renderer,scenario,run,phase,frame,ms,extra`. The phases
 Job keys: `scenario suite run dataset cameras width height msaa warmup frames
 throughput_frames frames_in_flight screenshot_frame background_rgba8 out_csv shot style.*`.
 
+The iletki adapter also reads an optional `style.iletki_point_shape` (`circle`, `disc`, `square`)
+to compare its splat styles on one machine. Published comparisons use the default `circle`.
+
 Competitor adapters live in `docs/benchmarks/repro/competitors/<name>/`. See
 [`../competitors/README.md`](../competitors/README.md).

@@ -1,7 +1,8 @@
 //! Headless multi-backend GPU integration tests for `iletki-points`:
 //! - `f64` UTM-anchored octree point cloud rendering (1x & 4x MSAA)
 //! - 1D scientific colormap LUTs (`VertexColor`, `Scalar` Viridis, `Elevation` Turbo at 661 km UTM)
-//! - World-meter sizing, square splats, continuous screen-space LOD budget, and 6 section clip planes
+//! - World-meter sizing, square and disc splats, continuous screen-space LOD budget, and 6 section
+//!   clip planes
 //! - Exact 64-bit GPU point picking + `f64` world reconstruction
 //! - Opt-in Eye-Dome Lighting (EDL) silhouette darkening, background bit-preservation, and GL fallback
 //! - `PointCloudPlugin` high-level `Viewport` integration
@@ -500,8 +501,13 @@ fn circle_and_square_gpu_cull_and_ortho_edl_resize_work_cleanly() {
             host.readback_rgba_blocking(&device, &queue).unwrap()
         };
 
-        // Switch Circle -> Square -> Circle and compare GPU cull vs CPU cull bit-exactness.
-        for shape in [PointShape::Circle, PointShape::Square, PointShape::Circle] {
+        // Switch Circle -> Square -> Disc -> Circle and compare GPU vs CPU cull bit-exactness.
+        for shape in [
+            PointShape::Circle,
+            PointShape::Square,
+            PointShape::Disc,
+            PointShape::Circle,
+        ] {
             layer.set_config(PointCloudConfig {
                 shape,
                 size: PointSizeMode::Pixels(5.0),
@@ -569,5 +575,88 @@ fn circle_and_square_gpu_cull_and_ortho_edl_resize_work_cleanly() {
         assert_eq!(resized.height, 176);
         layer.set_edl(EdlConfig::default());
         let _ = render(&mut host, &mut layer);
+    }
+}
+
+#[test]
+fn disc_points_are_opaque_order_independent_and_multisample_antialiased() {
+    let Some((device, queue)) = create_headless_device() else {
+        return;
+    };
+    let near = [230, 120, 40, 255];
+    let far = [40, 140, 230, 255];
+    // Two overlapping 9 x 9 point grids one meter apart in depth, inserted in both orders.
+    let grid = |y: f64, color: [u8; 4]| {
+        let mut cloud = PointCloud::at_origin(Vec3::ZERO);
+        for iz in 0..9 {
+            for ix in 0..9 {
+                let p = Vec3::new(f64::from(ix) * 0.3 - 1.2, y, f64::from(iz) * 0.3 - 1.2);
+                cloud.push_point(p, color, PickId::NONE);
+            }
+        }
+        cloud
+    };
+    let config = |shape| PointCloudConfig {
+        shape,
+        size: PointSizeMode::Pixels(14.0),
+        lod_point_budget: None,
+    };
+    for msaa in [1u32, 4] {
+        let mut host = ViewportHost::new(
+            &device,
+            ViewportConfig {
+                color_format: wgpu::TextureFormat::Rgba8Unorm,
+                msaa_samples: msaa,
+                clear_color: [0.0, 0.0, 0.0, 1.0],
+                upload_budget: UploadBudget::UNLIMITED,
+                initial_px: [160, 160],
+                ..ViewportConfig::default()
+            },
+        )
+        .unwrap();
+        *host.camera_mut() = Camera::ortho_3d(
+            Vec3::new(0.0, -6.0, 0.0),
+            Vec3::ZERO,
+            Vec3::Z,
+            3.2,
+            0.1,
+            20.0,
+        );
+        let mut render = |first: &PointCloud, second: &PointCloud, shape| {
+            let mut layer = PointCloud3DLayer::new(3);
+            layer.set_config(config(shape));
+            layer.insert(first.clone());
+            layer.insert(second.clone());
+            let mut enc = device.create_command_encoder(&Default::default());
+            host.render_to_texture(&device, &queue, &mut enc, &(), &mut [&mut layer]);
+            queue.submit([enc.finish()]);
+            host.readback_rgba_blocking(&device, &queue).unwrap()
+        };
+        let (front, back) = (grid(-0.5, near), grid(0.5, far));
+        let near_first = render(&front, &back, PointShape::Disc);
+        let far_first = render(&back, &front, PointShape::Disc);
+        assert_eq!(
+            near_first.pixels, far_first.pixels,
+            "msaa={msaa}: opaque discs must not depend on draw order"
+        );
+
+        // The near color wins everywhere, and with 4x MSAA the round rims mix it with the
+        // background while 1x stays binary (a pixel is inside or outside a disc).
+        let pixels = near_first.pixels.as_chunks::<4>().0;
+        let lit = pixels.iter().filter(|px| px[0] > 150).count();
+        assert!(
+            lit > 4_000,
+            "msaa={msaa}: near discs must be visible, lit={lit}"
+        );
+        assert!(
+            pixels.iter().all(|px| px[2] < 100 || px[0] < 10),
+            "msaa={msaa}: far discs must stay hidden behind the near ones"
+        );
+        let partial = pixels.iter().filter(|px| px[0] > 10 && px[0] < 150).count();
+        if msaa == 4 {
+            assert!(partial > 0, "4x MSAA disc rims must be antialiased");
+        } else {
+            assert_eq!(partial, 0, "1x discs have aliased rims");
+        }
     }
 }

@@ -42,6 +42,14 @@ pub enum PointShape {
     Circle,
     /// Sharp screen-aligned square splat.
     Square,
+    /// Opaque circular disc of the configured diameter, antialiased by testing each multisample
+    /// sample against the exact circle (the same edge quality as real disc geometry under MSAA).
+    ///
+    /// Unlike [`PointShape::Circle`] it does not blend: the color's alpha is ignored, depth is
+    /// written per covered sample and the result does not depend on draw order. It shades about
+    /// half the fragments of `Circle`. Without MSAA the edge is aliased (one sample per pixel),
+    /// and on OpenGL / WebGL2, which cannot write a sample mask, it is cut at pixel centers.
+    Disc,
 }
 
 /// How each point's splat diameter is computed on screen.
@@ -130,6 +138,8 @@ struct Pipelines {
     square_pipeline: Option<wgpu::RenderPipeline>,
     circle_select_pipeline: Option<wgpu::RenderPipeline>,
     square_select_pipeline: Option<wgpu::RenderPipeline>,
+    disc_pipeline: Option<wgpu::RenderPipeline>,
+    disc_select_pipeline: Option<wgpu::RenderPipeline>,
     pick_pipeline: wgpu::RenderPipeline,
     color_shader: wgpu::ShaderModule,
     pipeline_layout: wgpu::PipelineLayout,
@@ -279,6 +289,8 @@ impl Pipelines {
             square_pipeline: None,
             circle_select_pipeline: None,
             square_select_pipeline: None,
+            disc_pipeline: None,
+            disc_select_pipeline: None,
             pick_pipeline,
             color_shader,
             pipeline_layout,
@@ -296,6 +308,8 @@ impl Pipelines {
             (PointShape::Square, false) => &mut self.square_pipeline,
             (PointShape::Circle, true) => &mut self.circle_select_pipeline,
             (PointShape::Square, true) => &mut self.square_select_pipeline,
+            (PointShape::Disc, false) => &mut self.disc_pipeline,
+            (PointShape::Disc, true) => &mut self.disc_select_pipeline,
         };
         if slot.is_none() {
             *slot = Some(Self::create_color_pipeline(
@@ -322,6 +336,8 @@ impl Pipelines {
             (PointShape::Square, false) => self.square_pipeline.as_ref(),
             (PointShape::Circle, true) => self.circle_select_pipeline.as_ref(),
             (PointShape::Square, true) => self.square_select_pipeline.as_ref(),
+            (PointShape::Disc, false) => self.disc_pipeline.as_ref(),
+            (PointShape::Disc, true) => self.disc_select_pipeline.as_ref(),
         }
     }
 
@@ -365,15 +381,17 @@ impl Pipelines {
     ) -> wgpu::RenderPipeline {
         const POINT_ATTRS: [wgpu::VertexAttribute; 3] =
             wgpu::vertex_attr_array![0 => Float32x3, 1 => Unorm8x4, 2 => Float32];
+        // Discs are opaque: coverage comes from the per-sample mask, not from alpha.
+        let blend = (shape != PointShape::Disc).then_some(wgpu::BlendState::ALPHA_BLENDING);
         let single = [Some(wgpu::ColorTargetState {
             format: color_format,
-            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+            blend,
             write_mask: wgpu::ColorWrites::ALL,
         })];
         let mrt = [
             Some(wgpu::ColorTargetState {
                 format: color_format,
-                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                blend,
                 write_mask: wgpu::ColorWrites::ALL,
             }),
             Some(wgpu::ColorTargetState {
@@ -409,6 +427,30 @@ impl Pipelines {
                 "fs_color_square",
                 wgpu::PrimitiveTopology::TriangleStrip,
             ),
+            (PointShape::Disc, false) => (
+                "iletki-points disc pipeline",
+                "vs_color_disc",
+                "fs_color_disc",
+                wgpu::PrimitiveTopology::TriangleList,
+            ),
+            (PointShape::Disc, true) => (
+                "iletki-points disc mrt pipeline",
+                "vs_color_disc",
+                "fs_color_disc",
+                wgpu::PrimitiveTopology::TriangleList,
+            ),
+        };
+        // GLSL ES 3.0 cannot write `gl_SampleMask`: discs fall back to a pixel-center cut there.
+        let fs_entry =
+            if fs_entry == "fs_color_disc" && device.adapter_info().backend == wgpu::Backend::Gl {
+                "fs_color_disc_center"
+            } else {
+                fs_entry
+            };
+        let constants = [("POINT_SAMPLES", f64::from(msaa_samples))];
+        let compilation_options = wgpu::PipelineCompilationOptions {
+            constants: &constants,
+            ..Default::default()
         };
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(label),
@@ -426,7 +468,7 @@ impl Pipelines {
             fragment: Some(wgpu::FragmentState {
                 module,
                 entry_point: Some(fs_entry),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                compilation_options,
                 targets,
             }),
             primitive: wgpu::PrimitiveState {
@@ -918,6 +960,7 @@ impl PointCloud3DLayer {
         let shape_u = match self.config.shape {
             PointShape::Circle => 0u32,
             PointShape::Square => 1u32,
+            PointShape::Disc => 2u32,
         };
         let (size_mode_u, size_val, min_r, max_r) = size_params(self.config.size);
         let (proj_y_scale, is_persp) = match camera.projection {
@@ -1033,7 +1076,7 @@ impl PointCloud3DLayer {
         }
         let (clip_planes, clip_count) = pack_clip_planes(ctx.camera);
         let vertex_count = match self.config.shape {
-            PointShape::Circle => 3,
+            PointShape::Circle | PointShape::Disc => 3,
             PointShape::Square => 4,
         };
         let params = CullParams {
@@ -1195,7 +1238,7 @@ fn max_splat_extent_px(config: PointCloudConfig, dpi_scale: f32) -> f64 {
     } else {
         max_r
     };
-    let feather = if config.shape == PointShape::Circle {
+    let feather = if config.shape != PointShape::Square {
         0.5
     } else {
         0.0

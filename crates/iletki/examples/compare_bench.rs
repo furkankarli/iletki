@@ -31,10 +31,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 mod native {
     use iletki::gpu::wgpu;
     use iletki::{
-        Camera, DrawStyle2D, Mesh2D, PickId, PointCloud3DLayer, Scene2DLayer, Scene3DLayer,
-        UploadBudget, Vec2, Vec3, ViewportConfig, ViewportHost, ViewportLayer, ViewportMode,
-        insert_imported_point_cloud, insert_imported_scene_3d, load_glb_bytes, load_las_bytes,
-        order_to_depth,
+        Camera, DrawStyle2D, Mesh2D, PickId, PointCloud3DLayer, PointCloudConfig, PointShape,
+        Scene2DLayer, Scene3DLayer, UploadBudget, Vec2, Vec3, ViewportConfig, ViewportHost,
+        ViewportLayer, ViewportMode, insert_imported_point_cloud, insert_imported_scene_3d,
+        load_glb_bytes, load_las_bytes, order_to_depth,
     };
     use std::collections::{HashMap, VecDeque};
     use std::fmt::Write as _;
@@ -311,7 +311,19 @@ mod native {
                 let cloud = load_las_bytes(&bytes)?;
                 drop(bytes);
                 let mut layer = PointCloud3DLayer::new(10);
-                // Defaults match the workload: round splats, 3 px, no LOD budget.
+                // Defaults match the workload: round splats, 3 px, no LOD budget. The optional,
+                // iletki-only `style.iletki_point_shape` (`circle`, `disc`, `square`) compares
+                // splat styles; published comparisons keep the default antialiased circle.
+                let shape = match job.str("style.iletki_point_shape").unwrap_or("circle") {
+                    "circle" => PointShape::Circle,
+                    "disc" => PointShape::Disc,
+                    "square" => PointShape::Square,
+                    other => return Err(format!("unknown point shape `{other}`").into()),
+                };
+                layer.set_config(PointCloudConfig {
+                    shape,
+                    ..PointCloudConfig::default()
+                });
                 let _ = insert_imported_point_cloud(&mut layer, &cloud, None);
                 Ok((
                     Scene::Points(Box::new(layer)),

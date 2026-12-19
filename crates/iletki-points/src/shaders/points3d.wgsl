@@ -1,7 +1,11 @@
 // Camera-relative Reversed-Z instanced billboard splat shaders for 3D point clouds.
-// Uses a 3-vertex single circumscribing triangle for circular splats (-50% triangles, -25% VS)
-// and a 4-vertex discard-free TriangleStrip quad for square splats across Vulkan, Metal, DX12,
-// WebGPU and OpenGL/WebGL2.
+// Uses a 3-vertex single circumscribing triangle for circular splats (-50% triangles, -25% VS),
+// a 4-vertex discard-free TriangleStrip quad for square splats, and a 4-vertex quad with an exact
+// per-sample coverage mask for opaque disc splats across Vulkan, Metal, DX12, WebGPU and
+// OpenGL/WebGL2.
+
+// Color attachment sample count of the disc pipeline (1, 2, 4 or 8).
+override POINT_SAMPLES: u32 = 1u;
 
 struct PointUniforms {
     // Chunk origin minus camera position in f32 camera-relative meters, plus chunk elevation offset
@@ -53,6 +57,20 @@ struct CircleVertOut {
     // `x` = pack2x16float(color.rg), `y` = pack2x16float(color.ba),
     // `z` = bitcast<u32>(outer), `w` = bitcast<u32>(inv_aa).
     @location(1) @interpolate(flat) packed: vec4<u32>,
+};
+
+struct DiscVertOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    // Disc-relative position at the pixel center: the disc edge is `|quad_uv| == 1`.
+    @location(0) @interpolate(linear) quad_uv: vec2<f32>,
+    // `x` = pack2x16float(color.rg), `y` = pack2x16float(color.ba), `z` unused,
+    // `w` = bitcast<u32>(1 / radius_px): `quad_uv` change per framebuffer pixel.
+    @location(1) @interpolate(flat) packed: vec4<u32>,
+};
+
+struct DiscFragOut {
+    @location(0) color: vec4<f32>,
+    @builtin(sample_mask) mask: u32,
 };
 
 struct SquareVertOut {
@@ -256,6 +274,122 @@ fn fs_color_square(in: SquareVertOut) -> @location(0) vec4<f32> {
     return in.color;
 }
 
+// Standard sample positions (Vulkan, Metal, D3D and WebGPU share them) as offsets from the
+// pixel center in framebuffer pixels, y down.
+fn standard_sample_offset(i: u32) -> vec2<f32> {
+    switch (POINT_SAMPLES) {
+        case 2u: {
+            return select(vec2<f32>(-0.25, -0.25), vec2<f32>(0.25, 0.25), i == 0u);
+        }
+        case 4u: {
+            var p = array<vec2<f32>, 4>(
+                vec2<f32>(-0.125, -0.375),
+                vec2<f32>(0.375, -0.125),
+                vec2<f32>(-0.375, 0.125),
+                vec2<f32>(0.125, 0.375),
+            );
+            return p[i];
+        }
+        case 8u: {
+            var p = array<vec2<f32>, 8>(
+                vec2<f32>(1.0, -3.0),
+                vec2<f32>(-1.0, 3.0),
+                vec2<f32>(5.0, 1.0),
+                vec2<f32>(-3.0, -5.0),
+                vec2<f32>(-5.0, 5.0),
+                vec2<f32>(-7.0, -1.0),
+                vec2<f32>(3.0, 7.0),
+                vec2<f32>(7.0, -7.0),
+            );
+            return p[i] * 0.0625;
+        }
+        default: {
+            return vec2<f32>(0.0);
+        }
+    }
+}
+
+@vertex
+fn vs_color_disc(
+    @builtin(vertex_index) vid: u32,
+    pt: PointVertIn,
+) -> DiscVertOut {
+    var out: DiscVertOut;
+    let pos_rel = pt.local_pos + pu.offset_rel_and_elev.xyz;
+    let clip_center = iletki_project_3d(pos_rel);
+    if (iletki_is_clipped(pos_rel) || clip_center.w <= 1e-6) {
+        out.clip_pos = vec4<f32>(0.0, 0.0, 2.0, 1.0);
+        out.quad_uv = vec2<f32>(2.0, 2.0);
+        out.packed = vec4<u32>(0u);
+        return out;
+    }
+
+    // One triangle circumscribes the disc with a 1/64 px margin (one primitive per point, like the
+    // circle), so every sample inside the disc is rasterized and the mask alone decides coverage.
+    let r_px = max(compute_radius_px(clip_center.w), 0.5);
+    let half_px = r_px + 0.015625;
+    let corner = corner_offset_tri(vid);
+    let ndc_delta = corner * (half_px * pu.proj_and_inv_vp.yz);
+    out.clip_pos = vec4<f32>(
+        clip_center.x + ndc_delta.x * clip_center.w,
+        clip_center.y + ndc_delta.y * clip_center.w,
+        clip_center.z,
+        clip_center.w,
+    );
+    // NDC y points up and framebuffer y down: flip so `quad_uv` follows framebuffer axes.
+    out.quad_uv = vec2<f32>(corner.x, -corner.y) * (half_px / r_px);
+    if (!ILETKI_FLAT_FIRST || vid == 0u) {
+        let col = resolve_point_color(pt);
+        out.packed = vec4<u32>(
+            pack2x16float(col.rg),
+            pack2x16float(col.ba),
+            0u,
+            bitcast<u32>(1.0 / r_px),
+        );
+    } else {
+        out.packed = vec4<u32>(0u);
+    }
+    return out;
+}
+
+// Opaque disc: each sample is tested against the exact circle, so edges get the same multisample
+// antialiasing as real disc geometry, with depth written per covered sample and no blending.
+@fragment
+fn fs_color_disc(in: DiscVertOut) -> DiscFragOut {
+    let px_to_uv = bitcast<f32>(in.packed.w);
+    var mask = 0u;
+    for (var i = 0u; i < max(POINT_SAMPLES, 1u); i = i + 1u) {
+        let uv = in.quad_uv + standard_sample_offset(i) * px_to_uv;
+        if (dot(uv, uv) <= 1.0) {
+            mask = mask | (1u << i);
+        }
+    }
+    if (mask == 0u) {
+        discard;
+    }
+    let col_rg = unpack2x16float(in.packed.x);
+    let col_b = unpack2x16float(in.packed.y).x;
+    // Same radial micro-shading as the antialiased circle.
+    let shade = 1.0 - 0.12 * min(dot(in.quad_uv, in.quad_uv), 1.0);
+    var out: DiscFragOut;
+    out.color = vec4<f32>(vec3<f32>(col_rg.x, col_rg.y, col_b) * shade, 1.0);
+    out.mask = mask;
+    return out;
+}
+
+// OpenGL / WebGL2 fallback (GLSL ES 3.0 has no `gl_SampleMask`): the disc is cut at the pixel
+// center, so its rim is aliased per pixel even with MSAA.
+@fragment
+fn fs_color_disc_center(in: DiscVertOut) -> @location(0) vec4<f32> {
+    let d2 = dot(in.quad_uv, in.quad_uv);
+    if (d2 > 1.0) {
+        discard;
+    }
+    let col_rg = unpack2x16float(in.packed.x);
+    let col_b = unpack2x16float(in.packed.y).x;
+    return vec4<f32>(vec3<f32>(col_rg.x, col_rg.y, col_b) * (1.0 - 0.12 * d2), 1.0);
+}
+
 @vertex
 fn vs_pick(
     @builtin(vertex_index) vid: u32,
@@ -295,7 +429,7 @@ fn vs_pick(
 
 @fragment
 fn fs_pick(in: PickVertOut) -> @location(0) vec2<u32> {
-    if (pu.modes.y == 0u && dot(in.quad_uv, in.quad_uv) > 1.0) {
+    if (pu.modes.y != 1u && dot(in.quad_uv, in.quad_uv) > 1.0) {
         discard;
     }
     return in.pick_id;
