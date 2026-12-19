@@ -4,6 +4,20 @@ Run `cargo xtask ci` from the workspace root. The native suite runs with all fea
 Cargo continues to the other test binaries after a failure and returns a failing status.
 The Linux CI jobs also exercise the minimal facade, the serial CPU code and Mesa OpenGL.
 
+## Runtime coverage of recent rendering changes
+
+The tests in `crates/iletki-3d/tests/depth_prepass.rs` compare every color pixel, depth
+sample, selection preview and pick of the depth prepass (`DepthPrepass::On`) and of the
+bit-exact indexing of chunks above 524,288 vertices against the single-pass, unindexed
+rendering. They have run on Vulkan only: NVIDIA, RADV and lavapipe. On DX12 and Metal they have been compiled
+but not run. The Windows (`dx12`) and macOS (`metal`) CI jobs run them with all features, so
+treat the first such CI run as their first runtime check on those backends.
+
+```sh
+WGPU_BACKEND=dx12 ILETKI_EXPECT_BACKEND=dx12 \
+  cargo test --locked -p iletki-3d --all-features --test depth_prepass
+```
+
 ## Reproduce a rendering failure
 
 Set both backend variables. `WGPU_BACKEND` selects the backend for wgpu.

@@ -26,7 +26,8 @@
   `threaded`, so peak memory drops instead of rising. A 5M-triangle box grid without MSAA draws in
   3.7 instead of 4.8 ms on an RTX 4050 and 14.9 instead of 16.7 ms on a Radeon 680M, with 115 MB
   less peak and GPU memory; the first frame stays within 25 ms of before. Smaller chunks are
-  indexed as before.
+  indexed as before. Like the depth prepass, this is verified at runtime on Vulkan (NVIDIA,
+  RADV, lavapipe) only; DX12 and Metal are compile-checked (see `docs/testing.md`).
 - Add `ViewportHost::set_depth_prepass` with `DepthPrepass::{Auto, On, Off}`. `On` draws opaque
   depth in a prepass, then shades each sample once with depth `Equal`; the image, depth, selection
   preview and picks are the same as the single pass, depth ties included. It covers
