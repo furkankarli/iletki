@@ -12,6 +12,10 @@
 //! The job file is `key=value` lines (see `docs/benchmarks/repro/compare/README.md`). Adapter
 //! selection: `COMPARE_GPU_MATCH=<substring of the adapter name>` (plus the Vulkan ICD the
 //! orchestrator sets). Built without `profiling` on purpose: timing runs carry no query overhead.
+//!
+//! Attribution: build with `--features profiling` and set `PROFILE_PASSES=<n>` to print, after
+//! the screenshot, the median GPU pass and CPU scope timings of `n` extra frames that follow
+//! the camera path. Keep such builds apart from timing runs.
 
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
@@ -160,7 +164,15 @@ mod native {
                 "{} ({:?}; {} {})",
                 info.name, info.backend, info.driver, info.driver_info
             );
-            let features = adapter.features() & ViewportHost::recommended_features(&adapter);
+            #[cfg_attr(not(feature = "profiling"), allow(unused_mut))]
+            let mut wanted = ViewportHost::recommended_features(&adapter);
+            #[cfg(feature = "profiling")]
+            if std::env::var_os("PROFILE_PASSES").is_some() {
+                wanted |= wgpu::Features::TIMESTAMP_QUERY
+                    | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES
+                    | wgpu::Features::PIPELINE_STATISTICS_QUERY;
+            }
+            let features = adapter.features() & wanted;
             let mut limits = adapter.limits();
             limits.max_buffer_size = limits.max_buffer_size.min(2_147_483_648);
             limits.max_storage_buffer_binding_size =
@@ -435,6 +447,60 @@ mod native {
             job.str("scenario")?,
             cpu_total / frames.max(1) as f64
         );
+        #[cfg(feature = "profiling")]
+        profile(&gpu, &mut host, &mut scene, &cam, warmup)?;
+        Ok(())
+    }
+
+    /// Prints median GPU pass and CPU scope timings of `PROFILE_PASSES` frames (see module docs).
+    #[cfg(feature = "profiling")]
+    fn profile(
+        gpu: &Gpu,
+        host: &mut ViewportHost,
+        scene: &mut Scene,
+        cam: &dyn Fn(usize) -> Result<Camera, Error>,
+        first: usize,
+    ) -> Result<(), Error> {
+        let Some(count) = std::env::var("PROFILE_PASSES")
+            .ok()
+            .map(|raw| raw.parse::<usize>().unwrap_or(1).max(1))
+        else {
+            return Ok(());
+        };
+        let mut rows: [Vec<(&'static str, Vec<f64>)>; 2] = [Vec::new(), Vec::new()];
+        let mut counters = Vec::new();
+        for i in 0..count {
+            *host.camera_mut() = cam(first + i)?;
+            iletki::gpu::profiling::begin(&gpu.device);
+            let sub = gpu.submit(host, &mut [scene.layer()]);
+            gpu.wait(sub);
+            let cap = iletki::gpu::profiling::finish(&gpu.device, &gpu.queue)?;
+            for (into, timings) in rows.iter_mut().zip([cap.gpu, cap.cpu]) {
+                for (label, time) in timings {
+                    let time = time.as_secs_f64() * 1e3;
+                    match into.iter_mut().find(|(seen, _)| *seen == label) {
+                        Some((_, samples)) => samples.push(time),
+                        None => into.push((label, vec![time])),
+                    }
+                }
+            }
+            counters = cap.counters;
+        }
+        for (kind, timings) in ["GPU", "CPU"].into_iter().zip(rows) {
+            let cells: Vec<String> = timings
+                .into_iter()
+                .map(|(label, mut samples)| {
+                    samples.sort_by(f64::total_cmp);
+                    let median = samples.get(samples.len() / 2).copied().unwrap_or(0.0);
+                    format!("{label}={median:.3}ms")
+                })
+                .collect();
+            println!("[PROFILE {kind} median of {count}] {}", cells.join(" | "));
+        }
+        if !counters.is_empty() {
+            let cells: Vec<String> = counters.iter().map(|(n, v)| format!("{n}={v}")).collect();
+            println!("[PROFILE CNT last frame] {}", cells.join(" | "));
+        }
         Ok(())
     }
 }
