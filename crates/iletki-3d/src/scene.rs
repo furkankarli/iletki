@@ -6835,8 +6835,10 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                     .min(jobs.len());
                 #[cfg(not(all(feature = "threaded", not(target_arch = "wasm32"))))]
                 let workers = 1usize;
+                // `index_workers`: threads a large chunk's indexing may use, one inside a worker.
                 let preprocess_one = |mut job: PendingJob,
-                                      scratch: &mut DedupScratch|
+                                      scratch: &mut DedupScratch,
+                                      index_workers: usize|
                  -> PreprocessedJob {
                     let check_flat = use_indexed
                         && flat_corner.is_some()
@@ -6875,7 +6877,11 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                         let picks = (job.mesh.pick_ids.len() == orig_vertex_len)
                             .then_some(job.mesh.pick_ids.as_slice());
                         if orig_vertex_len > MAX_DEDUP_VERTICES {
-                            if provoking::build_large_exact_indexed(&mut job.mesh, scratch) {
+                            if provoking::build_large_exact_indexed(
+                                &mut job.mesh,
+                                index_workers,
+                                scratch,
+                            ) {
                                 indexed_mode = Some(false);
                             }
                         } else if let Some(corner) = flat_corner
@@ -6988,7 +6994,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                                     .and_then(|m| m.lock().ok())
                                     .and_then(|mut g| g.take());
                                 if let Some(job) = taken {
-                                    let done = preprocess_one(job, &mut scratch);
+                                    let done = preprocess_one(job, &mut scratch, 1);
                                     if let Some(out) = out_slots.get(job_idx)
                                         && let Ok(mut g) = out.lock()
                                     {
@@ -7008,13 +7014,21 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                         }
                     } else {
                         for (job, slot_out) in jobs.into_iter().zip(results.iter_mut()) {
-                            *slot_out = Some(preprocess_one(job, &mut self.dedup_scratch));
+                            *slot_out = Some(preprocess_one(
+                                job,
+                                &mut self.dedup_scratch,
+                                provoking::local_index_workers(),
+                            ));
                         }
                     }
                     #[cfg(not(all(feature = "threaded", not(target_arch = "wasm32"))))]
                     {
                         for (job, slot_out) in jobs.into_iter().zip(results.iter_mut()) {
-                            *slot_out = Some(preprocess_one(job, &mut self.dedup_scratch));
+                            *slot_out = Some(preprocess_one(
+                                job,
+                                &mut self.dedup_scratch,
+                                provoking::local_index_workers(),
+                            ));
                         }
                     }
                 }
@@ -7451,6 +7465,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                         if mesh.vertices.len() > MAX_DEDUP_VERTICES {
                             if provoking::build_large_exact_indexed(
                                 &mut mesh,
+                                provoking::local_index_workers(),
                                 &mut self.dedup_scratch,
                             ) {
                                 indexed_mode = Some(false);

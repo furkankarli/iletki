@@ -710,6 +710,14 @@ const LOCAL_SLOTS: usize = 4096;
 /// 80% of those read, since the 25% bound is then out of reach in practice.
 const LOCAL_PROBE_VERTICES: usize = 3 * 65_536;
 
+/// Input vertices per independently indexed segment of [`local_exact_index`] (whole triangles).
+/// Fixed, so the result does not depend on how many threads index it.
+const LOCAL_SEGMENT_VERTICES: usize = 3 << 18;
+
+/// A segment of [`local_exact_index`]: its first input vertex, its part of the index buffer and
+/// the segment-local sources of the records it keeps.
+type LocalSegment<'a> = (usize, &'a mut [u32], Vec<u32>);
+
 /// Index buffer and record sources of a chunk indexed by [`local_exact_index`].
 #[derive(Debug)]
 pub(crate) struct LocalIndex {
@@ -719,19 +727,83 @@ pub(crate) struct LocalIndex {
     pub(crate) sources: Vec<u32>,
 }
 
+#[inline]
+fn local_slot(v: &Vertex3D, pick: [u32; 2]) -> usize {
+    let p = v.position.map(f32::to_bits);
+    let n = v.normal.map(f32::to_bits);
+    let mut h = u64::from(p[0]).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    h = (h ^ u64::from(p[1])).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h = (h ^ u64::from(p[2])).wrapping_mul(0x94d0_49bb_1331_11eb);
+    h = (h ^ u64::from(n[0]) ^ (u64::from(n[1]) << 32)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    h = (h ^ u64::from(n[2]) ^ (u64::from(u32::from_ne_bytes(v.color)) << 32))
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    h = (h ^ u64::from(pick[0]) ^ (u64::from(pick[1]) << 32)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    // The top bits of a multiplicative hash depend on every input bit; the low ones do not.
+    (h >> (u64::BITS - LOCAL_SLOTS.trailing_zeros())) as usize
+}
+
+/// One segment of [`local_exact_index`]: writes segment-local record numbers to `indices` and
+/// the segment-local input position of each kept record to `sources`. Returns `false` when it
+/// stops early: on the first segment when the probe falls short (raising `stop`), and on any
+/// segment once `stop` is raised.
+fn local_index_segment(
+    vertices: &[Vertex3D],
+    picks: Option<&[[u32; 2]]>,
+    indices: &mut [u32],
+    sources: &mut Vec<u32>,
+    first: bool,
+    stop: &std::sync::atomic::AtomicBool,
+) -> bool {
+    use std::sync::atomic::Ordering;
+    let pick_at = |i: usize| picks.and_then(|p| p.get(i).copied()).unwrap_or([0, 0]);
+    let mut table = [u32::MAX; LOCAL_SLOTS];
+    sources.clear();
+    for (i, (v, out)) in vertices.iter().zip(indices.iter_mut()).enumerate() {
+        if i % LOCAL_PROBE_VERTICES == 0 && i != 0 {
+            if first && i == LOCAL_PROBE_VERTICES && sources.len() * 5 > i * 4 {
+                stop.store(true, Ordering::Relaxed);
+            }
+            if stop.load(Ordering::Relaxed) {
+                return false;
+            }
+        }
+        let pick = pick_at(i);
+        let Some(entry) = table.get_mut(local_slot(v, pick)) else {
+            return false;
+        };
+        let hit = sources.get(*entry as usize).is_some_and(|&s| {
+            let s = s as usize;
+            vertices
+                .get(s)
+                .is_some_and(|c| bytemuck::bytes_of(c) == bytemuck::bytes_of(v))
+                && pick_at(s) == pick
+        });
+        if !hit {
+            // Segments hold far fewer than `u32::MAX` vertices.
+            *entry = sources.len() as u32;
+            sources.push(i as u32);
+        }
+        *out = *entry;
+    }
+    true
+}
+
 /// Indexes triangle soup of any size by merging records that are bit for bit identical and
 /// near each other in input order.
 ///
 /// Each input vertex probes one slot of a small direct-mapped table keyed by a hash of its
 /// record and pick ID. A slot hit is reused only when the stored record's bytes and pick ID equal
-/// the input's, with no `±0` folding, so every index names a record identical to the one it
-/// replaces and the draw is unchanged. Duplicates the table no longer holds become separate
-/// records, which costs memory, not exactness. No vertex is copied here: the caller builds the
-/// vertex buffer from `sources`. Returns `None` unless the result keeps at most 75% of the input
-/// records, the bound [`build_exact_indexed`] uses, or when the input is not whole triangles.
+/// the input's, with no `±0` folding, so every index names a record identical to the one
+/// it replaces and the draw is unchanged. Duplicates the table no longer holds, or that lie in
+/// another fixed-size segment, become separate records, which costs memory, not exactness. With
+/// `workers > 1` the segments are indexed in parallel (with the `threaded` feature). No vertex is
+/// copied here: the caller builds the vertex buffer from `sources`. Returns `None` unless the
+/// result keeps at most 75% of the input records, the bound [`build_exact_indexed`] uses, or
+/// when the input is not whole triangles.
 pub(crate) fn local_exact_index(
     vertices: &[Vertex3D],
     picks: Option<&[[u32; 2]]>,
+    workers: usize,
 ) -> Option<LocalIndex> {
     if vertices.is_empty()
         || !vertices.len().is_multiple_of(3)
@@ -740,48 +812,92 @@ pub(crate) fn local_exact_index(
     {
         return None;
     }
-
-    #[inline]
-    fn slot_of(v: &Vertex3D, pick: [u32; 2]) -> usize {
-        let p = v.position.map(f32::to_bits);
-        let n = v.normal.map(f32::to_bits);
-        let mut h = u64::from(p[0]).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        h = (h ^ u64::from(p[1])).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        h = (h ^ u64::from(p[2])).wrapping_mul(0x94d0_49bb_1331_11eb);
-        h = (h ^ u64::from(n[0]) ^ (u64::from(n[1]) << 32)).wrapping_mul(0x517c_c1b7_2722_0a95);
-        h = (h ^ u64::from(n[2]) ^ (u64::from(u32::from_ne_bytes(v.color)) << 32))
-            .wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        h = (h ^ u64::from(pick[0]) ^ (u64::from(pick[1]) << 32))
-            .wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        // The top bits of a multiplicative hash depend on every input bit; the low ones do not.
-        (h >> (u64::BITS - LOCAL_SLOTS.trailing_zeros())) as usize
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let mut indices = vec![0u32; vertices.len()];
+    let mut segments: Vec<LocalSegment<'_>> = indices
+        .chunks_mut(LOCAL_SEGMENT_VERTICES)
+        .enumerate()
+        .map(|(k, chunk)| {
+            (
+                k * LOCAL_SEGMENT_VERTICES,
+                chunk,
+                Vec::with_capacity(LOCAL_SEGMENT_VERTICES),
+            )
+        })
+        .collect();
+    let run = |(start, chunk, sources): &mut LocalSegment<'_>| {
+        let end = *start + chunk.len();
+        let part_picks = picks.and_then(|p| p.get(*start..end));
+        vertices.get(*start..end).is_some_and(|part| {
+            local_index_segment(part, part_picks, chunk, sources, *start == 0, &stop)
+        })
+    };
+    if !all_in_parallel(&mut segments, workers, run) {
+        return None;
     }
-
-    let pick_at = |i: usize| picks.and_then(|p| p.get(i).copied()).unwrap_or([0, 0]);
-    let mut table = [u32::MAX; LOCAL_SLOTS];
-    let mut indices = Vec::with_capacity(vertices.len());
-    let mut sources: Vec<u32> = Vec::new();
-    for (i, v) in vertices.iter().enumerate() {
-        if i == LOCAL_PROBE_VERTICES && sources.len() * 5 > i * 4 {
-            return None;
+    let kept: usize = segments.iter().map(|(_, _, s)| s.len()).sum();
+    if kept.saturating_mul(4) > vertices.len().saturating_mul(3) {
+        return None;
+    }
+    // Offset each segment's record numbers and sources by the records and input before it.
+    let mut sources = vec![0u32; kept];
+    let mut merges = Vec::with_capacity(segments.len());
+    let mut rest = sources.as_mut_slice();
+    let mut base = 0u32;
+    for (start, chunk, local) in &mut segments {
+        let (out, tail) = rest.split_at_mut_checked(local.len())?;
+        rest = tail;
+        merges.push((
+            base,
+            u32::try_from(*start).ok()?,
+            &mut **chunk,
+            &**local,
+            out,
+        ));
+        base = base.checked_add(u32::try_from(local.len()).ok()?)?;
+    }
+    all_in_parallel(&mut merges, workers, |(base, start, chunk, local, out)| {
+        for index in chunk.iter_mut() {
+            *index += *base;
         }
-        let pick = pick_at(i);
-        let entry = table.get_mut(slot_of(v, pick))?;
-        let kept = sources.get(*entry as usize).map(|&s| s as usize);
-        let hit = kept.is_some_and(|s| {
-            vertices
-                .get(s)
-                .is_some_and(|c| bytemuck::bytes_of(c) == bytemuck::bytes_of(v))
-                && pick_at(s) == pick
+        for (dst, &s) in out.iter_mut().zip(local.iter()) {
+            *dst = s + *start;
+        }
+        true
+    });
+    drop(merges);
+    drop(segments);
+    Some(LocalIndex { indices, sources })
+}
+
+/// Runs `f` on every item and returns whether every call returned `true`, stopping at the
+/// first `false` within a thread. With the `threaded` feature and `workers > 1`, thread `t` takes
+/// items `t`, `t + workers`, ...
+fn all_in_parallel<T: Send>(
+    items: &mut [T],
+    workers: usize,
+    f: impl Fn(&mut T) -> bool + Sync,
+) -> bool {
+    #[cfg(all(feature = "threaded", not(target_arch = "wasm32")))]
+    if workers > 1 && items.len() > 1 {
+        let workers = workers.min(items.len());
+        let mut groups: Vec<Vec<&mut T>> = (0..workers).map(|_| Vec::new()).collect();
+        for (k, item) in items.iter_mut().enumerate() {
+            if let Some(group) = groups.get_mut(k % workers) {
+                group.push(item);
+            }
+        }
+        return std::thread::scope(|scope| {
+            let handles: Vec<_> = groups
+                .into_iter()
+                .map(|group| scope.spawn(|| group.into_iter().all(&f)))
+                .collect();
+            // Threads not joined here are joined when the scope ends.
+            handles.into_iter().all(|h| h.join().unwrap_or(false))
         });
-        if !hit {
-            *entry = u32::try_from(sources.len()).ok()?;
-            sources.push(u32::try_from(i).ok()?);
-        }
-        indices.push(*entry);
     }
-    (sources.len().saturating_mul(4) <= vertices.len().saturating_mul(3))
-        .then_some(LocalIndex { indices, sources })
+    let _ = workers;
+    items.iter_mut().all(f)
 }
 
 /// Moves `items[sources[k]]` to `items[k]` for every `k`, then drops the rest.
@@ -808,20 +924,35 @@ pub(crate) fn gather_sources<T: Copy>(items: &[T], sources: &[u32]) -> Vec<T> {
         .collect()
 }
 
-/// Indexes a chunk above the full deduplication table bound with [`local_exact_index`], leaving
-/// the indexed geometry in `scratch` and returning `true` on success.
+/// Threads [`local_exact_index`] may use when called outside other worker threads: every
+/// available core with the `threaded` feature, otherwise one.
+pub(crate) fn local_index_workers() -> usize {
+    #[cfg(all(feature = "threaded", not(target_arch = "wasm32")))]
+    {
+        std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
+    }
+    #[cfg(not(all(feature = "threaded", not(target_arch = "wasm32"))))]
+    {
+        1
+    }
+}
+
+/// Indexes a chunk above the full deduplication table bound with [`local_exact_index`] on up to
+/// `workers` threads, leaving the indexed geometry in `scratch` and returning `true` on success.
 ///
 /// The vertex and pick buffers are compacted in place when the mesh is not shared and its
 /// indexed form is too large for a face batch page, so no second copy of the chunk exists.
 /// Otherwise, and so the mesh stays intact for the per-face ranges packing reads, they are copied.
 pub(crate) fn build_large_exact_indexed(
     mesh: &mut std::sync::Arc<crate::Mesh3D>,
+    workers: usize,
     scratch: &mut DedupScratch,
 ) -> bool {
     let has_picks = mesh.pick_ids.len() == mesh.vertices.len();
     let Some(LocalIndex { indices, sources }) = local_exact_index(
         &mesh.vertices,
         has_picks.then_some(mesh.pick_ids.as_slice()),
+        workers,
     ) else {
         return false;
     };
@@ -883,7 +1014,7 @@ mod tests {
         // A signed zero is a different record and must not be folded into its positive twin.
         mesh.vertices[1].normal[0] = -0.0;
         assert_eq!(mesh.vertices[0].normal[0].to_bits(), 0);
-        let ix = local_exact_index(&mesh.vertices, Some(&mesh.pick_ids)).expect("indexes");
+        let ix = local_exact_index(&mesh.vertices, Some(&mesh.pick_ids), 1).expect("indexes");
         assert_eq!(ix.indices.len(), mesh.vertices.len());
         assert!(ix.sources.windows(2).all(|w| w[0] < w[1]));
         assert!(ix.sources.iter().enumerate().all(|(k, &s)| s as usize >= k));
@@ -907,6 +1038,25 @@ mod tests {
     }
 
     #[test]
+    fn local_exact_index_spans_segments_and_ignores_the_thread_count() {
+        // 30,000 boxes: 1,080,000 vertices, two segments.
+        let mesh = box_grid(30_000);
+        assert!(mesh.vertices.len() > LOCAL_SEGMENT_VERTICES);
+        let one = local_exact_index(&mesh.vertices, Some(&mesh.pick_ids), 1).expect("indexes");
+        let four = local_exact_index(&mesh.vertices, Some(&mesh.pick_ids), 4).expect("indexes");
+        assert_eq!((&one.indices, &one.sources), (&four.indices, &four.sources));
+        assert!(one.sources.windows(2).all(|w| w[0] < w[1]));
+        for (k, &i) in one.indices.iter().enumerate() {
+            let s = one.sources[i as usize] as usize;
+            assert_eq!(
+                bytemuck::bytes_of(&mesh.vertices[s]),
+                bytemuck::bytes_of(&mesh.vertices[k])
+            );
+            assert_eq!(mesh.pick_ids[s], mesh.pick_ids[k]);
+        }
+    }
+
+    #[test]
     fn local_exact_index_declines_soup_without_enough_reuse() {
         // Every triangle has its own color: nothing to merge.
         let mut mesh = Mesh3D::at_origin(Vec3::ZERO);
@@ -920,9 +1070,9 @@ mod tests {
                 v.color = (i | 0xff00_0000).to_le_bytes();
             }
         }
-        assert!(local_exact_index(&mesh.vertices, None).is_none());
-        assert!(local_exact_index(&mesh.vertices[..4], None).is_none());
-        assert!(local_exact_index(&mesh.vertices[..6], Some(&[[0, 0]; 5])).is_none());
+        assert!(local_exact_index(&mesh.vertices, None, 1).is_none());
+        assert!(local_exact_index(&mesh.vertices[..4], None, 1).is_none());
+        assert!(local_exact_index(&mesh.vertices[..6], Some(&[[0, 0]; 5]), 1).is_none());
     }
 
     #[test]
@@ -933,7 +1083,7 @@ mod tests {
 
         let mut shared = std::sync::Arc::new(mesh);
         let keep = std::sync::Arc::clone(&shared);
-        assert!(build_large_exact_indexed(&mut shared, &mut scratch));
+        assert!(build_large_exact_indexed(&mut shared, 1, &mut scratch));
         assert_eq!(
             shared.vertices.len(),
             expected_len,
@@ -947,7 +1097,7 @@ mod tests {
         assert!(copied.0.len() > crate::face_batch::MAX_VERTICES);
         drop(keep);
 
-        assert!(build_large_exact_indexed(&mut shared, &mut scratch));
+        assert!(build_large_exact_indexed(&mut shared, 1, &mut scratch));
         assert!(
             shared.vertices.is_empty(),
             "an unshared mesh is compacted into the scratch"
