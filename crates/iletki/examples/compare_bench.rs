@@ -29,7 +29,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
-    use iletki::gpu::wgpu;
+    use iletki::gpu::{DepthPrepass, wgpu};
     use iletki::{
         Camera, DrawStyle2D, Mesh2D, PickId, PointCloud3DLayer, PointCloudConfig, PointShape,
         Scene2DLayer, Scene3DLayer, UploadBudget, Vec2, Vec3, ViewportConfig, ViewportHost,
@@ -396,6 +396,13 @@ mod native {
                 ..ViewportConfig::default()
             },
         )?;
+        // Optional `depth_prepass = auto | on | off` (default `auto`).
+        host.set_depth_prepass(match job.0.get("depth_prepass").map(String::as_str) {
+            None | Some("auto") => DepthPrepass::Auto,
+            Some("on") => DepthPrepass::On,
+            Some("off") => DepthPrepass::Off,
+            Some(other) => return Err(format!("bad depth_prepass `{other}`").into()),
+        });
 
         let t0 = Instant::now();
         let (mut scene, info) = load_scene(&gpu, &job)?;
@@ -455,9 +462,10 @@ mod native {
         let shot = format!("{}.ppm", job.str("shot")?);
         write_ppm(&shot, img.width, img.height, &img.pixels)?;
         println!(
-            "[iletki {}] ttfp={ttfp:.1}ms load={load_ms:.1}ms cpu_avg={:.3}ms shot={shot}",
+            "[iletki {}] ttfp={ttfp:.1}ms load={load_ms:.1}ms cpu_avg={:.3}ms prepass={} shot={shot}",
             job.str("scenario")?,
-            cpu_total / frames.max(1) as f64
+            cpu_total / frames.max(1) as f64,
+            host.depth_prepass_active()
         );
         #[cfg(feature = "profiling")]
         profile(&gpu, &mut host, &mut scene, &cam, warmup)?;
