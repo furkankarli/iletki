@@ -1,6 +1,8 @@
 //! Headless GPU tests for `ViewportHost::set_depth_prepass`: with or without a depth prepass, a
 //! frame renders the same color, depth samples, selection preview and picks, including exact
-//! depth ties, mixed layers, materials, translucency, camera motion and GPU culling.
+//! depth ties, mixed layers, materials, translucency, camera motion and GPU culling. With
+//! `profiling`, chunks too large for the full deduplication table also render the same indexed
+//! and unindexed, with and without the prepass.
 
 #![cfg(not(target_arch = "wasm32"))]
 // Test helpers outside `#[test]` functions may panic on setup failure.
@@ -844,4 +846,265 @@ fn packed_boxes() -> Vec<Box<dyn ViewportLayer<()>>> {
     );
     layer.insert(wall);
     vec![Box::new(layer)]
+}
+
+/// 14,600 boxes with edges in one chunk: 525,600 face vertices, past the bound above which
+/// chunks are indexed by the local exact indexer.
+#[cfg(feature = "profiling")]
+fn large_box_chunk(layer_id: u16, alpha: u8) -> Mesh3D {
+    let mut m = Mesh3D::at_origin(ORIGIN);
+    for i in 0..14_600u32 {
+        let (x, y) = (f64::from(i % 121), f64::from(i / 121));
+        let min = Vec3::new(x * 0.06 - 3.6, y * 0.06 - 3.6, f64::from(i % 5) * -0.05);
+        m.push_box_with_edges(
+            min,
+            min + Vec3::new(0.045, 0.045, 0.3),
+            [(i * 37 % 256) as u8, (i * 91 % 256) as u8, 160, alpha],
+            [20, 24, 30, 255],
+            PickId::new(layer_id, i + 100, 0),
+            i.is_multiple_of(3),
+        );
+    }
+    m
+}
+
+/// A smooth `n` x `n` quad height field spanning `half` around `center`, whose rows share
+/// vertices further apart than adjacent triangles.
+#[cfg(feature = "profiling")]
+fn height_field(layer_id: u16, n: u32, center: Vec3, half: f64) -> Mesh3D {
+    let at = |i: u32, j: u32| {
+        let (x, y) = (
+            (f64::from(i) / f64::from(n) * 2.0 - 1.0) * half + center.x,
+            (f64::from(j) / f64::from(n) * 2.0 - 1.0) * half + center.y,
+        );
+        let z = 0.3 * (x * 2.0).sin() * (y * 1.5).cos() + center.z;
+        let (dx, dy) = (
+            0.6 * (x * 2.0).cos() * (y * 1.5).cos(),
+            -0.45 * (x * 2.0).sin() * (y * 1.5).sin(),
+        );
+        let len = (dx * dx + dy * dy + 1.0).sqrt();
+        let normal = [(-dx / len) as f32, (-dy / len) as f32, (1.0 / len) as f32];
+        iletki_3d::Vertex3D::new(
+            [x as f32, y as f32, z as f32],
+            normal,
+            [180, (j * 7 % 200) as u8 + 40, 90, 255],
+        )
+    };
+    let mut m = Mesh3D::at_origin(ORIGIN);
+    for j in 0..n {
+        let pick = PickId::new(layer_id, 20_000 + j, 0).to_rg32u();
+        for i in 0..n {
+            let (a, b, c, d) = (at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1));
+            m.vertices.extend_from_slice(&[a, b, c, a, c, d]);
+        }
+        m.pick_ids.resize(m.vertices.len(), pick);
+    }
+    let reach = Vec3::new(half, half, 0.4);
+    m.local_bounds = iletki_core::Bounds3::from_corners(center - reach, center + reach);
+    m
+}
+
+/// A 300 x 300 quad height field in one chunk: 540,000 vertices.
+#[cfg(feature = "profiling")]
+fn large_height_field(layer_id: u16) -> Mesh3D {
+    height_field(layer_id, 300, Vec3::new(0.0, 0.0, -0.8), 3.0)
+}
+
+/// Asserts that scenes made by `make(indexed)` render with large chunks indexed exactly what
+/// they render unindexed, without and with the depth prepass, and that indexing ran.
+#[cfg(feature = "profiling")]
+fn assert_indexing_exact(
+    case: &str,
+    features: wgpu::Features,
+    clip: &[Plane],
+    make: &dyn Fn(bool) -> Vec<Box<dyn ViewportLayer<()>>>,
+) {
+    let Some((adapter, device, queue)) = device_with(features) else {
+        return;
+    };
+    for indexed in [false, true] {
+        let mut owned = make(indexed);
+        let mut layers: Vec<&mut dyn ViewportLayer<()>> =
+            owned.iter_mut().map(|l| &mut **l as _).collect();
+        let mut host = ViewportHost::new_with_adapter(
+            &device,
+            &adapter,
+            ViewportConfig {
+                initial_px: [PX, PX],
+                upload_budget: iletki_core::UploadBudget::UNLIMITED,
+                ..ViewportConfig::default()
+            },
+        )
+        .unwrap();
+        *host.camera_mut() = poses()[0].clone();
+        iletki_wgpu::profiling::begin(&device);
+        render(&device, &queue, &mut host, &mut layers);
+        let counters = iletki_wgpu::profiling::finish(&device, &queue)
+            .unwrap()
+            .counters;
+        let count = |name| {
+            counters
+                .iter()
+                .filter(|(n, _)| *n == name)
+                .map(|&(_, v)| v)
+                .max()
+                .unwrap_or(0)
+        };
+        let (input, stored) = (
+            count("scene.uploaded_input_vertices"),
+            count("scene.uploaded_stored_vertices"),
+        );
+        assert!(input > 524_288, "{case}: a large chunk uploads");
+        assert_eq!(
+            count("scene.uploaded_smooth_indexed_chunks") > 0,
+            indexed,
+            "{case}: indexed={indexed} smooth indexed chunks"
+        );
+        assert_eq!(
+            stored < input,
+            indexed,
+            "{case}: indexed={indexed} stores fewer vertices"
+        );
+    }
+    for setup in SETUPS {
+        let run = |indexed, prepass| {
+            let mut owned = make(indexed);
+            let mut layers: Vec<&mut dyn ViewportLayer<()>> =
+                owned.iter_mut().map(|l| &mut **l as _).collect();
+            capture(&adapter, &device, &queue, setup, prepass, clip, &mut layers)
+        };
+        let label = format!("{case} {:?} msaa={}", setup.mode, setup.msaa);
+        let (reference, _, ref_cull) = run(false, DepthPrepass::Off);
+        for prepass in [DepthPrepass::Off, DepthPrepass::On] {
+            let (frames, _, cull) = run(true, prepass);
+            assert_eq!(cull, ref_cull, "{label} {prepass:?}: GPU culling");
+            for (pose, (a, b)) in reference.iter().zip(&frames).enumerate() {
+                let color_px = a
+                    .color
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(b.color.as_chunks::<4>().0)
+                    .filter(|(x, y)| x != y)
+                    .count();
+                assert_eq!(
+                    color_px, 0,
+                    "{label} {prepass:?} pose {pose}: color pixels differ"
+                );
+                let depth = a.depth.iter().zip(&b.depth).filter(|(x, y)| x != y).count();
+                assert_eq!(
+                    depth, 0,
+                    "{label} {prepass:?} pose {pose}: depth samples differ"
+                );
+                assert_eq!(
+                    a.preview, b.preview,
+                    "{label} {prepass:?} pose {pose}: preview"
+                );
+                assert_eq!(a.picks, b.picks, "{label} {prepass:?} pose {pose}: picks");
+            }
+        }
+    }
+}
+
+/// Large translucent and opaque chunks with hidden edges and backface culling, small indexed
+/// chunks, the grid and a GPU-culled layer. The first layer's four pending chunks upload as one
+/// batch, on worker threads with `threaded`.
+#[cfg(feature = "profiling")]
+fn mixed_large(indexed: bool, mode: TransparencyMode) -> Vec<Box<dyn ViewportLayer<()>>> {
+    let mut layer = Scene3DLayer::new(2);
+    layer.set_profile_indexed_geometry(indexed);
+    layer.set_transparency_mode(mode);
+    layer.set_edge_style(
+        EdgeStyle::new(2.0).hidden(Some(HiddenEdgeStyle::new([200, 200, 220, 140]))),
+    );
+    layer.insert(large_box_chunk(2, 150));
+    layer.insert(large_height_field(2));
+    // Small smooth patches keep exact-record indexing, which leaves vertex order alone.
+    for k in 0..2u32 {
+        let center = Vec3::new(f64::from(k) * 1.2 - 0.6, 1.6, 0.7);
+        layer.insert(height_field(2, 12, center, 0.4));
+    }
+    // Small boxes take flat provoking-vertex indexing in both runs: the switch above would also
+    // turn it off, and its rotated vertex order may move depth by an ULP on software rasterizers.
+    let mut boxes = Scene3DLayer::new(4);
+    for k in 0..4u32 {
+        let mut m = Mesh3D::at_origin(ORIGIN + Vec3::new(f64::from(k) - 1.5, 1.0, 0.6));
+        m.push_box(
+            Vec3::new(-0.3, -0.3, -0.3),
+            Vec3::new(0.3, 0.3, 0.3),
+            [230, 90, 60, 255],
+            PickId::new(4, 40_000 + k, 0),
+            true,
+        );
+        boxes.insert(m);
+    }
+    let mut back = Scene3DLayer::new(3);
+    back.set_profile_indexed_geometry(indexed);
+    back.set_backface_culling(true);
+    back.insert(large_box_chunk(3, 255));
+    let mut layers: Vec<Box<dyn ViewportLayer<()>>> = vec![
+        Box::new(layer),
+        Box::new(boxes),
+        Box::new(back),
+        Box::new(InfiniteGrid3DLayer::new(7, Grid3DConfig::default())),
+    ];
+    layers.extend(packed_boxes());
+    layers
+}
+
+#[cfg(feature = "profiling")]
+#[test]
+fn large_chunks_render_the_same_indexed_and_unindexed() {
+    let plane = |n: Vec3, p: Vec3| Plane::from_normal_point(n, ORIGIN + p).unwrap();
+    let cut = [plane(Vec3::new(1.0, 0.35, 0.2), Vec3::new(0.2, 0.0, 0.0))];
+    let solid = SectionCapConfig::solid([0.85, 0.55, 0.2, 1.0]);
+    // Two pending chunks upload one by one, compacted in place.
+    let pair = |indexed: bool, caps: SectionCapConfig, bvh: bool| {
+        let mut layer = Scene3DLayer::new(1);
+        layer.set_profile_indexed_geometry(indexed);
+        // A CPU BVH shares each mesh, so indexing copies instead of compacting.
+        layer.set_cpu_bvh_enabled(bvh);
+        layer.set_section_caps(caps);
+        let mut boxes = large_box_chunk(1, 255);
+        boxes.set_closed_solid(true);
+        layer.insert(boxes);
+        layer.insert(large_height_field(1));
+        vec![Box::new(layer) as Box<dyn ViewportLayer<()>>]
+    };
+    assert_indexing_exact("large chunks", BASE, &[], &|i| {
+        pair(i, SectionCapConfig::default(), false)
+    });
+    assert_indexing_exact("large chunks, cpu bvh", BASE, &[], &|i| {
+        pair(i, SectionCapConfig::default(), true)
+    });
+    for (path, features) in [
+        ("clip distances", BASE),
+        ("sample discard", wgpu::Features::DEPTH32FLOAT_STENCIL8),
+    ] {
+        assert_indexing_exact(
+            &format!("large chunks, section, {path}"),
+            features,
+            &cut,
+            &|i| pair(i, SectionCapConfig::default(), false),
+        );
+    }
+    assert_indexing_exact("large chunks, caps", BASE, &cut, &|i| pair(i, solid, false));
+
+    // Batched uploads in mixed scenes.
+    for mode in [TransparencyMode::SortedAlpha, TransparencyMode::Wboit] {
+        let mixed = |indexed: bool| mixed_large(indexed, mode);
+        let features = wgpu::Features::MULTI_DRAW_INDIRECT_COUNT | BASE;
+        assert_indexing_exact(
+            &format!("large chunks, mixed, {mode:?}"),
+            features,
+            &[],
+            &mixed,
+        );
+        assert_indexing_exact(
+            &format!("large chunks, mixed, {mode:?}, section"),
+            features,
+            &cut,
+            &mixed,
+        );
+    }
 }

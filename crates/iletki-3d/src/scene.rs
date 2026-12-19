@@ -85,7 +85,8 @@ const MAX_DEFERRED_SECTION_VERTICES: usize = 64;
 const MAX_CLUSTER_VERTICES: usize = face_batch::MAX_VERTICES * 6;
 /// Upper input-vertex bound for CPU hash-table deduplication: keeps every packable chunk
 /// eligible for provoking/exact indexing while preventing multi-gigabyte hash-table spikes on
-/// monolithic multi-million-triangle direct chunks.
+/// monolithic multi-million-triangle direct chunks. Larger chunks use the bounded-memory local
+/// exact indexer instead ([`provoking::build_large_exact_indexed`]).
 const MAX_DEDUP_VERTICES: usize = 524_288;
 // Above this chunk count, project one shared conservative world envelope instead of per-chunk AABBs.
 const LARGE_SELECTION_ENVELOPE_THRESHOLD: usize = 128;
@@ -6866,14 +6867,18 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                     } else {
                         None
                     };
-                    let picks = (job.mesh.pick_ids.len() == job.mesh.vertices.len())
-                        .then_some(job.mesh.pick_ids.as_slice());
+                    let orig_vertex_len = job.mesh.vertices.len();
+                    let orig_has_picks =
+                        !job.mesh.pick_ids.is_empty() && job.mesh.pick_ids.len() == orig_vertex_len;
                     let mut indexed_mode: Option<bool> = None;
-                    if use_indexed
-                        && job.mesh.vertices.len() <= MAX_DEDUP_VERTICES
-                        && job.mesh.vertices.len().is_multiple_of(3)
-                    {
-                        if let Some(corner) = flat_corner
+                    if use_indexed && orig_vertex_len.is_multiple_of(3) {
+                        let picks = (job.mesh.pick_ids.len() == orig_vertex_len)
+                            .then_some(job.mesh.pick_ids.as_slice());
+                        if orig_vertex_len > MAX_DEDUP_VERTICES {
+                            if provoking::build_large_exact_indexed(&mut job.mesh, scratch) {
+                                indexed_mode = Some(false);
+                            }
+                        } else if let Some(corner) = flat_corner
                             && flat_eligible
                         {
                             if provoking::build_provoking_indexed(
@@ -6898,9 +6903,6 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                     } else {
                         (Vec::new(), Vec::new(), Vec::new())
                     };
-                    let orig_vertex_len = job.mesh.vertices.len();
-                    let orig_has_picks =
-                        !job.mesh.pick_ids.is_empty() && job.mesh.pick_ids.len() == orig_vertex_len;
                     let will_pack_faces = if indexed_mode.is_some() {
                         pack_geometry && dedup_verts.len() <= face_batch::MAX_VERTICES
                     } else {
@@ -7442,14 +7444,18 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                     } else {
                         None
                     };
-                    let picks = (mesh.pick_ids.len() == mesh.vertices.len())
-                        .then_some(mesh.pick_ids.as_slice());
                     let mut indexed_mode: Option<bool> = None; // Some(true)=flat, Some(false)=smooth
-                    if use_indexed
-                        && mesh.vertices.len() <= MAX_DEDUP_VERTICES
-                        && mesh.vertices.len().is_multiple_of(3)
-                    {
-                        if let Some(corner) = flat_corner
+                    if use_indexed && mesh.vertices.len().is_multiple_of(3) {
+                        let picks = (mesh.pick_ids.len() == mesh.vertices.len())
+                            .then_some(mesh.pick_ids.as_slice());
+                        if mesh.vertices.len() > MAX_DEDUP_VERTICES {
+                            if provoking::build_large_exact_indexed(
+                                &mut mesh,
+                                &mut self.dedup_scratch,
+                            ) {
+                                indexed_mode = Some(false);
+                            }
+                        } else if let Some(corner) = flat_corner
                             && flat_eligible
                         {
                             if provoking::build_provoking_indexed(
@@ -7468,12 +7474,17 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                             indexed_mode = Some(false);
                         }
                     }
+                    // Unchanged when the chunk is not indexed, the only case that reads it.
+                    let picks = (mesh.pick_ids.len() == mesh.vertices.len())
+                        .then_some(mesh.pick_ids.as_slice());
                     #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
                     {
                         self.uploaded_chunks = self.uploaded_chunks.saturating_add(1);
+                        // `vertex_count` holds the input length: indexing may have moved the
+                        // vertices out of `mesh`.
                         self.uploaded_input_vertices = self
                             .uploaded_input_vertices
-                            .saturating_add(mesh.vertices.len());
+                            .saturating_add(chunk.vertex_count as usize);
                         self.uploaded_preprocess_us = self
                             .uploaded_preprocess_us
                             .saturating_add(prep_start.elapsed().as_micros() as usize);
@@ -7558,6 +7569,10 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                                     },
                                 ))
                             });
+                        }
+                        // A large chunk's indexed geometry is uploaded; keep no copy of it.
+                        if self.dedup_scratch.indices.capacity() > MAX_DEDUP_VERTICES {
+                            self.dedup_scratch.release_outputs();
                         }
                     } else if pack {
                         chunk.face_ranges = clusters

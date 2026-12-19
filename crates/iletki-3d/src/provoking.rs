@@ -118,6 +118,13 @@ pub(crate) struct DedupScratch {
 }
 
 impl DedupScratch {
+    /// Frees the output buffers, keeping the hash tables.
+    pub(crate) fn release_outputs(&mut self) {
+        self.vertices = Vec::new();
+        self.picks = Vec::new();
+        self.indices = Vec::new();
+    }
+
     fn reset_pos_table(&mut self, max_keys: usize) {
         // Keep active probes inside the smallest power-of-two prefix so medium chunks stay L1/L2-hot.
         let needed = max_keys.saturating_mul(2).max(64).next_power_of_two();
@@ -695,11 +702,265 @@ pub(crate) fn build_exact_indexed(
     scratch.vertices.len().saturating_mul(4) <= vertices.len().saturating_mul(3)
 }
 
+/// Slots in the direct-mapped table of [`local_exact_index`]: 16 KiB of `u32`, small enough to
+/// stay in L1 while a chunk of any size streams past it.
+const LOCAL_SLOTS: usize = 4096;
+
+/// Input vertices after which [`local_exact_index`] stops when the records kept so far exceed
+/// 80% of those read, since the 25% bound is then out of reach in practice.
+const LOCAL_PROBE_VERTICES: usize = 3 * 65_536;
+
+/// Index buffer and record sources of a chunk indexed by [`local_exact_index`].
+#[derive(Debug)]
+pub(crate) struct LocalIndex {
+    /// One index per input vertex, in input order.
+    pub(crate) indices: Vec<u32>,
+    /// Input position of each kept record, strictly increasing, with `sources[k] >= k`.
+    pub(crate) sources: Vec<u32>,
+}
+
+/// Indexes triangle soup of any size by merging records that are bit for bit identical and
+/// near each other in input order.
+///
+/// Each input vertex probes one slot of a small direct-mapped table keyed by a hash of its
+/// record and pick ID. A slot hit is reused only when the stored record's bytes and pick ID equal
+/// the input's, with no `±0` folding, so every index names a record identical to the one it
+/// replaces and the draw is unchanged. Duplicates the table no longer holds become separate
+/// records, which costs memory, not exactness. No vertex is copied here: the caller builds the
+/// vertex buffer from `sources`. Returns `None` unless the result keeps at most 75% of the input
+/// records, the bound [`build_exact_indexed`] uses, or when the input is not whole triangles.
+pub(crate) fn local_exact_index(
+    vertices: &[Vertex3D],
+    picks: Option<&[[u32; 2]]>,
+) -> Option<LocalIndex> {
+    if vertices.is_empty()
+        || !vertices.len().is_multiple_of(3)
+        || picks.is_some_and(|p| p.len() != vertices.len())
+        || u32::try_from(vertices.len()).is_err()
+    {
+        return None;
+    }
+
+    #[inline]
+    fn slot_of(v: &Vertex3D, pick: [u32; 2]) -> usize {
+        let p = v.position.map(f32::to_bits);
+        let n = v.normal.map(f32::to_bits);
+        let mut h = u64::from(p[0]).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        h = (h ^ u64::from(p[1])).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h = (h ^ u64::from(p[2])).wrapping_mul(0x94d0_49bb_1331_11eb);
+        h = (h ^ u64::from(n[0]) ^ (u64::from(n[1]) << 32)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        h = (h ^ u64::from(n[2]) ^ (u64::from(u32::from_ne_bytes(v.color)) << 32))
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        h = (h ^ u64::from(pick[0]) ^ (u64::from(pick[1]) << 32))
+            .wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        // The top bits of a multiplicative hash depend on every input bit; the low ones do not.
+        (h >> (u64::BITS - LOCAL_SLOTS.trailing_zeros())) as usize
+    }
+
+    let pick_at = |i: usize| picks.and_then(|p| p.get(i).copied()).unwrap_or([0, 0]);
+    let mut table = [u32::MAX; LOCAL_SLOTS];
+    let mut indices = Vec::with_capacity(vertices.len());
+    let mut sources: Vec<u32> = Vec::new();
+    for (i, v) in vertices.iter().enumerate() {
+        if i == LOCAL_PROBE_VERTICES && sources.len() * 5 > i * 4 {
+            return None;
+        }
+        let pick = pick_at(i);
+        let entry = table.get_mut(slot_of(v, pick))?;
+        let kept = sources.get(*entry as usize).map(|&s| s as usize);
+        let hit = kept.is_some_and(|s| {
+            vertices
+                .get(s)
+                .is_some_and(|c| bytemuck::bytes_of(c) == bytemuck::bytes_of(v))
+                && pick_at(s) == pick
+        });
+        if !hit {
+            *entry = u32::try_from(sources.len()).ok()?;
+            sources.push(u32::try_from(i).ok()?);
+        }
+        indices.push(*entry);
+    }
+    (sources.len().saturating_mul(4) <= vertices.len().saturating_mul(3))
+        .then_some(LocalIndex { indices, sources })
+}
+
+/// Moves `items[sources[k]]` to `items[k]` for every `k`, then drops the rest.
+///
+/// In place, since `sources` is strictly increasing with `sources[k] >= k`: each move reads a
+/// position no earlier move has written.
+pub(crate) fn compact_to_sources<T: Copy>(items: &mut Vec<T>, sources: &[u32]) {
+    for (k, &s) in sources.iter().enumerate() {
+        if let Some(&item) = items.get(s as usize)
+            && let Some(dst) = items.get_mut(k)
+        {
+            *dst = item;
+        }
+    }
+    items.truncate(sources.len());
+    items.shrink_to_fit();
+}
+
+/// Copies `items[sources[k]]` for every `k`.
+pub(crate) fn gather_sources<T: Copy>(items: &[T], sources: &[u32]) -> Vec<T> {
+    sources
+        .iter()
+        .filter_map(|&s| items.get(s as usize).copied())
+        .collect()
+}
+
+/// Indexes a chunk above the full deduplication table bound with [`local_exact_index`], leaving
+/// the indexed geometry in `scratch` and returning `true` on success.
+///
+/// The vertex and pick buffers are compacted in place when the mesh is not shared and its
+/// indexed form is too large for a face batch page, so no second copy of the chunk exists.
+/// Otherwise, and so the mesh stays intact for the per-face ranges packing reads, they are copied.
+pub(crate) fn build_large_exact_indexed(
+    mesh: &mut std::sync::Arc<crate::Mesh3D>,
+    scratch: &mut DedupScratch,
+) -> bool {
+    let has_picks = mesh.pick_ids.len() == mesh.vertices.len();
+    let Some(LocalIndex { indices, sources }) = local_exact_index(
+        &mesh.vertices,
+        has_picks.then_some(mesh.pick_ids.as_slice()),
+    ) else {
+        return false;
+    };
+    let compact = sources.len() > crate::face_batch::MAX_VERTICES;
+    if compact && let Some(mesh) = std::sync::Arc::get_mut(mesh) {
+        compact_to_sources(&mut mesh.vertices, &sources);
+        scratch.vertices = std::mem::take(&mut mesh.vertices);
+        if has_picks {
+            compact_to_sources(&mut mesh.pick_ids, &sources);
+            scratch.picks = std::mem::take(&mut mesh.pick_ids);
+        } else {
+            scratch.picks = Vec::new();
+        }
+    } else {
+        scratch.vertices = gather_sources(&mesh.vertices, &sources);
+        scratch.picks = if has_picks {
+            gather_sources(&mesh.pick_ids, &sources)
+        } else {
+            Vec::new()
+        };
+    }
+    scratch.indices = indices;
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::Mesh3D;
     use iletki_core::{PickId, Vec3};
+
+    fn box_grid(boxes: u32) -> Mesh3D {
+        let mut mesh = Mesh3D::at_origin(Vec3::ZERO);
+        for i in 0..boxes {
+            let o = f64::from(i) * 3.0;
+            mesh.push_box(
+                Vec3::new(o, 0.0, 0.0),
+                Vec3::new(o + 1.0, 1.0, 1.0),
+                [120, 170, (i % 251) as u8, 255],
+                PickId::new(1, i + 1, 0),
+                true,
+            );
+        }
+        mesh
+    }
+
+    fn distinct_records(mesh: &Mesh3D) -> usize {
+        mesh.vertices
+            .iter()
+            .zip(&mesh.pick_ids)
+            .map(|(v, &p)| (bytemuck::bytes_of(v), p))
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+    }
+
+    #[test]
+    fn local_exact_index_names_a_bit_identical_record_for_every_vertex() {
+        let mut mesh = box_grid(3_000);
+        // A signed zero is a different record and must not be folded into its positive twin.
+        mesh.vertices[1].normal[0] = -0.0;
+        assert_eq!(mesh.vertices[0].normal[0].to_bits(), 0);
+        let ix = local_exact_index(&mesh.vertices, Some(&mesh.pick_ids)).expect("indexes");
+        assert_eq!(ix.indices.len(), mesh.vertices.len());
+        assert!(ix.sources.windows(2).all(|w| w[0] < w[1]));
+        assert!(ix.sources.iter().enumerate().all(|(k, &s)| s as usize >= k));
+        for (k, &i) in ix.indices.iter().enumerate() {
+            let s = ix.sources[i as usize] as usize;
+            assert_eq!(
+                bytemuck::bytes_of(&mesh.vertices[s]),
+                bytemuck::bytes_of(&mesh.vertices[k])
+            );
+            assert_eq!(mesh.pick_ids[s], mesh.pick_ids[k]);
+        }
+        // Every duplicate lies within one box, well inside the table's reach: the index keeps
+        // the records a full set does, plus the rare slot collision.
+        let distinct = distinct_records(&mesh);
+        assert!(ix.sources.len() >= distinct);
+        assert!(ix.sources.len() * 100 <= distinct * 101);
+
+        let mut compacted = mesh.vertices.clone();
+        compact_to_sources(&mut compacted, &ix.sources);
+        assert_eq!(compacted, gather_sources(&mesh.vertices, &ix.sources));
+    }
+
+    #[test]
+    fn local_exact_index_declines_soup_without_enough_reuse() {
+        // Every triangle has its own color: nothing to merge.
+        let mut mesh = Mesh3D::at_origin(Vec3::ZERO);
+        for i in 0..70_000u32 {
+            let x = i as f32;
+            for p in [[x, 0.0, 0.0], [x + 0.5, 1.0, 0.0], [x, 1.0, 0.0]] {
+                mesh.vertices
+                    .push(Vertex3D::new(p, [0.0, 0.0, 1.0], [0, 0, 0, 255]));
+            }
+            for v in mesh.vertices.iter_mut().rev().take(3) {
+                v.color = (i | 0xff00_0000).to_le_bytes();
+            }
+        }
+        assert!(local_exact_index(&mesh.vertices, None).is_none());
+        assert!(local_exact_index(&mesh.vertices[..4], None).is_none());
+        assert!(local_exact_index(&mesh.vertices[..6], Some(&[[0, 0]; 5])).is_none());
+    }
+
+    #[test]
+    fn large_exact_indexing_compacts_an_unshared_mesh_and_copies_a_shared_one() {
+        let mesh = box_grid(8_000);
+        let expected_len = mesh.vertices.len();
+        let mut scratch = DedupScratch::default();
+
+        let mut shared = std::sync::Arc::new(mesh);
+        let keep = std::sync::Arc::clone(&shared);
+        assert!(build_large_exact_indexed(&mut shared, &mut scratch));
+        assert_eq!(
+            shared.vertices.len(),
+            expected_len,
+            "a shared mesh stays intact"
+        );
+        let copied = (
+            scratch.vertices.clone(),
+            scratch.picks.clone(),
+            scratch.indices.clone(),
+        );
+        assert!(copied.0.len() > crate::face_batch::MAX_VERTICES);
+        drop(keep);
+
+        assert!(build_large_exact_indexed(&mut shared, &mut scratch));
+        assert!(
+            shared.vertices.is_empty(),
+            "an unshared mesh is compacted into the scratch"
+        );
+        assert_eq!(
+            (
+                scratch.vertices.clone(),
+                scratch.picks.clone(),
+                scratch.indices.clone()
+            ),
+            copied
+        );
+    }
 
     #[test]
     fn provoking_box_reduces_36_vertices_to_8_without_duplication() {
