@@ -31,10 +31,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 mod native {
     use iletki::gpu::{DepthPrepass, wgpu};
     use iletki::{
-        Camera, DrawStyle2D, Mesh2D, PickId, PointCloud3DLayer, PointCloudConfig, PointShape,
-        Scene2DLayer, Scene3DLayer, UploadBudget, Vec2, Vec3, ViewportConfig, ViewportHost,
-        ViewportLayer, ViewportMode, insert_imported_point_cloud, insert_imported_scene_3d,
-        load_glb_bytes, load_las_bytes, order_to_depth,
+        Camera, DrawStyle2D, Mesh2D, PickId, Plane, PointCloud3DLayer, PointCloudConfig,
+        PointShape, Scene2DLayer, Scene3DLayer, SectionCapConfig, UploadBudget, Vec2, Vec3,
+        ViewportConfig, ViewportHost, ViewportLayer, ViewportMode, insert_imported_point_cloud,
+        insert_imported_scene_3d, load_glb_bytes, load_las_bytes, order_to_depth,
     };
     use std::collections::{HashMap, VecDeque};
     use std::fmt::Write as _;
@@ -407,6 +407,27 @@ mod native {
         let t0 = Instant::now();
         let (mut scene, info) = load_scene(&gpu, &job)?;
         let load_ms = ms(t0);
+        // Optional, iletki-only `style.iletki_section = none | plane | caps`: one oblique clip
+        // plane through the model's center, with solid section caps for `caps`.
+        let section: Vec<Plane> = match (
+            job.str("style.iletki_section").unwrap_or("none"),
+            &mut scene,
+        ) {
+            ("none", _) => Vec::new(),
+            (kind @ ("plane" | "caps"), Scene::D3(layer)) => {
+                if kind == "caps" {
+                    layer.set_section_caps(SectionCapConfig::solid([0.85, 0.55, 0.2, 1.0]));
+                }
+                let center = layer.world_bounds().center().ok_or("empty scene")?;
+                vec![Plane::from_normal_point(Vec3::new(1.0, 0.35, 0.2), center).ok_or("plane")?]
+            }
+            (other, _) => return Err(format!("bad style.iletki_section `{other}`").into()),
+        };
+        let cam = |i: usize| -> Result<Camera, Error> {
+            let mut camera = cam(i)?;
+            camera.set_clip_planes(&section);
+            Ok(camera)
+        };
         *host.camera_mut() = cam(0)?;
         let sub = gpu.submit(&mut host, &mut [scene.layer()]);
         gpu.wait(sub);
