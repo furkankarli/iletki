@@ -35,8 +35,11 @@ pub(crate) fn run<J: Send, R: Send>(jobs: Vec<J>, work: impl Fn(J) -> R + Sync) 
     }
 
     let n = jobs.len();
-    let threads = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-    if n <= 1 || threads <= 1 {
+    if n <= 1 {
+        return jobs.into_iter().map(|j| Some(work(j))).collect();
+    }
+    let threads = threads();
+    if threads <= 1 {
         return jobs.into_iter().map(|j| Some(work(j))).collect();
     }
     let queue: Mutex<Vec<(usize, J)>> = Mutex::new(jobs.into_iter().enumerate().rev().collect());
@@ -65,6 +68,16 @@ pub(crate) fn run<J: Send, R: Send>(jobs: Vec<J>, work: impl Fn(J) -> R + Sync) 
         drain();
     });
     results.into_inner().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Worker threads available to this process, read once: on Linux,
+/// `std::thread::available_parallelism` reads cgroup files on every call, which costs tens of
+/// microseconds and dominated imports of assemblies with thousands of small meshes.
+#[cfg(all(feature = "threaded", not(target_arch = "wasm32")))]
+pub(crate) fn threads() -> usize {
+    static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *THREADS
+        .get_or_init(|| std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get))
 }
 
 /// Runs `work` over `jobs` inline and returns results in job order.

@@ -701,7 +701,7 @@ pub fn load_obj_bytes(bytes: &[u8]) -> Result<ImportedScene, IoError> {
     // counts stay far below i32::MAX for any realistic in-memory OBJ file).
     let worker_count = if par::PARALLEL {
         #[cfg(all(feature = "threaded", not(target_arch = "wasm32")))]
-        let threads = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        let threads = par::threads();
         #[cfg(not(all(feature = "threaded", not(target_arch = "wasm32"))))]
         let threads = 1usize;
         threads.saturating_mul(2).max(1)
