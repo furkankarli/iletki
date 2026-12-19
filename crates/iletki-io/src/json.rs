@@ -211,14 +211,25 @@ impl<'a> Parser<'a> {
                     }
                 }
                 c if c < 0x20 => return Err(IoError::InvalidFormat("control char in JSON string")),
-                _ => {
-                    // Copy UTF-8 character starting at `self.pos - 1`.
+                c if c < 0x80 => out.push(char::from(c)),
+                lead => {
+                    // Decode one multi-byte UTF-8 character starting at `self.pos - 1`. Only its
+                    // own bytes are validated: validating the whole remaining document per
+                    // character made string parsing quadratic in the JSON size.
+                    let width = match lead {
+                        0xC2..=0xDF => 2,
+                        0xE0..=0xEF => 3,
+                        0xF0..=0xF4 => 4,
+                        _ => return Err(IoError::InvalidUtf8),
+                    };
                     let start = self.pos - 1;
-                    let tail = self.bytes.get(start..).ok_or(IoError::UnexpectedEof)?;
-                    let s = std::str::from_utf8(tail).map_err(|_| IoError::InvalidUtf8)?;
-                    let ch = s.chars().next().ok_or(IoError::UnexpectedEof)?;
-                    out.push(ch);
-                    self.pos = start + ch.len_utf8();
+                    let bytes = self
+                        .bytes
+                        .get(start..start + width)
+                        .ok_or(IoError::UnexpectedEof)?;
+                    let s = std::str::from_utf8(bytes).map_err(|_| IoError::InvalidUtf8)?;
+                    out.push_str(s);
+                    self.pos = start + width;
                 }
             }
         }
@@ -268,5 +279,71 @@ impl<'a> Parser<'a> {
                 _ => return Err(IoError::InvalidFormat("expected ',' or '}' in JSON object")),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn string_of(json: &[u8]) -> Result<String, IoError> {
+        let value = parse_json(json)?;
+        value
+            .get("s")
+            .and_then(JsonValue::as_str)
+            .map(str::to_owned)
+            .ok_or(IoError::InvalidFormat("missing s"))
+    }
+
+    #[test]
+    fn decodes_ascii_multibyte_and_escaped_strings() {
+        let json = "{\"s\":\"caf\u{e9}_\u{20ac}_\u{1f600}\\u00e7\\n/\"}";
+        assert_eq!(
+            string_of(json.as_bytes()).ok().as_deref(),
+            Some("caf\u{e9}_\u{20ac}_\u{1f600}\u{e7}\n/")
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_utf8_inside_strings() {
+        // Lone continuation byte, overlong lead, bad continuation, and a truncated sequence.
+        for bad in [
+            &b"{\"s\":\"a\x80b\"}"[..],
+            &b"{\"s\":\"\xC0\xAF\"}"[..],
+            &b"{\"s\":\"\xE2\x28\xA1\"}"[..],
+            &b"{\"s\":\"\xF0\x9F"[..],
+        ] {
+            assert!(string_of(bad).is_err(), "accepted {bad:?}");
+        }
+        assert!(matches!(
+            string_of(b"{\"s\":\"\xE2\x28\xA1\"}"),
+            Err(IoError::InvalidUtf8)
+        ));
+    }
+
+    #[test]
+    fn many_strings_parse_in_linear_time() {
+        // 40k keys/strings (~1 MiB). The former per-character whole-tail UTF-8 validation made
+        // this quadratic (minutes); linear parsing finishes in milliseconds even in debug builds.
+        let mut json = String::from("{\"s\":\"x\",\"items\":[");
+        for i in 0..20_000 {
+            if i > 0 {
+                json.push(',');
+            }
+            json.push_str(&format!("{{\"name\":\"part_{i:05}_{}\"}}", "caf\u{e9}"));
+        }
+        json.push_str("]}");
+        let started = std::time::Instant::now();
+        let value = parse_json(json.as_bytes());
+        assert!(value.is_ok());
+        let items = value.ok().and_then(|v| {
+            v.get("items")
+                .and_then(|a| a.as_array().map(<[JsonValue]>::len))
+        });
+        assert_eq!(items, Some(20_000));
+        assert!(
+            started.elapsed().as_secs() < 10,
+            "JSON parsing is not linear"
+        );
     }
 }
