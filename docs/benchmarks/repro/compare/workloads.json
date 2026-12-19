@@ -1,0 +1,65 @@
+{
+  "version": 1,
+  "render": {
+    "width": 1920,
+    "height": 1080,
+    "msaa": 4,
+    "background_srgb8": [18, 20, 26]
+  },
+  "profiles": {
+    "full": { "warmup": 120, "frames": 1000, "throughput_frames": 1000, "runs": 5 },
+    "quick": { "warmup": 20, "frames": 120, "throughput_frames": 120, "runs": 2 }
+  },
+  "screenshot_frame": 17,
+  "scenarios": [
+    {
+      "id": "2d_lines_100k",
+      "suite": "2d",
+      "dataset": { "kind": "line_grid", "count": 100000 },
+      "camera": { "kind": "pan_zoom_2d", "period": 60 },
+      "style": { "line_rgba8": [90, 185, 255, 255], "line_width_px": 1 }
+    },
+    {
+      "id": "2d_lines_1m",
+      "suite": "2d",
+      "dataset": { "kind": "line_grid", "count": 1000000 },
+      "camera": { "kind": "pan_zoom_2d", "period": 60 },
+      "style": { "line_rgba8": [90, 185, 255, 255], "line_width_px": 1 }
+    },
+    {
+      "id": "3d_boxgrid_1m",
+      "suite": "3d",
+      "dataset": { "kind": "box_grid", "triangles": 1000000 },
+      "camera": { "kind": "orbit", "period": 60 },
+      "style": { "backface_culling": true }
+    },
+    {
+      "id": "3d_boxgrid_5m",
+      "suite": "3d",
+      "dataset": { "kind": "box_grid", "triangles": 5000000 },
+      "camera": { "kind": "orbit", "period": 60 },
+      "style": { "backface_culling": true }
+    },
+    {
+      "id": "3d_assembly_10k",
+      "suite": "3d",
+      "dataset": { "kind": "box_assembly", "parts": 10000 },
+      "camera": { "kind": "orbit", "period": 60 },
+      "style": { "backface_culling": true }
+    },
+    {
+      "id": "points_1m",
+      "suite": "points",
+      "dataset": { "kind": "point_grid", "count": 1000000 },
+      "camera": { "kind": "orbit", "period": 60 },
+      "style": { "point_size_px": 3, "point_shape": "round" }
+    },
+    {
+      "id": "points_10m",
+      "suite": "points",
+      "dataset": { "kind": "point_grid", "count": 10000000 },
+      "camera": { "kind": "orbit", "period": 60 },
+      "style": { "point_size_px": 3, "point_shape": "round" }
+    }
+  ]
+}
