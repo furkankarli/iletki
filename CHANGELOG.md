@@ -20,6 +20,13 @@
 
 ### Rendering
 
+- Index `Scene3DLayer` chunks above 524,288 vertices, which were drawn unindexed. Only vertex
+  records that are identical bit for bit are merged, so the image, depth, selection preview and
+  picks do not change. The vertices are compacted in place and indexed on worker threads with
+  `threaded`, so peak memory drops instead of rising. A 5M-triangle box grid without MSAA draws in
+  3.7 instead of 4.8 ms on an RTX 4050 and 14.9 instead of 16.7 ms on a Radeon 680M, with 115 MB
+  less peak and GPU memory; the first frame stays within 25 ms of before. Smaller chunks are
+  indexed as before.
 - Add `ViewportHost::set_depth_prepass` with `DepthPrepass::{Auto, On, Off}`. `On` draws opaque
   depth in a prepass, then shades each sample once with depth `Equal`; the image, depth, selection
   preview and picks are the same as the single pass, depth ties included. It covers
