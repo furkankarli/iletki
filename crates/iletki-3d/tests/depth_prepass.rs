@@ -12,8 +12,8 @@
 )]
 
 use iletki_3d::{
-    EdgeStyle, Grid3DConfig, HiddenEdgeStyle, InfiniteGrid3DLayer, Material3D, Mesh3D,
-    Scene3DLayer, TransparencyMode,
+    ChunkOptions, EdgeStyle, Grid3DConfig, HiddenEdgeStyle, InfiniteGrid3DLayer, Material3D,
+    Mesh3D, Scene3DLayer, TransparencyMode,
 };
 use iletki_core::{Camera, DrawPhase, DrawPhaseMask, PickId, Plane, Vec3, ViewportMode};
 use iletki_wgpu::{
@@ -25,9 +25,13 @@ mod support;
 const ORIGIN: Vec3 = Vec3::new(661_858.0, 4_491_159.0, 120.0);
 const PX: u32 = 96;
 
-fn device_with(extra: wgpu::Features) -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
+/// Stencil section caps and hardware clip distances (antialiased sections) where supported.
+const BASE: wgpu::Features =
+    wgpu::Features::DEPTH32FLOAT_STENCIL8.union(wgpu::Features::CLIP_DISTANCES);
+
+/// A device with the `wanted` features the adapter supports.
+fn device_with(wanted: wgpu::Features) -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
     let adapter = support::adapter(wgpu::PowerPreference::LowPower)?;
-    let wanted = wgpu::Features::DEPTH32FLOAT_STENCIL8 | wgpu::Features::CLIP_DISTANCES | extra;
     let (device, queue) = support::device(
         &adapter,
         &wgpu::DeviceDescriptor {
@@ -293,7 +297,7 @@ fn capture(
     queue: &wgpu::Queue,
     setup: Setup,
     prepass: DepthPrepass,
-    clip: Option<Plane>,
+    clip: &[Plane],
     layers: &mut [&mut dyn ViewportLayer<()>],
 ) -> (Vec<Frame>, bool, bool) {
     let mut host = ViewportHost::new_with_adapter(
@@ -314,9 +318,7 @@ fn capture(
     let mut gpu_cull = true;
     for pose in poses() {
         *host.camera_mut() = pose;
-        if let Some(plane) = clip {
-            host.camera_mut().set_clip_planes(&[plane]);
-        }
+        host.camera_mut().set_clip_planes(clip);
         render(device, queue, &mut host, layers);
         active &= host.depth_prepass_active();
         gpu_cull &= layers.iter().any(|l| l.uses_gpu_culling(host.id()));
@@ -377,13 +379,13 @@ fn capture(
 /// prepass on every frame.
 fn assert_exact(
     case: &str,
-    extra: wgpu::Features,
+    features: wgpu::Features,
     expect_prepass: bool,
     expect_gpu_cull: bool,
-    clip: Option<Plane>,
+    clip: &[Plane],
     make: &dyn Fn() -> Vec<Box<dyn ViewportLayer<()>>>,
 ) {
-    let Some((adapter, device, queue)) = device_with(extra) else {
+    let Some((adapter, device, queue)) = device_with(features) else {
         return;
     };
     for setup in SETUPS {
@@ -502,7 +504,7 @@ fn tie_layer(id: u16, shift: f64, edges: bool) -> Scene3DLayer {
 
 #[test]
 fn exact_depth_ties_render_the_same_with_and_without_prepass() {
-    assert_exact("ties", wgpu::Features::empty(), true, false, None, &|| {
+    assert_exact("ties", BASE, true, false, &[], &|| {
         vec![Box::new(tie_layer(1, 0.0, true))]
     });
 }
@@ -510,7 +512,7 @@ fn exact_depth_ties_render_the_same_with_and_without_prepass() {
 #[test]
 fn mixed_layers_render_the_same_with_and_without_prepass() {
     // Two meshes layers that tie with each other, a grid and backface culling.
-    assert_exact("mixed", wgpu::Features::empty(), true, false, None, &|| {
+    assert_exact("mixed", BASE, true, false, &[], &|| {
         let mut culled = tie_layer(2, 0.3, false);
         culled.set_backface_culling(true);
         vec![
@@ -520,18 +522,11 @@ fn mixed_layers_render_the_same_with_and_without_prepass() {
         ]
     });
     // An `Under` layer has no prepass yet: the whole frame draws a single pass.
-    assert_exact(
-        "mixed under",
-        wgpu::Features::empty(),
-        false,
-        false,
-        None,
-        &|| {
-            let mut under = tie_layer(2, 0.3, false);
-            under.set_draw_order(DrawOrder::Under);
-            vec![Box::new(tie_layer(1, 0.0, true)), Box::new(under)]
-        },
-    );
+    assert_exact("mixed under", BASE, false, false, &[], &|| {
+        let mut under = tie_layer(2, 0.3, false);
+        under.set_draw_order(DrawOrder::Under);
+        vec![Box::new(tie_layer(1, 0.0, true)), Box::new(under)]
+    });
 }
 
 #[test]
@@ -551,73 +546,108 @@ fn materials_and_translucency_render_the_same_with_and_without_prepass() {
         layer
     };
     // Translucent chunks draw after opaque depth in both modes.
-    assert_exact(
-        "sorted alpha",
-        wgpu::Features::empty(),
-        true,
-        false,
-        None,
-        &|| vec![Box::new(translucent(TransparencyMode::SortedAlpha))],
-    );
-    assert_exact("oit", wgpu::Features::empty(), true, false, None, &|| {
+    assert_exact("sorted alpha", BASE, true, false, &[], &|| {
+        vec![Box::new(translucent(TransparencyMode::SortedAlpha))]
+    });
+    assert_exact("oit", BASE, true, false, &[], &|| {
         vec![Box::new(translucent(TransparencyMode::Wboit))]
     });
     // Custom materials have no prepass yet.
-    assert_exact(
-        "materials",
-        wgpu::Features::empty(),
-        false,
-        false,
-        None,
-        &|| {
-            let mut layer = tie_layer(1, 0.0, true);
-            let mut m = Mesh3D::at_origin(ORIGIN);
-            m.push_box(
-                Vec3::new(-0.5, -2.0, -1.0),
-                Vec3::new(0.5, 2.0, 0.5),
-                [255, 255, 255, 255],
-                PickId::new(1, 60, 0),
-                true,
-            );
-            let chunk = layer.insert(m);
-            let material = layer.insert_material(Material3D {
-                base_color_factor: [0.9, 0.4, 0.1, 1.0],
-                roughness: 0.3,
-                metallic: 0.8,
-                ..Material3D::default()
-            });
-            layer.set_chunk_material(chunk, material);
-            vec![Box::new(layer)]
-        },
-    );
+    assert_exact("materials", BASE, false, false, &[], &|| {
+        let mut layer = tie_layer(1, 0.0, true);
+        let mut m = Mesh3D::at_origin(ORIGIN);
+        m.push_box(
+            Vec3::new(-0.5, -2.0, -1.0),
+            Vec3::new(0.5, 2.0, 0.5),
+            [255, 255, 255, 255],
+            PickId::new(1, 60, 0),
+            true,
+        );
+        let chunk = layer.insert(m);
+        let material = layer.insert_material(Material3D {
+            base_color_factor: [0.9, 0.4, 0.1, 1.0],
+            roughness: 0.3,
+            metallic: 0.8,
+            ..Material3D::default()
+        });
+        layer.set_chunk_material(chunk, material);
+        vec![Box::new(layer)]
+    });
 }
 
 #[test]
 fn edge_styles_and_clip_planes_render_the_same_with_and_without_prepass() {
+    assert_exact("wide hidden edges", BASE, true, false, &[], &|| {
+        let mut layer = tie_layer(1, 0.0, true);
+        layer.set_edge_style(
+            EdgeStyle::new(2.5).hidden(Some(HiddenEdgeStyle::new([200, 200, 220, 140]))),
+        );
+        vec![Box::new(layer)]
+    });
+}
+
+/// The tie scene plus a chunk sections never cut, under one layer of clip planes.
+fn section_layer() -> Scene3DLayer {
+    let mut layer = tie_layer(1, 0.0, true);
+    let mut exempt = Mesh3D::at_origin(ORIGIN + Vec3::new(0.4, -0.3, 0.0));
+    exempt.push_box(
+        Vec3::new(-0.5, -0.5, -1.0),
+        Vec3::new(0.5, 0.5, 0.9),
+        [30, 200, 210, 255],
+        PickId::new(1, 50, 0),
+        true,
+    );
+    layer.insert_with_options(exempt, ChunkOptions::new().clipped(false));
+    layer
+}
+
+#[test]
+fn section_planes_render_the_same_with_and_without_prepass() {
+    let plane = |n: Vec3, p: Vec3| Plane::from_normal_point(n, ORIGIN + p).unwrap();
+    let oblique = plane(Vec3::new(1.0, 0.2, 0.0), Vec3::new(0.3, 0.0, 0.0));
+    // Two opposing planes cut a slab; the third one cuts across it.
+    let slab = [
+        plane(Vec3::new(0.0, 1.0, 0.1), Vec3::new(0.0, -0.7, 0.0)),
+        plane(Vec3::new(0.0, -1.0, -0.1), Vec3::new(0.0, 0.6, 0.0)),
+        plane(Vec3::new(-0.3, 0.0, 1.0), Vec3::new(0.0, 0.0, -0.4)),
+    ];
+    // Hardware clip distances where supported; without them, antialiased sections discard per
+    // sample, and single-sampled targets discard per pixel.
+    for (path, features) in [
+        ("clip distances", BASE),
+        ("sample discard", wgpu::Features::DEPTH32FLOAT_STENCIL8),
+    ] {
+        for (case, planes) in [
+            ("one plane", std::slice::from_ref(&oblique)),
+            ("slab", &slab[..2]),
+            ("three planes", &slab[..]),
+        ] {
+            assert_exact(
+                &format!("sections, {path}, {case}"),
+                features,
+                true,
+                false,
+                planes,
+                &|| vec![Box::new(section_layer())],
+            );
+        }
+    }
+    // Mixed: sections across two layers with backface culling, edges and the grid on top.
     assert_exact(
-        "wide hidden edges",
-        wgpu::Features::empty(),
+        "sections, mixed layers",
+        BASE,
         true,
         false,
-        None,
+        &slab[..2],
         &|| {
-            let mut layer = tie_layer(1, 0.0, true);
-            layer.set_edge_style(
-                EdgeStyle::new(2.5).hidden(Some(HiddenEdgeStyle::new([200, 200, 220, 140]))),
-            );
-            vec![Box::new(layer)]
+            let mut back = tie_layer(2, 0.6, false);
+            back.set_backface_culling(true);
+            vec![
+                Box::new(section_layer()),
+                Box::new(back),
+                Box::new(InfiniteGrid3DLayer::new(7, Grid3DConfig::default())),
+            ]
         },
-    );
-    // Clip planes discard fragments: no prepass yet.
-    let plane =
-        Plane::from_normal_point(Vec3::new(1.0, 0.2, 0.0), ORIGIN + Vec3::new(0.3, 0.0, 0.0));
-    assert_exact(
-        "clip planes",
-        wgpu::Features::empty(),
-        false,
-        false,
-        plane,
-        &|| vec![Box::new(tie_layer(1, 0.0, true))],
     );
 }
 
@@ -627,37 +657,43 @@ fn gpu_culled_scenes_render_the_same_with_and_without_prepass() {
     // GPU culling needs indirect draw counts; other devices check the CPU-culled fallback.
     let gpu_cull = support::adapter(wgpu::PowerPreference::LowPower)
         .is_some_and(|adapter| adapter.features().contains(features));
-    assert_exact("gpu cull", features, true, gpu_cull, None, &|| {
-        // More packed boxes than the GPU culling threshold, many hidden behind a wall.
-        let mut layer = Scene3DLayer::new(1);
-        for i in 0..1_200u32 {
-            let mut m = Mesh3D::at_origin(
-                ORIGIN
-                    + Vec3::new(
-                        f64::from(i % 30) * 0.2 - 3.0,
-                        f64::from(i / 30) * 0.2 - 4.0,
-                        f64::from(i % 7) * -0.3,
-                    ),
-            );
-            m.push_box(
-                Vec3::new(-0.08, -0.08, -0.2),
-                Vec3::new(0.08, 0.08, 0.2),
-                [(i * 37 % 256) as u8, (i * 91 % 256) as u8, 160, 255],
-                PickId::new(1, i + 10, 0),
-                i.is_multiple_of(3),
-            );
-            m.set_closed_solid(true);
-            layer.insert(m);
-        }
-        let mut wall = Mesh3D::at_origin(ORIGIN);
-        quad(
-            &mut wall,
-            0.5,
-            1.5,
-            [230, 230, 230, 255],
-            PickId::new(1, 5, 0),
+    // GPU culling also skips objects the planes cut away entirely.
+    let section = [Plane::from_normal_point(Vec3::new(0.7, 1.0, 0.0), ORIGIN).unwrap()];
+    for (case, planes) in [("gpu cull", &[][..]), ("gpu cull, sections", &section[..])] {
+        assert_exact(case, features | BASE, true, gpu_cull, planes, &packed_boxes);
+    }
+}
+
+/// More packed boxes than the GPU culling threshold, many hidden behind a wall.
+fn packed_boxes() -> Vec<Box<dyn ViewportLayer<()>>> {
+    let mut layer = Scene3DLayer::new(1);
+    for i in 0..1_200u32 {
+        let mut m = Mesh3D::at_origin(
+            ORIGIN
+                + Vec3::new(
+                    f64::from(i % 30) * 0.2 - 3.0,
+                    f64::from(i / 30) * 0.2 - 4.0,
+                    f64::from(i % 7) * -0.3,
+                ),
         );
-        layer.insert(wall);
-        vec![Box::new(layer)]
-    });
+        m.push_box(
+            Vec3::new(-0.08, -0.08, -0.2),
+            Vec3::new(0.08, 0.08, 0.2),
+            [(i * 37 % 256) as u8, (i * 91 % 256) as u8, 160, 255],
+            PickId::new(1, i + 10, 0),
+            i.is_multiple_of(3),
+        );
+        m.set_closed_solid(true);
+        layer.insert(m);
+    }
+    let mut wall = Mesh3D::at_origin(ORIGIN);
+    quad(
+        &mut wall,
+        0.5,
+        1.5,
+        [230, 230, 230, 255],
+        PickId::new(1, 5, 0),
+    );
+    layer.insert(wall);
+    vec![Box::new(layer)]
 }

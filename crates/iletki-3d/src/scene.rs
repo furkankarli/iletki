@@ -7760,13 +7760,14 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
         let draws_edges = self.draws_edges();
         let wide_visible_ready = self.wide_visible_ready();
         let defer_edges_post_opaque = self.defer_edges_to_post_opaque();
-        // Phase 1 of the depth prepass covers opaque faces without clipping, materials or styles.
+        // The depth prepass covers opaque faces, clipped or not, without section caps, custom
+        // materials or styles. Clipped faces run the same clip test (`discard` or clip distances)
+        // in both passes, since both passes run the same shaders.
         let prepass_wanted = picking.is_none()
             && ctx.depth_prepass_requested()
             && self.draw_order == DrawOrder::Normal
             && !uses_style
             && !is_xray
-            && ctx.camera.clip_planes().is_empty()
             && !self.section_caps.enabled
             && !has_custom_materials
             && (skip_translucent_opaque || !self.has_translucent_faces)
