@@ -882,6 +882,64 @@ fn pass_hooks_and_lazy_stencil_execute_and_toggle_cleanly() {
 }
 
 #[test]
+fn depth_sampling_follows_hook_layers_with_release_hysteresis() {
+    let Some((device, queue)) = create_headless_device() else {
+        return;
+    };
+    let mut host = ViewportHost::new(
+        &device,
+        ViewportConfig {
+            color_format: wgpu::TextureFormat::Rgba8Unorm,
+            msaa_samples: 4,
+            clear_color: [0.0, 0.0, 0.0, 1.0],
+            mode: ViewportMode::Continuous,
+            initial_px: [64, 64],
+            ..ViewportConfig::default()
+        },
+    )
+    .unwrap();
+    let mut probe = HookProbeLayer::new();
+    let frame = |host: &mut ViewportHost, probe: &mut HookProbeLayer| {
+        let mut enc = device.create_command_encoder(&Default::default());
+        let stats = {
+            let mut layers: [&mut dyn ViewportLayer<()>; 1] = [probe];
+            host.render_to_texture(&device, &queue, &mut enc, &(), &mut layers)
+                .stats
+        };
+        queue.submit([enc.finish()]);
+        stats
+    };
+    let sampling = device.adapter_info().backend != wgpu::Backend::Gl;
+
+    // Without depth consumers the first frame keeps the plain attachment it started with.
+    assert!(!frame(&mut host, &mut probe).target_reallocated);
+
+    // A hook layer gets a sampleable depth view in the very frame it appears.
+    probe.hooks = PassHookMask::POST_SCENE_RESOLVED;
+    let stats = frame(&mut host, &mut probe);
+    assert_eq!(stats.target_reallocated, sampling);
+    assert_eq!(probe.post_resolved_saw_depth_sample, sampling);
+
+    // Once the hooks go away, the attachment is released only after the hysteresis window.
+    probe.hooks = PassHookMask::NONE;
+    let released: Vec<usize> = (0..130)
+        .filter(|_| frame(&mut host, &mut probe).target_reallocated)
+        .collect();
+    if sampling {
+        assert_eq!(released, [119]);
+    } else {
+        assert!(released.is_empty());
+    }
+
+    // Re-enabling them upgrades again without losing a frame.
+    probe.hooks = PassHookMask::POST_SCENE_RESOLVED;
+    probe.post_resolved_saw_depth_sample = false;
+    let stats = frame(&mut host, &mut probe);
+    assert_eq!(stats.target_reallocated, sampling);
+    assert_eq!(probe.post_resolved_saw_depth_sample, sampling);
+}
+
+#[test]
 fn set_camera_dedup_shading_revision_and_resize_preserve_caches() {
     let Some((device, queue)) = create_headless_device() else {
         return;

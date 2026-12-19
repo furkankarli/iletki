@@ -37,6 +37,8 @@ static NEXT_VIEWPORT_ID: AtomicU64 = AtomicU64::new(1);
 /// Maximum readback allocation cap (256 MiB) to guard against hostile sizes.
 const MAX_READBACK_BYTES: usize = 256 * 1024 * 1024;
 const MAX_CACHED_PICK_BYTES: u64 = 512 * 512 * 12;
+/// Frames without a depth-sampling consumer before the depth attachment drops `TEXTURE_BINDING`.
+const DEPTH_SAMPLING_RELEASE_FRAMES: u32 = 120;
 
 /// Descriptor of an external host `wgpu::RenderPass` for [`ViewportHost::prepare_for_pass`] and
 /// [`ViewportHost::paint_into_pass`].
@@ -164,6 +166,8 @@ pub struct ViewportHost {
     active_output: ActiveOutput,
     static_valid: bool,
     pending_reallocated: bool,
+    /// Consecutive frames in which no layer sampled the scene depth.
+    depth_sampling_idle_frames: u32,
     streaming_pending: bool,
     upload_clock: Option<fn() -> f64>,
     pipeline_cache: Option<wgpu::PipelineCache>,
@@ -330,6 +334,7 @@ impl ViewportHost {
             active_output: ActiveOutput::StaticCache,
             static_valid: false,
             pending_reallocated: false,
+            depth_sampling_idle_frames: 0,
             streaming_pending: false,
             upload_clock: None,
             pipeline_cache: None,
@@ -785,6 +790,7 @@ impl ViewportHost {
                 self.dirty.insert(DirtyFlags::STATIC_SCENE);
             }
         }
+        self.update_depth_sampling(device, layers, &mut stats);
 
         let preview_slot_count = if layers_support_preview {
             layers
@@ -1157,8 +1163,10 @@ impl ViewportHost {
             viewport_lifetime: &self.lifetime,
             section_antialiasing: self.section_antialiasing,
             selection_id_attachment,
+            // Capability, not current state: the depth attachment becomes sampleable right after
+            // prepare once a layer opts into GPU culling (see `update_depth_sampling`).
             gpu_culling: picking_rect.is_none()
-                && self.targets.depth_sampleable()
+                && self.targets.depth_sampling_supported()
                 && supports_hiz(
                     device,
                     self.targets.depth_format(),
@@ -1494,6 +1502,37 @@ impl ViewportHost {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
+        }
+    }
+
+    /// Makes the depth attachment sampleable as soon as a layer culls on the GPU (Hi-Z reads
+    /// depth) or records pass hooks (which receive [`PassHookCtx::depth_sample_view`]), and
+    /// releases it after [`DEPTH_SAMPLING_RELEASE_FRAMES`] frames without such a layer. The
+    /// rendered image does not depend on it; plain attachments are cheaper to fill on some GPUs.
+    fn update_depth_sampling<W>(
+        &mut self,
+        device: &wgpu::Device,
+        layers: &[&mut dyn ViewportLayer<W>],
+        stats: &mut FrameStats,
+    ) {
+        let needed = layers
+            .iter()
+            .any(|l| l.uses_gpu_culling(self.id) || !l.pass_hooks(self.id).is_empty());
+        self.depth_sampling_idle_frames = if needed {
+            0
+        } else {
+            self.depth_sampling_idle_frames.saturating_add(1)
+        };
+        let want = needed
+            || (self.targets.depth_sampleable()
+                && self.depth_sampling_idle_frames < DEPTH_SAMPLING_RELEASE_FRAMES);
+        if self.targets.set_depth_sampling(device, want) {
+            let _realloc = crate::trace::scope("host.depth_sampling");
+            self.target_generation = self.target_generation.wrapping_add(1);
+            self.static_valid = false;
+            self.selection_id_valid = false;
+            self.dirty.insert(DirtyFlags::STATIC_SCENE);
+            stats.target_reallocated = true;
         }
     }
 

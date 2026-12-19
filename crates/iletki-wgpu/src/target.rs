@@ -172,7 +172,13 @@ pub(crate) struct TargetSet {
     format: wgpu::TextureFormat,
     depth_format: wgpu::TextureFormat,
     msaa_samples: u32,
+    /// Whether the depth texture was created with `TEXTURE_BINDING` (see
+    /// [`TargetSet::set_depth_sampling`]).
     depth_sampleable: bool,
+    /// Whether the device can sample this depth format at this sample count at all.
+    depth_sampling_supported: bool,
+    /// Last sampling request, kept across depth format changes and resizes.
+    depth_sampling_wanted: bool,
     can_copy_output: bool,
     msaa_view: Option<wgpu::TextureView>,
     depth_view: wgpu::TextureView,
@@ -197,18 +203,32 @@ impl std::fmt::Debug for TargetSet {
     }
 }
 
+/// Whether `depth_format` at `msaa_samples` can be bound for sampling on `device`.
+fn depth_sampling_supported(
+    device: &wgpu::Device,
+    depth_format: wgpu::TextureFormat,
+    msaa_samples: u32,
+) -> bool {
+    let depth_features = depth_format.guaranteed_format_features(device.features());
+    device.adapter_info().backend != wgpu::Backend::Gl
+        && depth_features
+            .allowed_usages
+            .contains(wgpu::TextureUsages::TEXTURE_BINDING)
+        && depth_features.flags.sample_count_supported(msaa_samples)
+}
+
+/// Allocates the scene depth attachment. `TEXTURE_BINDING` is added only when `want_sampling`
+/// and the device supports it: some drivers (RADV) keep a less compressed depth layout for
+/// sampleable multisampled depth, which costs fill rate on every frame that does not sample it.
 fn allocate_depth(
     device: &wgpu::Device,
     size: wgpu::Extent3d,
     depth_format: wgpu::TextureFormat,
     msaa_samples: u32,
+    want_sampling: bool,
 ) -> (wgpu::TextureView, Option<wgpu::TextureView>, bool) {
-    let depth_features = depth_format.guaranteed_format_features(device.features());
-    let depth_sampleable = device.adapter_info().backend != wgpu::Backend::Gl
-        && depth_features
-            .allowed_usages
-            .contains(wgpu::TextureUsages::TEXTURE_BINDING)
-        && depth_features.flags.sample_count_supported(msaa_samples);
+    let depth_sampleable =
+        want_sampling && depth_sampling_supported(device, depth_format, msaa_samples);
     let depth_usage = if depth_sampleable {
         wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING
     } else {
@@ -250,7 +270,15 @@ impl TargetSet {
     ) -> Self {
         let sizing =
             BlockSizing::with_max_dimension(initial_px, device.limits().max_texture_dimension_2d);
-        Self::allocate(device, blit, sizing, format, DEPTH_FORMAT, msaa_samples)
+        Self::allocate(
+            device,
+            blit,
+            sizing,
+            format,
+            DEPTH_FORMAT,
+            msaa_samples,
+            false,
+        )
     }
 
     /// Updates active size and reallocates backing textures only when crossing a 256 px block or
@@ -271,6 +299,7 @@ impl TargetSet {
             self.format,
             self.depth_format,
             self.msaa_samples,
+            self.depth_sampling_wanted,
         );
         true
     }
@@ -291,9 +320,37 @@ impl TargetSet {
             height,
             depth_or_array_layers: 1,
         };
-        let (depth_view, depth_sample_view, depth_sampleable) =
-            allocate_depth(device, size, depth_format, self.msaa_samples);
+        let (depth_view, depth_sample_view, depth_sampleable) = allocate_depth(
+            device,
+            size,
+            depth_format,
+            self.msaa_samples,
+            self.depth_sampling_wanted,
+        );
         self.depth_format = depth_format;
+        self.depth_view = depth_view;
+        self.depth_sample_view = depth_sample_view;
+        self.depth_sampleable = depth_sampleable;
+        self.depth_sampling_supported =
+            depth_sampling_supported(device, depth_format, self.msaa_samples);
+        true
+    }
+
+    /// Requests or releases `TEXTURE_BINDING` on the depth attachment, reallocating only the
+    /// depth texture when the effective usage changes. Returns `true` if it was reallocated.
+    pub(crate) fn set_depth_sampling(&mut self, device: &wgpu::Device, want: bool) -> bool {
+        self.depth_sampling_wanted = want;
+        if self.depth_sampleable == (want && self.depth_sampling_supported) {
+            return false;
+        }
+        let [width, height] = self.sizing.current().allocated_px;
+        let size = wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        };
+        let (depth_view, depth_sample_view, depth_sampleable) =
+            allocate_depth(device, size, self.depth_format, self.msaa_samples, want);
         self.depth_view = depth_view;
         self.depth_sample_view = depth_sample_view;
         self.depth_sampleable = depth_sampleable;
@@ -307,6 +364,7 @@ impl TargetSet {
         format: wgpu::TextureFormat,
         depth_format: wgpu::TextureFormat,
         msaa_samples: u32,
+        depth_sampling_wanted: bool,
     ) -> Self {
         let [width, height] = sizing.current().allocated_px;
         let size = wgpu::Extent3d {
@@ -329,8 +387,13 @@ impl TargetSet {
             tex.create_view(&wgpu::TextureViewDescriptor::default())
         });
 
-        let (depth_view, depth_sample_view, depth_sampleable) =
-            allocate_depth(device, size, depth_format, msaa_samples);
+        let (depth_view, depth_sample_view, depth_sampleable) = allocate_depth(
+            device,
+            size,
+            depth_format,
+            msaa_samples,
+            depth_sampling_wanted,
+        );
 
         let single_usage = wgpu::TextureUsages::RENDER_ATTACHMENT
             | wgpu::TextureUsages::TEXTURE_BINDING
@@ -378,6 +441,8 @@ impl TargetSet {
             depth_format,
             msaa_samples,
             depth_sampleable,
+            depth_sampling_supported: depth_sampling_supported(device, depth_format, msaa_samples),
+            depth_sampling_wanted,
             can_copy_output,
             msaa_view,
             depth_view,
@@ -416,8 +481,14 @@ impl TargetSet {
         self.depth_sample_view.as_ref().unwrap_or(&self.depth_view)
     }
 
+    /// Whether the depth attachment can be sampled this frame.
     pub(crate) const fn depth_sampleable(&self) -> bool {
         self.depth_sampleable
+    }
+
+    /// Whether the depth attachment could be made sampleable on this device.
+    pub(crate) const fn depth_sampling_supported(&self) -> bool {
+        self.depth_sampling_supported
     }
 
     pub(crate) const fn can_copy_output(&self) -> bool {
