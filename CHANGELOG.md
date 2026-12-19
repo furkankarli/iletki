@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+### Breaking changes
+
+- `iletki_points::PointShape` is now `#[non_exhaustive]` and gains a `Disc` variant. A `match`
+  on `PointShape` outside `iletki-points` needs a wildcard arm. Later shapes will not break the
+  API again.
+
+### Point clouds
+
+- Add `PointShape::Disc`: an opaque splat that tests every MSAA sample against the exact circle.
+  Discs need no blending, so dense clouds render the same in any draw order, and 10M-point clouds
+  splat 12-25% faster than `Circle`. Without MSAA the rim is aliased, and OpenGL ES / WebGL2
+  (no sample mask) cut it at pixel centers. `Circle` stays the default and renders unchanged.
+- Fix point clouds on OpenGL ES and WebGL2: the splat shaders used `noperspective`
+  interpolation, which GLSL ES lacks, so they failed to compile there since 0.2.0. A unit test
+  now translates every point shader to GLSL ES 3.00 and 3.10.
+
 ## 0.2.1
 
 - Add `iletki-gpui` for GPUI 0.3.0 applications. The adapter delivers asynchronous BGRA

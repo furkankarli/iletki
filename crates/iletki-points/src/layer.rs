@@ -36,6 +36,7 @@ pub struct PointCloudId {
 
 /// Screen-space splat shape rendered for each 3D point.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum PointShape {
     /// Analytic anti-aliased circular disc (default).
     #[default]
