@@ -286,6 +286,8 @@ pub(crate) struct ScenePipelines {
     pub(crate) depth_write: bool,
     /// Face pipelines push faces back by their slope over this many pixels ([`face_bias`]).
     pub(crate) face_bias: u32,
+    /// Depth role of the face pipelines ([`depth_prepass`]).
+    pub(crate) depth_role: depth_prepass::Role,
     /// Device supports the vertex-stage storage bindings required by [`crate::wide_edges`].
     pub(crate) wide_edges_supported: bool,
     pub(crate) pipeline_layout: wgpu::PipelineLayout,
@@ -360,6 +362,34 @@ fn color_select_pipeline_with_cull<W>(
 ) -> wgpu::RenderPipeline {
     let edge_bufs = edges.then(|| edge_vertex_buffers(buffers));
     let vertex_buffers = edge_bufs.as_deref().unwrap_or(buffers);
+    // Edges only test depth, so a depth prepass leaves them unchanged.
+    let role = if edges {
+        depth_prepass::Role::Shaded
+    } else {
+        depth_prepass::current()
+    };
+    let writes_depth = !edges && depth_write::current();
+    let writes_color = role != depth_prepass::Role::DepthOnly;
+    let targets = [
+        Some(wgpu::ColorTargetState {
+            format: ctx.color_format,
+            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+            write_mask: if writes_color {
+                wgpu::ColorWrites::ALL
+            } else {
+                wgpu::ColorWrites::empty()
+            },
+        }),
+        Some(wgpu::ColorTargetState {
+            format: SELECTION_ID_FORMAT,
+            blend: None,
+            write_mask: if edges || !writes_color {
+                wgpu::ColorWrites::empty()
+            } else {
+                wgpu::ColorWrites::ALL
+            },
+        }),
+    ];
     ctx.device
         .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(if edges {
@@ -378,22 +408,7 @@ fn color_select_pipeline_with_cull<W>(
                 module: shader,
                 entry_point: Some(fragment),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[
-                    Some(wgpu::ColorTargetState {
-                        format: ctx.color_format,
-                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    }),
-                    Some(wgpu::ColorTargetState {
-                        format: SELECTION_ID_FORMAT,
-                        blend: None,
-                        write_mask: if edges {
-                            wgpu::ColorWrites::empty()
-                        } else {
-                            wgpu::ColorWrites::ALL
-                        },
-                    }),
-                ],
+                targets: &targets,
             }),
             primitive: wgpu::PrimitiveState {
                 topology: if edges {
@@ -406,8 +421,12 @@ fn color_select_pipeline_with_cull<W>(
             },
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: ctx.depth_format,
-                depth_write_enabled: Some(!edges && depth_write::current()),
-                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                depth_write_enabled: Some(writes_depth && role != depth_prepass::Role::Equal),
+                depth_compare: Some(if writes_depth && role == depth_prepass::Role::Equal {
+                    wgpu::CompareFunction::Equal
+                } else {
+                    wgpu::CompareFunction::GreaterEqual
+                }),
                 stencil: wgpu::StencilState::default(),
                 bias: if edges {
                     wgpu::DepthBiasState::default()
@@ -449,6 +468,22 @@ fn color_pipeline_with_cull<W>(
 ) -> wgpu::RenderPipeline {
     let edge_bufs = edges.then(|| edge_vertex_buffers(buffers));
     let vertex_buffers = edge_bufs.as_deref().unwrap_or(buffers);
+    // Edges only test depth, so a depth prepass leaves them unchanged.
+    let role = if edges {
+        depth_prepass::Role::Shaded
+    } else {
+        depth_prepass::current()
+    };
+    let writes_depth = !edges && depth_write::current();
+    let targets = [Some(wgpu::ColorTargetState {
+        format: ctx.color_format,
+        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+        write_mask: if role == depth_prepass::Role::DepthOnly {
+            wgpu::ColorWrites::empty()
+        } else {
+            wgpu::ColorWrites::ALL
+        },
+    })];
     ctx.device
         .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(if edges {
@@ -467,11 +502,7 @@ fn color_pipeline_with_cull<W>(
                 module: shader,
                 entry_point: Some(fragment),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: ctx.color_format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
+                targets: &targets,
             }),
             primitive: wgpu::PrimitiveState {
                 topology: if edges {
@@ -485,8 +516,12 @@ fn color_pipeline_with_cull<W>(
             },
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: ctx.depth_format,
-                depth_write_enabled: Some(!edges && depth_write::current()),
-                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                depth_write_enabled: Some(writes_depth && role != depth_prepass::Role::Equal),
+                depth_compare: Some(if writes_depth && role == depth_prepass::Role::Equal {
+                    wgpu::CompareFunction::Equal
+                } else {
+                    wgpu::CompareFunction::GreaterEqual
+                }),
                 stencil: wgpu::StencilState::default(),
                 bias: if edges {
                     wgpu::DepthBiasState::default()
@@ -2872,6 +2907,7 @@ impl ScenePipelines {
             custom_lighting,
             depth_write,
             face_bias,
+            depth_role: depth_prepass::Role::Shaded,
             wide_edges_supported: crate::wide_edges::supports(ctx.device),
             pipeline_layout,
             unclipped_mask: None,
@@ -2918,6 +2954,7 @@ impl ScenePipelines {
             custom_lighting: self.custom_lighting,
             depth_write: false,
             face_bias: 0,
+            depth_role: depth_prepass::Role::Shaded,
             wide_edges_supported: self.wide_edges_supported,
             pipeline_layout: self.pipeline_layout.clone(),
             unclipped_mask: None,
@@ -2951,6 +2988,19 @@ impl ScenePipelines {
             multisampled_mask: None,
             pick: None,
             pick_unclipped: None,
+        }
+    }
+
+    /// Creates a lazy depth-prepass sibling ([`depth_prepass::Role::DepthOnly`] or
+    /// [`depth_prepass::Role::Equal`]) sharing every bind group layout with `self`. Its face
+    /// pipelines keep the depth writes, bias and culling of `self`, so they rasterize the same
+    /// depth; its edge pipelines match those of `self`.
+    pub(crate) fn new_depth_prepass_sharing_layouts(&self, role: depth_prepass::Role) -> Self {
+        Self {
+            depth_write: self.depth_write,
+            face_bias: self.face_bias,
+            depth_role: role,
+            ..self.new_depth_read_only_sharing_layouts()
         }
     }
 
@@ -3055,6 +3105,7 @@ impl ScenePipelines {
 
     /// Compiles only the shader modules and render pipelines missing for `demand`.
     pub(crate) fn ensure_for_demand<W>(&mut self, ctx: &PrepareCtx<'_, W>, demand: PipelineDemand) {
+        let _role = depth_prepass::scope(self.depth_role);
         let _depth = depth_write::scope(self.depth_write);
         let _bias = face_bias::scope(self.face_bias);
         let need_smooth =
@@ -4586,6 +4637,51 @@ pub(crate) mod face_bias {
         fn drop(&mut self) {
             let previous = self.0;
             QUARTER_PIXELS.with(|p| p.set(previous));
+        }
+    }
+}
+
+/// Depth role of the face pipelines built inside [`depth_prepass::scope`]
+/// ([`iletki_wgpu::DepthPrepass`]).
+///
+/// Every role runs the same vertex and fragment shaders with the same rasterization state; the
+/// roles differ only in write masks and the depth compare function. The Vulkan invariance rules
+/// (Rule 2, Corollary 1) keep fragment generation, including depth, invariant across exactly these
+/// state changes, so the depth-only and `Equal` pipelines produce the single pass's fragments.
+pub(crate) mod depth_prepass {
+    use std::cell::Cell;
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub(crate) enum Role {
+        /// Single pass: faces test `GreaterEqual` and write depth.
+        #[default]
+        Shaded,
+        /// Prepass: faces write depth with every color write masked off.
+        DepthOnly,
+        /// After a prepass: faces shade where their depth is `Equal` to the stored depth, without
+        /// writing it.
+        Equal,
+    }
+
+    thread_local! {
+        static ROLE: Cell<Role> = const { Cell::new(Role::Shaded) };
+    }
+
+    pub(crate) fn current() -> Role {
+        ROLE.with(Cell::get)
+    }
+
+    /// Sets the role until the returned guard drops.
+    pub(crate) fn scope(role: Role) -> Guard {
+        Guard(ROLE.with(|r| r.replace(role)))
+    }
+
+    pub(crate) struct Guard(Role);
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let previous = self.0;
+            ROLE.with(|r| r.set(previous));
         }
     }
 }

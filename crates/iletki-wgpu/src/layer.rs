@@ -165,9 +165,31 @@ impl UploadTracker {
     }
 }
 
+/// How a [`crate::ViewportHost`] draws opaque scene depth.
+///
+/// With a depth prepass, a depth-only pass first draws every depth-writing opaque fragment
+/// (layers may reorder it front to back), and the color pass then shades only the fragments at
+/// each sample's frontmost depth. The image is the same as the single pass draws, ties included:
+/// opaque depth writers test `GreaterEqual`, so the last fragment at the frontmost depth wins, and
+/// with `Equal` (no depth writes) the color pass keeps exactly that fragment. Shading runs once per
+/// sample instead of once per overlapping layer, which pays off on scenes with heavy overdraw.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum DepthPrepass {
+    /// Lets the viewport choose. Currently the single-pass path.
+    #[default]
+    Auto,
+    /// Uses the prepass on every frame whose opaque layers all support it
+    /// ([`ViewportLayer::depth_prepass_ready`]); other frames use the single pass.
+    On,
+    /// Always draws opaque depth and color in a single pass.
+    Off,
+}
+
 /// Context handed to [`ViewportLayer::prepare`] before drawing a frame or pick pass.
 pub struct PrepareCtx<'a, W = ()> {
     pub(crate) viewport_lifetime: &'a Arc<()>,
+    pub(crate) depth_prepass: bool,
     pub(crate) section_antialiasing: bool,
     pub(crate) selection_id_attachment: bool,
     pub(crate) gpu_culling: bool,
@@ -247,6 +269,15 @@ impl<'a, W> PrepareCtx<'a, W> {
     #[must_use]
     pub const fn pipeline_cache(&self) -> Option<&'a wgpu::PipelineCache> {
         self.pipeline_cache
+    }
+
+    /// Returns whether the viewport wants a depth prepass ([`DepthPrepass::On`]) for this frame.
+    ///
+    /// Layers that support it prepare their depth-only and depth-`Equal` resources now and report
+    /// [`ViewportLayer::depth_prepass_ready`]. Always `false` while preparing a pick pass.
+    #[must_use]
+    pub const fn depth_prepass_requested(&self) -> bool {
+        self.depth_prepass
     }
 }
 
@@ -424,6 +455,7 @@ impl<W> std::fmt::Debug for PassHookCtx<'_, W> {
 /// Context handed to [`ViewportLayer::paint`] during an active `wgpu::RenderPass`.
 pub struct PaintCtx<'a, W = ()> {
     pub(crate) selection_id_attachment: bool,
+    pub(crate) depth_prepass: bool,
     /// Unique identifier of the viewport being drawn.
     pub viewport_id: ViewportId,
     /// Current viewport camera.
@@ -446,6 +478,15 @@ impl<W> PaintCtx<'_, W> {
     #[must_use]
     pub const fn selection_id_attachment(&self) -> bool {
         self.selection_id_attachment
+    }
+
+    /// Returns whether a depth prepass already wrote this frame's final opaque depth.
+    ///
+    /// When `true`, [`DrawPhase::Opaque`] draws that write depth must test `Equal` without
+    /// writing (see [`DepthPrepass`]). Draws that only test depth stay unchanged.
+    #[must_use]
+    pub const fn depth_prepass(&self) -> bool {
+        self.depth_prepass
     }
 }
 
@@ -595,6 +636,35 @@ pub trait ViewportLayer<W = ()>: wgpu::WasmNotSendSync {
         _encoder: &mut wgpu::CommandEncoder,
         _ctx: &GpuCullCtx<'_, W>,
     ) {
+    }
+
+    /// Returns whether this layer can take part in a depth prepass ([`DepthPrepass`]) on
+    /// `viewport_id` this frame, as prepared by the last [`Self::prepare`].
+    ///
+    /// A layer that returns `true` promises that:
+    /// - [`Self::paint_depth_prepass`] (and [`Self::paint_depth_prepass_phase2`] for the second
+    ///   GPU-culling phase) draw exactly the fragments its [`DrawPhase::Opaque`] draws would write
+    ///   to depth, in any order, with the same shaders and rasterization state (only write masks
+    ///   and the depth compare function may differ);
+    /// - with [`PaintCtx::depth_prepass`], those draws test `Equal` without writing depth, and
+    ///   every opaque depth writer otherwise tests `GreaterEqual` and blends to its source color.
+    ///
+    /// The viewport uses the prepass only on frames where every layer with a
+    /// [`DrawPhase::Opaque`] phase returns `true`. The default returns `false`.
+    fn depth_prepass_ready(&self, _viewport_id: ViewportId) -> bool {
+        false
+    }
+
+    /// Draws this layer's depth-writing opaque geometry into a depth prepass. The pass has the
+    /// attachments of the color pass, which it must leave unchanged: draw with the color pass's
+    /// shaders and every color write masked off, so the Vulkan invariance rules keep the depth
+    /// exact (the shared camera bind group is set). For a layer using GPU culling, this
+    /// draws the first-phase set. Called only when [`Self::depth_prepass_ready`] returned `true`.
+    fn paint_depth_prepass(&self, _pass: &mut wgpu::RenderPass<'_>, _ctx: &PaintCtx<'_, W>) {}
+
+    /// Draws the second GPU-culling phase of [`Self::paint_depth_prepass`], after the viewport
+    /// built its Hi-Z pyramid from the first-phase depth and ran [`Self::encode_gpu_cull_phase2`].
+    fn paint_depth_prepass_phase2(&self, _pass: &mut wgpu::RenderPass<'_>, _ctx: &PaintCtx<'_, W>) {
     }
 
     /// Returns whether this layer requires a stencil aspect (`Depth32FloatStencil8`) on the scene

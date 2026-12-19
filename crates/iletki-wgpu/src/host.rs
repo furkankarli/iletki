@@ -5,8 +5,8 @@ use crate::blit::{BlitResources, DepthCopyPipeline};
 use crate::error::ViewportError;
 use crate::hiz::{HiZPyramid, supports_hiz};
 use crate::layer::{
-    GpuCullCtx, LayerRevision, PaintCtx, PassHookCtx, PassHookMask, PassHookStage, PrepareCtx,
-    UploadTracker, ViewportLayer,
+    DepthPrepass, GpuCullCtx, LayerRevision, PaintCtx, PassHookCtx, PassHookMask, PassHookStage,
+    PrepareCtx, UploadTracker, ViewportLayer,
 };
 use crate::outline::{OutlineEngine, OutlineTargetsDesc};
 use crate::pass_graph::{FramePlanInput, PassGraph, PassId};
@@ -168,6 +168,9 @@ pub struct ViewportHost {
     pending_reallocated: bool,
     /// Consecutive frames in which no layer sampled the scene depth.
     depth_sampling_idle_frames: u32,
+    depth_prepass: DepthPrepass,
+    /// Whether the last encoded scene pass used the depth prepass.
+    depth_prepass_active: bool,
     streaming_pending: bool,
     upload_clock: Option<fn() -> f64>,
     pipeline_cache: Option<wgpu::PipelineCache>,
@@ -335,6 +338,8 @@ impl ViewportHost {
             static_valid: false,
             pending_reallocated: false,
             depth_sampling_idle_frames: 0,
+            depth_prepass: DepthPrepass::Auto,
+            depth_prepass_active: false,
             streaming_pending: false,
             upload_clock: None,
             pipeline_cache: None,
@@ -362,6 +367,36 @@ impl ViewportHost {
     /// compilations in this viewport and its layers.
     pub fn set_pipeline_cache(&mut self, cache: Option<wgpu::PipelineCache>) {
         self.pipeline_cache = cache;
+    }
+
+    /// Chooses how opaque scene depth is drawn ([`DepthPrepass`]; default
+    /// [`DepthPrepass::Auto`]). Every mode renders the same image.
+    pub fn set_depth_prepass(&mut self, mode: DepthPrepass) {
+        self.depth_prepass = mode;
+    }
+
+    /// Returns the [`DepthPrepass`] mode set with [`Self::set_depth_prepass`].
+    #[must_use]
+    pub const fn depth_prepass(&self) -> DepthPrepass {
+        self.depth_prepass
+    }
+
+    /// Returns whether the last encoded scene pass drew opaque depth in a prepass.
+    #[must_use]
+    pub const fn depth_prepass_active(&self) -> bool {
+        self.depth_prepass_active
+    }
+
+    /// Whether this frame's opaque layers draw with a depth prepass.
+    fn use_depth_prepass<W>(&self, layers: &[&mut dyn ViewportLayer<W>]) -> bool {
+        // `Auto` keeps the single pass until the viewport measures where the prepass pays off.
+        self.depth_prepass == DepthPrepass::On && {
+            let mut opaque = layers
+                .iter()
+                .filter(|l| l.phases().contains(DrawPhase::Opaque))
+                .peekable();
+            opaque.peek().is_some() && opaque.all(|l| l.depth_prepass_ready(self.id))
+        }
     }
 
     /// Returns the currently attached [`wgpu::PipelineCache`], if any.
@@ -832,8 +867,22 @@ impl ViewportHost {
             );
         }
 
+        let depth_prepass = self.use_depth_prepass(layers);
         let paint_ctx = PaintCtx {
             selection_id_attachment: false,
+            depth_prepass: false,
+            viewport_id: self.id,
+            camera: &self.camera,
+            camera_bind_group: self.camera_gpu.bind_group(),
+            world,
+            active_px: size.active_px,
+            logical_size: logical,
+            dpi_scale: self.dpi_scale,
+        };
+        // Scene passes; overlays, gizmos and outline masks keep `paint_ctx`.
+        let scene_paint_ctx = PaintCtx {
+            selection_id_attachment: false,
+            depth_prepass,
             viewport_id: self.id,
             camera: &self.camera,
             camera_bind_group: self.camera_gpu.bind_group(),
@@ -844,6 +893,7 @@ impl ViewportHost {
         };
         let mrt_paint_ctx = PaintCtx {
             selection_id_attachment: true,
+            depth_prepass,
             viewport_id: self.id,
             camera: &self.camera,
             camera_bind_group: self.camera_gpu.bind_group(),
@@ -948,8 +998,9 @@ impl ViewportHost {
                 let scene_ctx = if sel_view.is_some() {
                     &mrt_paint_ctx
                 } else {
-                    &paint_ctx
+                    &scene_paint_ctx
                 };
+                self.depth_prepass_active = depth_prepass;
                 self.render_continuous(
                     device,
                     queue,
@@ -1026,8 +1077,9 @@ impl ViewportHost {
                     let scene_ctx = if sel_view.is_some() {
                         &mrt_paint_ctx
                     } else {
-                        &paint_ctx
+                        &scene_paint_ctx
                     };
+                    self.depth_prepass_active = depth_prepass;
                     self.render_static_cache(
                         device,
                         queue,
@@ -1161,6 +1213,7 @@ impl ViewportHost {
         let logical = self.logical_size();
         let mut prep_ctx = PrepareCtx {
             viewport_lifetime: &self.lifetime,
+            depth_prepass: picking_rect.is_none() && self.depth_prepass == DepthPrepass::On,
             section_antialiasing: self.section_antialiasing,
             selection_id_attachment,
             // Capability, not current state: the depth attachment becomes sampleable right after
@@ -1536,6 +1589,122 @@ impl ViewportHost {
         }
     }
 
+    /// Draws the opaque layers' depth writers into the scene depth attachment.
+    ///
+    /// The color attachments are those of the scene color pass, so layers can draw with the color
+    /// pass's shaders and every color write masked off; the pass leaves them unchanged.
+    /// `phase2` loads the first-phase depth and draws the GPU-culled layers' second phase;
+    /// otherwise the pass clears depth and draws every opaque layer (the first phase for layers
+    /// using GPU culling).
+    #[allow(clippy::too_many_arguments)]
+    fn encode_depth_prepass<W>(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        [aw, ah]: [u32; 2],
+        color_view: &wgpu::TextureView,
+        selection_id_view: Option<&wgpu::TextureView>,
+        phase2: bool,
+        layers: &[&mut dyn ViewportLayer<W>],
+        paint_ctx: &PaintCtx<'_, W>,
+    ) {
+        let label = if phase2 {
+            "iletki depth prepass phase2"
+        } else {
+            "iletki depth prepass"
+        };
+        let gpu_timer = crate::trace::pass(label);
+        // The first color pass clears color itself; the second phase keeps the first's color.
+        let (color_ops, id_ops) = if phase2 {
+            (
+                wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+                wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            )
+        } else {
+            (
+                wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(self.config.wgpu_clear_color()),
+                    store: wgpu::StoreOp::Discard,
+                },
+                wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Discard,
+                },
+            )
+        };
+        let attachment = |view, ops| {
+            Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: None,
+                ops,
+            })
+        };
+        let single = [attachment(color_view, color_ops)];
+        let mrt = selection_id_view.map(|id_view| [single[0].clone(), attachment(id_view, id_ops)]);
+        let color_attachments: &[Option<wgpu::RenderPassColorAttachment<'_>>] = match &mrt {
+            Some(pair) => pair,
+            None => &single,
+        };
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some(label),
+            color_attachments,
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: self.targets.depth_view(),
+                depth_ops: Some(wgpu::Operations {
+                    load: if phase2 {
+                        wgpu::LoadOp::Load
+                    } else {
+                        // Reversed-Z clear: 0.0 is far plane.
+                        wgpu::LoadOp::Clear(0.0)
+                    },
+                    store: wgpu::StoreOp::Store,
+                }),
+                // The first color pass clears stencil itself; the second phase keeps it.
+                stencil_ops: stencil_ops(
+                    self.targets.depth_format(),
+                    if phase2 {
+                        wgpu::LoadOp::Load
+                    } else {
+                        wgpu::LoadOp::Clear(0)
+                    },
+                    if phase2 {
+                        wgpu::StoreOp::Store
+                    } else {
+                        wgpu::StoreOp::Discard
+                    },
+                ),
+            }),
+            timestamp_writes: gpu_timer.as_ref().and_then(|timer| timer.writes()),
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        if let Some(timer) = &gpu_timer {
+            timer.begin_stats(&mut pass);
+        }
+        pass.set_viewport(0.0, 0.0, aw as f32, ah as f32, 0.0, 1.0);
+        pass.set_scissor_rect(0, 0, aw, ah);
+        pass.set_bind_group(0, self.camera_gpu.bind_group(), &[]);
+        for layer in under_layers_first(layers) {
+            if !layer.phases().contains(DrawPhase::Opaque) {
+                continue;
+            }
+            if !phase2 {
+                layer.paint_depth_prepass(&mut pass, paint_ctx);
+            } else if layer.uses_gpu_culling(self.id) {
+                layer.paint_depth_prepass_phase2(&mut pass, paint_ctx);
+            }
+        }
+        if let Some(timer) = &gpu_timer {
+            timer.end_stats(&mut pass);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn render_two_phase_scene<W>(
         &self,
@@ -1573,6 +1742,22 @@ impl ViewportHost {
                 layer.encode_gpu_cull_phase1(encoder, &cull_ctx);
             }
         }
+        // With a depth prepass each phase draws its depth first, then its color with `Equal`:
+        // both phases start from the same depth and color as in the single pass, and the Hi-Z
+        // pyramid sees the same first-phase depth. (Phase 2 culling reuses the first phase's
+        // indirect arguments, so the first phase's color must be drawn before it runs.)
+        let prepass = paint_ctx.depth_prepass();
+        if prepass {
+            self.encode_depth_prepass(
+                encoder,
+                [aw, ah],
+                color_view,
+                selection_id_view,
+                false,
+                layers,
+                paint_ctx,
+            );
+        }
         {
             let gpu_timer = crate::trace::pass(label_p1);
             let color_attachment = Some(wgpu::RenderPassColorAttachment {
@@ -1609,7 +1794,11 @@ impl ViewportHost {
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: self.targets.depth_view(),
                     depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(0.0),
+                        load: if prepass {
+                            wgpu::LoadOp::Load
+                        } else {
+                            wgpu::LoadOp::Clear(0.0)
+                        },
                         store: wgpu::StoreOp::Store,
                     }),
                     stencil_ops: stencil_ops(
@@ -1644,18 +1833,17 @@ impl ViewportHost {
         }
 
         hiz.encode(encoder);
-
-        for layer in layers.iter_mut() {
-            if layer.uses_gpu_culling(self.id) {
-                layer.encode_gpu_cull_phase2(
-                    encoder,
-                    hiz.full_view(),
-                    hiz.size(),
-                    hiz.mip_count(),
-                    hiz.generation(),
-                    &cull_ctx,
-                );
-            }
+        Self::encode_gpu_cull_phase2(encoder, hiz, layers, &cull_ctx, self.id);
+        if prepass {
+            self.encode_depth_prepass(
+                encoder,
+                [aw, ah],
+                color_view,
+                selection_id_view,
+                true,
+                layers,
+                paint_ctx,
+            );
         }
 
         {
@@ -1750,6 +1938,27 @@ impl ViewportHost {
         }
     }
 
+    fn encode_gpu_cull_phase2<W>(
+        encoder: &mut wgpu::CommandEncoder,
+        hiz: &HiZPyramid,
+        layers: &mut [&mut dyn ViewportLayer<W>],
+        cull_ctx: &GpuCullCtx<'_, W>,
+        viewport_id: ViewportId,
+    ) {
+        for layer in layers.iter_mut() {
+            if layer.uses_gpu_culling(viewport_id) {
+                layer.encode_gpu_cull_phase2(
+                    encoder,
+                    hiz.full_view(),
+                    hiz.size(),
+                    hiz.mip_count(),
+                    hiz.generation(),
+                    cull_ctx,
+                );
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn render_static_cache<W>(
         &self,
@@ -1810,6 +2019,18 @@ impl ViewportHost {
             } else {
                 resolved_color_store(resolve_target)
             };
+            let prepass = paint_ctx.depth_prepass();
+            if prepass {
+                self.encode_depth_prepass(
+                    encoder,
+                    [aw, ah],
+                    color_view,
+                    selection_id_view,
+                    false,
+                    layers,
+                    paint_ctx,
+                );
+            }
             let gpu_timer = crate::trace::pass("iletki static scene");
             let color_attachment = Some(wgpu::RenderPassColorAttachment {
                 view: color_view,
@@ -1846,7 +2067,11 @@ impl ViewportHost {
                     view: self.targets.depth_view(),
                     depth_ops: Some(wgpu::Operations {
                         // Reversed-Z clear: 0.0 is far plane.
-                        load: wgpu::LoadOp::Clear(0.0),
+                        load: if prepass {
+                            wgpu::LoadOp::Load
+                        } else {
+                            wgpu::LoadOp::Clear(0.0)
+                        },
                         store: if plan.keep_depth_after_primary() {
                             wgpu::StoreOp::Store
                         } else {
@@ -2152,6 +2377,18 @@ impl ViewportHost {
             } else {
                 final_store
             };
+            let prepass = scene_paint_ctx.depth_prepass();
+            if prepass {
+                self.encode_depth_prepass(
+                    encoder,
+                    [aw, ah],
+                    color_view,
+                    selection_id_view,
+                    false,
+                    layers,
+                    scene_paint_ctx,
+                );
+            }
             let gpu_timer = crate::trace::pass("iletki continuous scene");
             let color_attachment = Some(wgpu::RenderPassColorAttachment {
                 view: color_view,
@@ -2187,7 +2424,11 @@ impl ViewportHost {
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: self.targets.depth_view(),
                     depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(0.0),
+                        load: if prepass {
+                            wgpu::LoadOp::Load
+                        } else {
+                            wgpu::LoadOp::Clear(0.0)
+                        },
                         store: if plan.keep_depth_after_primary() {
                             wgpu::StoreOp::Store
                         } else {
@@ -2513,6 +2754,7 @@ impl ViewportHost {
             let _profile = crate::trace::scope("pick.draw_encode");
             let paint_ctx = PaintCtx {
                 selection_id_attachment: false,
+                depth_prepass: false,
                 viewport_id: self.id,
                 camera: &self.camera,
                 camera_bind_group: self.camera_gpu.bind_group(),

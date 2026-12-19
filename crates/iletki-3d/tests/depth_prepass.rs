@@ -1,0 +1,663 @@
+//! Headless GPU tests for `ViewportHost::set_depth_prepass`: with or without a depth prepass, a
+//! frame renders the same color, depth samples, selection preview and picks, including exact
+//! depth ties, mixed layers, materials, translucency, camera motion and GPU culling.
+
+#![cfg(not(target_arch = "wasm32"))]
+// Test helpers outside `#[test]` functions may panic on setup failure.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)]
+
+use iletki_3d::{
+    EdgeStyle, Grid3DConfig, HiddenEdgeStyle, InfiniteGrid3DLayer, Material3D, Mesh3D,
+    Scene3DLayer, TransparencyMode,
+};
+use iletki_core::{Camera, DrawPhase, DrawPhaseMask, PickId, Plane, Vec3, ViewportMode};
+use iletki_wgpu::{
+    DepthPrepass, DrawOrder, PaintCtx, PassHookCtx, PassHookMask, PassHookStage, PrepareCtx,
+    RgbaImage, ViewportConfig, ViewportHost, ViewportLayer, wgpu,
+};
+mod support;
+
+const ORIGIN: Vec3 = Vec3::new(661_858.0, 4_491_159.0, 120.0);
+const PX: u32 = 96;
+
+fn device_with(extra: wgpu::Features) -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
+    let adapter = support::adapter(wgpu::PowerPreference::LowPower)?;
+    let wanted = wgpu::Features::DEPTH32FLOAT_STENCIL8 | wgpu::Features::CLIP_DISTANCES | extra;
+    let (device, queue) = support::device(
+        &adapter,
+        &wgpu::DeviceDescriptor {
+            label: Some("iletki-3d depth prepass test device"),
+            required_features: adapter.features() & wanted,
+            ..wgpu::DeviceDescriptor::default()
+        },
+    );
+    Some((adapter, device, queue))
+}
+
+/// Copies every depth sample of the scene into a readback buffer after the scene resolves.
+#[derive(Default)]
+struct DepthProbe {
+    pipeline: Option<([u32; 3], wgpu::BindGroupLayout, wgpu::ComputePipeline)>,
+    readback: Option<(wgpu::Buffer, wgpu::Buffer)>,
+}
+
+impl DepthProbe {
+    /// The depth bits of every sample, row by row.
+    fn read(&self, device: &wgpu::Device) -> Vec<u32> {
+        let (_, readback) = self.readback.as_ref().expect("depth probe ran");
+        let slice = readback.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |result| result.unwrap());
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let bits = slice
+            .get_mapped_range()
+            .unwrap()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| u32::from_le_bytes(*b))
+            .collect();
+        readback.unmap();
+        bits
+    }
+}
+
+impl<W> ViewportLayer<W> for DepthProbe {
+    fn id(&self) -> u16 {
+        999
+    }
+
+    fn phases(&self) -> DrawPhaseMask {
+        DrawPhaseMask::NONE
+    }
+
+    fn prepare(&mut self, _ctx: &mut PrepareCtx<'_, W>) -> bool {
+        false
+    }
+
+    fn pass_hooks(&self, _viewport_id: iletki_core::ViewportId) -> PassHookMask {
+        PassHookMask::POST_SCENE_RESOLVED
+    }
+
+    fn encode_pass_hook(
+        &mut self,
+        stage: PassHookStage,
+        encoder: &mut wgpu::CommandEncoder,
+        ctx: &PassHookCtx<'_, W>,
+    ) {
+        if stage != PassHookStage::PostSceneResolved {
+            return;
+        }
+        let depth = ctx.depth_sample_view.expect("sampleable scene depth");
+        let [w, h] = ctx.active_px;
+        let samples = ctx.msaa_samples;
+        let key = [w, h, samples];
+        if self.pipeline.as_ref().is_none_or(|(k, _, _)| *k != key) {
+            let multisampled = samples > 1;
+            let texture = if multisampled {
+                "texture_depth_multisampled_2d"
+            } else {
+                "texture_depth_2d"
+            };
+            // `textureLoad`'s last argument is the sample index (multisampled) or mip level 0.
+            let source = format!(
+                "@group(0) @binding(0) var depth: {texture};
+                 @group(0) @binding(1) var<storage, read_write> out: array<u32>;
+                 @compute @workgroup_size(8, 8)
+                 fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
+                     if (id.x >= {w}u || id.y >= {h}u) {{ return; }}
+                     for (var s = 0u; s < {samples}u; s++) {{
+                         let index = (id.y * {w}u + id.x) * {samples}u + s;
+                         let sample = select(0, i32(s), {multisampled});
+                         out[index] = bitcast<u32>(textureLoad(depth, vec2<i32>(id.xy), sample));
+                     }}
+                 }}"
+            );
+            let module = ctx
+                .device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("depth probe"),
+                    source: wgpu::ShaderSource::Wgsl(source.into()),
+                });
+            let layout = ctx
+                .device
+                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("depth probe"),
+                    entries: &[
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 0,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Depth,
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                                multisampled,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 1,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Storage { read_only: false },
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: None,
+                        },
+                    ],
+                });
+            let pipeline_layout =
+                ctx.device
+                    .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                        label: Some("depth probe"),
+                        bind_group_layouts: &[Some(&layout)],
+                        immediate_size: 0,
+                    });
+            let pipeline = ctx
+                .device
+                .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("depth probe"),
+                    layout: Some(&pipeline_layout),
+                    module: &module,
+                    entry_point: Some("main"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    cache: None,
+                });
+            let size = u64::from(w * h * samples * 4);
+            let buffer = |usage, label| {
+                ctx.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(label),
+                    size,
+                    usage,
+                    mapped_at_creation: false,
+                })
+            };
+            self.readback = Some((
+                buffer(
+                    wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                    "depth probe samples",
+                ),
+                buffer(
+                    wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    "depth probe readback",
+                ),
+            ));
+            self.pipeline = Some((key, layout, pipeline));
+        }
+        let (Some((_, layout, pipeline)), Some((samples_buf, readback))) =
+            (&self.pipeline, &self.readback)
+        else {
+            return;
+        };
+        let bind_group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("depth probe"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(depth),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: samples_buf.as_entire_binding(),
+                },
+            ],
+        });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+        }
+        encoder.copy_buffer_to_buffer(samples_buf, 0, readback, 0, samples_buf.size());
+    }
+
+    fn paint(&self, _phase: DrawPhase, _pass: &mut wgpu::RenderPass<'_>, _ctx: &PaintCtx<'_, W>) {}
+}
+
+/// Everything a frame shows to the user or the application.
+#[derive(Debug, PartialEq)]
+struct Frame {
+    color: Vec<u8>,
+    depth: Vec<u32>,
+    preview: Option<Vec<u32>>,
+    picks: Vec<Vec<u64>>,
+}
+
+#[derive(Clone, Copy)]
+struct Setup {
+    mode: ViewportMode,
+    msaa: u32,
+}
+
+const SETUPS: [Setup; 4] = [
+    Setup {
+        mode: ViewportMode::OnDemand,
+        msaa: 4,
+    },
+    Setup {
+        mode: ViewportMode::Continuous,
+        msaa: 4,
+    },
+    Setup {
+        mode: ViewportMode::OnDemand,
+        msaa: 1,
+    },
+    Setup {
+        mode: ViewportMode::Continuous,
+        msaa: 1,
+    },
+];
+
+fn camera(eye: Vec3, target: Vec3) -> Camera {
+    Camera::perspective_3d(
+        ORIGIN + eye,
+        ORIGIN + target,
+        Vec3::Z,
+        50.0_f64.to_radians(),
+        0.05,
+    )
+}
+
+/// Poses around the models, so a moving camera crosses every depth relation.
+fn poses() -> Vec<Camera> {
+    vec![
+        camera(Vec3::new(0.0, -0.01, 12.0), Vec3::ZERO),
+        camera(Vec3::new(7.0, -6.0, 5.0), Vec3::new(0.0, 0.0, -0.5)),
+        camera(Vec3::new(-6.5, 3.0, 2.0), Vec3::new(0.3, 0.0, 0.0)),
+        camera(Vec3::new(0.5, 8.0, -3.0), Vec3::new(0.0, 0.0, -1.0)),
+    ]
+}
+
+fn render(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    host: &mut ViewportHost,
+    layers: &mut [&mut dyn ViewportLayer<()>],
+) {
+    for _ in 0..3 {
+        let mut enc = device.create_command_encoder(&Default::default());
+        host.render_to_texture(device, queue, &mut enc, &(), layers);
+        queue.submit([enc.finish()]);
+    }
+}
+
+/// Renders every pose with `prepass` and returns the frames and whether the prepass ran.
+fn capture(
+    adapter: &wgpu::Adapter,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    setup: Setup,
+    prepass: DepthPrepass,
+    clip: Option<Plane>,
+    layers: &mut [&mut dyn ViewportLayer<()>],
+) -> (Vec<Frame>, bool, bool) {
+    let mut host = ViewportHost::new_with_adapter(
+        device,
+        adapter,
+        ViewportConfig {
+            initial_px: [PX, PX],
+            msaa_samples: setup.msaa,
+            mode: setup.mode,
+            upload_budget: iletki_core::UploadBudget::UNLIMITED,
+            ..ViewportConfig::default()
+        },
+    )
+    .unwrap();
+    host.set_depth_prepass(prepass);
+    let mut frames = Vec::new();
+    let mut active = true;
+    let mut gpu_cull = true;
+    for pose in poses() {
+        *host.camera_mut() = pose;
+        if let Some(plane) = clip {
+            host.camera_mut().set_clip_planes(&[plane]);
+        }
+        render(device, queue, &mut host, layers);
+        active &= host.depth_prepass_active();
+        gpu_cull &= layers.iter().any(|l| l.uses_gpu_culling(host.id()));
+        let color: RgbaImage = host.readback_rgba_blocking(device, queue).unwrap();
+
+        let preview = host.supports_color_frame_selection(device).then(|| {
+            host.set_color_frame_selection_rect(Some([PX / 4, PX / 4, PX / 2, PX / 2]));
+            let mut enc = device.create_command_encoder(&Default::default());
+            host.render_to_texture(device, queue, &mut enc, &(), layers);
+            queue.submit([enc.finish()]);
+            active &= host.depth_prepass_active();
+            let mut pending = host.take_color_frame_selection_preview(device).unwrap();
+            let slots = support::wait(std::future::poll_fn(|_| pending.try_read())).unwrap();
+            host.set_color_frame_selection_rect(None);
+            slots
+        });
+
+        let picks = [
+            [PX / 2, PX / 2, 1, 1],
+            [PX / 3, PX / 2, 9, 5],
+            [0, 0, PX, PX],
+        ]
+        .into_iter()
+        .map(|rect| {
+            let mut ids: Vec<u64> = host
+                .pick_rect_blocking(device, queue, &(), layers, rect)
+                .unwrap()
+                .iter()
+                .map(|hit| hit.id.to_u64())
+                .collect();
+            ids.sort_unstable();
+            ids
+        })
+        .collect();
+
+        let mut probe = DepthProbe::default();
+        let mut probed: Vec<&mut dyn ViewportLayer<()>> = Vec::new();
+        for layer in layers.iter_mut() {
+            probed.push(&mut **layer);
+        }
+        probed.push(&mut probe);
+        host.mark_dirty(iletki_core::DirtyFlags::STATIC_SCENE);
+        render(device, queue, &mut host, &mut probed);
+        active &= host.depth_prepass_active();
+        let depth = probe.read(device);
+
+        frames.push(Frame {
+            color: color.pixels,
+            depth,
+            preview,
+            picks,
+        });
+    }
+    (frames, active, gpu_cull)
+}
+
+/// Asserts that `On` and `Auto` render exactly what `Off` renders, and whether `On` used the
+/// prepass on every frame.
+fn assert_exact(
+    case: &str,
+    extra: wgpu::Features,
+    expect_prepass: bool,
+    expect_gpu_cull: bool,
+    clip: Option<Plane>,
+    make: &dyn Fn() -> Vec<Box<dyn ViewportLayer<()>>>,
+) {
+    let Some((adapter, device, queue)) = device_with(extra) else {
+        return;
+    };
+    for setup in SETUPS {
+        let run = |prepass| {
+            let mut owned = make();
+            let mut layers: Vec<&mut dyn ViewportLayer<()>> =
+                owned.iter_mut().map(|l| &mut **l as _).collect();
+            capture(&adapter, &device, &queue, setup, prepass, clip, &mut layers)
+        };
+        let (off, off_active, off_cull) = run(DepthPrepass::Off);
+        let (auto, auto_active, _) = run(DepthPrepass::Auto);
+        let (on, on_active, on_cull) = run(DepthPrepass::On);
+        let label = format!("{case} {:?} msaa={}", setup.mode, setup.msaa);
+        assert_eq!(
+            (off_cull, on_cull),
+            (expect_gpu_cull, expect_gpu_cull),
+            "{label}: GPU culling"
+        );
+        assert!(
+            !off_active && !auto_active,
+            "{label}: Off and Auto draw a single pass"
+        );
+        assert_eq!(on_active, expect_prepass, "{label}: prepass active");
+        assert!(
+            off.iter().any(|f| f
+                .color
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|p| p[..] != off[0].color[..4])),
+            "{label}: the scene is visible"
+        );
+        for (pose, ((off, auto), on)) in off.iter().zip(&auto).zip(&on).enumerate() {
+            for (name, other) in [("Auto", auto), ("On", on)] {
+                let color_px = off
+                    .color
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(other.color.as_chunks::<4>().0)
+                    .filter(|(a, b)| a != b)
+                    .count();
+                assert_eq!(
+                    color_px, 0,
+                    "{label} pose {pose}: {name} color pixels differ"
+                );
+                let depth_samples = off
+                    .depth
+                    .iter()
+                    .zip(&other.depth)
+                    .filter(|(a, b)| a != b)
+                    .count();
+                assert_eq!(
+                    depth_samples, 0,
+                    "{label} pose {pose}: {name} depth samples differ"
+                );
+                assert_eq!(
+                    off.preview, other.preview,
+                    "{label} pose {pose}: {name} preview"
+                );
+                assert_eq!(off.picks, other.picks, "{label} pose {pose}: {name} picks");
+            }
+        }
+    }
+}
+
+fn quad(m: &mut Mesh3D, z: f64, half: f64, color: [u8; 4], pick: PickId) {
+    let v = |x: f64, y: f64| Vec3::new(x, y, z);
+    m.push_triangle(v(-half, -half), v(half, -half), v(half, half), color, pick);
+    m.push_triangle(v(-half, -half), v(half, half), v(-half, half), color, pick);
+}
+
+/// Boxes, coplanar quads and coincident boxes in several chunks: many exact depth ties.
+fn tie_layer(id: u16, shift: f64, edges: bool) -> Scene3DLayer {
+    let mut layer = Scene3DLayer::new(id);
+    let colors = [
+        [220, 60, 40, 255],
+        [40, 180, 90, 255],
+        [50, 90, 230, 255],
+        [230, 200, 40, 255],
+    ];
+    for (i, color) in colors.into_iter().enumerate() {
+        let i = i as u32;
+        let mut m = Mesh3D::at_origin(ORIGIN + Vec3::new(shift, 0.0, 0.0));
+        // The same box in every chunk: every face ties with the other chunks' faces.
+        m.push_box(
+            Vec3::new(-1.2, -1.2, -1.5),
+            Vec3::new(1.2, 1.2, 0.0),
+            color,
+            PickId::new(id, 10 + i, 0),
+            edges,
+        );
+        m.set_closed_solid(i.is_multiple_of(2));
+        // Coplanar quads on top of the box and at the floor, overlapping each other.
+        quad(
+            &mut m,
+            0.0,
+            1.6 - f64::from(i) * 0.3,
+            color,
+            PickId::new(id, 20 + i, 0),
+        );
+        quad(&mut m, -2.0, 3.0, color, PickId::new(id, 30 + i, 0));
+        layer.insert(m);
+    }
+    let mut far = Mesh3D::at_origin(ORIGIN + Vec3::new(shift, 0.5, 0.0));
+    far.push_box(
+        Vec3::new(-0.6, -0.6, -3.0),
+        Vec3::new(0.6, 0.6, 1.2),
+        [140, 60, 200, 255],
+        PickId::new(id, 40, 0),
+        edges,
+    );
+    layer.insert(far);
+    layer
+}
+
+#[test]
+fn exact_depth_ties_render_the_same_with_and_without_prepass() {
+    assert_exact("ties", wgpu::Features::empty(), true, false, None, &|| {
+        vec![Box::new(tie_layer(1, 0.0, true))]
+    });
+}
+
+#[test]
+fn mixed_layers_render_the_same_with_and_without_prepass() {
+    // Two meshes layers that tie with each other, a grid and backface culling.
+    assert_exact("mixed", wgpu::Features::empty(), true, false, None, &|| {
+        let mut culled = tie_layer(2, 0.3, false);
+        culled.set_backface_culling(true);
+        vec![
+            Box::new(tie_layer(1, 0.0, true)),
+            Box::new(InfiniteGrid3DLayer::new(7, Grid3DConfig::default())),
+            Box::new(culled),
+        ]
+    });
+    // An `Under` layer has no prepass yet: the whole frame draws a single pass.
+    assert_exact(
+        "mixed under",
+        wgpu::Features::empty(),
+        false,
+        false,
+        None,
+        &|| {
+            let mut under = tie_layer(2, 0.3, false);
+            under.set_draw_order(DrawOrder::Under);
+            vec![Box::new(tie_layer(1, 0.0, true)), Box::new(under)]
+        },
+    );
+}
+
+#[test]
+fn materials_and_translucency_render_the_same_with_and_without_prepass() {
+    let translucent = |mode| {
+        let mut layer = tie_layer(1, 0.0, true);
+        let mut glass = Mesh3D::at_origin(ORIGIN);
+        glass.push_box(
+            Vec3::new(-2.0, -0.4, -1.0),
+            Vec3::new(2.0, 0.4, 0.8),
+            [90, 200, 230, 120],
+            PickId::new(1, 50, 0),
+            true,
+        );
+        layer.insert(glass);
+        layer.set_transparency_mode(mode);
+        layer
+    };
+    // Translucent chunks draw after opaque depth in both modes.
+    assert_exact(
+        "sorted alpha",
+        wgpu::Features::empty(),
+        true,
+        false,
+        None,
+        &|| vec![Box::new(translucent(TransparencyMode::SortedAlpha))],
+    );
+    assert_exact("oit", wgpu::Features::empty(), true, false, None, &|| {
+        vec![Box::new(translucent(TransparencyMode::Wboit))]
+    });
+    // Custom materials have no prepass yet.
+    assert_exact(
+        "materials",
+        wgpu::Features::empty(),
+        false,
+        false,
+        None,
+        &|| {
+            let mut layer = tie_layer(1, 0.0, true);
+            let mut m = Mesh3D::at_origin(ORIGIN);
+            m.push_box(
+                Vec3::new(-0.5, -2.0, -1.0),
+                Vec3::new(0.5, 2.0, 0.5),
+                [255, 255, 255, 255],
+                PickId::new(1, 60, 0),
+                true,
+            );
+            let chunk = layer.insert(m);
+            let material = layer.insert_material(Material3D {
+                base_color_factor: [0.9, 0.4, 0.1, 1.0],
+                roughness: 0.3,
+                metallic: 0.8,
+                ..Material3D::default()
+            });
+            layer.set_chunk_material(chunk, material);
+            vec![Box::new(layer)]
+        },
+    );
+}
+
+#[test]
+fn edge_styles_and_clip_planes_render_the_same_with_and_without_prepass() {
+    assert_exact(
+        "wide hidden edges",
+        wgpu::Features::empty(),
+        true,
+        false,
+        None,
+        &|| {
+            let mut layer = tie_layer(1, 0.0, true);
+            layer.set_edge_style(
+                EdgeStyle::new(2.5).hidden(Some(HiddenEdgeStyle::new([200, 200, 220, 140]))),
+            );
+            vec![Box::new(layer)]
+        },
+    );
+    // Clip planes discard fragments: no prepass yet.
+    let plane =
+        Plane::from_normal_point(Vec3::new(1.0, 0.2, 0.0), ORIGIN + Vec3::new(0.3, 0.0, 0.0));
+    assert_exact(
+        "clip planes",
+        wgpu::Features::empty(),
+        false,
+        false,
+        plane,
+        &|| vec![Box::new(tie_layer(1, 0.0, true))],
+    );
+}
+
+#[test]
+fn gpu_culled_scenes_render_the_same_with_and_without_prepass() {
+    let features = wgpu::Features::MULTI_DRAW_INDIRECT_COUNT;
+    // GPU culling needs indirect draw counts; other devices check the CPU-culled fallback.
+    let gpu_cull = support::adapter(wgpu::PowerPreference::LowPower)
+        .is_some_and(|adapter| adapter.features().contains(features));
+    assert_exact("gpu cull", features, true, gpu_cull, None, &|| {
+        // More packed boxes than the GPU culling threshold, many hidden behind a wall.
+        let mut layer = Scene3DLayer::new(1);
+        for i in 0..1_200u32 {
+            let mut m = Mesh3D::at_origin(
+                ORIGIN
+                    + Vec3::new(
+                        f64::from(i % 30) * 0.2 - 3.0,
+                        f64::from(i / 30) * 0.2 - 4.0,
+                        f64::from(i % 7) * -0.3,
+                    ),
+            );
+            m.push_box(
+                Vec3::new(-0.08, -0.08, -0.2),
+                Vec3::new(0.08, 0.08, 0.2),
+                [(i * 37 % 256) as u8, (i * 91 % 256) as u8, 160, 255],
+                PickId::new(1, i + 10, 0),
+                i.is_multiple_of(3),
+            );
+            m.set_closed_solid(true);
+            layer.insert(m);
+        }
+        let mut wall = Mesh3D::at_origin(ORIGIN);
+        quad(
+            &mut wall,
+            0.5,
+            1.5,
+            [230, 230, 230, 255],
+            PickId::new(1, 5, 0),
+        );
+        layer.insert(wall);
+        vec![Box::new(layer)]
+    });
+}

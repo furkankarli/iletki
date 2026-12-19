@@ -18,6 +18,18 @@
   interpolation, which GLSL ES lacks, so they failed to compile there since 0.2.0. A unit test
   now translates every point shader to GLSL ES 3.00 and 3.10.
 
+### Rendering
+
+- Add `ViewportHost::set_depth_prepass` with `DepthPrepass::{Auto, On, Off}`. `On` draws opaque
+  depth in a prepass, then shades each sample once with depth `Equal`; the image, depth, selection
+  preview and picks are the same as the single pass, depth ties included. Phase 1 covers
+  `Scene3DLayer` faces without clip planes, section caps, custom materials, styles or X-ray;
+  other frames, and `Auto` (the default), keep the single pass. The prepass helps where shading
+  dominates (a 1M-triangle mesh at 4x MSAA: 19.1 to 12.3 ms on a Radeon 680M) and costs time
+  where vertex work dominates (3.6 to 4.5 ms on an RTX 4050), so it stays opt-in.
+- `ViewportLayer` gains `depth_prepass_ready`, `paint_depth_prepass` and
+  `paint_depth_prepass_phase2`, with defaults that keep existing layers on the single pass.
+
 ## 0.2.1
 
 - Add `iletki-gpui` for GPUI 0.3.0 applications. The adapter delivers asynchronous BGRA

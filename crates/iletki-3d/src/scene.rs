@@ -35,6 +35,7 @@ use crate::section_cap::{
     compute_visible_cap_planes, plane_crosses_bounds,
 };
 use crate::shading::ScenePipelines;
+use crate::shading::depth_prepass::Role as DepthRole;
 use crate::silhouette::{SilhouetteConfig, Silhouettes};
 use crate::storage_batch::{
     self, ChunkGpuExtra, ChunkTransformTable, RepeatedPickPipelines, StorageDraws,
@@ -627,6 +628,10 @@ pub struct Scene3DLayer {
     style_pipelines: Option<StylePipelines>,
     oit_pipelines: Option<OitPipelines>,
     sorted_alpha_pipelines: Option<ScenePipelines>,
+    /// Depth-only and depth-`Equal` siblings of the active pipelines for a depth prepass.
+    depth_prepass_pipelines: Option<DepthPrepassPipelines>,
+    /// Viewports whose last frame preparation supports a depth prepass.
+    depth_prepass_views: Vec<ViewportId>,
     shared_oit_draws: StorageDraws,
     shared_oit_direct: Vec<usize>,
     shared_oit_rev: u64,
@@ -754,6 +759,14 @@ pub struct Scene3DLayer {
     uploaded_preprocess_us: usize,
 }
 
+/// Depth prepass siblings of the active [`ScenePipelines`] ([`iletki_wgpu::DepthPrepass`]).
+struct DepthPrepassPipelines {
+    /// `active_pipelines_id` of the pipelines these siblings mirror.
+    source_id: u64,
+    depth_only: ScenePipelines,
+    equal: ScenePipelines,
+}
+
 impl std::fmt::Debug for Scene3DLayer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Scene3DLayer")
@@ -784,6 +797,8 @@ impl Scene3DLayer {
             style_pipelines: None,
             oit_pipelines: None,
             sorted_alpha_pipelines: None,
+            depth_prepass_pipelines: None,
+            depth_prepass_views: Vec::new(),
             shared_oit_draws: StorageDraws::default(),
             shared_oit_direct: Vec::new(),
             shared_oit_rev: 0,
@@ -3481,6 +3496,27 @@ impl Scene3DLayer {
                 .map(|entry| &entry.pipelines)
                 .or(self.pipelines.as_ref())
         }
+    }
+
+    /// Returns the pipelines `view` draws with in `role`: the depth prepass siblings exist only
+    /// for the active pipelines, prepared by a frame that supports the prepass.
+    fn depth_pipelines_for_view(
+        &self,
+        view: &ViewObjects,
+        role: DepthRole,
+    ) -> Option<&ScenePipelines> {
+        if role == DepthRole::Shaded {
+            return self.pipelines_for_view(view);
+        }
+        let set = self
+            .depth_prepass_pipelines
+            .as_ref()
+            .filter(|set| set.source_id == view.pipelines_id)?;
+        Some(if role == DepthRole::DepthOnly {
+            &set.depth_only
+        } else {
+            &set.equal
+        })
     }
 
     #[inline]
@@ -6358,6 +6394,10 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
 
     fn prepare(&mut self, ctx: &mut PrepareCtx<'_, W>) -> bool {
         self.prune_closed_viewports();
+        if ctx.picking_rect_px().is_none() {
+            let viewport_id = ctx.viewport_id;
+            self.depth_prepass_views.retain(|id| *id != viewport_id);
+        }
         self.ensure_pipelines(ctx);
         if self.clip_exempt_chunks > 0
             && !ctx.camera.clip_planes().is_empty()
@@ -7720,6 +7760,19 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
         let draws_edges = self.draws_edges();
         let wide_visible_ready = self.wide_visible_ready();
         let defer_edges_post_opaque = self.defer_edges_to_post_opaque();
+        // Phase 1 of the depth prepass covers opaque faces without clipping, materials or styles.
+        let prepass_wanted = picking.is_none()
+            && ctx.depth_prepass_requested()
+            && self.draw_order == DrawOrder::Normal
+            && !uses_style
+            && !is_xray
+            && ctx.camera.clip_planes().is_empty()
+            && !self.section_caps.enabled
+            && !has_custom_materials
+            && (skip_translucent_opaque || !self.has_translucent_faces)
+            && self.pipelines.as_ref().is_some_and(|p| p.depth_write);
+        let active_pipelines_id = self.active_pipelines_id;
+        let mut prepass_ready = false;
         if let Some(pipelines) = self.pipelines.as_mut() {
             let has_clip_planes = !ctx.camera.clip_planes().is_empty();
             let is_picking = picking.is_some();
@@ -7831,12 +7884,53 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
             #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
             let _profile = iletki_wgpu::profiling::scope("scene.pipelines");
             pipelines.ensure_for_demand(ctx, demand);
-            if !is_picking && defer_edges_post_opaque && use_select && need_color_edges {
-                let mut plain_edge_demand = demand;
-                plain_edge_demand.use_select = false;
-                plain_edge_demand.need_color_faces = false;
+            let plain_edge_demand =
+                (!is_picking && defer_edges_post_opaque && use_select && need_color_edges)
+                    .then_some(crate::shading::PipelineDemand {
+                        use_select: false,
+                        need_color_faces: false,
+                        ..demand
+                    });
+            if let Some(plain_edge_demand) = plain_edge_demand {
                 pipelines.ensure_for_demand(ctx, plain_edge_demand);
             }
+            if prepass_wanted {
+                #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+                let _profile = iletki_wgpu::profiling::scope("scene.depth_prepass_pipelines");
+                let set = match &mut self.depth_prepass_pipelines {
+                    Some(set) if set.source_id == active_pipelines_id => set,
+                    slot => slot.insert(DepthPrepassPipelines {
+                        source_id: active_pipelines_id,
+                        depth_only: pipelines
+                            .new_depth_prepass_sharing_layouts(DepthRole::DepthOnly),
+                        equal: pipelines.new_depth_prepass_sharing_layouts(DepthRole::Equal),
+                    }),
+                };
+                let no_masks = crate::shading::PipelineDemand {
+                    has_selection: false,
+                    ..demand
+                };
+                set.equal.ensure_for_demand(ctx, no_masks);
+                if let Some(plain_edge_demand) = plain_edge_demand {
+                    set.equal.ensure_for_demand(ctx, plain_edge_demand);
+                }
+                set.depth_only.ensure_for_demand(
+                    ctx,
+                    crate::shading::PipelineDemand {
+                        need_color_edges: false,
+                        need_direct_edges: false,
+                        need_packed_edges: false,
+                        need_storage_edges: false,
+                        need_repeated_edges: false,
+                        ..no_masks
+                    },
+                );
+                prepass_ready = true;
+            }
+        }
+        // Later early returns keep this frame's answer.
+        if prepass_ready {
+            self.depth_prepass_views.push(ctx.viewport_id);
         }
         if use_storage {
             self.transform_table.sync(ctx.device, ctx.queue);
@@ -8570,7 +8664,8 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                         bundle_edges,
                         skip_translucent_opaque,
                         is_xray,
-                        uses_style,
+                        // A depth prepass paints without the bundle (recorded for single pass).
+                        uses_style || prepass_ready,
                         self.globals.as_ref().map(SceneGlobalsGpu::bind_group),
                     );
                     #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
@@ -9794,6 +9889,51 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
         pass: &mut wgpu::RenderPass<'_>,
         ctx: &PaintCtx<'_, W>,
     ) {
+        let role = if ctx.depth_prepass() {
+            DepthRole::Equal
+        } else {
+            DepthRole::Shaded
+        };
+        self.paint_phase2_layer(phase, pass, ctx, role);
+    }
+
+    fn paint(&self, phase: DrawPhase, pass: &mut wgpu::RenderPass<'_>, ctx: &PaintCtx<'_, W>) {
+        let role = if ctx.depth_prepass() {
+            DepthRole::Equal
+        } else {
+            DepthRole::Shaded
+        };
+        self.paint_layer(phase, pass, ctx, role);
+    }
+
+    fn depth_prepass_ready(&self, viewport_id: ViewportId) -> bool {
+        self.depth_prepass_views.contains(&viewport_id)
+            && self.views.iter().any(|view| {
+                view.id == viewport_id
+                    && !view.picking
+                    && self
+                        .depth_pipelines_for_view(view, DepthRole::Equal)
+                        .is_some()
+            })
+    }
+
+    fn paint_depth_prepass(&self, pass: &mut wgpu::RenderPass<'_>, ctx: &PaintCtx<'_, W>) {
+        self.paint_layer(DrawPhase::Opaque, pass, ctx, DepthRole::DepthOnly);
+    }
+
+    fn paint_depth_prepass_phase2(&self, pass: &mut wgpu::RenderPass<'_>, ctx: &PaintCtx<'_, W>) {
+        self.paint_phase2_layer(DrawPhase::Opaque, pass, ctx, DepthRole::DepthOnly);
+    }
+}
+
+impl Scene3DLayer {
+    fn paint_phase2_layer<W>(
+        &self,
+        phase: DrawPhase,
+        pass: &mut wgpu::RenderPass<'_>,
+        ctx: &PaintCtx<'_, W>,
+        role: DepthRole,
+    ) {
         if phase != DrawPhase::Opaque {
             return;
         }
@@ -9807,7 +9947,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
         else {
             return;
         };
-        let Some(p) = self.pipelines_for_view(view) else {
+        let Some(p) = self.depth_pipelines_for_view(view, role) else {
             return;
         };
         if let Some(globals_bg) = self.view_globals_bg(view) {
@@ -9903,7 +10043,9 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
             repeated_slots: None,
             cull: None,
         };
-        if self.defer_edges_to_post_opaque() && self.wide_edges_ready() {
+        if role == DepthRole::DepthOnly
+            || (self.defer_edges_to_post_opaque() && self.wide_edges_ready())
+        {
             gpu_scene.paint_phase2(pass, gpu_view, storage_bg, &face_pipelines, None);
             return;
         }
@@ -10051,7 +10193,13 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
         );
     }
 
-    fn paint(&self, phase: DrawPhase, pass: &mut wgpu::RenderPass<'_>, ctx: &PaintCtx<'_, W>) {
+    fn paint_layer<W>(
+        &self,
+        phase: DrawPhase,
+        pass: &mut wgpu::RenderPass<'_>,
+        ctx: &PaintCtx<'_, W>,
+        role: DepthRole,
+    ) {
         if phase == DrawPhase::Transparent {
             if self.ground_shadow_active() {
                 crate::trace::in_pass(pass, "iletki-3d ground shadow quad", |pass| {
@@ -10076,9 +10224,15 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
         }) else {
             return;
         };
-        let Some(p) = self.pipelines_for_view(view) else {
+        let role = if phase == DrawPhase::Opaque {
+            role
+        } else {
+            DepthRole::Shaded
+        };
+        let Some(p) = self.depth_pipelines_for_view(view, role) else {
             return;
         };
+        let depth_only = role == DepthRole::DepthOnly;
         if let Some(globals_bg) = self.view_globals_bg(view) {
             pass.set_bind_group(3, globals_bg, &[]);
         }
@@ -10372,6 +10526,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                     return;
                 }
                 if !is_xray
+                    && role == DepthRole::Shaded
                     && let Some((bundle_key, bundle)) = &view.opaque_bundle
                     && bundle_key.geometry_rev == self.geometry_revision
                     && bundle_key.pipelines_gen == view.pipelines_id
@@ -10470,7 +10625,8 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                 ) in passes
                 {
                     if edges
-                        && (!view.has_edges
+                        && (depth_only
+                            || !view.has_edges
                             || !draws_edges
                             || (self.defer_edges_to_post_opaque() && self.wide_edges_ready()))
                     {
@@ -10647,7 +10803,8 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                     }
                 }
                 // Inline hidden edges (only when not deferred to the PostOpaque Max-coverage mask).
-                if !self.defer_edges_to_post_opaque()
+                if !depth_only
+                    && !self.defer_edges_to_post_opaque()
                     && draws_edges
                     && view.has_edges
                     && self.hidden_edges_active()

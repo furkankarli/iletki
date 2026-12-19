@@ -36,8 +36,8 @@ pub use environment::{EnvironmentPreset, STUDIO_IBL_WGSL, TONEMAP_WGSL, ToneMap}
 pub use error::ViewportError;
 pub use host::{FrameOutput, FrameStats, PassTargetDesc, PendingPick, RgbaImage, ViewportHost};
 pub use layer::{
-    DrawOrder, GpuCullCtx, LayerRevision, PaintCtx, PassHookCtx, PassHookMask, PassHookStage,
-    PrepareCtx, UploadTracker, ViewportLayer, ViewportLifetime,
+    DepthPrepass, DrawOrder, GpuCullCtx, LayerRevision, PaintCtx, PassHookCtx, PassHookMask,
+    PassHookStage, PrepareCtx, UploadTracker, ViewportLayer, ViewportLifetime,
 };
 pub use outline::OUTLINE_MASK_FORMAT;
 pub use plugin::{LayerPlugin, SpatialLayerPlugin, Viewport, ViewportBuilder, ViewportPlugin};
