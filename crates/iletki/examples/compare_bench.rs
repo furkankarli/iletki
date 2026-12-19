@@ -482,8 +482,13 @@ mod native {
         let img = host.readback_rgba_blocking(&gpu.device, &gpu.queue)?;
         let shot = format!("{}.ppm", job.str("shot")?);
         write_ppm(&shot, img.width, img.height, &img.pixels)?;
+        // Live GPU allocations, where the backend reports them (Vulkan, DX12).
+        let gpu_mb = gpu
+            .device
+            .generate_allocator_report()
+            .map_or(-1.0, |r| r.total_allocated_bytes as f64 / (1024.0 * 1024.0));
         println!(
-            "[iletki {}] ttfp={ttfp:.1}ms load={load_ms:.1}ms cpu_avg={:.3}ms prepass={} shot={shot}",
+            "[iletki {}] ttfp={ttfp:.1}ms load={load_ms:.1}ms cpu_avg={:.3}ms prepass={} gpu_alloc={gpu_mb:.1}MB shot={shot}",
             job.str("scenario")?,
             cpu_total / frames.max(1) as f64,
             host.depth_prepass_active()
