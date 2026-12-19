@@ -230,19 +230,8 @@ impl Pipelines {
             ..Default::default()
         });
 
-        let raw_wgsl = include_str!("shaders/points3d.wgsl");
         let is_gl = ctx.device.adapter_info().backend == wgpu::Backend::Gl;
-        let flat_first_def = if is_gl {
-            "const ILETKI_FLAT_FIRST: bool = false;"
-        } else {
-            "const ILETKI_FLAT_FIRST: bool = true;"
-        };
-        let adapted = if is_gl {
-            raw_wgsl.replace("@interpolate(flat)", "@interpolate(flat, either)")
-        } else {
-            raw_wgsl.to_owned()
-        };
-        let full_src = format!("{CAMERA_WGSL}\n{flat_first_def}\n{adapted}");
+        let full_src = point_shader_source(is_gl);
         let color_shader = ctx
             .device
             .create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1805,6 +1794,25 @@ impl<W> ViewportPlugin<W> for PointCloudPlugin {
     }
 }
 
+/// The point shader source for one backend.
+///
+/// OpenGL ES and WebGL2 differ from the other backends in two ways:
+/// - Their provoking vertex is the last one, so flat inputs use `either` and the shader writes flat
+///   values on every vertex (`ILETKI_FLAT_FIRST == false`).
+/// - GLSL ES has no `noperspective` qualifier, so `linear` becomes `perspective`. Every splat corner
+///   carries its center's clip `w`, which makes both interpolations the same.
+fn point_shader_source(is_gl: bool) -> String {
+    let raw = include_str!("shaders/points3d.wgsl");
+    if is_gl {
+        let adapted = raw
+            .replace("@interpolate(flat)", "@interpolate(flat, either)")
+            .replace("@interpolate(linear)", "@interpolate(perspective)");
+        format!("{CAMERA_WGSL}\nconst ILETKI_FLAT_FIRST: bool = false;\n{adapted}")
+    } else {
+        format!("{CAMERA_WGSL}\nconst ILETKI_FLAT_FIRST: bool = true;\n{raw}")
+    }
+}
+
 #[cfg(test)]
 #[path = "../tests/support/mod.rs"]
 mod test_gpu;
@@ -1815,6 +1823,76 @@ mod tests {
     use super::*;
     use iletki_core::{PickId, Plane, UploadBudget};
     use iletki_wgpu::{ViewportConfig, ViewportHost};
+
+    /// Translates every entry point the way the wgpu OpenGL ES backend does (GLSL ES 3.00 for
+    /// WebGL2, 3.10 for native GLES), so shader features GLSL ES lacks fail here, without a GL
+    /// context.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn gl_point_shaders_translate_to_glsl_es() {
+        use wgpu::naga;
+        use wgpu::naga::back::glsl;
+
+        let src = point_shader_source(true);
+        let module = naga::front::wgsl::parse_str(&src).expect("GL point shader parses");
+        let info = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            // wgpu's GL backend always reports `SHADER_F16_IN_F32` (`pack2x16float`).
+            naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32,
+        )
+        .validate(&module)
+        .expect("GL point shader validates");
+        let mut translated = 0;
+        for samples in [1.0, 4.0] {
+            let mut constants = naga::back::PipelineConstants::default();
+            constants.insert("POINT_SAMPLES".to_owned(), samples);
+            for version in [
+                glsl::Version::Embedded {
+                    version: 300,
+                    is_webgl: true,
+                },
+                glsl::Version::Embedded {
+                    version: 310,
+                    is_webgl: false,
+                },
+            ] {
+                for ep in &module.entry_points {
+                    let (m, i) = naga::back::pipeline_constants::process_overrides(
+                        &module,
+                        &info,
+                        Some((ep.stage, &ep.name)),
+                        &constants,
+                    )
+                    .expect("overrides resolve");
+                    let options = glsl::Options {
+                        version,
+                        writer_flags: glsl::WriterFlags::ADJUST_COORDINATE_SPACE
+                            | glsl::WriterFlags::FORCE_POINT_SIZE,
+                        ..glsl::Options::default()
+                    };
+                    let pipeline = glsl::PipelineOptions {
+                        shader_stage: ep.stage,
+                        entry_point: ep.name.clone(),
+                        multiview: None,
+                    };
+                    let mut out = String::new();
+                    let result = glsl::Writer::new(
+                        &mut out,
+                        &m,
+                        &i,
+                        &options,
+                        &pipeline,
+                        naga::proc::BoundsCheckPolicies::default(),
+                    )
+                    .and_then(|mut w| w.write().map(|_| ()));
+                    assert!(result.is_ok(), "{} for {version:?}: {result:?}", ep.name);
+                    translated += 1;
+                }
+            }
+        }
+        assert!(translated >= 4 * 9, "translated {translated} entry points");
+    }
 
     #[allow(clippy::expect_used)]
     fn gpu_device() -> Option<(wgpu::Device, wgpu::Queue)> {
