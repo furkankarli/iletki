@@ -27,7 +27,7 @@
   3.7 instead of 4.8 ms on an RTX 4050 and 14.9 instead of 16.7 ms on a Radeon 680M, with 115 MB
   less peak and GPU memory; the first frame stays within 25 ms of before. Smaller chunks are
   indexed as before. Like the depth prepass, this is verified at runtime on Vulkan (NVIDIA,
-  RADV, lavapipe) only; DX12 and Metal are compile-checked (see `docs/testing.md`).
+  RADV, lavapipe), Mesa OpenGL, DX12 (WARP) and Metal (see `docs/testing.md`).
 - Add `ViewportHost::set_depth_prepass` with `DepthPrepass::{Auto, On, Off}`. `On` draws opaque
   depth in a prepass, then shades each sample once with depth `Equal`; the image, depth, selection
   preview and picks are the same as the single pass, depth ties included. It covers
@@ -54,6 +54,14 @@
   prepass. Materials, translucency, visual styles, section caps and selection outlines draw such
   chunks from a per-vertex stream rebuilt bit for bit on the GPU while they are in use. OpenGL
   keeps per-vertex colours.
+
+### Known issues
+
+- On Metal (macOS CI runners), the single pass itself does not repeat its selection preview at
+  exact depth ties between coplanar faces of different chunks when section planes draw through
+  per-sample shading with `discard` (no `CLIP_DISTANCES` path): two identical frames differ in
+  a few samples (never sample 0). The prepass comparison tests of section planes and caps fail
+  there for that reason; they stay enabled while this is investigated.
 
 ## 0.2.1
 
