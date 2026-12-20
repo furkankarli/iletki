@@ -59,6 +59,9 @@ const FLUSHED_ZERO: u32 = 0x007F_FFFF;
 #[derive(Default)]
 struct DepthProbe {
     by_depth_test: bool,
+    /// Depth-test options: resolve each sample's hits (as on OpenGL), and pass every test.
+    resolve_hits: bool,
+    always: bool,
     sampled: Option<([u32; 3], wgpu::BindGroupLayout, wgpu::ComputePipeline)>,
     tested: Option<TestedDepth>,
     /// Storage buffer of the sampled path, and the readback buffer of either path.
@@ -230,6 +233,17 @@ impl DepthProbe {
         }
     }
 
+    /// Depth tests whose hits are resolved per sample, as on OpenGL; with `always`, every test
+    /// passes, so every covered sample reads all `DEPTH_BITS` bits.
+    fn by_resolved_depth_test(always: bool) -> Self {
+        Self {
+            by_depth_test: true,
+            resolve_hits: true,
+            always,
+            ..Self::default()
+        }
+    }
+
     /// The depth bits of every sample, row by row.
     fn read(&self, device: &wgpu::Device) -> Vec<u32> {
         let (_, readback) = self.readback.as_ref().expect("depth probe ran");
@@ -392,7 +406,9 @@ impl DepthProbe {
         let samples = ctx.msaa_samples;
         let key = [w, h, ctx.allocated_px[0], ctx.allocated_px[1], samples];
         if self.tested.as_ref().is_none_or(|t| t.key != key) {
-            let tested = TestedDepth::new(ctx, key);
+            let resolve =
+                self.resolve_hits || ctx.device.adapter_info().backend == wgpu::Backend::Gl;
+            let tested = TestedDepth::new(ctx, key, resolve, self.always);
             self.rows = (tested.row_bytes, tested.padded_row_bytes);
             self.readback = Some((None, tested.readback.clone()));
             self.tested = Some(tested);
@@ -407,6 +423,10 @@ impl DepthProbe {
 /// highest, a full-screen pass writes `candidate | bit` as fragment depth against the scene depth
 /// with `LessEqual` and no depth writes, and a second pass keeps the bit for the samples that
 /// passed. `DEPTH_BITS` steps per sample leave the stored bits of every sample.
+///
+/// OpenGL reads nothing from a multisampled hit target, so there (and with `resolve`) the test
+/// pass shades per sample and writes only the current one, and the update pass reads the
+/// resolved hits: the written sample leaves a non-zero resolved value.
 struct TestedDepth {
     /// Active width and height, allocated width and height, and sample count.
     key: [u32; 5],
@@ -416,6 +436,8 @@ struct TestedDepth {
     acc: [wgpu::Texture; 2],
     acc_views: [wgpu::TextureView; 2],
     hit_view: wgpu::TextureView,
+    /// The multisampled hit target resolved into `hit_view`, with `resolve`.
+    hit_ms_view: Option<wgpu::TextureView>,
     test_groups: [wgpu::BindGroup; 2],
     update_groups: [wgpu::BindGroup; 2],
     test: wgpu::RenderPipeline,
@@ -426,11 +448,22 @@ struct TestedDepth {
 }
 
 impl TestedDepth {
-    fn new<W>(ctx: &PassHookCtx<'_, W>, key: [u32; 5]) -> Self {
+    fn new<W>(ctx: &PassHookCtx<'_, W>, key: [u32; 5], resolve: bool, always: bool) -> Self {
         use wgpu::util::DeviceExt;
         let device = ctx.device;
         let [w, h, aw, ah, samples] = key;
-        let multisampled = samples > 1;
+        let resolve = resolve && samples > 1;
+        let multisampled = samples > 1 && !resolve;
+        // naga's GLSL output cannot assign a `sample_mask` output (wgpu 30), so the resolved
+        // variant shades per sample and keeps only the current one.
+        let (sample_input, keep_sample) = if resolve {
+            (
+                ", @builtin(sample_index) sample: u32",
+                "if (sample != step.sample) { discard; }",
+            )
+        } else {
+            ("", "")
+        };
         let hit_texture = if multisampled {
             "texture_multisampled_2d<f32>"
         } else {
@@ -448,7 +481,8 @@ impl TestedDepth {
              }}
              struct TestOut {{ @location(0) hit: vec4<f32>, @builtin(frag_depth) depth: f32 }};
              @fragment
-             fn fs_test(@builtin(position) pos: vec4<f32>) -> TestOut {{
+             fn fs_test(@builtin(position) pos: vec4<f32>{sample_input}) -> TestOut {{
+                 {keep_sample}
                  let xy = vec2<u32>(pos.xy);
                  let at = vec2<u32>(xy.x * step.samples + step.sample, xy.y);
                  let candidate = textureLoad(acc, at, 0).x | step.bit;
@@ -460,7 +494,7 @@ impl TestedDepth {
                  let old = textureLoad(acc, at, 0).x;
                  if (at.x % step.samples != step.sample) {{ return old; }}
                  let passed = textureLoad(hit, vec2<u32>(at.x / step.samples, at.y), {index}).x;
-                 return select(old, old | step.bit, passed > 0.5);
+                 return select(old, old | step.bit, passed > 0.0);
              }}",
             index = if multisampled { "step.sample" } else { "0" },
         );
@@ -544,7 +578,11 @@ impl TestedDepth {
             Some(wgpu::DepthStencilState {
                 format: ctx.depth_format,
                 depth_write_enabled: Some(false),
-                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                depth_compare: Some(if always {
+                    wgpu::CompareFunction::Always
+                } else {
+                    wgpu::CompareFunction::LessEqual
+                }),
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
             }),
@@ -607,10 +645,20 @@ impl TestedDepth {
             "depth test probe hits",
             [aw, ah],
             wgpu::TextureFormat::R8Unorm,
-            samples,
+            if resolve { 1 } else { samples },
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         );
         let hit_view = hit.create_view(&Default::default());
+        let hit_ms_view = resolve.then(|| {
+            texture(
+                "depth test probe sample hits",
+                [aw, ah],
+                wgpu::TextureFormat::R8Unorm,
+                samples,
+                wgpu::TextureUsages::RENDER_ATTACHMENT,
+            )
+            .create_view(&Default::default())
+        });
         let step_binding = wgpu::BindingResource::Buffer(wgpu::BufferBinding {
             buffer: &steps,
             offset: 0,
@@ -667,6 +715,7 @@ impl TestedDepth {
             acc,
             acc_views,
             hit_view,
+            hit_ms_view,
             test_groups,
             update_groups,
             test,
@@ -706,7 +755,13 @@ impl TestedDepth {
             {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("depth test probe"),
-                    color_attachments: &[Some(color(&self.hit_view, clear))],
+                    color_attachments: &[Some(match &self.hit_ms_view {
+                        Some(ms) => wgpu::RenderPassColorAttachment {
+                            resolve_target: Some(&self.hit_view),
+                            ..color(ms, clear)
+                        },
+                        None => color(&self.hit_view, clear),
+                    })],
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                         view: ctx.depth_stencil_view,
                         depth_ops: Some(keep()),
@@ -752,7 +807,9 @@ impl TestedDepth {
 
 impl<W> ViewportLayer<W> for DepthProbe {
     fn id(&self) -> u16 {
-        if self.by_depth_test { 998 } else { 999 }
+        999 - u16::from(self.by_depth_test)
+            - 2 * u16::from(self.resolve_hits)
+            - 4 * u16::from(self.always)
     }
 
     fn phases(&self) -> DrawPhaseMask {
@@ -1050,12 +1107,21 @@ fn assert_exact(
                 );
                 if let (Some(a), Some(b)) = (&off.ids, &other.ids) {
                     let first = a.iter().zip(b).position(|(x, y)| x != y);
-                    assert!(
-                        first.is_none(),
-                        "{label} pose {pose}: {name} selection ids differ: {}; depth there {:?}",
-                        differences(a, b),
-                        first.map(|i| (off.depth.get(i), other.depth.get(i)))
-                    );
+                    if first.is_some() {
+                        // Tell a difference of the prepass from a single pass that does not
+                        // repeat its own selection ids.
+                        let again = run(DepthPrepass::Off).0;
+                        let repeat = again
+                            .get(pose)
+                            .and_then(|f| f.ids.as_ref())
+                            .map(|again| differences(a, again));
+                        panic!(
+                            "{label} pose {pose}: {name} selection ids differ: {}; depth there \
+                             {:?}; Off again differs from Off in {repeat:?}",
+                            differences(a, b),
+                            first.map(|i| (off.depth.get(i), other.depth.get(i)))
+                        );
+                    }
                 }
                 assert_eq!(
                     off.probed_preview, other.probed_preview,
@@ -1152,24 +1218,48 @@ fn depth_tests_read_the_same_depth_as_sampling() {
                 host.camera_mut().set_clip_planes(clip);
                 let mut sampled = DepthProbe::default();
                 let mut tested = DepthProbe::by_depth_test();
+                let mut resolved = DepthProbe::by_resolved_depth_test(false);
+                let mut every = DepthProbe::by_resolved_depth_test(true);
                 render(
                     &device,
                     &queue,
                     &mut host,
-                    &mut [&mut scene, &mut sampled, &mut tested],
+                    &mut [
+                        &mut scene,
+                        &mut sampled,
+                        &mut tested,
+                        &mut resolved,
+                        &mut every,
+                    ],
                 );
                 let by_test = tested.read(&device);
                 let samples = (PX * PX * setup.msaa) as usize;
                 assert_eq!(by_test.len(), samples);
                 let distinct: std::collections::BTreeSet<u32> = by_test.iter().copied().collect();
                 assert!(distinct.len() > 64, "{} distinct depths", distinct.len());
+                let label = format!("msaa {} clip {}", setup.msaa, clip.len());
+                // When every test passes, every sample of every pixel reads the same depth, at
+                // least 1.0 (fragment depth above 1.0 may be clamped or dropped).
+                let every = every.read(&device);
+                let top = every.first().copied().unwrap_or(0);
+                assert!(
+                    top >= 1.0_f32.to_bits() && every.iter().all(|&d| d == top),
+                    "{label}: {} of {samples} samples read other than {top:#x}",
+                    every.iter().filter(|&&d| d != top).count()
+                );
+                assert!(
+                    resolved.read(&device) == by_test,
+                    "{label}: resolved depth tests read other depth"
+                );
                 match sampled.ran_tested {
-                    Some(false) => assert!(
-                        sampled.read(&device) == by_test,
-                        "msaa {} clip {}: depth tests read other depth than sampling",
-                        setup.msaa,
-                        clip.len()
-                    ),
+                    Some(false) => {
+                        let by_sampling = sampled.read(&device);
+                        assert!(
+                            by_sampling == by_test,
+                            "{label}: depth tests read other depth than sampling: {}",
+                            differences(&by_sampling, &by_test)
+                        );
+                    }
                     _ => assert_eq!(adapter.get_info().backend, wgpu::Backend::Gl),
                 }
             }
