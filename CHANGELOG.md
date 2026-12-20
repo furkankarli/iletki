@@ -46,6 +46,14 @@
   keeps that id in its object uniforms instead of an 8-byte-per-vertex pick stream, and picks
   from positions only. Picks do not change; a 10M-triangle glTF box grid uses 153 MB less GPU
   memory. Chunks with several ids keep their stream.
+- A large `Scene3DLayer` chunk whose vertices all have the same colour keeps one 4-byte colour
+  instead of a colour per vertex, and its opaque faces draw with pipelines that read that colour
+  for every vertex; the image, depth, selection preview and picks do not change. A 5M-triangle
+  glTF box grid without MSAA draws in 10.6 instead of 13.9 ms on a Radeon 680M and uses 38 MB less
+  GPU memory (76 MB at 10M triangles); on an RTX 4050 the gain is within noise without the depth
+  prepass. Materials, translucency, visual styles, section caps and selection outlines draw such
+  chunks from a per-vertex stream rebuilt bit for bit on the GPU while they are in use. OpenGL
+  keeps per-vertex colours.
 
 ## 0.2.1
 

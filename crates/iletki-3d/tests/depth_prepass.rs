@@ -15,7 +15,7 @@
 
 use iletki_3d::{
     ChunkOptions, EdgeStyle, Grid3DConfig, HiddenEdgeStyle, InfiniteGrid3DLayer, Material3D,
-    Mesh3D, Scene3DLayer, SectionCapConfig, TransparencyMode,
+    Mesh3D, Scene3DLayer, SectionCapConfig, TransparencyMode, VisualStyle,
 };
 use iletki_core::{Camera, DrawPhase, DrawPhaseMask, PickId, Plane, Vec3, ViewportMode};
 use iletki_wgpu::{
@@ -326,17 +326,22 @@ fn capture(
         gpu_cull &= layers.iter().any(|l| l.uses_gpu_culling(host.id()));
         let color: RgbaImage = host.readback_rgba_blocking(device, queue).unwrap();
 
+        // Styles without a selection preview (Technical) yield `None` on both sides.
         let preview = host.supports_color_frame_selection(device).then(|| {
             host.set_color_frame_selection_rect(Some([PX / 4, PX / 4, PX / 2, PX / 2]));
             let mut enc = device.create_command_encoder(&Default::default());
             host.render_to_texture(device, queue, &mut enc, &(), layers);
             queue.submit([enc.finish()]);
             active &= host.depth_prepass_active();
-            let mut pending = host.take_color_frame_selection_preview(device).unwrap();
-            let slots = support::wait(std::future::poll_fn(|_| pending.try_read())).unwrap();
+            let slots = host
+                .take_color_frame_selection_preview(device)
+                .map(|mut pending| {
+                    support::wait(std::future::poll_fn(|_| pending.try_read())).unwrap()
+                });
             host.set_color_frame_selection_rect(None);
             slots
         });
+        let preview = preview.flatten();
 
         let picks = [
             [PX / 2, PX / 2, 1, 1],
@@ -1111,14 +1116,14 @@ fn large_chunks_render_the_same_indexed_and_unindexed() {
 
 /// A direct chunk of `boxes` boxes (576k vertices for 16k boxes, indexed; fewer stay unindexed)
 /// with one `pick` id per row of `row` boxes (`row == 0`: one id for the chunk) and one colour.
-/// With `twin`, a zero-area triangle on an existing corner carries another colour and pick id:
-/// it never rasterizes, but the chunk then keeps its per-vertex streams.
+/// With `twin`, a zero-area triangle on an existing corner carries another colour, and another
+/// pick id with `twin_pick`: it never rasterizes, but the chunk then keeps those streams.
 fn direct_grid(
     boxes: u32,
     pick: PickId,
     row: u32,
     color: [u8; 4],
-    twin: bool,
+    (twin, twin_pick): (bool, bool),
     clipped: bool,
 ) -> (Mesh3D, ChunkOptions) {
     let mut m = Mesh3D::at_origin(ORIGIN);
@@ -1140,7 +1145,11 @@ fn direct_grid(
             p,
             p,
             [1, 2, 3, 255],
-            PickId::new(pick.layer, 999_999, 99),
+            if twin_pick {
+                PickId::new(pick.layer, 999_999, 99)
+            } else {
+                pick
+            },
         );
     }
     (m, ChunkOptions::new().clipped(clipped))
@@ -1193,6 +1202,7 @@ fn direct_chunks_with_one_pick_id_pick_like_their_streams() {
     // One id with a sub id (indexed and unindexed), one id per row, and a chunk sections never
     // cut; the twin of each keeps its pick stream.
     let make = |twin: bool| {
+        let twin = (twin, true);
         let mut layer = Scene3DLayer::new(1);
         let chunks = [
             direct_grid(
@@ -1236,4 +1246,82 @@ fn direct_chunks_with_one_pick_id_pick_like_their_streams() {
     };
     assert_same_frames("one pick id", &[], &make);
     assert_same_frames("one pick id, section", &cut, &make);
+}
+
+/// Scene variants that draw single-colour chunks with the uniform-colour pipelines, and ones
+/// that draw them with the rebuilt per-vertex stream (materials, translucency, styles, section
+/// caps, a selected chunk).
+#[test]
+fn direct_chunks_with_one_colour_render_like_their_streams() {
+    let plane = |n: Vec3, p: Vec3| Plane::from_normal_point(n, ORIGIN + p).unwrap();
+    let cut = [plane(Vec3::new(1.0, 0.35, 0.2), Vec3::new(0.2, 0.0, 0.0))];
+    let solid = SectionCapConfig::solid([0.85, 0.55, 0.2, 1.0]);
+    for variant in [
+        "plain",
+        "section",
+        "caps",
+        "material",
+        "translucent",
+        "technical",
+        "selected",
+    ] {
+        let make = |twin: bool| {
+            let twin = (twin, false);
+            let mut layer = Scene3DLayer::new(1);
+            layer.set_backface_culling(true);
+            let chunks = [
+                direct_grid(
+                    16_384,
+                    PickId::new(1, 900, 7),
+                    0,
+                    [200, 120, 60, 255],
+                    twin,
+                    true,
+                ),
+                direct_grid(
+                    8_192,
+                    PickId::new(1, 901, 0),
+                    128,
+                    [60, 160, 220, 255],
+                    twin,
+                    true,
+                ),
+                direct_grid(
+                    8_192,
+                    PickId::new(1, 903, 3),
+                    0,
+                    [220, 220, 90, 255],
+                    twin,
+                    false,
+                ),
+            ];
+            let mut ids = Vec::new();
+            for (k, (mut mesh, options)) in chunks.into_iter().enumerate() {
+                mesh.origin = ORIGIN + Vec3::new(0.0, 0.0, -0.3 * k as f64);
+                ids.push(layer.insert_with_options(mesh, options));
+            }
+            match variant {
+                "caps" => layer.set_section_caps(solid),
+                "material" => {
+                    let m = layer.insert_material(Material3D {
+                        metallic: 0.7,
+                        roughness: 0.25,
+                        ..Material3D::DEFAULT
+                    });
+                    layer.set_chunk_material(ids[0], m);
+                }
+                "translucent" => layer.set_chunk_opacity(ids[1], 0.4),
+                "technical" => layer.set_visual_style(VisualStyle::Technical),
+                "selected" => layer.set_selected(ids[0], true),
+                _ => {}
+            }
+            vec![Box::new(layer) as Box<dyn ViewportLayer<()>>]
+        };
+        let clip: &[Plane] = if matches!(variant, "section" | "caps") {
+            &cut
+        } else {
+            &[]
+        };
+        assert_same_frames(&format!("one colour, {variant}"), clip, &make);
+    }
 }

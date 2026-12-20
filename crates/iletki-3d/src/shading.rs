@@ -55,6 +55,8 @@ pub(crate) struct PipelineDemand {
     pub(crate) need_direct_pick: bool,
     /// Direct chunks with a single pick id need the position-only object pick pipelines.
     pub(crate) need_direct_object_pick: bool,
+    /// Single-colour direct chunks exist: build the uniform-colour sibling pipelines.
+    pub(crate) need_uniform_color_faces: bool,
     pub(crate) need_packed_faces: bool,
     pub(crate) need_packed_edges: bool,
     pub(crate) need_packed_pick: bool,
@@ -324,6 +326,9 @@ pub(crate) struct ScenePipelines {
     /// uniforms (built only once such a chunk exists).
     pub(crate) pick_object: Option<wgpu::RenderPipeline>,
     pub(crate) pick_object_unclipped: Option<wgpu::RenderPipeline>,
+    /// Lazy sibling with [`VertexLayout::SeparateUniformColor`] direct pipelines
+    /// (lit, select and section families), built once a uniform-colour direct chunk exists.
+    pub(crate) uniform_color: Option<Box<ScenePipelines>>,
 }
 
 fn color_select_pipeline<W>(
@@ -3034,6 +3039,7 @@ impl ScenePipelines {
             pick_unclipped: None,
             pick_object: None,
             pick_object_unclipped: None,
+            uniform_color: None,
         }
     }
 
@@ -3089,6 +3095,7 @@ impl ScenePipelines {
             pick_unclipped: None,
             pick_object: None,
             pick_object_unclipped: None,
+            uniform_color: None,
         }
     }
 
@@ -3103,6 +3110,70 @@ impl ScenePipelines {
             depth_role: role,
             ..self.new_depth_read_only_sharing_layouts()
         }
+    }
+
+    /// A lazy sibling with the same states, layouts and role whose direct face
+    /// pipelines read [`VertexLayout::SeparateUniformColor`]; it builds no page pipelines.
+    fn new_uniform_color_sibling(&self) -> Self {
+        Self {
+            vertex_layout: VertexLayout::SeparateUniformColor,
+            depth_write: self.depth_write,
+            face_bias: self.face_bias,
+            depth_role: self.depth_role,
+            packed: None,
+            storage: None,
+            ..self.new_depth_read_only_sharing_layouts()
+        }
+    }
+
+    /// The uniform-colour variant of the direct face pipeline `pl` of `self`,
+    /// when the sibling has it (lit, select and section families).
+    pub(crate) fn uniform_color_variant(
+        &self,
+        pl: &wgpu::RenderPipeline,
+    ) -> Option<&wgpu::RenderPipeline> {
+        let sibling = self.uniform_color.as_deref()?;
+        fn pairs<'a>(
+            pl: &wgpu::RenderPipeline,
+            a: &Option<wgpu::RenderPipeline>,
+            b: &'a Option<wgpu::RenderPipeline>,
+        ) -> Option<&'a wgpu::RenderPipeline> {
+            a.as_ref().filter(|a| *a == pl).and(b.as_ref())
+        }
+        let pairs = |a, b| pairs(pl, a, b);
+        let lit = [
+            (&self.lit, &sibling.lit),
+            (&self.lit_unclipped, &sibling.lit_unclipped),
+            (&self.lit_unclipped_cull, &sibling.lit_unclipped_cull),
+            (&self.lit_flat, &sibling.lit_flat),
+            (&self.lit_flat_unclipped, &sibling.lit_flat_unclipped),
+            (
+                &self.lit_flat_unclipped_cull,
+                &sibling.lit_flat_unclipped_cull,
+            ),
+        ];
+        if let Some(found) = lit.into_iter().find_map(|(a, b)| pairs(a, b)) {
+            return Some(found);
+        }
+        if let (Some(a), Some(b)) = (&self.section, &sibling.section)
+            && let Some(found) = pairs(&a.lit, &b.lit).or_else(|| pairs(&a.lit_flat, &b.lit_flat))
+        {
+            return Some(found);
+        }
+        let (a, b) = (self.select.as_ref()?, sibling.select.as_ref()?);
+        let select = [
+            (&a.lit, &b.lit),
+            (&a.lit_unclipped, &b.lit_unclipped),
+            (&a.lit_unclipped_cull, &b.lit_unclipped_cull),
+            (&a.lit_flat, &b.lit_flat),
+            (&a.lit_flat_unclipped, &b.lit_flat_unclipped),
+            (&a.lit_flat_unclipped_cull, &b.lit_flat_unclipped_cull),
+        ];
+        if let Some(found) = select.into_iter().find_map(|(a, b)| pairs(a, b)) {
+            return Some(found);
+        }
+        let (a, b) = (a.section.as_ref()?, b.section.as_ref()?);
+        pairs(&a.lit, &b.lit).or_else(|| pairs(&a.lit_flat, &b.lit_flat))
     }
 
     fn ensure_base_wgsl(&mut self) {
@@ -3209,6 +3280,32 @@ impl ScenePipelines {
         let _role = depth_prepass::scope(self.depth_role);
         let _depth = depth_write::scope(self.depth_write);
         let _bias = face_bias::scope(self.face_bias);
+        if demand.need_uniform_color_faces && demand.need_direct_faces {
+            #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+            let _profile = iletki_wgpu::profiling::scope("pipelines.uniform_color_sibling");
+            let sibling_demand = PipelineDemand {
+                need_uniform_color_faces: false,
+                need_direct_edges: false,
+                need_direct_pick: false,
+                need_direct_object_pick: false,
+                need_packed_faces: false,
+                need_packed_edges: false,
+                need_packed_pick: false,
+                need_storage_faces: false,
+                need_storage_edges: false,
+                need_storage_pick: false,
+                need_repeated_faces: false,
+                need_repeated_edges: false,
+                need_repeated_mask: false,
+                ..demand
+            };
+            if self.uniform_color.is_none() {
+                self.uniform_color = Some(Box::new(self.new_uniform_color_sibling()));
+            }
+            if let Some(sibling) = self.uniform_color.as_mut() {
+                sibling.ensure_for_demand(ctx, sibling_demand);
+            }
+        }
         let need_smooth =
             demand.has_smooth_faces || (demand.has_flat_faces && self.flat_support.is_none());
         let need_flat = demand.has_flat_faces && self.flat_support.is_some();
