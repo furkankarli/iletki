@@ -18,6 +18,16 @@ fn vs_edge_storage_raster(v: EdgeVertIn, @location(3) slot: u32) -> RasterClippe
     return out;
 }
 
+@vertex
+fn vs_depth_storage_raster(@location(0) position: vec3<f32>, @location(3) slot: u32) -> RasterClippedDepthOut {
+    let st = load_storage_transform(slot);
+    var out = raster_clipped_depth(mask_vertex_pos(position, st.placement));
+    if (!st.visible) {
+        out.clip_pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+    }
+    return out;
+}
+
 struct RasterClippedMaskOut {
     @builtin(position) clip_pos: vec4<f32>,
     @builtin(clip_distances) plane_distances: array<f32, 6>,

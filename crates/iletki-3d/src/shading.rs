@@ -349,6 +349,83 @@ fn edge_vertex_buffers<'a>(
     out
 }
 
+/// Depth-prepass entry points for a shaded face pipeline `(vertex, fragment)`: the position-only
+/// vertex entry of the same family and section mode, and a fragment entry with the same clipping
+/// discard. `None` keeps the shaded entries (materials, unlit and other variants).
+fn depth_only_entries(vertex: &str, fragment: &str) -> Option<(&'static str, &'static str)> {
+    let (family, rest) = if let Some(rest) = vertex.strip_prefix("vs_mesh_storage") {
+        (2, rest)
+    } else if let Some(rest) = vertex.strip_prefix("vs_mesh_batched") {
+        (1, rest)
+    } else {
+        (0, vertex.strip_prefix("vs_mesh")?)
+    };
+    let section = match rest.strip_prefix("_select").unwrap_or(rest) {
+        "" => 0,
+        "_sampled" => 1,
+        "_raster" => 2,
+        _ => return None,
+    };
+    let fs = match (fragment, section) {
+        ("fs_lit", 0) => "fs_depth",
+        ("fs_lit_select", 0) => "fs_depth_select",
+        ("fs_lit_unclipped", 0) | ("fs_lit_raster", 2) => "fs_depth_unclipped",
+        ("fs_lit_select_unclipped", 0) | ("fs_lit_select_raster", 2) => "fs_depth_select_unclipped",
+        ("fs_lit_sampled", 1) => "fs_depth_sampled",
+        ("fs_lit_select_sampled", 1) => "fs_depth_select_sampled",
+        _ => return None,
+    };
+    let vs = match (family, section) {
+        (0, 0) => "vs_depth",
+        (0, 1) => "vs_depth_sampled",
+        (0, _) => "vs_depth_raster",
+        (1, 0) => "vs_depth_batched",
+        (1, 1) => "vs_depth_batched_sampled",
+        (1, _) => "vs_depth_batched_raster",
+        (_, 0) => "vs_depth_storage",
+        (_, 1) => "vs_depth_storage_sampled",
+        (_, _) => "vs_depth_storage_raster",
+    };
+    Some((vs, fs))
+}
+
+/// Attributes of `buffers` that a depth-only vertex entry reads: position (`0`) and object slot
+/// (`3`). Buffer slots keep their index so draws bind the same vertex buffers; emptied slots are
+/// left unbound by the pipeline.
+fn depth_only_attributes(
+    buffers: &[Option<wgpu::VertexBufferLayout<'_>>],
+) -> Vec<Option<(u64, wgpu::VertexStepMode, Vec<wgpu::VertexAttribute>)>> {
+    buffers
+        .iter()
+        .map(|b| {
+            let b = b.as_ref()?;
+            let attrs: Vec<wgpu::VertexAttribute> = b
+                .attributes
+                .iter()
+                .filter(|a| a.shader_location == 0 || a.shader_location == 3)
+                .copied()
+                .collect();
+            (!attrs.is_empty()).then_some((b.array_stride, b.step_mode, attrs))
+        })
+        .collect()
+}
+
+fn layouts_of(
+    attrs: &[Option<(u64, wgpu::VertexStepMode, Vec<wgpu::VertexAttribute>)>],
+) -> Vec<Option<wgpu::VertexBufferLayout<'_>>> {
+    attrs
+        .iter()
+        .map(|a| {
+            a.as_ref()
+                .map(|(stride, step, attrs)| wgpu::VertexBufferLayout {
+                    array_stride: *stride,
+                    step_mode: *step,
+                    attributes: attrs,
+                })
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn color_select_pipeline_with_cull<W>(
     ctx: &PrepareCtx<'_, W>,
@@ -370,6 +447,13 @@ fn color_select_pipeline_with_cull<W>(
     };
     let writes_depth = !edges && depth_write::current();
     let writes_color = role != depth_prepass::Role::DepthOnly;
+    let depth_only = (!edges && role == depth_prepass::Role::DepthOnly)
+        .then(|| depth_only_entries(vertex, fragment))
+        .flatten();
+    let depth_attrs = depth_only.map(|_| depth_only_attributes(vertex_buffers));
+    let depth_layouts = depth_attrs.as_deref().map(layouts_of);
+    let vertex_buffers = depth_layouts.as_deref().unwrap_or(vertex_buffers);
+    let (vertex, fragment) = depth_only.unwrap_or((vertex, fragment));
     let targets = [
         Some(wgpu::ColorTargetState {
             format: ctx.color_format,
@@ -475,6 +559,13 @@ fn color_pipeline_with_cull<W>(
         depth_prepass::current()
     };
     let writes_depth = !edges && depth_write::current();
+    let depth_only = (!edges && role == depth_prepass::Role::DepthOnly)
+        .then(|| depth_only_entries(vertex, fragment))
+        .flatten();
+    let depth_attrs = depth_only.map(|_| depth_only_attributes(vertex_buffers));
+    let depth_layouts = depth_attrs.as_deref().map(layouts_of);
+    let vertex_buffers = depth_layouts.as_deref().unwrap_or(vertex_buffers);
+    let (vertex, fragment) = depth_only.unwrap_or((vertex, fragment));
     let targets = [Some(wgpu::ColorTargetState {
         format: ctx.color_format,
         blend: Some(wgpu::BlendState::ALPHA_BLENDING),

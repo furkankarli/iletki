@@ -141,6 +141,47 @@ fn vs_mask(v: VertIn) -> MaskOut {
     return mask_vertex(v, object);
 }
 
+// Depth prepass (`DepthOnly` role): read only the position stream and run the position math of
+// the shaded entries through the same helpers (`mask_vertex_pos` = `mesh_vertex_with_object`'s
+// `object_position` + `iletki_project_3d`), so the later `Equal` pass sees the same depth.
+// Positions are not `@invariant`: that changes NVIDIA's position arithmetic against main.
+@vertex
+fn vs_depth(@location(0) position: vec3<f32>) -> MaskOut {
+    return mask_vertex_pos(position, object);
+}
+
+// Color targets of the depth prepass are write-masked; the outputs only satisfy the pipeline.
+struct DepthSelectOut {
+    @location(0) color: vec4<f32>,
+    @location(1) slot_id: vec2<u32>,
+};
+
+@fragment
+fn fs_depth(in: MaskOut) -> @location(0) vec4<f32> {
+    if (iletki_is_clipped(in.pos_rel)) {
+        discard;
+    }
+    return vec4<f32>(0.0);
+}
+
+@fragment
+fn fs_depth_unclipped() -> @location(0) vec4<f32> {
+    return vec4<f32>(0.0);
+}
+
+@fragment
+fn fs_depth_select(in: MaskOut) -> DepthSelectOut {
+    if (iletki_is_clipped(in.pos_rel)) {
+        discard;
+    }
+    return DepthSelectOut(vec4<f32>(0.0), vec2<u32>(0u));
+}
+
+@fragment
+fn fs_depth_select_unclipped() -> DepthSelectOut {
+    return DepthSelectOut(vec4<f32>(0.0), vec2<u32>(0u));
+}
+
 fn pick_vertex(position: vec3<f32>, placement: ObjectUniforms, id: vec2<u32>) -> PickOut {
     let pos_rel = object_position(placement, position);
     var out: PickOut;

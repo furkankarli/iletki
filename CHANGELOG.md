@@ -37,6 +37,11 @@
   where vertex work dominates (3.6 to 4.5 ms on an RTX 4050), so it stays opt-in.
 - `ViewportLayer` gains `depth_prepass_ready`, `paint_depth_prepass` and
   `paint_depth_prepass_phase2`, with defaults that keep existing layers on the single pass.
+- Draw the depth prepass of `Scene3DLayer` faces with depth-only shaders that read positions and
+  object slots only. Positions use the same arithmetic as the shaded pass, so the image, depth,
+  selection preview and picks do not change. The prepass of a 10M-triangle box grid without MSAA
+  takes 2.1 instead of 3.8 ms on an RTX 4050 (frame 21% faster); with 4x MSAA and on a Radeon
+  680M the time is unchanged.
 
 ## 0.2.1
 
