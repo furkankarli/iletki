@@ -66,7 +66,10 @@ jobs:
       - name: Enable DX12 validation
         if: runner.os == 'Windows'
         shell: pwsh
-        run: '"WGPU_VALIDATION=1" >> $env:GITHUB_ENV'
+        run: |
+          "WGPU_VALIDATION=1" >> $env:GITHUB_ENV
+          # WARP runs this test in its own job (`dx12-large-chunks`).
+          "ILETKI_CI_SKIP_TESTS=large_chunks_render_the_same_indexed_and_unindexed" >> $env:GITHUB_ENV
 
       - name: Verify rendered pixels and 64-bit picking
         run: >-
@@ -106,6 +109,28 @@ jobs:
           cargo deny --manifest-path examples/slint/Cargo.toml --config examples/slint/deny.toml --locked check
           cargo clippy --locked --manifest-path examples/slint/Cargo.toml --target-dir target/slint-demo -- -D warnings
           xvfb-run -a cargo run --locked --manifest-path examples/slint/Cargo.toml --target-dir target/slint-demo -- --smoke
+
+  dx12-large-chunks:
+    name: Native DX12 WARP large chunks (windows-2025)
+    runs-on: windows-2025
+    timeout-minutes: 90
+    env:
+      WGPU_BACKEND: dx12
+      ILETKI_EXPECT_BACKEND: dx12
+      WGPU_VALIDATION: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Render large chunks indexed and unindexed on WARP
+        run: >-
+          cargo test --locked -p iletki-3d --all-features --test depth_prepass
+          large_chunks_render_the_same_indexed_and_unindexed -- --exact --nocapture
 
   opengl:
     name: Native OpenGL (ubuntu-24.04, Mesa GL)
@@ -179,7 +204,7 @@ jobs:
   release:
     name: Publish GitHub Release
     if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
-    needs: [ci, opengl, webgpu]
+    needs: [ci, dx12-large-chunks, opengl, webgpu]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     concurrency:

@@ -184,16 +184,24 @@ fn ci() -> Result {
         )
     })?;
     step("test", || {
-        cargo(
-            &[
-                "test",
-                "--workspace",
-                "--all-features",
-                "--locked",
-                "--no-fail-fast",
-            ],
-            &[],
-        )
+        // CI runs tests too slow for a software adapter in their own jobs: each name in
+        // `ILETKI_CI_SKIP_TESTS` (space separated) is skipped here.
+        let skip = std::env::var("ILETKI_CI_SKIP_TESTS").unwrap_or_default();
+        let mut args = vec![
+            "test",
+            "--workspace",
+            "--all-features",
+            "--locked",
+            "--no-fail-fast",
+        ];
+        let names: Vec<&str> = skip.split_whitespace().collect();
+        if !names.is_empty() {
+            args.push("--");
+            for name in &names {
+                args.extend(["--skip", name]);
+            }
+        }
+        cargo(&args, &[])
     })?;
     step("doc", doc)?;
     step("deny", deny)?;
