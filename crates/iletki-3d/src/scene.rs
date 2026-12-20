@@ -453,6 +453,9 @@ struct ChunkEntry {
     edge_buf: Option<VertexRange>,
     edge_count: u32,
     pick_buf: Option<Box<wgpu::Buffer>>,
+    /// The one pick id of a direct chunk whose per-vertex pick ids are all equal
+    /// (then `pick_buf` is `None` and the pick pass reads the id from the object uniforms).
+    uniform_pick: Option<[u32; 2]>,
     has_picks: bool,
     pick_bounds_trusted: bool,
     section_bounds_trusted: bool,
@@ -523,7 +526,10 @@ impl ChunkEntry {
             scale: 1.0,
             rotation: self.gpu_rotation().unwrap_or([0.0, 0.0, 0.0, 1.0]),
             flags: self.object_flags(),
-            _pad: [0; 3],
+            _pad: match self.uniform_pick {
+                Some([lo, hi]) => [lo, hi, 0],
+                None => [0; 3],
+            },
         }
     }
 
@@ -700,6 +706,8 @@ pub struct Scene3DLayer {
     caster_transform_rev: u64,
     has_repeated_pages: bool,
     has_direct_faces: bool,
+    /// Some direct chunk keeps a single pick id; sticky like `has_direct_faces`.
+    has_uniform_picks: bool,
     has_direct_edges: bool,
     has_packed_faces: bool,
     has_packed_edges: bool,
@@ -853,6 +861,7 @@ impl Scene3DLayer {
             caster_transform_rev: 1,
             has_repeated_pages: false,
             has_direct_faces: false,
+            has_uniform_picks: false,
             has_direct_edges: false,
             has_packed_faces: false,
             has_packed_edges: false,
@@ -1103,6 +1112,7 @@ impl Scene3DLayer {
             edge_buf: None,
             edge_count: 0,
             pick_buf: None,
+            uniform_pick: None,
             has_picks,
             pick_bounds_trusted: false,
             section_bounds_trusted: false,
@@ -1331,6 +1341,7 @@ impl Scene3DLayer {
             edge_buf: None,
             edge_count: 0,
             pick_buf: None,
+            uniform_pick: None,
             has_picks,
             pick_bounds_trusted: face_bounds_trusted,
             section_bounds_trusted: face_bounds_trusted && edge_bounds_trusted && !clip_exempt,
@@ -4608,6 +4619,7 @@ impl Scene3DLayer {
             need_direct_faces: need_direct,
             need_direct_edges: false,
             need_direct_pick: false,
+            need_direct_object_pick: false,
             need_packed_faces: false,
             need_packed_edges: false,
             need_packed_pick: false,
@@ -6647,6 +6659,8 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                                     usage: wgpu::BufferUsages::VERTEX,
                                 },
                             )));
+                            // Prototype instances keep their per-vertex pick stream.
+                            chunk.uniform_pick = None;
                         }
                     } else {
                         self.has_repeated_pages = true;
@@ -7068,6 +7082,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                         chunk.vertex_count = 0;
                         chunk.face_ranges = None;
                         chunk.pick_buf = None;
+                        chunk.uniform_pick = None;
                         chunk.has_picks = false;
                     } else {
                         chunk.vertex_count = u32::try_from(orig_vertex_len).unwrap_or(0);
@@ -7116,6 +7131,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                             {
                                 chunk.face_ranges = face_ranges;
                                 chunk.pick_buf = None;
+                                chunk.uniform_pick = None;
                                 done.face_stream = if is_flat {
                                     FacePackStream::Flat
                                 } else {
@@ -7144,19 +7160,17 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                                     index_count,
                                     flat: is_flat,
                                 });
-                                chunk.pick_buf = idx_picks.map(|ids| {
-                                    Box::new(ctx.device.create_buffer_init(
-                                        &wgpu::util::BufferInitDescriptor {
-                                            label: Some("iletki-3d indexed pick ids"),
-                                            contents: bytemuck::cast_slice(ids),
-                                            usage: wgpu::BufferUsages::VERTEX,
-                                        },
-                                    ))
-                                });
+                                (chunk.pick_buf, chunk.uniform_pick) = upload_direct_picks(
+                                    ctx.device,
+                                    idx_picks,
+                                    "iletki-3d indexed pick ids",
+                                );
+                                self.has_uniform_picks |= chunk.uniform_pick.is_some();
                             }
                         } else if pack {
                             chunk.face_ranges = face_ranges;
                             chunk.pick_buf = None;
+                            chunk.uniform_pick = None;
                             done.face_stream = FacePackStream::Unindexed;
                         } else {
                             chunk.face_ranges = None;
@@ -7168,15 +7182,9 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                                     vertex_layout,
                                     &done.mesh.vertices,
                                 ))));
-                            chunk.pick_buf = picks.map(|ids| {
-                                Box::new(ctx.device.create_buffer_init(
-                                    &wgpu::util::BufferInitDescriptor {
-                                        label: Some("iletki-3d pick ids"),
-                                        contents: bytemuck::cast_slice(ids),
-                                        usage: wgpu::BufferUsages::VERTEX,
-                                    },
-                                ))
-                            });
+                            (chunk.pick_buf, chunk.uniform_pick) =
+                                upload_direct_picks(ctx.device, picks, "iletki-3d pick ids");
+                            self.has_uniform_picks |= chunk.uniform_pick.is_some();
                         }
                         chunk.has_picks = done.orig_has_picks;
                     }
@@ -7438,6 +7446,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                     chunk.vertex_count = 0;
                     chunk.face_ranges = None;
                     chunk.pick_buf = None;
+                    chunk.uniform_pick = None;
                     chunk.has_picks = false;
                 } else {
                     chunk.vertex_count = u32::try_from(mesh.vertices.len()).unwrap_or(0);
@@ -7552,6 +7561,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                                 &mut uploaded_faces,
                             );
                             chunk.pick_buf = None;
+                            chunk.uniform_pick = None;
                         } else {
                             chunk.face_ranges = None;
                             self.has_direct_faces = true;
@@ -7575,15 +7585,12 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                                 index_count,
                                 flat: is_flat,
                             });
-                            chunk.pick_buf = idx_picks.map(|ids| {
-                                Box::new(ctx.device.create_buffer_init(
-                                    &wgpu::util::BufferInitDescriptor {
-                                        label: Some("iletki-3d indexed pick ids"),
-                                        contents: bytemuck::cast_slice(ids),
-                                        usage: wgpu::BufferUsages::VERTEX,
-                                    },
-                                ))
-                            });
+                            (chunk.pick_buf, chunk.uniform_pick) = upload_direct_picks(
+                                ctx.device,
+                                idx_picks,
+                                "iletki-3d indexed pick ids",
+                            );
+                            self.has_uniform_picks |= chunk.uniform_pick.is_some();
                         }
                         // A large chunk's indexed geometry is uploaded; keep no copy of it.
                         if self.dedup_scratch.indices.capacity() > MAX_DEDUP_VERTICES {
@@ -7601,6 +7608,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                             &mut uploaded_faces,
                         );
                         chunk.pick_buf = None;
+                        chunk.uniform_pick = None;
                     } else {
                         chunk.face_ranges = None;
                         self.has_direct_faces = true;
@@ -7608,15 +7616,9 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                         chunk.vertex_buf = Some(VertexRange::Direct(Box::new(
                             VertexBuffers::upload(ctx.device, vertex_layout, &mesh.vertices),
                         )));
-                        chunk.pick_buf = picks.map(|ids| {
-                            Box::new(ctx.device.create_buffer_init(
-                                &wgpu::util::BufferInitDescriptor {
-                                    label: Some("iletki-3d pick ids"),
-                                    contents: bytemuck::cast_slice(ids),
-                                    usage: wgpu::BufferUsages::VERTEX,
-                                },
-                            ))
-                        });
+                        (chunk.pick_buf, chunk.uniform_pick) =
+                            upload_direct_picks(ctx.device, picks, "iletki-3d pick ids");
+                        self.has_uniform_picks |= chunk.uniform_pick.is_some();
                     }
                     chunk.has_picks = picks.is_some();
                 }
@@ -7903,6 +7905,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                 need_direct_faces,
                 need_direct_edges,
                 need_direct_pick,
+                need_direct_object_pick: need_direct_pick && self.has_uniform_picks,
                 need_packed_faces,
                 need_packed_edges,
                 need_packed_pick,
@@ -10864,13 +10867,53 @@ impl Scene3DLayer {
                 } else {
                     p.pick_unclipped.as_ref()
                 };
+                // Chunks with one pick id draw with the position-only pipelines,
+                // then the stream pipeline in effect is restored for the callers.
+                let object_pick = if has_clip_planes {
+                    p.pick_object.as_ref()
+                } else {
+                    p.pick_object_unclipped.as_ref()
+                };
+                #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+                let pick_counts = std::cell::Cell::new([0usize; 2]);
                 let draw_direct = |pass: &mut wgpu::RenderPass<'_>, index: usize| {
+                    if let Some(object) = view.draws.get(index)
+                        && let Some(Some(chunk)) = self.chunks.get(object.chunk)
+                        && chunk.visible
+                        && let Some(vertices) = &chunk.vertex_buf
+                        && chunk.uniform_pick.is_some()
+                        && view.bind(pass, index, p.dynamic_uniforms)
+                    {
+                        let pl = if has_clip_planes && chunk.clip_exempt {
+                            p.pick_object_unclipped.as_ref().or(object_pick)
+                        } else {
+                            object_pick
+                        };
+                        if let Some(pl) = pl {
+                            pass.set_pipeline(pl);
+                            vertices.draw_direct_pick_object(pass, chunk.vertex_count);
+                            #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+                            {
+                                let [object_draws, stream_draws] = pick_counts.get();
+                                pick_counts.set([object_draws + 1, stream_draws]);
+                            }
+                            if !has_clip_planes && let Some(dp) = direct_pick {
+                                pass.set_pipeline(dp);
+                            }
+                        }
+                        return;
+                    }
                     if let Some(object) = view.draws.get(index)
                         && let Some(Some(chunk)) = self.chunks.get(object.chunk)
                         && chunk.visible
                         && let Some(vertices) = &chunk.vertex_buf
                         && view.bind(pass, index, p.dynamic_uniforms)
                     {
+                        #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+                        if chunk.pick_buf.is_some() {
+                            let [object_draws, stream_draws] = pick_counts.get();
+                            pick_counts.set([object_draws, stream_draws + 1]);
+                        }
                         if has_clip_planes {
                             let Some(pl) = (if chunk.clip_exempt {
                                 p.pick_unclipped.as_ref().or(direct_pick)
@@ -10972,10 +11015,39 @@ impl Scene3DLayer {
                         draw_direct(pass, index);
                     }
                 }
+                #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+                {
+                    let [object_draws, stream_draws] = pick_counts.get();
+                    iletki_wgpu::profiling::count("scene.pick_direct_object_draws", object_draws);
+                    iletki_wgpu::profiling::count("scene.pick_direct_stream_draws", stream_draws);
+                }
             }
             _ => {}
         }
     }
+}
+
+/// Uploads the per-vertex pick ids of a direct chunk, or keeps the one id when every vertex
+/// carries the same `[u32; 2]` (object and sub id), so no sub-object id is lost.
+fn upload_direct_picks(
+    device: &wgpu::Device,
+    ids: Option<&[[u32; 2]]>,
+    label: &'static str,
+) -> (Option<Box<wgpu::Buffer>>, Option<[u32; 2]>) {
+    let Some(ids) = ids else {
+        return (None, None);
+    };
+    if let Some(first) = ids.first()
+        && ids.iter().all(|id| id == first)
+    {
+        return (None, Some(*first));
+    }
+    let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some(label),
+        contents: bytemuck::cast_slice(ids),
+        usage: wgpu::BufferUsages::VERTEX,
+    });
+    (Some(Box::new(buffer)), None)
 }
 
 struct CachedPickBvh {

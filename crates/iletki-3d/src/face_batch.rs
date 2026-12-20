@@ -585,6 +585,29 @@ impl VertexRange {
         }
     }
 
+    /// Draws a direct chunk for picking from positions only (its single pick id
+    /// is in the object uniforms). Other ranges keep their pick streams and draw nothing here.
+    pub(crate) fn draw_direct_pick_object(&self, pass: &mut wgpu::RenderPass<'_>, count: u32) {
+        match self {
+            Self::Direct(buffers) => {
+                buffers.bind_position(pass, None);
+                pass.draw(0..count, 0..1);
+            }
+            Self::DirectIndexed {
+                vertices,
+                indices,
+                index_format,
+                index_count,
+                ..
+            } => {
+                vertices.bind_position(pass, None);
+                pass.set_index_buffer(indices.slice(..), *index_format);
+                pass.draw_indexed(0..*index_count, 0, 0..1);
+            }
+            Self::DirectPage(_) | Self::Packed { .. } => {}
+        }
+    }
+
     pub(crate) fn draw_direct_pick(
         &self,
         pass: &mut wgpu::RenderPass<'_>,

@@ -42,6 +42,10 @@
   selection preview and picks do not change. The prepass of a 10M-triangle box grid without MSAA
   takes 2.1 instead of 3.8 ms on an RTX 4050 (frame 21% faster); with 4x MSAA and on a Radeon
   680M the time is unchanged.
+- A large `Scene3DLayer` chunk whose vertices all carry the same pick id (object and sub id)
+  keeps that id in its object uniforms instead of an 8-byte-per-vertex pick stream, and picks
+  from positions only. Picks do not change; a 10M-triangle glTF box grid uses 153 MB less GPU
+  memory. Chunks with several ids keep their stream.
 
 ## 0.2.1
 

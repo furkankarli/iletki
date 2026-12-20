@@ -196,6 +196,13 @@ fn vs_mesh_pick(@location(0) position: vec3<f32>, p: PickIn) -> PickOut {
     return pick_vertex(position, object, p.pick_id);
 }
 
+// A direct chunk whose vertices all carry one pick id keeps it in the object
+// uniforms (`_pad0`, `_pad1`) instead of a per-vertex stream.
+@vertex
+fn vs_mesh_pick_object(@location(0) position: vec3<f32>) -> PickOut {
+    return pick_vertex(position, object, vec2<u32>(object._pad0, object._pad1));
+}
+
 fn shade_mesh(pos_rel: vec3<f32>, normal: vec3<f32>, color: vec4<f32>, is_front: bool) -> vec4<f32> {
     if (iletki_lighting_is_custom()) {
         return shade_mesh_custom(pos_rel, normal, color, is_front);

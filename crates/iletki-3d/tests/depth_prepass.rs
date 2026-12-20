@@ -1108,3 +1108,132 @@ fn large_chunks_render_the_same_indexed_and_unindexed() {
         );
     }
 }
+
+/// A direct chunk of `boxes` boxes (576k vertices for 16k boxes, indexed; fewer stay unindexed)
+/// with one `pick` id per row of `row` boxes (`row == 0`: one id for the chunk) and one colour.
+/// With `twin`, a zero-area triangle on an existing corner carries another colour and pick id:
+/// it never rasterizes, but the chunk then keeps its per-vertex streams.
+fn direct_grid(
+    boxes: u32,
+    pick: PickId,
+    row: u32,
+    color: [u8; 4],
+    twin: bool,
+    clipped: bool,
+) -> (Mesh3D, ChunkOptions) {
+    let mut m = Mesh3D::at_origin(ORIGIN);
+    for i in 0..boxes {
+        let (x, y) = (f64::from(i % 128), f64::from(i / 128));
+        let min = Vec3::new(x * 0.05 - 3.2, y * 0.05 - 3.2, f64::from(i % 7) * -0.04);
+        let start = m.vertices.len();
+        m.push_box(min, min + Vec3::new(0.04, 0.04, 0.25), color, pick, true);
+        // `push_box` gives every face its own sub id; keep one id per box or chunk instead.
+        let id = i.checked_div(row).map_or(pick, |r| {
+            PickId::new(pick.layer, pick.object, u16::try_from(r).unwrap())
+        });
+        m.pick_ids[start..].fill(id.to_rg32u());
+    }
+    if twin {
+        let p = Vec3::new(-3.2, -3.2, 0.0);
+        m.push_triangle(
+            p,
+            p,
+            p,
+            [1, 2, 3, 255],
+            PickId::new(pick.layer, 999_999, 99),
+        );
+    }
+    (m, ChunkOptions::new().clipped(clipped))
+}
+
+/// Asserts that the scenes `make(false)` and `make(true)` render the same color, depth samples,
+/// selection preview and picks in every setup, without and with the depth prepass.
+fn assert_same_frames(
+    case: &str,
+    clip: &[Plane],
+    make: &dyn Fn(bool) -> Vec<Box<dyn ViewportLayer<()>>>,
+) {
+    let Some((adapter, device, queue)) = device_with(BASE) else {
+        return;
+    };
+    for setup in SETUPS {
+        for prepass in [DepthPrepass::Off, DepthPrepass::On] {
+            let run = |twin| {
+                let mut owned = make(twin);
+                let mut layers: Vec<&mut dyn ViewportLayer<()>> =
+                    owned.iter_mut().map(|l| &mut **l as _).collect();
+                capture(&adapter, &device, &queue, setup, prepass, clip, &mut layers).0
+            };
+            let (single, streams) = (run(false), run(true));
+            let label = format!("{case} {:?} msaa={} {prepass:?}", setup.mode, setup.msaa);
+            assert!(
+                single.iter().any(|f| f.picks.iter().any(|p| !p.is_empty())),
+                "{label}: the chunks are picked"
+            );
+            for (pose, (a, b)) in single.iter().zip(&streams).enumerate() {
+                assert!(
+                    a.color == b.color,
+                    "{label} pose {pose}: color pixels differ"
+                );
+                assert!(
+                    a.depth == b.depth,
+                    "{label} pose {pose}: depth samples differ"
+                );
+                assert_eq!(a.preview, b.preview, "{label} pose {pose}: preview");
+                assert_eq!(a.picks, b.picks, "{label} pose {pose}: picks");
+            }
+        }
+    }
+}
+
+#[test]
+fn direct_chunks_with_one_pick_id_pick_like_their_streams() {
+    let plane = |n: Vec3, p: Vec3| Plane::from_normal_point(n, ORIGIN + p).unwrap();
+    let cut = [plane(Vec3::new(1.0, 0.35, 0.2), Vec3::new(0.2, 0.0, 0.0))];
+    // One id with a sub id (indexed and unindexed), one id per row, and a chunk sections never
+    // cut; the twin of each keeps its pick stream.
+    let make = |twin: bool| {
+        let mut layer = Scene3DLayer::new(1);
+        let chunks = [
+            direct_grid(
+                16_384,
+                PickId::new(1, 900, 7),
+                0,
+                [200, 120, 60, 255],
+                twin,
+                true,
+            ),
+            direct_grid(
+                8_192,
+                PickId::new(1, 901, 0),
+                0,
+                [60, 160, 220, 255],
+                twin,
+                true,
+            ),
+            direct_grid(
+                8_192,
+                PickId::new(1, 902, 0),
+                128,
+                [90, 200, 90, 255],
+                twin,
+                true,
+            ),
+            direct_grid(
+                8_192,
+                PickId::new(1, 903, 3),
+                0,
+                [220, 220, 90, 255],
+                twin,
+                false,
+            ),
+        ];
+        for (k, (mut mesh, options)) in chunks.into_iter().enumerate() {
+            mesh.origin = ORIGIN + Vec3::new(0.0, 0.0, -0.3 * k as f64);
+            layer.insert_with_options(mesh, options);
+        }
+        vec![Box::new(layer) as Box<dyn ViewportLayer<()>>]
+    };
+    assert_same_frames("one pick id", &[], &make);
+    assert_same_frames("one pick id, section", &cut, &make);
+}

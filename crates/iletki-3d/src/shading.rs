@@ -53,6 +53,8 @@ pub(crate) struct PipelineDemand {
     pub(crate) need_direct_faces: bool,
     pub(crate) need_direct_edges: bool,
     pub(crate) need_direct_pick: bool,
+    /// Direct chunks with a single pick id need the position-only object pick pipelines.
+    pub(crate) need_direct_object_pick: bool,
     pub(crate) need_packed_faces: bool,
     pub(crate) need_packed_edges: bool,
     pub(crate) need_packed_pick: bool,
@@ -318,6 +320,10 @@ pub(crate) struct ScenePipelines {
     pub(crate) multisampled_mask: Option<wgpu::RenderPipeline>,
     pub(crate) pick: Option<wgpu::RenderPipeline>,
     pub(crate) pick_unclipped: Option<wgpu::RenderPipeline>,
+    /// Position-only direct pick pipelines that read a chunk's single pick id from its object
+    /// uniforms (built only once such a chunk exists).
+    pub(crate) pick_object: Option<wgpu::RenderPipeline>,
+    pub(crate) pick_object_unclipped: Option<wgpu::RenderPipeline>,
 }
 
 fn color_select_pipeline<W>(
@@ -3026,6 +3032,8 @@ impl ScenePipelines {
             multisampled_mask: None,
             pick: None,
             pick_unclipped: None,
+            pick_object: None,
+            pick_object_unclipped: None,
         }
     }
 
@@ -3079,6 +3087,8 @@ impl ScenePipelines {
             multisampled_mask: None,
             pick: None,
             pick_unclipped: None,
+            pick_object: None,
+            pick_object_unclipped: None,
         }
     }
 
@@ -3457,6 +3467,40 @@ impl ScenePipelines {
                             "fs_pick_unclipped",
                             &self.pipeline_layout,
                             &pick_buffers,
+                        ));
+                    }
+                }
+            }
+        }
+
+        if demand.need_direct_object_pick {
+            let want_p = demand.has_clip_planes && self.pick_object.is_none();
+            let want_pu = (!demand.has_clip_planes || demand.has_clip_exempt)
+                && self.pick_object_unclipped.is_none();
+            if want_p || want_pu {
+                self.ensure_direct_shader(ctx.device);
+                if let Some(sh) = self.direct_shader.as_ref() {
+                    #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+                    let _profile = iletki_wgpu::profiling::scope("pipelines.direct_object_pick");
+                    let buffers = [Some(self.vertex_layout.position())];
+                    if want_p {
+                        self.pick_object = Some(pick_pipeline(
+                            ctx,
+                            sh,
+                            "vs_mesh_pick_object",
+                            "fs_pick",
+                            &self.pipeline_layout,
+                            &buffers,
+                        ));
+                    }
+                    if want_pu {
+                        self.pick_object_unclipped = Some(pick_pipeline(
+                            ctx,
+                            sh,
+                            "vs_mesh_pick_object",
+                            "fs_pick_unclipped",
+                            &self.pipeline_layout,
+                            &buffers,
                         ));
                     }
                 }
