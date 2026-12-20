@@ -461,6 +461,10 @@ fn color_select_pipeline_with_cull<W>(
     let depth_only = (!edges && role == depth_prepass::Role::DepthOnly)
         .then(|| depth_only_entries(vertex, fragment))
         .flatten();
+    #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+    if depth_only.is_some() {
+        iletki_wgpu::profiling::count("scene.depth_only_pipelines", 1);
+    }
     let depth_attrs = depth_only.map(|_| depth_only_attributes(vertex_buffers));
     let depth_layouts = depth_attrs.as_deref().map(layouts_of);
     let vertex_buffers = depth_layouts.as_deref().unwrap_or(vertex_buffers);
@@ -573,6 +577,10 @@ fn color_pipeline_with_cull<W>(
     let depth_only = (!edges && role == depth_prepass::Role::DepthOnly)
         .then(|| depth_only_entries(vertex, fragment))
         .flatten();
+    #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+    if depth_only.is_some() {
+        iletki_wgpu::profiling::count("scene.depth_only_pipelines", 1);
+    }
     let depth_attrs = depth_only.map(|_| depth_only_attributes(vertex_buffers));
     let depth_layouts = depth_attrs.as_deref().map(layouts_of);
     let vertex_buffers = depth_layouts.as_deref().unwrap_or(vertex_buffers);

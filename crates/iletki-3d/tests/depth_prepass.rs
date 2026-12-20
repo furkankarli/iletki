@@ -1933,8 +1933,57 @@ fn differences<T: PartialEq + std::fmt::Debug>(a: &[T], b: &[T]) -> String {
     format!("{} of {} ({})", diffs.len(), a.len(), first.join(", "))
 }
 
+/// The direct-chunk optimization an equivalence test covers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Optimized {
+    /// One pick id in the object uniforms (A2b).
+    PickId,
+    /// One colour without a per-vertex colour stream (A3).
+    Colour,
+}
+
+/// Path counters of a capture (profiling): `[depth-only prepass pipelines built, direct picks
+/// from the object uniforms, direct picks from the stream, draws of single-colour chunks (with
+/// their pipelines, or their expanded stream where a style or material needs it)]`.
+#[cfg(feature = "profiling")]
+fn counted<T>(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    f: impl FnOnce() -> T,
+) -> (T, [usize; 4]) {
+    iletki_wgpu::profiling::begin(device);
+    let out = f();
+    let capture = iletki_wgpu::profiling::finish(device, queue).unwrap();
+    let mut counts = [0usize; 4];
+    for (name, value) in capture.counters {
+        let slot = match name {
+            "scene.depth_only_pipelines" => 0,
+            "scene.pick_direct_object_draws" => 1,
+            "scene.pick_direct_stream_draws" => 2,
+            "scene.uniform_color_variant_draws" | "scene.uniform_color_expanded_draws" => 3,
+            _ => continue,
+        };
+        counts[slot] += value;
+    }
+    (out, counts)
+}
+
+/// Whether `device` keeps one colour for single-colour direct chunks (as the scene decides).
+fn uniform_colours(device: &wgpu::Device) -> bool {
+    let limits = device.limits();
+    device.adapter_info().backend != wgpu::Backend::Gl
+        && limits.max_storage_buffers_per_shader_stage >= 3
+        && limits.max_compute_workgroup_size_x >= 256
+        && limits.max_compute_invocations_per_workgroup >= 256
+}
+
+/// Renders the chunks of `make(false)` (optimized) and their twins `make(true)` (per-vertex
+/// streams) and compares every frame. With profiling, it also checks that the optimized path
+/// runs where the backend supports it, that the twins keep the streams, and that the prepass
+/// draws with the position-only depth pipelines (A1).
 fn assert_same_frames(
     case: &str,
+    optimized: Optimized,
     clip: &[Plane],
     make: &dyn Fn(bool) -> Vec<Box<dyn ViewportLayer<()>>>,
 ) {
@@ -1947,10 +1996,43 @@ fn assert_same_frames(
                 let mut owned = make(twin);
                 let mut layers: Vec<&mut dyn ViewportLayer<()>> =
                     owned.iter_mut().map(|l| &mut **l as _).collect();
-                capture(&adapter, &device, &queue, setup, prepass, clip, &mut layers).0
+                let go = || capture(&adapter, &device, &queue, setup, prepass, clip, &mut layers);
+                #[cfg(feature = "profiling")]
+                let ((frames, active, _), counts) = counted(&device, &queue, go);
+                #[cfg(not(feature = "profiling"))]
+                let ((frames, active, _), counts) = ({ go }(), [0usize; 4]);
+                (frames, active, counts)
             };
-            let (single, streams) = (run(false), run(true));
+            let ((single, active, paths), (streams, _, twin_paths)) = (run(false), run(true));
             let label = format!("{case} {:?} msaa={} {prepass:?}", setup.mode, setup.msaa);
+            if cfg!(feature = "profiling") {
+                let [depth_only, object_picks, _, uniform_draws] = paths;
+                if prepass == DepthPrepass::On && active {
+                    assert!(depth_only > 0, "{label}: no position-only prepass pipeline");
+                }
+                match optimized {
+                    Optimized::PickId => {
+                        assert!(
+                            object_picks > 0,
+                            "{label}: no pick from the object uniforms"
+                        );
+                        assert_eq!(
+                            twin_paths[1], 0,
+                            "{label}: a twin picked without its stream"
+                        );
+                        assert!(twin_paths[2] > 0, "{label}: the twins picked no stream");
+                    }
+                    Optimized::Colour if uniform_colours(&device) => {
+                        assert!(uniform_draws > 0, "{label}: no single-colour draw");
+                    }
+                    Optimized::Colour => {
+                        assert_eq!(
+                            uniform_draws, 0,
+                            "{label}: single-colour draw on this backend"
+                        );
+                    }
+                }
+            }
             assert!(
                 single.iter().any(|f| f.picks.iter().any(|p| !p.is_empty())),
                 "{label}: the chunks are picked"
@@ -2033,8 +2115,8 @@ fn direct_chunks_with_one_pick_id_pick_like_their_streams() {
         }
         vec![Box::new(layer) as Box<dyn ViewportLayer<()>>]
     };
-    assert_same_frames("one pick id", &[], &make);
-    assert_same_frames("one pick id, section", &cut, &make);
+    assert_same_frames("one pick id", Optimized::PickId, &[], &make);
+    assert_same_frames("one pick id, section", Optimized::PickId, &cut, &make);
 }
 
 /// Scene variants that draw single-colour chunks with the uniform-colour pipelines, and ones
@@ -2111,6 +2193,11 @@ fn direct_chunks_with_one_colour_render_like_their_streams() {
         } else {
             &[]
         };
-        assert_same_frames(&format!("one colour, {variant}"), clip, &make);
+        assert_same_frames(
+            &format!("one colour, {variant}"),
+            Optimized::Colour,
+            clip,
+            &make,
+        );
     }
 }

@@ -154,10 +154,42 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libegl1 libgl1-mesa-dri libgles2 mesa-utils libfontconfig-dev
 
+      # The two slowest depth-prepass tests run in the `opengl-slow` job.
       - name: Run the workspace on Mesa OpenGL
         run: >-
           cargo test --locked --workspace --all-features
           --no-fail-fast -- --test-threads=1
+          --skip large_chunks_render_the_same_indexed_and_unindexed
+          --skip direct_chunks_with_one_colour_render_like_their_streams
+
+  opengl-slow:
+    name: Native OpenGL slow prepass tests (ubuntu-24.04, Mesa GL)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      WGPU_BACKEND: gl
+      ILETKI_EXPECT_BACKEND: gl
+      LIBGL_ALWAYS_SOFTWARE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install Mesa OpenGL runtime
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libegl1 libgl1-mesa-dri libgles2 mesa-utils libfontconfig-dev
+
+      - name: Render large and single-colour chunks on Mesa OpenGL
+        run: >-
+          cargo test --locked -p iletki-3d --all-features --test depth_prepass
+          -- --test-threads=1 --exact --nocapture
+          large_chunks_render_the_same_indexed_and_unindexed
+          direct_chunks_with_one_colour_render_like_their_streams
 
   webgpu:
     name: Browser WebGPU (headless Chrome)
@@ -204,7 +236,7 @@ jobs:
   release:
     name: Publish GitHub Release
     if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
-    needs: [ci, dx12-large-chunks, opengl, webgpu]
+    needs: [ci, dx12-large-chunks, opengl, opengl-slow, webgpu]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     concurrency:
