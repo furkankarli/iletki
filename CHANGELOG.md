@@ -27,7 +27,7 @@
   3.7 instead of 4.8 ms on an RTX 4050 and 14.9 instead of 16.7 ms on a Radeon 680M, with 115 MB
   less peak and GPU memory; the first frame stays within 25 ms of before. Smaller chunks are
   indexed as before. Like the depth prepass, this is verified at runtime on Vulkan (NVIDIA,
-  RADV, lavapipe) only; DX12 and Metal are compile-checked (see `docs/testing.md`).
+  RADV, lavapipe), Mesa OpenGL, DX12 (WARP) and Metal (see `docs/testing.md`).
 - Add `ViewportHost::set_depth_prepass` with `DepthPrepass::{Auto, On, Off}`. `On` draws opaque
   depth in a prepass, then shades each sample once with depth `Equal`; the image, depth, selection
   preview and picks are the same as the single pass, depth ties included. It covers
@@ -37,6 +37,31 @@
   where vertex work dominates (3.6 to 4.5 ms on an RTX 4050), so it stays opt-in.
 - `ViewportLayer` gains `depth_prepass_ready`, `paint_depth_prepass` and
   `paint_depth_prepass_phase2`, with defaults that keep existing layers on the single pass.
+- Draw the depth prepass of `Scene3DLayer` faces with depth-only shaders that read positions and
+  object slots only. Positions use the same arithmetic as the shaded pass, so the image, depth,
+  selection preview and picks do not change. The prepass of a 10M-triangle box grid without MSAA
+  takes 2.1 instead of 3.8 ms on an RTX 4050 (frame 21% faster); with 4x MSAA and on a Radeon
+  680M the time is unchanged.
+- A large `Scene3DLayer` chunk whose vertices all carry the same pick id (object and sub id)
+  keeps that id in its object uniforms instead of an 8-byte-per-vertex pick stream, and picks
+  from positions only. Picks do not change; a 10M-triangle glTF box grid uses 153 MB less GPU
+  memory. Chunks with several ids keep their stream.
+- A large `Scene3DLayer` chunk whose vertices all have the same colour keeps one 4-byte colour
+  instead of a colour per vertex, and its opaque faces draw with pipelines that read that colour
+  for every vertex; the image, depth, selection preview and picks do not change. A 5M-triangle
+  glTF box grid without MSAA draws in 10.6 instead of 13.9 ms on a Radeon 680M and uses 38 MB less
+  GPU memory (76 MB at 10M triangles); on an RTX 4050 the gain is within noise without the depth
+  prepass. Materials, translucency, visual styles, section caps and selection outlines draw such
+  chunks from a per-vertex stream rebuilt bit for bit on the GPU while they are in use. OpenGL
+  keeps per-vertex colours.
+
+### Known issues
+
+- On Metal (macOS CI runners), the single pass itself does not repeat its selection preview at
+  exact depth ties between coplanar faces of different chunks when section planes draw through
+  per-sample shading with `discard` (no `CLIP_DISTANCES` path): two identical frames differ in
+  a few samples (never sample 0). The prepass comparison tests of section planes and caps fail
+  there for that reason; they stay enabled while this is investigated.
 
 ## 0.2.1
 

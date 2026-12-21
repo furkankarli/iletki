@@ -650,8 +650,9 @@ pub trait ViewportLayer<W = ()>: wgpu::WasmNotSendSync {
     /// A layer that returns `true` promises that:
     /// - [`Self::paint_depth_prepass`] (and [`Self::paint_depth_prepass_phase2`] for the second
     ///   GPU-culling phase) draw exactly the fragments its [`DrawPhase::Opaque`] draws would write
-    ///   to depth, in any order, with the same shaders and rasterization state (only write masks
-    ///   and the depth compare function may differ);
+    ///   to depth, in any order, with the same position arithmetic and rasterization state (the
+    ///   shaders may skip attributes and shading that do not affect position or discard; write
+    ///   masks and the depth compare function may differ);
     /// - with [`PaintCtx::depth_prepass`], those draws test `Equal` without writing depth, and
     ///   every opaque depth writer otherwise tests `GreaterEqual` and blends to its source color.
     ///
