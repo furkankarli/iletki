@@ -7,11 +7,21 @@ The Linux CI jobs also exercise the minimal facade, the serial CPU code and Mesa
 ## Runtime coverage of recent rendering changes
 
 The tests in `crates/iletki-3d/tests/depth_prepass.rs` compare every color pixel, depth
-sample, selection preview and pick of the depth prepass (`DepthPrepass::On`) and of the
-bit-exact indexing of chunks above 524,288 vertices against the single-pass, unindexed
-rendering. They have run on Vulkan only: NVIDIA, RADV and lavapipe. On DX12 and Metal they have been compiled
-but not run. The Windows (`dx12`) and macOS (`metal`) CI jobs run them with all features, so
-treat the first such CI run as their first runtime check on those backends.
+sample, selection preview and pick of the depth prepass (`DepthPrepass::On`), of the
+bit-exact indexing of chunks above 524,288 vertices, and of large chunks that keep one pick id
+or one colour against the single-pass, per-vertex rendering. With profiling they also check that
+the depth-only, single pick id and single-colour paths really draw (OpenGL keeps per-vertex
+colours). OpenGL cannot sample multisampled depth, so there the depth is read through depth
+tests, resolved per sample; a self-check compares that readout with sampling where both exist.
+
+CI runs them on Vulkan (lavapipe), Mesa OpenGL, DX12 (WARP) and Metal. The slowest of them run
+in their own jobs on software adapters (`vulkan-slow`, `opengl-slow`, `dx12-large-chunks`);
+`ILETKI_CI_SKIP_TESTS` (space separated test names) keeps them out of `cargo xtask ci` there.
+Locally they have also run on NVIDIA and RADV.
+
+On Metal, the section plane and cap comparisons fail: the single pass does not repeat its own
+selection preview at exact coplanar depth ties on the per-sample `discard` path (a few samples,
+never sample 0). The tests report this ("Off again differs from Off") and stay enabled.
 
 ```sh
 WGPU_BACKEND=dx12 ILETKI_EXPECT_BACKEND=dx12 \

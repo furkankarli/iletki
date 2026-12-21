@@ -25,3 +25,8 @@ fn vs_pick_batched(
 fn vs_mask_batched(v: VertIn, @location(3) slot: u32) -> MaskOut {
     return mask_vertex(v, page_objects[slot]);
 }
+
+@vertex
+fn vs_depth_batched(@location(0) position: vec3<f32>, @location(3) slot: u32) -> MaskOut {
+    return mask_vertex_pos(position, page_objects[slot]);
+}

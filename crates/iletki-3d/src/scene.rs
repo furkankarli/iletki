@@ -453,6 +453,9 @@ struct ChunkEntry {
     edge_buf: Option<VertexRange>,
     edge_count: u32,
     pick_buf: Option<Box<wgpu::Buffer>>,
+    /// The one pick id of a direct chunk whose per-vertex pick ids are all equal
+    /// (then `pick_buf` is `None` and the pick pass reads the id from the object uniforms).
+    uniform_pick: Option<[u32; 2]>,
     has_picks: bool,
     pick_bounds_trusted: bool,
     section_bounds_trusted: bool,
@@ -523,7 +526,10 @@ impl ChunkEntry {
             scale: 1.0,
             rotation: self.gpu_rotation().unwrap_or([0.0, 0.0, 0.0, 1.0]),
             flags: self.object_flags(),
-            _pad: [0; 3],
+            _pad: match self.uniform_pick {
+                Some([lo, hi]) => [lo, hi, 0],
+                None => [0; 3],
+            },
         }
     }
 
@@ -700,6 +706,12 @@ pub struct Scene3DLayer {
     caster_transform_rev: u64,
     has_repeated_pages: bool,
     has_direct_faces: bool,
+    /// Some direct chunk keeps a single pick id; sticky like `has_direct_faces`.
+    has_uniform_picks: bool,
+    /// Some direct chunk keeps a single colour; sticky like `has_direct_faces`.
+    has_uniform_colors: bool,
+    /// Compute pipeline that rebuilds the standard attribute stream of single-colour chunks.
+    uniform_color_expander: Option<face_batch::UniformColorExpander>,
     has_direct_edges: bool,
     has_packed_faces: bool,
     has_packed_edges: bool,
@@ -853,6 +865,9 @@ impl Scene3DLayer {
             caster_transform_rev: 1,
             has_repeated_pages: false,
             has_direct_faces: false,
+            has_uniform_picks: false,
+            has_uniform_colors: false,
+            uniform_color_expander: None,
             has_direct_edges: false,
             has_packed_faces: false,
             has_packed_edges: false,
@@ -1103,6 +1118,7 @@ impl Scene3DLayer {
             edge_buf: None,
             edge_count: 0,
             pick_buf: None,
+            uniform_pick: None,
             has_picks,
             pick_bounds_trusted: false,
             section_bounds_trusted: false,
@@ -1331,6 +1347,7 @@ impl Scene3DLayer {
             edge_buf: None,
             edge_count: 0,
             pick_buf: None,
+            uniform_pick: None,
             has_picks,
             pick_bounds_trusted: face_bounds_trusted,
             section_bounds_trusted: face_bounds_trusted && edge_bounds_trusted && !clip_exempt,
@@ -3309,6 +3326,97 @@ impl Scene3DLayer {
         }
     }
 
+    /// Whether a draw without a uniform-colour sibling pipeline may draw a
+    /// uniform-colour direct chunk this frame, so it needs the expanded standard stream. Only
+    /// opaque direct chunks drawn by the lit, select and section families (with or without
+    /// the depth prepass) are covered; anything else keeps the standard stream.
+    fn uniform_colors_need_expansion(&self) -> bool {
+        // The outline mask draws only selected chunks.
+        let uniform_selected = self.selected_slots.iter().any(|index| {
+            self.chunks
+                .get(index)
+                .and_then(Option::as_ref)
+                .and_then(|chunk| chunk.vertex_buf.as_ref())
+                .is_some_and(VertexRange::is_uniform_color)
+        });
+        uniform_selected
+            || self.section_caps.enabled
+            || self.diagnostic_view.is_active()
+            || self.visual_style != VisualStyle::default()
+            || self.uses_style_pipelines()
+            || self.is_xray_active()
+            || self.oit_active_cached()
+            || self.sorted_alpha_active_cached()
+            || self.draw_order == DrawOrder::Over
+            || self.chunks.iter().flatten().any(|chunk| {
+                chunk
+                    .vertex_buf
+                    .as_ref()
+                    .is_some_and(VertexRange::is_uniform_color)
+                    && (chunk.material_id != MaterialId::DEFAULT
+                        || Self::chunk_is_translucent(chunk, &self.materials))
+            })
+    }
+
+    /// Builds the expanded standard streams of uniform-colour direct chunks when
+    /// `keep` ([`Self::uniform_colors_need_expansion`]) and drops them otherwise.
+    fn sync_uniform_colors<W>(
+        chunks: &mut [Option<ChunkEntry>],
+        expander: &mut Option<face_batch::UniformColorExpander>,
+        keep: bool,
+        ctx: &PrepareCtx<'_, W>,
+    ) {
+        // Draws since the previous prepare: [sibling pipeline, expanded stream, skipped].
+        let draws = face_batch::take_uniform_color_counts();
+        let expander = match expander {
+            Some(expander) => Some(&*expander),
+            None if keep => {
+                Some(&*expander.insert(face_batch::UniformColorExpander::new(ctx.device)))
+            }
+            None => None,
+        };
+        let mut encoder = None;
+        let mut expanded = 0usize;
+        let mut saved = 0u64;
+        for range in chunks
+            .iter_mut()
+            .flatten()
+            .filter_map(|c| c.vertex_buf.as_mut())
+        {
+            match expander {
+                Some(expander) if keep => {
+                    let encoder = encoder.get_or_insert_with(|| {
+                        ctx.device
+                            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                                label: Some("iletki-3d uniform colour expand"),
+                            })
+                    });
+                    expanded += usize::from(range.ensure_expanded(ctx.device, encoder, expander));
+                }
+                _ => range.drop_expanded(),
+            }
+            saved += range.uniform_color_saved_bytes();
+        }
+        if expanded > 0
+            && let Some(encoder) = encoder
+        {
+            ctx.queue.submit([encoder.finish()]);
+        }
+        #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+        {
+            iletki_wgpu::profiling::count("scene.uniform_color_variant_draws", draws[0]);
+            iletki_wgpu::profiling::count("scene.uniform_color_expanded_draws", draws[1]);
+            iletki_wgpu::profiling::count("scene.uniform_color_missing_draws", draws[2]);
+            iletki_wgpu::profiling::count("scene.uniform_color_expanded_chunks", expanded);
+            iletki_wgpu::profiling::count("scene.uniform_color_expansion_kept", usize::from(keep));
+            iletki_wgpu::profiling::count(
+                "scene.uniform_color_saved_kib",
+                usize::try_from(saved / 1024).unwrap_or(usize::MAX),
+            );
+        }
+        let _ = (draws, expanded, saved);
+    }
+
     #[inline]
     fn caps_suppressed(&self) -> bool {
         self.diagnostic_view.is_active()
@@ -4608,6 +4716,8 @@ impl Scene3DLayer {
             need_direct_faces: need_direct,
             need_direct_edges: false,
             need_direct_pick: false,
+            need_direct_object_pick: false,
+            need_uniform_color_faces: false,
             need_packed_faces: false,
             need_packed_edges: false,
             need_packed_pick: false,
@@ -6647,6 +6757,8 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                                     usage: wgpu::BufferUsages::VERTEX,
                                 },
                             )));
+                            // Prototype instances keep their per-vertex pick stream.
+                            chunk.uniform_pick = None;
                         }
                     } else {
                         self.has_repeated_pages = true;
@@ -7068,6 +7180,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                         chunk.vertex_count = 0;
                         chunk.face_ranges = None;
                         chunk.pick_buf = None;
+                        chunk.uniform_pick = None;
                         chunk.has_picks = false;
                     } else {
                         chunk.vertex_count = u32::try_from(orig_vertex_len).unwrap_or(0);
@@ -7116,6 +7229,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                             {
                                 chunk.face_ranges = face_ranges;
                                 chunk.pick_buf = None;
+                                chunk.uniform_pick = None;
                                 done.face_stream = if is_flat {
                                     FacePackStream::Flat
                                 } else {
@@ -7131,7 +7245,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                                 }
                                 let index_count = u32::try_from(idx_indices.len()).unwrap_or(0);
                                 chunk.vertex_buf = Some(VertexRange::DirectIndexed {
-                                    vertices: Box::new(VertexBuffers::upload(
+                                    vertices: Box::new(VertexBuffers::upload_direct_faces(
                                         ctx.device,
                                         vertex_layout,
                                         idx_verts,
@@ -7144,39 +7258,40 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                                     index_count,
                                     flat: is_flat,
                                 });
-                                chunk.pick_buf = idx_picks.map(|ids| {
-                                    Box::new(ctx.device.create_buffer_init(
-                                        &wgpu::util::BufferInitDescriptor {
-                                            label: Some("iletki-3d indexed pick ids"),
-                                            contents: bytemuck::cast_slice(ids),
-                                            usage: wgpu::BufferUsages::VERTEX,
-                                        },
-                                    ))
-                                });
+                                (chunk.pick_buf, chunk.uniform_pick) = upload_direct_picks(
+                                    ctx.device,
+                                    idx_picks,
+                                    "iletki-3d indexed pick ids",
+                                );
+                                self.has_uniform_picks |= chunk.uniform_pick.is_some();
+                                self.has_uniform_colors |= chunk
+                                    .vertex_buf
+                                    .as_ref()
+                                    .is_some_and(VertexRange::is_uniform_color);
                             }
                         } else if pack {
                             chunk.face_ranges = face_ranges;
                             chunk.pick_buf = None;
+                            chunk.uniform_pick = None;
                             done.face_stream = FacePackStream::Unindexed;
                         } else {
                             chunk.face_ranges = None;
                             self.has_direct_faces = true;
                             self.has_smooth_faces = true;
-                            chunk.vertex_buf =
-                                Some(VertexRange::Direct(Box::new(VertexBuffers::upload(
+                            chunk.vertex_buf = Some(VertexRange::Direct(Box::new(
+                                VertexBuffers::upload_direct_faces(
                                     ctx.device,
                                     vertex_layout,
                                     &done.mesh.vertices,
-                                ))));
-                            chunk.pick_buf = picks.map(|ids| {
-                                Box::new(ctx.device.create_buffer_init(
-                                    &wgpu::util::BufferInitDescriptor {
-                                        label: Some("iletki-3d pick ids"),
-                                        contents: bytemuck::cast_slice(ids),
-                                        usage: wgpu::BufferUsages::VERTEX,
-                                    },
-                                ))
-                            });
+                                ),
+                            )));
+                            (chunk.pick_buf, chunk.uniform_pick) =
+                                upload_direct_picks(ctx.device, picks, "iletki-3d pick ids");
+                            self.has_uniform_picks |= chunk.uniform_pick.is_some();
+                            self.has_uniform_colors |= chunk
+                                .vertex_buf
+                                .as_ref()
+                                .is_some_and(VertexRange::is_uniform_color);
                         }
                         chunk.has_picks = done.orig_has_picks;
                     }
@@ -7438,6 +7553,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                     chunk.vertex_count = 0;
                     chunk.face_ranges = None;
                     chunk.pick_buf = None;
+                    chunk.uniform_pick = None;
                     chunk.has_picks = false;
                 } else {
                     chunk.vertex_count = u32::try_from(mesh.vertices.len()).unwrap_or(0);
@@ -7552,6 +7668,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                                 &mut uploaded_faces,
                             );
                             chunk.pick_buf = None;
+                            chunk.uniform_pick = None;
                         } else {
                             chunk.face_ranges = None;
                             self.has_direct_faces = true;
@@ -7562,7 +7679,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                             }
                             let index_count = u32::try_from(idx_indices.len()).unwrap_or(0);
                             chunk.vertex_buf = Some(VertexRange::DirectIndexed {
-                                vertices: Box::new(VertexBuffers::upload(
+                                vertices: Box::new(VertexBuffers::upload_direct_faces(
                                     ctx.device,
                                     vertex_layout,
                                     idx_verts,
@@ -7575,15 +7692,16 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                                 index_count,
                                 flat: is_flat,
                             });
-                            chunk.pick_buf = idx_picks.map(|ids| {
-                                Box::new(ctx.device.create_buffer_init(
-                                    &wgpu::util::BufferInitDescriptor {
-                                        label: Some("iletki-3d indexed pick ids"),
-                                        contents: bytemuck::cast_slice(ids),
-                                        usage: wgpu::BufferUsages::VERTEX,
-                                    },
-                                ))
-                            });
+                            (chunk.pick_buf, chunk.uniform_pick) = upload_direct_picks(
+                                ctx.device,
+                                idx_picks,
+                                "iletki-3d indexed pick ids",
+                            );
+                            self.has_uniform_picks |= chunk.uniform_pick.is_some();
+                            self.has_uniform_colors |= chunk
+                                .vertex_buf
+                                .as_ref()
+                                .is_some_and(VertexRange::is_uniform_color);
                         }
                         // A large chunk's indexed geometry is uploaded; keep no copy of it.
                         if self.dedup_scratch.indices.capacity() > MAX_DEDUP_VERTICES {
@@ -7601,22 +7719,25 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                             &mut uploaded_faces,
                         );
                         chunk.pick_buf = None;
+                        chunk.uniform_pick = None;
                     } else {
                         chunk.face_ranges = None;
                         self.has_direct_faces = true;
                         self.has_smooth_faces = true;
                         chunk.vertex_buf = Some(VertexRange::Direct(Box::new(
-                            VertexBuffers::upload(ctx.device, vertex_layout, &mesh.vertices),
+                            VertexBuffers::upload_direct_faces(
+                                ctx.device,
+                                vertex_layout,
+                                &mesh.vertices,
+                            ),
                         )));
-                        chunk.pick_buf = picks.map(|ids| {
-                            Box::new(ctx.device.create_buffer_init(
-                                &wgpu::util::BufferInitDescriptor {
-                                    label: Some("iletki-3d pick ids"),
-                                    contents: bytemuck::cast_slice(ids),
-                                    usage: wgpu::BufferUsages::VERTEX,
-                                },
-                            ))
-                        });
+                        (chunk.pick_buf, chunk.uniform_pick) =
+                            upload_direct_picks(ctx.device, picks, "iletki-3d pick ids");
+                        self.has_uniform_picks |= chunk.uniform_pick.is_some();
+                        self.has_uniform_colors |= chunk
+                            .vertex_buf
+                            .as_ref()
+                            .is_some_and(VertexRange::is_uniform_color);
                     }
                     chunk.has_picks = picks.is_some();
                 }
@@ -7903,6 +8024,8 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                 need_direct_faces,
                 need_direct_edges,
                 need_direct_pick,
+                need_direct_object_pick: need_direct_pick && self.has_uniform_picks,
+                need_uniform_color_faces: need_direct_faces && self.has_uniform_colors,
                 need_packed_faces,
                 need_packed_edges,
                 need_packed_pick,
@@ -7959,6 +8082,18 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                 );
                 prepass_ready = true;
             }
+        }
+        // Single-colour chunks, before the early returns below: every chunk is uploaded by now.
+        if self.has_uniform_colors {
+            let keep = self.uniform_colors_need_expansion();
+            Self::sync_uniform_colors(
+                &mut self.chunks,
+                &mut self.uniform_color_expander,
+                keep,
+                ctx,
+            );
+        } else {
+            let _ = face_batch::take_uniform_color_counts();
         }
         // Later early returns keep this frame's answer.
         if prepass_ready {
@@ -10506,19 +10641,26 @@ impl Scene3DLayer {
                                 }) else {
                                     return;
                                 };
-                                pass.set_pipeline(pl);
-                                if use_select {
-                                    let slot_id = if chunk.has_picks {
-                                        u32::try_from(object.chunk)
-                                            .unwrap_or(u32::MAX - 1)
-                                            .saturating_add(1)
-                                    } else {
-                                        0
-                                    };
-                                    buffer.draw_direct_instance(pass, chunk.vertex_count, slot_id);
+                                let slot_id = if use_select && chunk.has_picks {
+                                    u32::try_from(object.chunk)
+                                        .unwrap_or(u32::MAX - 1)
+                                        .saturating_add(1)
                                 } else {
-                                    buffer.draw_direct(pass, chunk.vertex_count);
+                                    0
+                                };
+                                if buffer.is_uniform_color()
+                                    && let Some(variant) = p.uniform_color_variant(pl)
+                                {
+                                    pass.set_pipeline(variant);
+                                    buffer.draw_direct_instance_uniform_color(
+                                        pass,
+                                        chunk.vertex_count,
+                                        slot_id,
+                                    );
+                                    return;
                                 }
+                                pass.set_pipeline(pl);
+                                buffer.draw_direct_instance(pass, chunk.vertex_count, slot_id);
                             }
                         };
                         if view.storage_faces.has_packed() {
@@ -10733,6 +10875,35 @@ impl Scene3DLayer {
                                     (direct_pipeline, direct_flat)
                                 };
                                 let use_flat = !edges && buffer.is_flat() && flat_pl.is_some();
+                                let slot_id = if use_select && !edges && chunk.has_picks {
+                                    u32::try_from(object.chunk)
+                                        .unwrap_or(u32::MAX - 1)
+                                        .saturating_add(1)
+                                } else {
+                                    0
+                                };
+                                if !edges && buffer.is_uniform_color() {
+                                    // A single-colour chunk draws with the uniform-colour
+                                    // sibling of its pipeline, else with the expanded stream.
+                                    let Some(pl) = (if use_flat {
+                                        flat_pl.or(base_pl)
+                                    } else {
+                                        base_pl
+                                    }) else {
+                                        return;
+                                    };
+                                    *active_direct = None;
+                                    if let Some(variant) = p.uniform_color_variant(pl) {
+                                        pass.set_pipeline(variant);
+                                        buffer.draw_direct_instance_uniform_color(
+                                            pass, count, slot_id,
+                                        );
+                                    } else {
+                                        pass.set_pipeline(pl);
+                                        buffer.draw_direct_instance(pass, count, slot_id);
+                                    }
+                                    return;
+                                }
                                 if *active_direct != Some((use_flat, use_mat, chunk_cull, exempt)) {
                                     let Some(pl) = (if use_flat {
                                         flat_pl.or(base_pl)
@@ -10744,18 +10915,7 @@ impl Scene3DLayer {
                                     pass.set_pipeline(pl);
                                     *active_direct = Some((use_flat, use_mat, chunk_cull, exempt));
                                 }
-                                if use_select && !edges {
-                                    let slot_id = if chunk.has_picks {
-                                        u32::try_from(object.chunk)
-                                            .unwrap_or(u32::MAX - 1)
-                                            .saturating_add(1)
-                                    } else {
-                                        0
-                                    };
-                                    buffer.draw_direct_instance(pass, count, slot_id);
-                                } else {
-                                    buffer.draw_direct(pass, count);
-                                }
+                                buffer.draw_direct_instance(pass, count, slot_id);
                             }
                         };
                     if let Some(((color, flat), rep, cull_faces, storage_bg)) = storage_set
@@ -10864,13 +11024,53 @@ impl Scene3DLayer {
                 } else {
                     p.pick_unclipped.as_ref()
                 };
+                // Chunks with one pick id draw with the position-only pipelines,
+                // then the stream pipeline in effect is restored for the callers.
+                let object_pick = if has_clip_planes {
+                    p.pick_object.as_ref()
+                } else {
+                    p.pick_object_unclipped.as_ref()
+                };
+                #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+                let pick_counts = std::cell::Cell::new([0usize; 2]);
                 let draw_direct = |pass: &mut wgpu::RenderPass<'_>, index: usize| {
+                    if let Some(object) = view.draws.get(index)
+                        && let Some(Some(chunk)) = self.chunks.get(object.chunk)
+                        && chunk.visible
+                        && let Some(vertices) = &chunk.vertex_buf
+                        && chunk.uniform_pick.is_some()
+                        && view.bind(pass, index, p.dynamic_uniforms)
+                    {
+                        let pl = if has_clip_planes && chunk.clip_exempt {
+                            p.pick_object_unclipped.as_ref().or(object_pick)
+                        } else {
+                            object_pick
+                        };
+                        if let Some(pl) = pl {
+                            pass.set_pipeline(pl);
+                            vertices.draw_direct_pick_object(pass, chunk.vertex_count);
+                            #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+                            {
+                                let [object_draws, stream_draws] = pick_counts.get();
+                                pick_counts.set([object_draws + 1, stream_draws]);
+                            }
+                            if !has_clip_planes && let Some(dp) = direct_pick {
+                                pass.set_pipeline(dp);
+                            }
+                        }
+                        return;
+                    }
                     if let Some(object) = view.draws.get(index)
                         && let Some(Some(chunk)) = self.chunks.get(object.chunk)
                         && chunk.visible
                         && let Some(vertices) = &chunk.vertex_buf
                         && view.bind(pass, index, p.dynamic_uniforms)
                     {
+                        #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+                        if chunk.pick_buf.is_some() {
+                            let [object_draws, stream_draws] = pick_counts.get();
+                            pick_counts.set([object_draws, stream_draws + 1]);
+                        }
                         if has_clip_planes {
                             let Some(pl) = (if chunk.clip_exempt {
                                 p.pick_unclipped.as_ref().or(direct_pick)
@@ -10972,10 +11172,39 @@ impl Scene3DLayer {
                         draw_direct(pass, index);
                     }
                 }
+                #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+                {
+                    let [object_draws, stream_draws] = pick_counts.get();
+                    iletki_wgpu::profiling::count("scene.pick_direct_object_draws", object_draws);
+                    iletki_wgpu::profiling::count("scene.pick_direct_stream_draws", stream_draws);
+                }
             }
             _ => {}
         }
     }
+}
+
+/// Uploads the per-vertex pick ids of a direct chunk, or keeps the one id when every vertex
+/// carries the same `[u32; 2]` (object and sub id), so no sub-object id is lost.
+fn upload_direct_picks(
+    device: &wgpu::Device,
+    ids: Option<&[[u32; 2]]>,
+    label: &'static str,
+) -> (Option<Box<wgpu::Buffer>>, Option<[u32; 2]>) {
+    let Some(ids) = ids else {
+        return (None, None);
+    };
+    if let Some(first) = ids.first()
+        && ids.iter().all(|id| id == first)
+    {
+        return (None, Some(*first));
+    }
+    let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some(label),
+        contents: bytemuck::cast_slice(ids),
+        usage: wgpu::BufferUsages::VERTEX,
+    });
+    (Some(Box::new(buffer)), None)
 }
 
 struct CachedPickBvh {

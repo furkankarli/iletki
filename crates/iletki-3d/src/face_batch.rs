@@ -52,6 +52,10 @@ pub(crate) enum PageKind {
 pub(crate) enum VertexLayout {
     Interleaved,
     Separate,
+    /// [`Self::Separate`] for a direct chunk whose vertices share one colour:
+    /// positions, a 12-byte normal stream and one 4-byte colour read with `array_stride` 0.
+    /// Only the uniform-colour sibling pipelines use it; pages never do.
+    SeparateUniformColor,
     /// Compact 16-byte edge vertex (`[f32; 3]` position + `[u8; 4]` colour, no normal).
     CompactEdge,
 }
@@ -97,6 +101,27 @@ impl VertexLayout {
                 step_mode: Vertex,
                 attributes: &COMPACT_EDGE,
             })],
+            Self::SeparateUniformColor => {
+                const NORMAL: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![1 => Float32x3];
+                const COLOR: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![2 => Unorm8x4];
+                vec![
+                    Some(VertexBufferLayout {
+                        array_stride: size_of::<[f32; 3]>() as u64,
+                        step_mode: Vertex,
+                        attributes: &POSITION,
+                    }),
+                    Some(VertexBufferLayout {
+                        array_stride: size_of::<[f32; 3]>() as u64,
+                        step_mode: Vertex,
+                        attributes: &NORMAL,
+                    }),
+                    Some(VertexBufferLayout {
+                        array_stride: 0,
+                        step_mode: Vertex,
+                        attributes: &COLOR,
+                    }),
+                ]
+            }
         }
     }
 
@@ -111,7 +136,7 @@ impl VertexLayout {
     fn position_stride(self) -> u64 {
         match self {
             Self::Interleaved => size_of::<Vertex3D>() as u64,
-            Self::Separate => size_of::<[f32; 3]>() as u64,
+            Self::Separate | Self::SeparateUniformColor => size_of::<[f32; 3]>() as u64,
             Self::CompactEdge => size_of::<CompactEdgeVertex>() as u64,
         }
     }
@@ -121,6 +146,160 @@ pub(crate) enum VertexBuffers {
     Interleaved(wgpu::Buffer),
     Separate([wgpu::Buffer; 2]),
     CompactEdge(wgpu::Buffer),
+    /// A single-colour direct chunk (see [`VertexLayout::SeparateUniformColor`]).
+    SeparateUniform(Box<UniformColorBuffers>),
+}
+
+/// Profiling counters of single-colour chunks since the last [`take_uniform_color_counts`]: draws
+/// with a uniform-colour sibling pipeline, draws with the expanded standard stream, and draws
+/// skipped because the expanded stream was missing (must stay 0).
+static UNIFORM_COLOR_COUNTS: [std::sync::atomic::AtomicUsize; 3] = [
+    std::sync::atomic::AtomicUsize::new(0),
+    std::sync::atomic::AtomicUsize::new(0),
+    std::sync::atomic::AtomicUsize::new(0),
+];
+
+fn count_uniform_color(kind: usize) {
+    if cfg!(all(feature = "profiling", not(target_arch = "wasm32")))
+        && let Some(c) = UNIFORM_COLOR_COUNTS.get(kind)
+    {
+        c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// `[variant, expanded, missing]` draw counts, reset to 0.
+pub(crate) fn take_uniform_color_counts() -> [usize; 3] {
+    UNIFORM_COLOR_COUNTS
+        .each_ref()
+        .map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Streams of a direct chunk whose vertices share one colour. `expanded` is the standard
+/// [`ShadeAttributes`] stream, rebuilt bit for bit on the GPU only while a pipeline without a
+/// uniform-colour variant may draw the chunk.
+pub(crate) struct UniformColorBuffers {
+    positions: wgpu::Buffer,
+    normals: wgpu::Buffer,
+    color: wgpu::Buffer,
+    vertices: u32,
+    expanded: Option<wgpu::Buffer>,
+}
+
+/// Whether single-colour chunks may keep one colour on `device`. A zero `array_stride` reads one
+/// element on Vulkan, Metal, DX12 and WebGPU, but the GL backend may pass it to
+/// `glVertexAttribPointer`, where 0 means tightly packed; the fallback expansion needs compute.
+pub(crate) fn uniform_colors_supported(device: &wgpu::Device) -> bool {
+    device.adapter_info().backend != wgpu::Backend::Gl
+        && device.limits().max_storage_buffers_per_shader_stage >= 3
+        && device.limits().max_compute_workgroup_size_x >= 256
+        && device.limits().max_compute_invocations_per_workgroup >= 256
+}
+
+/// Rebuilds the standard 16-byte shading attributes of [`UniformColorBuffers`] on the GPU
+/// (normal words copied, the shared colour word appended: bit-exact).
+pub(crate) struct UniformColorExpander {
+    pipeline: wgpu::ComputePipeline,
+}
+
+const EXPAND_WGSL: &str = "
+@group(0) @binding(0) var<storage, read> normals: array<u32>;
+@group(0) @binding(1) var<storage, read> color: array<u32>;
+@group(0) @binding(2) var<storage, read_write> attrs: array<u32>;
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let i = id.x;
+    if (i >= arrayLength(&attrs) / 4u) {
+        return;
+    }
+    attrs[4u * i] = normals[3u * i];
+    attrs[4u * i + 1u] = normals[3u * i + 1u];
+    attrs[4u * i + 2u] = normals[3u * i + 2u];
+    attrs[4u * i + 3u] = color[0];
+}
+";
+
+impl UniformColorExpander {
+    pub(crate) fn new(device: &wgpu::Device) -> Self {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("iletki-3d uniform colour expand"),
+            source: wgpu::ShaderSource::Wgsl(EXPAND_WGSL.into()),
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("iletki-3d uniform colour expand"),
+            layout: None,
+            module: &module,
+            entry_point: Some("main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+        Self { pipeline }
+    }
+
+    /// Records the expansion of `buffers` into `encoder` (segments within the storage binding
+    /// and dispatch limits) and returns the new attribute buffer.
+    fn expand(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        buffers: &UniformColorBuffers,
+    ) -> wgpu::Buffer {
+        let attr_size = size_of::<ShadeAttributes>() as u64;
+        let expanded = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("iletki-3d shade attrs (expanded)"),
+            size: u64::from(buffers.vertices).max(1) * attr_size,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let limits = device.limits();
+        // Segments start at multiples of 64 vertices (768 B of normals, 1 KiB of attributes),
+        // which keeps every binding offset 256-byte aligned.
+        let by_binding = limits.max_storage_buffer_binding_size / attr_size;
+        let by_dispatch = u64::from(limits.max_compute_workgroups_per_dimension) * 256;
+        let segment = (by_binding.min(by_dispatch) / 64 * 64).max(64);
+        let layout = self.pipeline.get_bind_group_layout(0);
+        let mut first = 0u64;
+        let total = u64::from(buffers.vertices);
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("iletki-3d uniform colour expand"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&self.pipeline);
+        while first < total {
+            let count = segment.min(total - first);
+            let range = |stride: u64| wgpu::BufferBinding {
+                buffer: &buffers.normals,
+                offset: first * stride,
+                size: NonZeroU64::new(count * stride),
+            };
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("iletki-3d uniform colour expand"),
+                layout: &layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::Buffer(range(12)),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: buffers.color.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &expanded,
+                            offset: first * attr_size,
+                            size: NonZeroU64::new(count * attr_size),
+                        }),
+                    },
+                ],
+            });
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups(u32::try_from(count.div_ceil(256)).unwrap_or(u32::MAX), 1, 1);
+            first += count;
+        }
+        drop(pass);
+        expanded
+    }
 }
 
 impl VertexBuffers {
@@ -130,6 +309,41 @@ impl VertexBuffers {
         vertices: &[Vertex3D],
     ) -> Self {
         Self::upload_with(device, layout, vertices, wgpu::BufferUsages::empty())
+    }
+
+    /// [`Self::upload`] for the faces of a direct chunk; a [`VertexLayout::Separate`]
+    /// chunk whose vertices all carry the same colour bytes keeps one colour word.
+    pub(crate) fn upload_direct_faces(
+        device: &wgpu::Device,
+        layout: VertexLayout,
+        vertices: &[Vertex3D],
+    ) -> Self {
+        let uniform = layout == VertexLayout::Separate
+            && uniform_colors_supported(device)
+            && u32::try_from(vertices.len()).is_ok()
+            && vertices
+                .first()
+                .is_some_and(|first| vertices.iter().all(|v| v.color == first.color));
+        let Some(first) = vertices.first().filter(|_| uniform) else {
+            return Self::upload(device, layout, vertices);
+        };
+        let usage = wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE;
+        let positions: Vec<[f32; 3]> = vertices.iter().map(|v| v.position).collect();
+        let normals: Vec<[f32; 3]> = vertices.iter().map(|v| v.normal).collect();
+        let buffer = |label, contents: &[u8]| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(label),
+                contents,
+                usage,
+            })
+        };
+        Self::SeparateUniform(Box::new(UniformColorBuffers {
+            positions: buffer("iletki-3d positions", bytemuck::cast_slice(&positions)),
+            normals: buffer("iletki-3d normals", bytemuck::cast_slice(&normals)),
+            color: buffer("iletki-3d uniform colour", &first.color),
+            vertices: u32::try_from(vertices.len()).unwrap_or(0),
+            expanded: None,
+        }))
     }
 
     /// [`Self::upload`] with `extra` buffer usages (`STORAGE` for edges that may draw wide).
@@ -151,7 +365,7 @@ impl VertexBuffers {
                 "iletki-3d mesh vertices",
                 bytemuck::cast_slice(vertices),
             )),
-            VertexLayout::Separate => {
+            VertexLayout::Separate | VertexLayout::SeparateUniformColor => {
                 let mut positions = Vec::with_capacity(vertices.len());
                 let mut attrs = Vec::with_capacity(vertices.len());
                 for vertex in vertices {
@@ -207,6 +421,7 @@ impl VertexBuffers {
         match self {
             Self::CompactEdge(buffer) | Self::Interleaved(buffer) => buffer,
             Self::Separate([positions, _]) => positions,
+            Self::SeparateUniform(b) => &b.positions,
         }
     }
 
@@ -218,8 +433,39 @@ impl VertexBuffers {
                 (positions, VertexLayout::Separate)
             }
             Self::CompactEdge(buffer) => (buffer, VertexLayout::CompactEdge),
+            Self::SeparateUniform(b) => (&b.positions, VertexLayout::Separate),
         };
         bind_vertices(pass, 0, buffer, layout.position_stride(), vertices);
+    }
+
+    /// Binds the uniform-colour streams for the sibling pipelines
+    /// ([`VertexLayout::SeparateUniformColor`]); `false` for other buffers.
+    fn bind_uniform_color(&self, pass: &mut wgpu::RenderPass<'_>) -> bool {
+        let Self::SeparateUniform(b) = self else {
+            return false;
+        };
+        pass.set_vertex_buffer(0, b.positions.slice(..));
+        pass.set_vertex_buffer(1, b.normals.slice(..));
+        pass.set_vertex_buffer(2, b.color.slice(..));
+        count_uniform_color(0);
+        true
+    }
+
+    /// Binds the standard streams; `false` when a uniform-colour chunk has no expanded attribute
+    /// stream (the draw must be skipped).
+    fn bind_checked(&self, pass: &mut wgpu::RenderPass<'_>) -> bool {
+        if let Self::SeparateUniform(b) = self {
+            let Some(expanded) = &b.expanded else {
+                count_uniform_color(2);
+                return false;
+            };
+            count_uniform_color(1);
+            pass.set_vertex_buffer(0, b.positions.slice(..));
+            pass.set_vertex_buffer(1, expanded.slice(..));
+            return true;
+        }
+        self.bind(pass, None);
+        true
     }
 
     /// Binds mesh attributes and returns the next available binding.
@@ -238,6 +484,13 @@ impl VertexBuffers {
                 );
                 2
             }
+            Self::SeparateUniform(b) => {
+                if let Some(expanded) = &b.expanded {
+                    let stride = size_of::<ShadeAttributes>() as u64;
+                    bind_vertices(pass, 1, expanded, stride, vertices);
+                }
+                2
+            }
         }
     }
 
@@ -253,6 +506,13 @@ impl VertexBuffers {
                 let [positions, attrs] = buffers;
                 enc.set_vertex_buffer(0, positions.slice(..));
                 enc.set_vertex_buffer(1, attrs.slice(..));
+                2
+            }
+            Self::SeparateUniform(b) => {
+                enc.set_vertex_buffer(0, b.positions.slice(..));
+                if let Some(expanded) = &b.expanded {
+                    enc.set_vertex_buffer(1, expanded.slice(..));
+                }
                 2
             }
         }
@@ -485,6 +745,104 @@ impl VertexRange {
         })
     }
 
+    /// The direct buffers when they keep a single colour.
+    fn uniform_color_buffers(&self) -> Option<&UniformColorBuffers> {
+        match self {
+            Self::Direct(buffers)
+            | Self::DirectIndexed {
+                vertices: buffers, ..
+            } => match &**buffers {
+                VertexBuffers::SeparateUniform(b) => Some(b),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_uniform_color(&self) -> bool {
+        self.uniform_color_buffers().is_some()
+    }
+
+    /// GPU bytes the uniform-colour streams save against [`VertexLayout::Separate`]
+    /// (`0` while the expanded stream exists).
+    pub(crate) fn uniform_color_saved_bytes(&self) -> u64 {
+        self.uniform_color_buffers().map_or(0, |b| {
+            if b.expanded.is_some() {
+                0
+            } else {
+                u64::from(b.vertices) * 4
+            }
+        })
+    }
+
+    fn uniform_color_buffers_mut(&mut self) -> Option<&mut UniformColorBuffers> {
+        let (Self::Direct(buffers)
+        | Self::DirectIndexed {
+            vertices: buffers, ..
+        }) = self
+        else {
+            return None;
+        };
+        match &mut **buffers {
+            VertexBuffers::SeparateUniform(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    /// Drops the expanded standard stream of a uniform-colour chunk.
+    pub(crate) fn drop_expanded(&mut self) {
+        if let Some(b) = self.uniform_color_buffers_mut() {
+            b.expanded = None;
+        }
+    }
+
+    /// Records the standard attribute stream of a uniform-colour chunk when it is
+    /// missing; `true` when recorded.
+    pub(crate) fn ensure_expanded(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        expander: &UniformColorExpander,
+    ) -> bool {
+        let Some(b) = self.uniform_color_buffers_mut() else {
+            return false;
+        };
+        if b.expanded.is_some() {
+            return false;
+        }
+        b.expanded = Some(expander.expand(device, encoder, b));
+        true
+    }
+
+    /// Draws a uniform-colour direct chunk with a sibling pipeline
+    /// ([`VertexLayout::SeparateUniformColor`]); `false` (nothing drawn) for other ranges.
+    pub(crate) fn draw_direct_instance_uniform_color(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        count: u32,
+        instance: u32,
+    ) -> bool {
+        let instances = instance..instance.saturating_add(1);
+        match self {
+            Self::Direct(buffers) if buffers.bind_uniform_color(pass) => {
+                pass.draw(0..count, instances);
+                true
+            }
+            Self::DirectIndexed {
+                vertices,
+                indices,
+                index_format,
+                index_count,
+                ..
+            } if vertices.bind_uniform_color(pass) => {
+                pass.set_index_buffer(indices.slice(..), *index_format);
+                pass.draw_indexed(0..*index_count, 0, instances);
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn draw_direct(&self, pass: &mut wgpu::RenderPass<'_>, count: u32) {
         self.draw_direct_instance(pass, count, 0);
     }
@@ -498,8 +856,9 @@ impl VertexRange {
         let instances = instance..instance.saturating_add(1);
         match self {
             Self::Direct(buffers) => {
-                buffers.bind(pass, None);
-                pass.draw(0..count, instances);
+                if buffers.bind_checked(pass) {
+                    pass.draw(0..count, instances);
+                }
             }
             Self::DirectIndexed {
                 vertices,
@@ -508,9 +867,10 @@ impl VertexRange {
                 index_count,
                 ..
             } => {
-                vertices.bind(pass, None);
-                pass.set_index_buffer(indices.slice(..), *index_format);
-                pass.draw_indexed(0..*index_count, 0, instances);
+                if vertices.bind_checked(pass) {
+                    pass.set_index_buffer(indices.slice(..), *index_format);
+                    pass.draw_indexed(0..*index_count, 0, instances);
+                }
             }
             Self::DirectPage(page) => {
                 if let Some(indices) = &page.indices {
@@ -582,6 +942,29 @@ impl VertexRange {
                     pass.draw(0..count, 0..1);
                 }
             }
+        }
+    }
+
+    /// Draws a direct chunk for picking from positions only (its single pick id
+    /// is in the object uniforms). Other ranges keep their pick streams and draw nothing here.
+    pub(crate) fn draw_direct_pick_object(&self, pass: &mut wgpu::RenderPass<'_>, count: u32) {
+        match self {
+            Self::Direct(buffers) => {
+                buffers.bind_position(pass, None);
+                pass.draw(0..count, 0..1);
+            }
+            Self::DirectIndexed {
+                vertices,
+                indices,
+                index_format,
+                index_count,
+                ..
+            } => {
+                vertices.bind_position(pass, None);
+                pass.set_index_buffer(indices.slice(..), *index_format);
+                pass.draw_indexed(0..*index_count, 0, 0..1);
+            }
+            Self::DirectPage(_) | Self::Packed { .. } => {}
         }
     }
 
@@ -804,7 +1187,7 @@ impl PageBuilder {
     fn vertex_len(&self) -> usize {
         match self.layout {
             VertexLayout::Interleaved => self.vertices.len(),
-            VertexLayout::Separate => self.positions.len(),
+            VertexLayout::Separate | VertexLayout::SeparateUniformColor => self.positions.len(),
             VertexLayout::CompactEdge => self.compact_edges.len(),
         }
     }
@@ -813,7 +1196,7 @@ impl PageBuilder {
     fn extend_vertices(&mut self, vertices: &[Vertex3D]) {
         match self.layout {
             VertexLayout::Interleaved => self.vertices.extend_from_slice(vertices),
-            VertexLayout::Separate => {
+            VertexLayout::Separate | VertexLayout::SeparateUniformColor => {
                 self.positions.extend(vertices.iter().map(|v| v.position));
                 self.attrs.extend(vertices.iter().map(|v| ShadeAttributes {
                     normal: v.normal,
@@ -853,7 +1236,7 @@ impl PageBuilder {
                     .get(s..e)
                     .is_some_and(|v| bytemuck::cast_slice::<_, u8>(v) == proto_bytes)
             }
-            VertexLayout::Separate => {
+            VertexLayout::Separate | VertexLayout::SeparateUniformColor => {
                 let proto_p = self.positions.get(..proto_end).unwrap_or_default();
                 let proto_a = self.attrs.get(..proto_end).unwrap_or_default();
                 let p_bytes = bytemuck::cast_slice::<_, u8>(proto_p);
@@ -1072,12 +1455,14 @@ impl PageBuilder {
             VertexLayout::Interleaved => {
                 VertexBuffers::upload_with(device, self.layout, &self.vertices, self.extra_usage)
             }
-            VertexLayout::Separate => VertexBuffers::upload_separate_slices(
-                device,
-                &self.positions,
-                &self.attrs,
-                self.extra_usage,
-            ),
+            VertexLayout::Separate | VertexLayout::SeparateUniformColor => {
+                VertexBuffers::upload_separate_slices(
+                    device,
+                    &self.positions,
+                    &self.attrs,
+                    self.extra_usage,
+                )
+            }
             VertexLayout::CompactEdge => VertexBuffers::CompactEdge(make_buffer(
                 "iletki-3d compact edges",
                 bytemuck::cast_slice(&self.compact_edges),
@@ -1482,7 +1867,7 @@ pub(crate) fn pack_and_upload_stream(
                 None,
                 None,
             ),
-            VertexLayout::Separate => (
+            VertexLayout::Separate | VertexLayout::SeparateUniformColor => (
                 None,
                 Some(make_mapped(
                     "iletki-3d positions",

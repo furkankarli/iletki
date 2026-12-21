@@ -53,6 +53,10 @@ pub(crate) struct PipelineDemand {
     pub(crate) need_direct_faces: bool,
     pub(crate) need_direct_edges: bool,
     pub(crate) need_direct_pick: bool,
+    /// Direct chunks with a single pick id need the position-only object pick pipelines.
+    pub(crate) need_direct_object_pick: bool,
+    /// Single-colour direct chunks exist: build the uniform-colour sibling pipelines.
+    pub(crate) need_uniform_color_faces: bool,
     pub(crate) need_packed_faces: bool,
     pub(crate) need_packed_edges: bool,
     pub(crate) need_packed_pick: bool,
@@ -318,6 +322,13 @@ pub(crate) struct ScenePipelines {
     pub(crate) multisampled_mask: Option<wgpu::RenderPipeline>,
     pub(crate) pick: Option<wgpu::RenderPipeline>,
     pub(crate) pick_unclipped: Option<wgpu::RenderPipeline>,
+    /// Position-only direct pick pipelines that read a chunk's single pick id from its object
+    /// uniforms (built only once such a chunk exists).
+    pub(crate) pick_object: Option<wgpu::RenderPipeline>,
+    pub(crate) pick_object_unclipped: Option<wgpu::RenderPipeline>,
+    /// Lazy sibling with [`VertexLayout::SeparateUniformColor`] direct pipelines
+    /// (lit, select and section families), built once a uniform-colour direct chunk exists.
+    pub(crate) uniform_color: Option<Box<ScenePipelines>>,
 }
 
 fn color_select_pipeline<W>(
@@ -349,6 +360,83 @@ fn edge_vertex_buffers<'a>(
     out
 }
 
+/// Depth-prepass entry points for a shaded face pipeline `(vertex, fragment)`: the position-only
+/// vertex entry of the same family and section mode, and a fragment entry with the same clipping
+/// discard. `None` keeps the shaded entries (materials, unlit and other variants).
+fn depth_only_entries(vertex: &str, fragment: &str) -> Option<(&'static str, &'static str)> {
+    let (family, rest) = if let Some(rest) = vertex.strip_prefix("vs_mesh_storage") {
+        (2, rest)
+    } else if let Some(rest) = vertex.strip_prefix("vs_mesh_batched") {
+        (1, rest)
+    } else {
+        (0, vertex.strip_prefix("vs_mesh")?)
+    };
+    let section = match rest.strip_prefix("_select").unwrap_or(rest) {
+        "" => 0,
+        "_sampled" => 1,
+        "_raster" => 2,
+        _ => return None,
+    };
+    let fs = match (fragment, section) {
+        ("fs_lit", 0) => "fs_depth",
+        ("fs_lit_select", 0) => "fs_depth_select",
+        ("fs_lit_unclipped", 0) | ("fs_lit_raster", 2) => "fs_depth_unclipped",
+        ("fs_lit_select_unclipped", 0) | ("fs_lit_select_raster", 2) => "fs_depth_select_unclipped",
+        ("fs_lit_sampled", 1) => "fs_depth_sampled",
+        ("fs_lit_select_sampled", 1) => "fs_depth_select_sampled",
+        _ => return None,
+    };
+    let vs = match (family, section) {
+        (0, 0) => "vs_depth",
+        (0, 1) => "vs_depth_sampled",
+        (0, _) => "vs_depth_raster",
+        (1, 0) => "vs_depth_batched",
+        (1, 1) => "vs_depth_batched_sampled",
+        (1, _) => "vs_depth_batched_raster",
+        (_, 0) => "vs_depth_storage",
+        (_, 1) => "vs_depth_storage_sampled",
+        (_, _) => "vs_depth_storage_raster",
+    };
+    Some((vs, fs))
+}
+
+/// Attributes of `buffers` that a depth-only vertex entry reads: position (`0`) and object slot
+/// (`3`). Buffer slots keep their index so draws bind the same vertex buffers; emptied slots are
+/// left unbound by the pipeline.
+fn depth_only_attributes(
+    buffers: &[Option<wgpu::VertexBufferLayout<'_>>],
+) -> Vec<Option<(u64, wgpu::VertexStepMode, Vec<wgpu::VertexAttribute>)>> {
+    buffers
+        .iter()
+        .map(|b| {
+            let b = b.as_ref()?;
+            let attrs: Vec<wgpu::VertexAttribute> = b
+                .attributes
+                .iter()
+                .filter(|a| a.shader_location == 0 || a.shader_location == 3)
+                .copied()
+                .collect();
+            (!attrs.is_empty()).then_some((b.array_stride, b.step_mode, attrs))
+        })
+        .collect()
+}
+
+fn layouts_of(
+    attrs: &[Option<(u64, wgpu::VertexStepMode, Vec<wgpu::VertexAttribute>)>],
+) -> Vec<Option<wgpu::VertexBufferLayout<'_>>> {
+    attrs
+        .iter()
+        .map(|a| {
+            a.as_ref()
+                .map(|(stride, step, attrs)| wgpu::VertexBufferLayout {
+                    array_stride: *stride,
+                    step_mode: *step,
+                    attributes: attrs,
+                })
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn color_select_pipeline_with_cull<W>(
     ctx: &PrepareCtx<'_, W>,
@@ -370,6 +458,17 @@ fn color_select_pipeline_with_cull<W>(
     };
     let writes_depth = !edges && depth_write::current();
     let writes_color = role != depth_prepass::Role::DepthOnly;
+    let depth_only = (!edges && role == depth_prepass::Role::DepthOnly)
+        .then(|| depth_only_entries(vertex, fragment))
+        .flatten();
+    #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+    if depth_only.is_some() {
+        iletki_wgpu::profiling::count("scene.depth_only_pipelines", 1);
+    }
+    let depth_attrs = depth_only.map(|_| depth_only_attributes(vertex_buffers));
+    let depth_layouts = depth_attrs.as_deref().map(layouts_of);
+    let vertex_buffers = depth_layouts.as_deref().unwrap_or(vertex_buffers);
+    let (vertex, fragment) = depth_only.unwrap_or((vertex, fragment));
     let targets = [
         Some(wgpu::ColorTargetState {
             format: ctx.color_format,
@@ -475,6 +574,17 @@ fn color_pipeline_with_cull<W>(
         depth_prepass::current()
     };
     let writes_depth = !edges && depth_write::current();
+    let depth_only = (!edges && role == depth_prepass::Role::DepthOnly)
+        .then(|| depth_only_entries(vertex, fragment))
+        .flatten();
+    #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+    if depth_only.is_some() {
+        iletki_wgpu::profiling::count("scene.depth_only_pipelines", 1);
+    }
+    let depth_attrs = depth_only.map(|_| depth_only_attributes(vertex_buffers));
+    let depth_layouts = depth_attrs.as_deref().map(layouts_of);
+    let vertex_buffers = depth_layouts.as_deref().unwrap_or(vertex_buffers);
+    let (vertex, fragment) = depth_only.unwrap_or((vertex, fragment));
     let targets = [Some(wgpu::ColorTargetState {
         format: ctx.color_format,
         blend: Some(wgpu::BlendState::ALPHA_BLENDING),
@@ -2935,6 +3045,9 @@ impl ScenePipelines {
             multisampled_mask: None,
             pick: None,
             pick_unclipped: None,
+            pick_object: None,
+            pick_object_unclipped: None,
+            uniform_color: None,
         }
     }
 
@@ -2988,6 +3101,9 @@ impl ScenePipelines {
             multisampled_mask: None,
             pick: None,
             pick_unclipped: None,
+            pick_object: None,
+            pick_object_unclipped: None,
+            uniform_color: None,
         }
     }
 
@@ -3002,6 +3118,70 @@ impl ScenePipelines {
             depth_role: role,
             ..self.new_depth_read_only_sharing_layouts()
         }
+    }
+
+    /// A lazy sibling with the same states, layouts and role whose direct face
+    /// pipelines read [`VertexLayout::SeparateUniformColor`]; it builds no page pipelines.
+    fn new_uniform_color_sibling(&self) -> Self {
+        Self {
+            vertex_layout: VertexLayout::SeparateUniformColor,
+            depth_write: self.depth_write,
+            face_bias: self.face_bias,
+            depth_role: self.depth_role,
+            packed: None,
+            storage: None,
+            ..self.new_depth_read_only_sharing_layouts()
+        }
+    }
+
+    /// The uniform-colour variant of the direct face pipeline `pl` of `self`,
+    /// when the sibling has it (lit, select and section families).
+    pub(crate) fn uniform_color_variant(
+        &self,
+        pl: &wgpu::RenderPipeline,
+    ) -> Option<&wgpu::RenderPipeline> {
+        let sibling = self.uniform_color.as_deref()?;
+        fn pairs<'a>(
+            pl: &wgpu::RenderPipeline,
+            a: &Option<wgpu::RenderPipeline>,
+            b: &'a Option<wgpu::RenderPipeline>,
+        ) -> Option<&'a wgpu::RenderPipeline> {
+            a.as_ref().filter(|a| *a == pl).and(b.as_ref())
+        }
+        let pairs = |a, b| pairs(pl, a, b);
+        let lit = [
+            (&self.lit, &sibling.lit),
+            (&self.lit_unclipped, &sibling.lit_unclipped),
+            (&self.lit_unclipped_cull, &sibling.lit_unclipped_cull),
+            (&self.lit_flat, &sibling.lit_flat),
+            (&self.lit_flat_unclipped, &sibling.lit_flat_unclipped),
+            (
+                &self.lit_flat_unclipped_cull,
+                &sibling.lit_flat_unclipped_cull,
+            ),
+        ];
+        if let Some(found) = lit.into_iter().find_map(|(a, b)| pairs(a, b)) {
+            return Some(found);
+        }
+        if let (Some(a), Some(b)) = (&self.section, &sibling.section)
+            && let Some(found) = pairs(&a.lit, &b.lit).or_else(|| pairs(&a.lit_flat, &b.lit_flat))
+        {
+            return Some(found);
+        }
+        let (a, b) = (self.select.as_ref()?, sibling.select.as_ref()?);
+        let select = [
+            (&a.lit, &b.lit),
+            (&a.lit_unclipped, &b.lit_unclipped),
+            (&a.lit_unclipped_cull, &b.lit_unclipped_cull),
+            (&a.lit_flat, &b.lit_flat),
+            (&a.lit_flat_unclipped, &b.lit_flat_unclipped),
+            (&a.lit_flat_unclipped_cull, &b.lit_flat_unclipped_cull),
+        ];
+        if let Some(found) = select.into_iter().find_map(|(a, b)| pairs(a, b)) {
+            return Some(found);
+        }
+        let (a, b) = (a.section.as_ref()?, b.section.as_ref()?);
+        pairs(&a.lit, &b.lit).or_else(|| pairs(&a.lit_flat, &b.lit_flat))
     }
 
     fn ensure_base_wgsl(&mut self) {
@@ -3108,6 +3288,32 @@ impl ScenePipelines {
         let _role = depth_prepass::scope(self.depth_role);
         let _depth = depth_write::scope(self.depth_write);
         let _bias = face_bias::scope(self.face_bias);
+        if demand.need_uniform_color_faces && demand.need_direct_faces {
+            #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+            let _profile = iletki_wgpu::profiling::scope("pipelines.uniform_color_sibling");
+            let sibling_demand = PipelineDemand {
+                need_uniform_color_faces: false,
+                need_direct_edges: false,
+                need_direct_pick: false,
+                need_direct_object_pick: false,
+                need_packed_faces: false,
+                need_packed_edges: false,
+                need_packed_pick: false,
+                need_storage_faces: false,
+                need_storage_edges: false,
+                need_storage_pick: false,
+                need_repeated_faces: false,
+                need_repeated_edges: false,
+                need_repeated_mask: false,
+                ..demand
+            };
+            if self.uniform_color.is_none() {
+                self.uniform_color = Some(Box::new(self.new_uniform_color_sibling()));
+            }
+            if let Some(sibling) = self.uniform_color.as_mut() {
+                sibling.ensure_for_demand(ctx, sibling_demand);
+            }
+        }
         let need_smooth =
             demand.has_smooth_faces || (demand.has_flat_faces && self.flat_support.is_none());
         let need_flat = demand.has_flat_faces && self.flat_support.is_some();
@@ -3366,6 +3572,40 @@ impl ScenePipelines {
                             "fs_pick_unclipped",
                             &self.pipeline_layout,
                             &pick_buffers,
+                        ));
+                    }
+                }
+            }
+        }
+
+        if demand.need_direct_object_pick {
+            let want_p = demand.has_clip_planes && self.pick_object.is_none();
+            let want_pu = (!demand.has_clip_planes || demand.has_clip_exempt)
+                && self.pick_object_unclipped.is_none();
+            if want_p || want_pu {
+                self.ensure_direct_shader(ctx.device);
+                if let Some(sh) = self.direct_shader.as_ref() {
+                    #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+                    let _profile = iletki_wgpu::profiling::scope("pipelines.direct_object_pick");
+                    let buffers = [Some(self.vertex_layout.position())];
+                    if want_p {
+                        self.pick_object = Some(pick_pipeline(
+                            ctx,
+                            sh,
+                            "vs_mesh_pick_object",
+                            "fs_pick",
+                            &self.pipeline_layout,
+                            &buffers,
+                        ));
+                    }
+                    if want_pu {
+                        self.pick_object_unclipped = Some(pick_pipeline(
+                            ctx,
+                            sh,
+                            "vs_mesh_pick_object",
+                            "fs_pick_unclipped",
+                            &self.pipeline_layout,
+                            &buffers,
                         ));
                     }
                 }

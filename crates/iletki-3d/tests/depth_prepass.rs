@@ -2,7 +2,8 @@
 //! frame renders the same color, depth samples, selection preview and picks, including exact
 //! depth ties, mixed layers, materials, translucency, camera motion and GPU culling. With
 //! `profiling`, chunks too large for the full deduplication table also render the same indexed
-//! and unindexed, with and without the prepass.
+//! and unindexed, with and without the prepass. Where the scene depth cannot be sampled
+//! (OpenGL), depth tests read its bits instead.
 
 #![cfg(not(target_arch = "wasm32"))]
 // Test helpers outside `#[test]` functions may panic on setup failure.
@@ -15,7 +16,7 @@
 
 use iletki_3d::{
     ChunkOptions, EdgeStyle, Grid3DConfig, HiddenEdgeStyle, InfiniteGrid3DLayer, Material3D,
-    Mesh3D, Scene3DLayer, SectionCapConfig, TransparencyMode,
+    Mesh3D, Scene3DLayer, SectionCapConfig, TransparencyMode, VisualStyle,
 };
 use iletki_core::{Camera, DrawPhase, DrawPhaseMask, PickId, Plane, Vec3, ViewportMode};
 use iletki_wgpu::{
@@ -45,21 +46,173 @@ fn device_with(wanted: wgpu::Features) -> Option<(wgpu::Adapter, wgpu::Device, w
     Some((adapter, device, queue))
 }
 
-/// Copies every depth sample of the scene into a readback buffer after the scene resolves.
+/// Bits searched per depth sample: depth values in `[0, 1]` order like their bit patterns, which
+/// stay below `1 << 30`.
+const DEPTH_BITS: u32 = 30;
+
+/// What the depth-test search finds for a stored zero where fragment depth flushes denormals.
+const FLUSHED_ZERO: u32 = 0x007F_FFFF;
+
+/// Copies every depth sample of the scene into a readback buffer after the scene resolves. Where
+/// the scene depth cannot be sampled (OpenGL), or with `by_depth_test`, it reads the same bits
+/// through depth tests instead.
 #[derive(Default)]
 struct DepthProbe {
-    pipeline: Option<([u32; 3], wgpu::BindGroupLayout, wgpu::ComputePipeline)>,
-    readback: Option<(wgpu::Buffer, wgpu::Buffer)>,
+    by_depth_test: bool,
+    /// Depth-test options: resolve each sample's hits (as on OpenGL), and pass every test.
+    resolve_hits: bool,
+    always: bool,
+    sampled: Option<([u32; 3], wgpu::BindGroupLayout, wgpu::ComputePipeline)>,
+    tested: Option<TestedDepth>,
+    /// Storage buffer of the sampled path, and the readback buffer of either path.
+    readback: Option<(Option<wgpu::Buffer>, wgpu::Buffer)>,
+    /// `(row_bytes, padded_row_bytes)` of the readback buffer.
+    rows: (u32, u32),
+    /// Which path ran last: `Some(true)` for depth tests.
+    ran_tested: Option<bool>,
+    /// Selection slot ids of every sample when the frame draws them (`Rg16Uint`, packed).
+    ids: Option<IdProbe>,
 }
 
-impl DepthProbe {
-    /// The depth bits of every sample, row by row.
-    fn read(&self, device: &wgpu::Device) -> Vec<u32> {
-        let (_, readback) = self.readback.as_ref().expect("depth probe ran");
-        let slice = readback.slice(..);
+/// Copies every sample of the selection id target into a readback buffer.
+struct IdProbe {
+    key: [u32; 3],
+    layout: wgpu::BindGroupLayout,
+    pipeline: wgpu::ComputePipeline,
+    samples: wgpu::Buffer,
+    readback: wgpu::Buffer,
+    ran: bool,
+}
+
+impl IdProbe {
+    fn new(device: &wgpu::Device, key: [u32; 3]) -> Self {
+        let [w, h, samples] = key;
+        let multisampled = samples > 1;
+        let texture = if multisampled {
+            "texture_multisampled_2d<u32>"
+        } else {
+            "texture_2d<u32>"
+        };
+        let source = format!(
+            "@group(0) @binding(0) var ids: {texture};
+             @group(0) @binding(1) var<storage, read_write> out: array<u32>;
+             @compute @workgroup_size(8, 8)
+             fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
+                 if (id.x >= {w}u || id.y >= {h}u) {{ return; }}
+                 for (var s = 0u; s < {samples}u; s++) {{
+                     let index = (id.y * {w}u + id.x) * {samples}u + s;
+                     let sample = select(0, i32(s), {multisampled});
+                     let v = textureLoad(ids, vec2<i32>(id.xy), sample);
+                     out[index] = v.x | (v.y << 16u);
+                 }}
+             }}"
+        );
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("id probe"),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("id probe"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Uint,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("id probe"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("id probe"),
+            layout: Some(&pipeline_layout),
+            module: &module,
+            entry_point: Some("main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+        let size = u64::from(w * h * samples * 4);
+        let buffer = |usage, label| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size,
+                usage,
+                mapped_at_creation: false,
+            })
+        };
+        Self {
+            key,
+            layout,
+            pipeline,
+            samples: buffer(
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                "id probe samples",
+            ),
+            readback: buffer(
+                wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                "id probe readback",
+            ),
+            ran: false,
+        }
+    }
+
+    fn encode(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+    ) {
+        let [w, h, _] = self.key;
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("id probe"),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.samples.as_entire_binding(),
+                },
+            ],
+        });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+        }
+        encoder.copy_buffer_to_buffer(&self.samples, 0, &self.readback, 0, self.samples.size());
+        self.ran = true;
+    }
+
+    fn read(&self, device: &wgpu::Device) -> Option<Vec<u32>> {
+        if !self.ran {
+            return None;
+        }
+        let slice = self.readback.slice(..);
         slice.map_async(wgpu::MapMode::Read, |result| result.unwrap());
         device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-        let bits = slice
+        let ids = slice
             .get_mapped_range()
             .unwrap()
             .as_chunks::<4>()
@@ -67,42 +220,67 @@ impl DepthProbe {
             .iter()
             .map(|b| u32::from_le_bytes(*b))
             .collect();
-        readback.unmap();
-        bits
+        self.readback.unmap();
+        Some(ids)
     }
 }
 
-impl<W> ViewportLayer<W> for DepthProbe {
-    fn id(&self) -> u16 {
-        999
+impl DepthProbe {
+    fn by_depth_test() -> Self {
+        Self {
+            by_depth_test: true,
+            ..Self::default()
+        }
     }
 
-    fn phases(&self) -> DrawPhaseMask {
-        DrawPhaseMask::NONE
+    /// Depth tests whose hits are resolved per sample, as on OpenGL; with `always`, every test
+    /// passes, so every covered sample reads all `DEPTH_BITS` bits.
+    fn by_resolved_depth_test(always: bool) -> Self {
+        Self {
+            by_depth_test: true,
+            resolve_hits: true,
+            always,
+            ..Self::default()
+        }
     }
 
-    fn prepare(&mut self, _ctx: &mut PrepareCtx<'_, W>) -> bool {
-        false
+    /// The depth bits of every sample, row by row.
+    fn read(&self, device: &wgpu::Device) -> Vec<u32> {
+        let (_, readback) = self.readback.as_ref().expect("depth probe ran");
+        let slice = readback.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |result| result.unwrap());
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let (row_bytes, padded) = self.rows;
+        let bits = slice
+            .get_mapped_range()
+            .unwrap()
+            .chunks(padded as usize)
+            .flat_map(|row| row[..row_bytes as usize].as_chunks::<4>().0.to_vec())
+            .map(u32::from_le_bytes)
+            .map(|bits| {
+                // Fragment depth flushes denormals to zero, so depth tests cannot tell zero from
+                // a denormal: the search ends on the largest denormal for a stored zero.
+                if self.ran_tested == Some(true) && bits == FLUSHED_ZERO {
+                    0
+                } else {
+                    bits
+                }
+            })
+            .collect();
+        readback.unmap();
+        bits
     }
 
-    fn pass_hooks(&self, _viewport_id: iletki_core::ViewportId) -> PassHookMask {
-        PassHookMask::POST_SCENE_RESOLVED
-    }
-
-    fn encode_pass_hook(
+    fn encode_sampled<W>(
         &mut self,
-        stage: PassHookStage,
         encoder: &mut wgpu::CommandEncoder,
         ctx: &PassHookCtx<'_, W>,
+        depth: &wgpu::TextureView,
     ) {
-        if stage != PassHookStage::PostSceneResolved {
-            return;
-        }
-        let depth = ctx.depth_sample_view.expect("sampleable scene depth");
         let [w, h] = ctx.active_px;
         let samples = ctx.msaa_samples;
         let key = [w, h, samples];
-        if self.pipeline.as_ref().is_none_or(|(k, _, _)| *k != key) {
+        if self.sampled.as_ref().is_none_or(|(k, _, _)| *k != key) {
             let multisampled = samples > 1;
             let texture = if multisampled {
                 "texture_depth_multisampled_2d"
@@ -183,19 +361,20 @@ impl<W> ViewportLayer<W> for DepthProbe {
                 })
             };
             self.readback = Some((
-                buffer(
+                Some(buffer(
                     wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
                     "depth probe samples",
-                ),
+                )),
                 buffer(
                     wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
                     "depth probe readback",
                 ),
             ));
-            self.pipeline = Some((key, layout, pipeline));
+            self.rows = (w * samples * 4, w * samples * 4);
+            self.sampled = Some((key, layout, pipeline));
         }
-        let (Some((_, layout, pipeline)), Some((samples_buf, readback))) =
-            (&self.pipeline, &self.readback)
+        let (Some((_, layout, pipeline)), Some((Some(samples_buf), readback))) =
+            (&self.sampled, &self.readback)
         else {
             return;
         };
@@ -222,6 +401,461 @@ impl<W> ViewportLayer<W> for DepthProbe {
         encoder.copy_buffer_to_buffer(samples_buf, 0, readback, 0, samples_buf.size());
     }
 
+    fn encode_tested<W>(&mut self, encoder: &mut wgpu::CommandEncoder, ctx: &PassHookCtx<'_, W>) {
+        let [w, h] = ctx.active_px;
+        let samples = ctx.msaa_samples;
+        let key = [w, h, ctx.allocated_px[0], ctx.allocated_px[1], samples];
+        if self.tested.as_ref().is_none_or(|t| t.key != key) {
+            let resolve =
+                self.resolve_hits || ctx.device.adapter_info().backend == wgpu::Backend::Gl;
+            let tested = TestedDepth::new(ctx, key, resolve, self.always);
+            self.rows = (tested.row_bytes, tested.padded_row_bytes);
+            self.readback = Some((None, tested.readback.clone()));
+            self.tested = Some(tested);
+        }
+        if let Some(tested) = &self.tested {
+            tested.encode(encoder, ctx);
+        }
+    }
+}
+
+/// Depth readout without sampling the depth texture. For each sample and each bit from the
+/// highest, a full-screen pass writes `candidate | bit` as fragment depth against the scene depth
+/// with `LessEqual` and no depth writes, and a second pass keeps the bit for the samples that
+/// passed. `DEPTH_BITS` steps per sample leave the stored bits of every sample.
+///
+/// OpenGL reads nothing from a multisampled hit target, so there (and with `resolve`) the test
+/// pass shades per sample and writes only the current one, and the update pass reads the
+/// resolved hits: the written sample leaves a non-zero resolved value.
+struct TestedDepth {
+    /// Active width and height, allocated width and height, and sample count.
+    key: [u32; 5],
+    /// One `(bit, sample, samples, 0)` step per pass, at `stride` bytes.
+    _steps: wgpu::Buffer,
+    stride: u32,
+    acc: [wgpu::Texture; 2],
+    acc_views: [wgpu::TextureView; 2],
+    hit_view: wgpu::TextureView,
+    /// The multisampled hit target resolved into `hit_view`, with `resolve`.
+    hit_ms_view: Option<wgpu::TextureView>,
+    test_groups: [wgpu::BindGroup; 2],
+    update_groups: [wgpu::BindGroup; 2],
+    test: wgpu::RenderPipeline,
+    update: wgpu::RenderPipeline,
+    readback: wgpu::Buffer,
+    row_bytes: u32,
+    padded_row_bytes: u32,
+}
+
+impl TestedDepth {
+    fn new<W>(ctx: &PassHookCtx<'_, W>, key: [u32; 5], resolve: bool, always: bool) -> Self {
+        use wgpu::util::DeviceExt;
+        let device = ctx.device;
+        let [w, h, aw, ah, samples] = key;
+        let resolve = resolve && samples > 1;
+        let multisampled = samples > 1 && !resolve;
+        // naga's GLSL output cannot assign a `sample_mask` output (wgpu 30), so the resolved
+        // variant shades per sample and keeps only the current one.
+        let (sample_input, keep_sample) = if resolve {
+            (
+                ", @builtin(sample_index) sample: u32",
+                "if (sample != step.sample) { discard; }",
+            )
+        } else {
+            ("", "")
+        };
+        let hit_texture = if multisampled {
+            "texture_multisampled_2d<f32>"
+        } else {
+            "texture_2d<f32>"
+        };
+        let source = format!(
+            "struct Step {{ bit: u32, sample: u32, samples: u32, pad: u32 }};
+             @group(0) @binding(0) var<uniform> step: Step;
+             @group(0) @binding(1) var acc: texture_2d<u32>;
+             @group(0) @binding(2) var hit: {hit_texture};
+             @vertex
+             fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {{
+                 let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+                 return vec4<f32>(p * 2.0 - 1.0, 0.5, 1.0);
+             }}
+             struct TestOut {{ @location(0) hit: vec4<f32>, @builtin(frag_depth) depth: f32 }};
+             @fragment
+             fn fs_test(@builtin(position) pos: vec4<f32>{sample_input}) -> TestOut {{
+                 {keep_sample}
+                 let xy = vec2<u32>(pos.xy);
+                 let at = vec2<u32>(xy.x * step.samples + step.sample, xy.y);
+                 let candidate = textureLoad(acc, at, 0).x | step.bit;
+                 return TestOut(vec4<f32>(1.0), bitcast<f32>(candidate));
+             }}
+             @fragment
+             fn fs_update(@builtin(position) pos: vec4<f32>) -> @location(0) u32 {{
+                 let at = vec2<u32>(pos.xy);
+                 let old = textureLoad(acc, at, 0).x;
+                 if (at.x % step.samples != step.sample) {{ return old; }}
+                 let passed = textureLoad(hit, vec2<u32>(at.x / step.samples, at.y), {index}).x;
+                 return select(old, old | step.bit, passed > 0.0);
+             }}",
+            index = if multisampled { "step.sample" } else { "0" },
+        );
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("depth test probe"),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+        let step_entry = wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: true,
+                min_binding_size: wgpu::BufferSize::new(16),
+            },
+            count: None,
+        };
+        let texture_entry = |binding, sample_type, multisampled| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type,
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled,
+            },
+            count: None,
+        };
+        let acc_entry = texture_entry(1, wgpu::TextureSampleType::Uint, false);
+        let hit_entry = texture_entry(
+            2,
+            wgpu::TextureSampleType::Float { filterable: false },
+            multisampled,
+        );
+        let test_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("depth test probe"),
+            entries: &[step_entry, acc_entry],
+        });
+        let update_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("depth test probe update"),
+            entries: &[step_entry, acc_entry, hit_entry],
+        });
+        let pipeline = |layout: &wgpu::BindGroupLayout,
+                        fragment: &str,
+                        format: wgpu::TextureFormat,
+                        depth: Option<wgpu::DepthStencilState>,
+                        count: u32| {
+            let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("depth test probe"),
+                bind_group_layouts: &[Some(layout)],
+                immediate_size: 0,
+            });
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("depth test probe"),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("vs"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: depth,
+                multisample: wgpu::MultisampleState {
+                    count,
+                    ..wgpu::MultisampleState::default()
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some(fragment),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &[Some(format.into())],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let test = pipeline(
+            &test_layout,
+            "fs_test",
+            wgpu::TextureFormat::R8Unorm,
+            Some(wgpu::DepthStencilState {
+                format: ctx.depth_format,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(if always {
+                    wgpu::CompareFunction::Always
+                } else {
+                    wgpu::CompareFunction::LessEqual
+                }),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            samples,
+        );
+        let update = pipeline(
+            &update_layout,
+            "fs_update",
+            wgpu::TextureFormat::R32Uint,
+            None,
+            1,
+        );
+
+        let stride = device.limits().min_uniform_buffer_offset_alignment.max(16);
+        let mut steps = Vec::new();
+        for sample in 0..samples {
+            for bit in (0..DEPTH_BITS).rev() {
+                let mut step = [1u32 << bit, sample, samples, 0]
+                    .map(u32::to_le_bytes)
+                    .concat();
+                step.resize(stride as usize, 0);
+                steps.extend(step);
+            }
+        }
+        let steps = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("depth test probe steps"),
+            contents: &steps,
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let texture = |label, size: [u32; 2], format, count, usage| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: size[0],
+                    height: size[1],
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: count,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage,
+                view_formats: &[],
+            })
+        };
+        let acc_usage = wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC;
+        let acc = [0, 1].map(|_| {
+            texture(
+                "depth test probe bits",
+                [w * samples, h],
+                wgpu::TextureFormat::R32Uint,
+                1,
+                acc_usage,
+            )
+        });
+        let acc_views = [0, 1].map(|i| acc[i].create_view(&Default::default()));
+        let hit = texture(
+            "depth test probe hits",
+            [aw, ah],
+            wgpu::TextureFormat::R8Unorm,
+            if resolve { 1 } else { samples },
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        );
+        let hit_view = hit.create_view(&Default::default());
+        let hit_ms_view = resolve.then(|| {
+            texture(
+                "depth test probe sample hits",
+                [aw, ah],
+                wgpu::TextureFormat::R8Unorm,
+                samples,
+                wgpu::TextureUsages::RENDER_ATTACHMENT,
+            )
+            .create_view(&Default::default())
+        });
+        let step_binding = wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+            buffer: &steps,
+            offset: 0,
+            size: wgpu::BufferSize::new(16),
+        });
+        let test_groups = [0, 1].map(|i| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("depth test probe"),
+                layout: &test_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: step_binding.clone(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&acc_views[i]),
+                    },
+                ],
+            })
+        });
+        let update_groups = [0, 1].map(|i| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("depth test probe update"),
+                layout: &update_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: step_binding.clone(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&acc_views[i]),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&hit_view),
+                    },
+                ],
+            })
+        });
+        let row_bytes = w * samples * 4;
+        let padded_row_bytes = row_bytes.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("depth test probe readback"),
+            size: u64::from(padded_row_bytes * h),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Self {
+            key,
+            _steps: steps,
+            stride,
+            acc,
+            acc_views,
+            hit_view,
+            hit_ms_view,
+            test_groups,
+            update_groups,
+            test,
+            update,
+            readback,
+            row_bytes,
+            padded_row_bytes,
+        }
+    }
+
+    fn encode<W>(&self, encoder: &mut wgpu::CommandEncoder, ctx: &PassHookCtx<'_, W>) {
+        let [w, h, _, _, samples] = self.key;
+        let color = |view, load| wgpu::RenderPassColorAttachment {
+            view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load,
+                store: wgpu::StoreOp::Store,
+            },
+        };
+        let clear = wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT);
+        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("depth test probe clear"),
+            color_attachments: &[Some(color(&self.acc_views[0], clear))],
+            ..Default::default()
+        });
+        fn keep<V>() -> wgpu::Operations<V> {
+            wgpu::Operations {
+                load: wgpu::LoadOp::Load,
+                store: wgpu::StoreOp::Store,
+            }
+        }
+        let mut current = 0;
+        for step in 0..samples * DEPTH_BITS {
+            let offset = [step * self.stride];
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("depth test probe"),
+                    color_attachments: &[Some(match &self.hit_ms_view {
+                        Some(ms) => wgpu::RenderPassColorAttachment {
+                            resolve_target: Some(&self.hit_view),
+                            ..color(ms, clear)
+                        },
+                        None => color(&self.hit_view, clear),
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: ctx.depth_stencil_view,
+                        depth_ops: Some(keep()),
+                        stencil_ops: ctx.depth_format.has_stencil_aspect().then(keep),
+                    }),
+                    ..Default::default()
+                });
+                pass.set_viewport(0.0, 0.0, w as f32, h as f32, 0.0, 1.0);
+                pass.set_pipeline(&self.test);
+                pass.set_bind_group(0, &self.test_groups[current], &offset);
+                pass.draw(0..3, 0..1);
+            }
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("depth test probe update"),
+                    color_attachments: &[Some(color(&self.acc_views[1 - current], clear))],
+                    ..Default::default()
+                });
+                pass.set_pipeline(&self.update);
+                pass.set_bind_group(0, &self.update_groups[current], &offset);
+                pass.draw(0..3, 0..1);
+            }
+            current = 1 - current;
+        }
+        encoder.copy_texture_to_buffer(
+            self.acc[current].as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &self.readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(self.padded_row_bytes),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w * samples,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+}
+
+impl<W> ViewportLayer<W> for DepthProbe {
+    fn id(&self) -> u16 {
+        999 - u16::from(self.by_depth_test)
+            - 2 * u16::from(self.resolve_hits)
+            - 4 * u16::from(self.always)
+    }
+
+    fn phases(&self) -> DrawPhaseMask {
+        DrawPhaseMask::NONE
+    }
+
+    fn prepare(&mut self, _ctx: &mut PrepareCtx<'_, W>) -> bool {
+        false
+    }
+
+    fn pass_hooks(&self, _viewport_id: iletki_core::ViewportId) -> PassHookMask {
+        PassHookMask::POST_SCENE_RESOLVED
+    }
+
+    fn encode_pass_hook(
+        &mut self,
+        stage: PassHookStage,
+        encoder: &mut wgpu::CommandEncoder,
+        ctx: &PassHookCtx<'_, W>,
+    ) {
+        if stage != PassHookStage::PostSceneResolved {
+            return;
+        }
+        if let Some(view) = ctx.selection_id_view
+            && !self.by_depth_test
+        {
+            let key = [ctx.active_px[0], ctx.active_px[1], ctx.msaa_samples];
+            if self.ids.as_ref().is_none_or(|p| p.key != key) {
+                self.ids = Some(IdProbe::new(ctx.device, key));
+            }
+            if let Some(ids) = &mut self.ids {
+                ids.encode(ctx.device, encoder, view);
+            }
+        }
+        match ctx.depth_sample_view {
+            Some(depth) if !self.by_depth_test => {
+                self.encode_sampled(encoder, ctx, depth);
+                self.ran_tested = Some(false);
+            }
+            _ => {
+                self.encode_tested(encoder, ctx);
+                self.ran_tested = Some(true);
+            }
+        }
+    }
+
     fn paint(&self, _phase: DrawPhase, _pass: &mut wgpu::RenderPass<'_>, _ctx: &PaintCtx<'_, W>) {}
 }
 
@@ -231,6 +865,10 @@ struct Frame {
     color: Vec<u8>,
     depth: Vec<u32>,
     preview: Option<Vec<u32>>,
+    /// Selection slot ids of every sample and the preview of the frame that drew them, where the
+    /// preview runs (the frame also draws the depth probe's pass hook).
+    ids: Option<Vec<u32>>,
+    probed_preview: Option<Vec<u32>>,
     picks: Vec<Vec<u64>>,
 }
 
@@ -326,17 +964,22 @@ fn capture(
         gpu_cull &= layers.iter().any(|l| l.uses_gpu_culling(host.id()));
         let color: RgbaImage = host.readback_rgba_blocking(device, queue).unwrap();
 
+        // Styles without a selection preview (Technical) yield `None` on both sides.
         let preview = host.supports_color_frame_selection(device).then(|| {
             host.set_color_frame_selection_rect(Some([PX / 4, PX / 4, PX / 2, PX / 2]));
             let mut enc = device.create_command_encoder(&Default::default());
             host.render_to_texture(device, queue, &mut enc, &(), layers);
             queue.submit([enc.finish()]);
             active &= host.depth_prepass_active();
-            let mut pending = host.take_color_frame_selection_preview(device).unwrap();
-            let slots = support::wait(std::future::poll_fn(|_| pending.try_read())).unwrap();
+            let slots = host
+                .take_color_frame_selection_preview(device)
+                .map(|mut pending| {
+                    support::wait(std::future::poll_fn(|_| pending.try_read())).unwrap()
+                });
             host.set_color_frame_selection_rect(None);
             slots
         });
+        let preview = preview.flatten();
 
         let picks = [
             [PX / 2, PX / 2, 1, 1],
@@ -362,15 +1005,33 @@ fn capture(
             probed.push(&mut **layer);
         }
         probed.push(&mut probe);
+        let previews = host.supports_color_frame_selection(device);
+        if previews {
+            host.set_color_frame_selection_rect(Some([PX / 4, PX / 4, PX / 2, PX / 2]));
+        }
         host.mark_dirty(iletki_core::DirtyFlags::STATIC_SCENE);
         render(device, queue, &mut host, &mut probed);
         active &= host.depth_prepass_active();
+        let probed_preview = previews
+            .then(|| {
+                let slots = host
+                    .take_color_frame_selection_preview(device)
+                    .map(|mut pending| {
+                        support::wait(std::future::poll_fn(|_| pending.try_read())).unwrap()
+                    });
+                host.set_color_frame_selection_rect(None);
+                slots
+            })
+            .flatten();
         let depth = probe.read(device);
+        let ids = probe.ids.as_ref().and_then(|ids| ids.read(device));
 
         frames.push(Frame {
             color: color.pixels,
             depth,
             preview,
+            ids,
+            probed_preview,
             picks,
         });
     }
@@ -444,6 +1105,28 @@ fn assert_exact(
                     depth_samples, 0,
                     "{label} pose {pose}: {name} depth samples differ"
                 );
+                if let (Some(a), Some(b)) = (&off.ids, &other.ids) {
+                    let first = a.iter().zip(b).position(|(x, y)| x != y);
+                    if first.is_some() {
+                        // Tell a difference of the prepass from a single pass that does not
+                        // repeat its own selection ids.
+                        let again = run(DepthPrepass::Off).0;
+                        let repeat = again
+                            .get(pose)
+                            .and_then(|f| f.ids.as_ref())
+                            .map(|again| differences(a, again));
+                        panic!(
+                            "{label} pose {pose}: {name} selection ids differ: {}; depth there \
+                             {:?}; Off again differs from Off in {repeat:?}",
+                            differences(a, b),
+                            first.map(|i| (off.depth.get(i), other.depth.get(i)))
+                        );
+                    }
+                }
+                assert_eq!(
+                    off.probed_preview, other.probed_preview,
+                    "{label} pose {pose}: {name} preview with a pass hook"
+                );
                 assert_eq!(
                     off.preview, other.preview,
                     "{label} pose {pose}: {name} preview"
@@ -502,6 +1185,86 @@ fn tie_layer(id: u16, shift: f64, edges: bool) -> Scene3DLayer {
     );
     layer.insert(far);
     layer
+}
+
+/// Depth read through depth tests matches depth read by sampling, bit for bit, on every sample.
+/// OpenGL compares frames with depth tests only, since its scene depth is not sampleable.
+#[test]
+fn depth_tests_read_the_same_depth_as_sampling() {
+    let Some((adapter, device, queue)) = device_with(BASE) else {
+        return;
+    };
+    let plane =
+        Plane::from_normal_point(Vec3::new(1.0, 0.2, 0.0), ORIGIN + Vec3::new(0.3, 0.0, 0.0))
+            .unwrap();
+    for setup in SETUPS {
+        for clip in [&[][..], std::slice::from_ref(&plane)] {
+            let mut host = ViewportHost::new_with_adapter(
+                &device,
+                &adapter,
+                ViewportConfig {
+                    initial_px: [PX, PX],
+                    msaa_samples: setup.msaa,
+                    mode: setup.mode,
+                    upload_budget: iletki_core::UploadBudget::UNLIMITED,
+                    ..ViewportConfig::default()
+                },
+            )
+            .unwrap();
+            host.set_depth_prepass(DepthPrepass::On);
+            let mut scene = section_layer();
+            for pose in poses() {
+                *host.camera_mut() = pose;
+                host.camera_mut().set_clip_planes(clip);
+                let mut sampled = DepthProbe::default();
+                let mut tested = DepthProbe::by_depth_test();
+                let mut resolved = DepthProbe::by_resolved_depth_test(false);
+                let mut every = DepthProbe::by_resolved_depth_test(true);
+                render(
+                    &device,
+                    &queue,
+                    &mut host,
+                    &mut [
+                        &mut scene,
+                        &mut sampled,
+                        &mut tested,
+                        &mut resolved,
+                        &mut every,
+                    ],
+                );
+                let by_test = tested.read(&device);
+                let samples = (PX * PX * setup.msaa) as usize;
+                assert_eq!(by_test.len(), samples);
+                let distinct: std::collections::BTreeSet<u32> = by_test.iter().copied().collect();
+                assert!(distinct.len() > 64, "{} distinct depths", distinct.len());
+                let label = format!("msaa {} clip {}", setup.msaa, clip.len());
+                // When every test passes, every sample of every pixel reads the same depth, at
+                // least 1.0 (fragment depth above 1.0 may be clamped or dropped).
+                let every = every.read(&device);
+                let top = every.first().copied().unwrap_or(0);
+                assert!(
+                    top >= 1.0_f32.to_bits() && every.iter().all(|&d| d == top),
+                    "{label}: {} of {samples} samples read other than {top:#x}",
+                    every.iter().filter(|&&d| d != top).count()
+                );
+                assert!(
+                    resolved.read(&device) == by_test,
+                    "{label}: resolved depth tests read other depth"
+                );
+                match sampled.ran_tested {
+                    Some(false) => {
+                        let by_sampling = sampled.read(&device);
+                        assert!(
+                            by_sampling == by_test,
+                            "{label}: depth tests read other depth than sampling: {}",
+                            differences(&by_sampling, &by_test)
+                        );
+                    }
+                    _ => assert_eq!(adapter.get_info().backend, wgpu::Backend::Gl),
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -1105,6 +1868,336 @@ fn large_chunks_render_the_same_indexed_and_unindexed() {
             features,
             &cut,
             &mixed,
+        );
+    }
+}
+
+/// A direct chunk of `boxes` boxes (576k vertices for 16k boxes, indexed; fewer stay unindexed)
+/// with one `pick` id per row of `row` boxes (`row == 0`: one id for the chunk) and one colour.
+/// A triangle outside the view carries another colour with `twin_color` and another pick id with
+/// `twin_pick`, so that the chunk keeps those streams.
+fn direct_grid(
+    boxes: u32,
+    pick: PickId,
+    row: u32,
+    color: [u8; 4],
+    (twin_color, twin_pick): (bool, bool),
+    clipped: bool,
+) -> (Mesh3D, ChunkOptions) {
+    let mut m = Mesh3D::at_origin(ORIGIN);
+    for i in 0..boxes {
+        let (x, y) = (f64::from(i % 128), f64::from(i / 128));
+        let min = Vec3::new(x * 0.05 - 3.2, y * 0.05 - 3.2, f64::from(i % 7) * -0.04);
+        let start = m.vertices.len();
+        m.push_box(min, min + Vec3::new(0.04, 0.04, 0.25), color, pick, true);
+        // `push_box` gives every face its own sub id; keep one id per box or chunk instead.
+        let id = i.checked_div(row).map_or(pick, |r| {
+            PickId::new(pick.layer, pick.object, u16::try_from(r).unwrap())
+        });
+        m.pick_ids[start..].fill(id.to_rg32u());
+    }
+    // A small triangle outside every pose, in both variants so that the geometry is the same: a
+    // software rasterizer can round another sample's depth differently when a draw gains a
+    // triangle. Only in the twin does it carry another colour (`twin_color`) or pick id
+    // (`twin_pick`), which keeps that chunk on its per-vertex streams.
+    let far = Vec3::new(1000.0, 1000.0, 1000.0);
+    m.push_triangle(
+        far,
+        far + Vec3::new(0.01, 0.0, 0.0),
+        far + Vec3::new(0.0, 0.01, 0.0),
+        if twin_color { [1, 2, 3, 255] } else { color },
+        if twin_pick {
+            PickId::new(pick.layer, 999_999, 99)
+        } else {
+            pick
+        },
+    );
+    (m, ChunkOptions::new().clipped(clipped))
+}
+
+/// Asserts that the scenes `make(false)` and `make(true)` render the same color, depth samples,
+/// selection preview and picks in every setup, without and with the depth prepass.
+/// How many elements differ, and the first few as `index: left/right`.
+fn differences<T: PartialEq + std::fmt::Debug>(a: &[T], b: &[T]) -> String {
+    let diffs: Vec<_> = a
+        .iter()
+        .zip(b)
+        .enumerate()
+        .filter(|(_, (x, y))| x != y)
+        .collect();
+    let first: Vec<_> = diffs
+        .iter()
+        .take(8)
+        .map(|(i, (x, y))| format!("{i}: {x:?}/{y:?}"))
+        .collect();
+    format!("{} of {} ({})", diffs.len(), a.len(), first.join(", "))
+}
+
+/// The direct-chunk optimization an equivalence test covers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Optimized {
+    /// One pick id in the object uniforms (A2b).
+    PickId,
+    /// One colour without a per-vertex colour stream (A3).
+    Colour,
+}
+
+/// Path counters of a capture (profiling): `[depth-only prepass pipelines built, direct picks
+/// from the object uniforms, direct picks from the stream, draws of single-colour chunks (with
+/// their pipelines, or their expanded stream where a style or material needs it)]`.
+#[cfg(feature = "profiling")]
+fn counted<T>(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    f: impl FnOnce() -> T,
+) -> (T, [usize; 4]) {
+    iletki_wgpu::profiling::begin(device);
+    let out = f();
+    let capture = iletki_wgpu::profiling::finish(device, queue).unwrap();
+    let mut counts = [0usize; 4];
+    for (name, value) in capture.counters {
+        let slot = match name {
+            "scene.depth_only_pipelines" => 0,
+            "scene.pick_direct_object_draws" => 1,
+            "scene.pick_direct_stream_draws" => 2,
+            "scene.uniform_color_variant_draws" | "scene.uniform_color_expanded_draws" => 3,
+            _ => continue,
+        };
+        counts[slot] += value;
+    }
+    (out, counts)
+}
+
+/// Whether `device` keeps one colour for single-colour direct chunks (as the scene decides).
+fn uniform_colours(device: &wgpu::Device) -> bool {
+    let limits = device.limits();
+    device.adapter_info().backend != wgpu::Backend::Gl
+        && limits.max_storage_buffers_per_shader_stage >= 3
+        && limits.max_compute_workgroup_size_x >= 256
+        && limits.max_compute_invocations_per_workgroup >= 256
+}
+
+/// Renders the chunks of `make(false)` (optimized) and their twins `make(true)` (per-vertex
+/// streams) and compares every frame. With profiling, it also checks that the optimized path
+/// runs where the backend supports it, that the twins keep the streams, and that the prepass
+/// draws with the position-only depth pipelines (A1).
+fn assert_same_frames(
+    case: &str,
+    optimized: Optimized,
+    clip: &[Plane],
+    make: &dyn Fn(bool) -> Vec<Box<dyn ViewportLayer<()>>>,
+) {
+    let Some((adapter, device, queue)) = device_with(BASE) else {
+        return;
+    };
+    for setup in SETUPS {
+        for prepass in [DepthPrepass::Off, DepthPrepass::On] {
+            let run = |twin| {
+                let mut owned = make(twin);
+                let mut layers: Vec<&mut dyn ViewportLayer<()>> =
+                    owned.iter_mut().map(|l| &mut **l as _).collect();
+                let go = || capture(&adapter, &device, &queue, setup, prepass, clip, &mut layers);
+                #[cfg(feature = "profiling")]
+                let ((frames, active, _), counts) = counted(&device, &queue, go);
+                #[cfg(not(feature = "profiling"))]
+                let ((frames, active, _), counts) = ({ go }(), [0usize; 4]);
+                (frames, active, counts)
+            };
+            let ((single, active, paths), (streams, _, twin_paths)) = (run(false), run(true));
+            let label = format!("{case} {:?} msaa={} {prepass:?}", setup.mode, setup.msaa);
+            if cfg!(feature = "profiling") {
+                let [depth_only, object_picks, _, uniform_draws] = paths;
+                if prepass == DepthPrepass::On && active {
+                    assert!(depth_only > 0, "{label}: no position-only prepass pipeline");
+                }
+                match optimized {
+                    Optimized::PickId => {
+                        assert!(
+                            object_picks > 0,
+                            "{label}: no pick from the object uniforms"
+                        );
+                        assert_eq!(
+                            twin_paths[1], 0,
+                            "{label}: a twin picked without its stream"
+                        );
+                        assert!(twin_paths[2] > 0, "{label}: the twins picked no stream");
+                    }
+                    Optimized::Colour if uniform_colours(&device) => {
+                        assert!(uniform_draws > 0, "{label}: no single-colour draw");
+                    }
+                    Optimized::Colour => {
+                        assert_eq!(
+                            uniform_draws, 0,
+                            "{label}: single-colour draw on this backend"
+                        );
+                    }
+                }
+            }
+            assert!(
+                single.iter().any(|f| f.picks.iter().any(|p| !p.is_empty())),
+                "{label}: the chunks are picked"
+            );
+            for (pose, (a, b)) in single.iter().zip(&streams).enumerate() {
+                assert!(
+                    a.color == b.color,
+                    "{label} pose {pose}: color pixels differ: {}",
+                    differences(&a.color, &b.color)
+                );
+                assert!(
+                    a.depth == b.depth,
+                    "{label} pose {pose}: depth samples differ: {}",
+                    differences(&a.depth, &b.depth)
+                );
+                if let (Some(x), Some(y)) = (&a.ids, &b.ids) {
+                    assert!(
+                        x == y,
+                        "{label} pose {pose}: selection ids differ: {}",
+                        differences(x, y)
+                    );
+                }
+                assert_eq!(
+                    a.probed_preview, b.probed_preview,
+                    "{label} pose {pose}: preview with a pass hook"
+                );
+                assert_eq!(a.preview, b.preview, "{label} pose {pose}: preview");
+                assert_eq!(a.picks, b.picks, "{label} pose {pose}: picks");
+            }
+        }
+    }
+}
+
+#[test]
+fn direct_chunks_with_one_pick_id_pick_like_their_streams() {
+    let plane = |n: Vec3, p: Vec3| Plane::from_normal_point(n, ORIGIN + p).unwrap();
+    let cut = [plane(Vec3::new(1.0, 0.35, 0.2), Vec3::new(0.2, 0.0, 0.0))];
+    // One id with a sub id (indexed and unindexed), one id per row, and a chunk sections never
+    // cut; the twin of each keeps its pick stream.
+    let make = |twin: bool| {
+        let twin = (false, twin);
+        let mut layer = Scene3DLayer::new(1);
+        let chunks = [
+            direct_grid(
+                16_384,
+                PickId::new(1, 900, 7),
+                0,
+                [200, 120, 60, 255],
+                twin,
+                true,
+            ),
+            direct_grid(
+                8_192,
+                PickId::new(1, 901, 0),
+                0,
+                [60, 160, 220, 255],
+                twin,
+                true,
+            ),
+            direct_grid(
+                8_192,
+                PickId::new(1, 902, 0),
+                128,
+                [90, 200, 90, 255],
+                twin,
+                true,
+            ),
+            direct_grid(
+                8_192,
+                PickId::new(1, 903, 3),
+                0,
+                [220, 220, 90, 255],
+                twin,
+                false,
+            ),
+        ];
+        for (k, (mut mesh, options)) in chunks.into_iter().enumerate() {
+            mesh.origin = ORIGIN + Vec3::new(0.0, 0.0, -0.3 * k as f64);
+            layer.insert_with_options(mesh, options);
+        }
+        vec![Box::new(layer) as Box<dyn ViewportLayer<()>>]
+    };
+    assert_same_frames("one pick id", Optimized::PickId, &[], &make);
+    assert_same_frames("one pick id, section", Optimized::PickId, &cut, &make);
+}
+
+/// Scene variants that draw single-colour chunks with the uniform-colour pipelines, and ones
+/// that draw them with the rebuilt per-vertex stream (materials, translucency, styles, section
+/// caps, a selected chunk).
+#[test]
+fn direct_chunks_with_one_colour_render_like_their_streams() {
+    let plane = |n: Vec3, p: Vec3| Plane::from_normal_point(n, ORIGIN + p).unwrap();
+    let cut = [plane(Vec3::new(1.0, 0.35, 0.2), Vec3::new(0.2, 0.0, 0.0))];
+    let solid = SectionCapConfig::solid([0.85, 0.55, 0.2, 1.0]);
+    for variant in [
+        "plain",
+        "section",
+        "caps",
+        "material",
+        "translucent",
+        "technical",
+        "selected",
+    ] {
+        let make = |twin: bool| {
+            let twin = (twin, false);
+            let mut layer = Scene3DLayer::new(1);
+            layer.set_backface_culling(true);
+            let chunks = [
+                direct_grid(
+                    16_384,
+                    PickId::new(1, 900, 7),
+                    0,
+                    [200, 120, 60, 255],
+                    twin,
+                    true,
+                ),
+                direct_grid(
+                    8_192,
+                    PickId::new(1, 901, 0),
+                    128,
+                    [60, 160, 220, 255],
+                    twin,
+                    true,
+                ),
+                direct_grid(
+                    8_192,
+                    PickId::new(1, 903, 3),
+                    0,
+                    [220, 220, 90, 255],
+                    twin,
+                    false,
+                ),
+            ];
+            let mut ids = Vec::new();
+            for (k, (mut mesh, options)) in chunks.into_iter().enumerate() {
+                mesh.origin = ORIGIN + Vec3::new(0.0, 0.0, -0.3 * k as f64);
+                ids.push(layer.insert_with_options(mesh, options));
+            }
+            match variant {
+                "caps" => layer.set_section_caps(solid),
+                "material" => {
+                    let m = layer.insert_material(Material3D {
+                        metallic: 0.7,
+                        roughness: 0.25,
+                        ..Material3D::DEFAULT
+                    });
+                    layer.set_chunk_material(ids[0], m);
+                }
+                "translucent" => layer.set_chunk_opacity(ids[1], 0.4),
+                "technical" => layer.set_visual_style(VisualStyle::Technical),
+                "selected" => layer.set_selected(ids[0], true),
+                _ => {}
+            }
+            vec![Box::new(layer) as Box<dyn ViewportLayer<()>>]
+        };
+        let clip: &[Plane] = if matches!(variant, "section" | "caps") {
+            &cut
+        } else {
+            &[]
+        };
+        assert_same_frames(
+            &format!("one colour, {variant}"),
+            Optimized::Colour,
+            clip,
+            &make,
         );
     }
 }
