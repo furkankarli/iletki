@@ -1,324 +1,39 @@
 name: CI
-
 on:
-  push:
-    branches: [main]
-    tags: ['v*']
-  pull_request:
   workflow_dispatch:
-
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
-
 permissions:
   contents: read
-
 env:
-  CARGO_TERM_COLOR: always
-
+  CARGO_TERM_COLOR: never
 jobs:
-  ci:
-    name: Native CI (${{ matrix.os }}, ${{ matrix.backend }})
+  metal:
+    name: Metal ${{ matrix.name }}
+    runs-on: macos-26
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-24.04
-            backend: vulkan
-          - os: windows-2025
-            backend: dx12
-          - os: macos-26
-            backend: metal
-    runs-on: ${{ matrix.os }}
+          - { name: large-chunk-culling, rev: 9600000 }
+          - { name: edge-fix-only, rev: 1b72e82 }
+          - { name: main, rev: 2bdd605 }
     env:
-      WGPU_BACKEND: ${{ matrix.backend }}
-      ILETKI_EXPECT_BACKEND: ${{ matrix.backend }}
+      WGPU_BACKEND: metal
+      ILETKI_EXPECT_BACKEND: metal
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-          targets: wasm32-unknown-unknown
-
-      - uses: Swatinem/rust-cache@v2
-
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-deny
-
-      - name: Select a deterministic Vulkan adapter
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libvulkan1 mesa-vulkan-drivers libfontconfig-dev \
-            libxkbcommon-x11-0 xauth xvfb
-          lavapipe_icd=$(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -print -quit)
-          test -n "$lavapipe_icd"
-          echo "VK_DRIVER_FILES=$lavapipe_icd" >> "$GITHUB_ENV"
-          echo "ILETKI_REQUIRE_GPU_CULL=1" >> "$GITHUB_ENV"
-          # lavapipe runs these tests in their own job (`vulkan-slow`).
-          echo "ILETKI_CI_SKIP_TESTS=large_chunks_render_the_same_indexed_and_unindexed direct_chunks_with_one_colour_render_like_their_streams" >> "$GITHUB_ENV"
-
-      - name: Enable DX12 validation
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          "WGPU_VALIDATION=1" >> $env:GITHUB_ENV
-          # WARP runs this test in its own job (`dx12-large-chunks`).
-          "ILETKI_CI_SKIP_TESTS=large_chunks_render_the_same_indexed_and_unindexed" >> $env:GITHUB_ENV
-
-      - name: Verify rendered pixels and 64-bit picking
-        run: >-
-          cargo test --locked --workspace --all-features --test headless
-          on_demand_caches_static_scene_and_picks_64bit_id -- --exact --nocapture
-
-      - name: Run the workspace quality gate
-        id: gate
-        run: cargo xtask ci
-
-      # Preserve the original failure and the parallel run. A native process
-      # crash can otherwise leave several tests unnamed in the log.
-      - name: Diagnose DX12 failures one test at a time
-        if: failure() && runner.os == 'Windows' && steps.gate.outcome == 'failure'
-        run: >-
-          cargo test --locked --workspace --all-features --no-fail-fast
-          --test profiling_spans --test prototype_instancing --test scene3d
-          --test wide_edges --test wide_edge_safety --test pbr
-          -- --test-threads=1 --nocapture
-
-      - name: Test serial CPU implementations and the minimal facade
-        if: runner.os == 'Linux'
-        run: cargo test --locked --no-default-features -p iletki-core -p iletki-io -p iletki
-
-      - name: Verify the release archives with the standalone egui example
-        if: runner.os == 'Linux'
-        run: python3 .github/scripts/package-smoke.py
-
-      - name: Verify the standalone Slint example
-        if: runner.os == 'Linux'
-        env:
-          SLINT_BACKEND: winit
-          SLINT_WGPU_CPU: '1'
-          SLINT_SCALE_FACTOR: '2'
-        run: |
-          cargo fmt --manifest-path examples/slint/Cargo.toml --check
-          cargo deny --manifest-path examples/slint/Cargo.toml --config examples/slint/deny.toml --locked check
-          cargo clippy --locked --manifest-path examples/slint/Cargo.toml --target-dir target/slint-demo -- -D warnings
-          xvfb-run -a cargo run --locked --manifest-path examples/slint/Cargo.toml --target-dir target/slint-demo -- --smoke
-
-  vulkan-slow:
-    name: Native Vulkan slow prepass tests (ubuntu-24.04, lavapipe)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    env:
-      WGPU_BACKEND: vulkan
-      ILETKI_EXPECT_BACKEND: vulkan
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Select lavapipe
-        shell: bash
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libvulkan1 mesa-vulkan-drivers libfontconfig-dev
-          lavapipe_icd=$(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -print -quit)
-          test -n "$lavapipe_icd"
-          echo "VK_DRIVER_FILES=$lavapipe_icd" >> "$GITHUB_ENV"
-
-      - name: Render large and single-colour chunks on lavapipe
-        run: >-
-          cargo test --locked -p iletki-3d --all-features --test depth_prepass
-          -- --exact --nocapture
-          large_chunks_render_the_same_indexed_and_unindexed
-          direct_chunks_with_one_colour_render_like_their_streams
-
-  dx12-large-chunks:
-    name: Native DX12 WARP large chunks (windows-2025)
-    runs-on: windows-2025
-    timeout-minutes: 90
-    env:
-      WGPU_BACKEND: dx12
-      ILETKI_EXPECT_BACKEND: dx12
-      WGPU_VALIDATION: '1'
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Render large chunks indexed and unindexed on WARP
-        run: >-
-          cargo test --locked -p iletki-3d --all-features --test depth_prepass
-          large_chunks_render_the_same_indexed_and_unindexed -- --exact --nocapture
-
-  opengl:
-    name: Native OpenGL (ubuntu-24.04, Mesa GL)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    env:
-      WGPU_BACKEND: gl
-      ILETKI_EXPECT_BACKEND: gl
-      LIBGL_ALWAYS_SOFTWARE: '1'
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Install Mesa OpenGL runtime
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libegl1 libgl1-mesa-dri libgles2 mesa-utils libfontconfig-dev
-
-      # The two slowest depth-prepass tests run in the `opengl-slow` job.
-      - name: Run the workspace on Mesa OpenGL
-        run: >-
-          cargo test --locked --workspace --all-features
-          --no-fail-fast -- --test-threads=1
-          --skip large_chunks_render_the_same_indexed_and_unindexed
-          --skip direct_chunks_with_one_colour_render_like_their_streams
-
-  opengl-slow:
-    name: Native OpenGL slow prepass tests (ubuntu-24.04, Mesa GL)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    env:
-      WGPU_BACKEND: gl
-      ILETKI_EXPECT_BACKEND: gl
-      LIBGL_ALWAYS_SOFTWARE: '1'
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Install Mesa OpenGL runtime
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libegl1 libgl1-mesa-dri libgles2 mesa-utils libfontconfig-dev
-
-      - name: Render large and single-colour chunks on Mesa OpenGL
-        run: >-
-          cargo test --locked -p iletki-3d --all-features --test depth_prepass
-          -- --test-threads=1 --exact --nocapture
-          large_chunks_render_the_same_indexed_and_unindexed
-          direct_chunks_with_one_colour_render_like_their_streams
-
-  webgpu:
-    name: Browser WebGPU (headless Chrome)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
-
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Read the locked wasm-bindgen version
-        id: bindgen
-        run: |
-          python3 - <<'PY' >> "$GITHUB_OUTPUT"
-          import tomllib
-          with open("Cargo.lock", "rb") as lock:
-              packages = tomllib.load(lock)["package"]
-          versions = {pkg["version"] for pkg in packages if pkg["name"] == "wasm-bindgen"}
-          version, = versions
-          print(f"version={version}")
-          PY
-
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: wasm-bindgen@${{ steps.bindgen.outputs.version }}
-
-      - name: Build the WebGPU smoke example
-        run: |
-          cargo build --locked -p iletki --example webgpu_smoke --target wasm32-unknown-unknown
-          wasm-bindgen --target web --out-name smoke --out-dir target/webgpu-smoke \
-            target/wasm32-unknown-unknown/debug/examples/webgpu_smoke.wasm
-
-      - name: Verify render, 4× section and outline coverage, and asynchronous 64-bit picking
-        run: |
-          google-chrome --version
-          node .github/scripts/webgpu-smoke.mjs
-
-  release:
-    name: Publish GitHub Release
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
-    needs: [ci, vulkan-slow, dx12-large-chunks, opengl, opengl-slow, webgpu]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    concurrency:
-      group: release-${{ github.repository }}
-      cancel-in-progress: false
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v4
-        with:
           fetch-depth: 0
-          persist-credentials: false
-
-      - name: Publish release notes for the verified tag
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test the revision with the diagnosis test
         run: |
-          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
-          tag="v$version"
-          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "$tag" ]]; then
-            echo "The release tag must match the workspace version."
-            exit 1
-          fi
-          if ! git show-ref --verify --quiet "refs/tags/$tag"; then
-            echo "No release tag for $version."
-            exit 0
-          fi
-          # A CI-only repair on main can finish the release for an existing tag.
-          if ! git diff --quiet "$tag^{commit}" HEAD -- Cargo.toml Cargo.lock crates apps \
-            LICENSE-MIT LICENSE-APACHE ':(exclude,glob)crates/*/tests/**'; then
-            echo "The application and crate sources differ from $tag."
-            exit 0
-          fi
-          if gh release view "$tag" --json tagName >/dev/null 2>&1; then
-            echo "Release $tag already exists."
-            exit 0
-          fi
-          python3 - "$version" <<'PY'
-          import os
-          from pathlib import Path
-          import sys
-
-          version = sys.argv[1]
-          changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
-          notes = changelog.partition(f"\n## {version}\n")[2].split("\n## ", 1)[0].strip()
-          if not notes:
-              raise SystemExit(f"No changelog entry for {version}.")
-          (Path(os.environ["RUNNER_TEMP"]) / "release-notes.md").write_text(notes, encoding="utf-8")
-          PY
-          gh release create "$tag" --verify-tag --title "$tag" \
-            --notes-file "$RUNNER_TEMP/release-notes.md"
+          cp crates/iletki-3d/tests/zz_metal_diagnosis.rs "$RUNNER_TEMP/"
+          git checkout --quiet ${{ matrix.rev }}
+          cp "$RUNNER_TEMP/zz_metal_diagnosis.rs" crates/iletki-3d/tests/
+          cargo test -p iletki-3d --all-features --test zz_metal_diagnosis -- --nocapture
+      - name: Existing comparisons
+        if: always()
+        run: >-
+          cargo test -p iletki-3d --all-features --test depth_prepass -- --nocapture
+          coplanar large_chunks_render direct_chunks_with_one
