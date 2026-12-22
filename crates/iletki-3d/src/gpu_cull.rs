@@ -277,8 +277,24 @@ struct HiddenEdgeParams {
     _pad: [u32; 2],
 }
 
+const CULL_VIS_CULLED_HIDDEN: u32 = 1 << 16;
+const CULL_VIS_CULLED_FRUSTUM: u32 = 1 << 17;
+const CULL_VIS_CULLED_CONE: u32 = 1 << 18;
+const CULL_VIS_CULLED_HIZ: u32 = 1 << 19;
+const CULL_VIS_DIAG_P1: u32 = 1 << 20;
+const CULL_VIS_DIAG_P2: u32 = 1 << 21;
+
+#[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+fn cull_stats_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("ILETKI_PROFILE_CULL_STATS")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    })
+}
+
 const PHASE1_SUFFIX: &str = r#"
-fn test_visible_phase1(item: ChunkCullItem, t: ChunkTransformGpu, offset_rel: vec3<f32>) -> bool {
+fn phase1_cull_reason(item: ChunkCullItem, t: ChunkTransformGpu, offset_rel: vec3<f32>) -> u32 {
     let bounds = item_bounds_rel(item, t, offset_rel);
     let bmin = bounds[0];
     let bmax = bounds[1];
@@ -290,7 +306,7 @@ fn test_visible_phase1(item: ChunkCullItem, t: ChunkTransformGpu, offset_rel: ve
         u.clip_planes,
         u.clip_plane_count,
     )) {
-        return false;
+        return CULL_VIS_CULLED_FRUSTUM;
     }
     if ((u.cull_flags & CULL_FLAG_BACKFACE) != 0u
         && u.clip_plane_count == 0u
@@ -307,9 +323,9 @@ fn test_visible_phase1(item: ChunkCullItem, t: ChunkTransformGpu, offset_rel: ve
             (u.cull_flags & CULL_FLAG_PERSPECTIVE) != 0u,
         ))
     {
-        return false;
+        return CULL_VIS_CULLED_CONE;
     }
-    return true;
+    return 0u;
 }
 
 var<workgroup> wg_bucket: atomic<u32>;
@@ -330,12 +346,16 @@ fn cull_phase1_count(
         let item = items[idx];
         let t = chunk_transforms[item.chunk_index];
         if ((t.flags & 1u) == 0u) {
-            out_u32[idx] = 0u;
+            out_u32[idx] = CULL_VIS_CULLED_HIDDEN;
         } else {
             let offset_rel = sub_q32_32(t.whole, t.frac, u.cam_whole, u.cam_frac);
             let trusted = (item.flags & FLAG_TRUSTED) != 0u;
-            if (trusted && !test_visible_phase1(item, t, offset_rel)) {
-                out_u32[idx] = 0u;
+            var reason: u32 = 0u;
+            if (trusted) {
+                reason = phase1_cull_reason(item, t, offset_rel);
+            }
+            if (reason != 0u) {
+                out_u32[idx] = reason;
             } else {
                 let prev_vis = (out_u32[idx] & CULL_VIS_PREV) != 0u;
                 let translucent = (item.flags & FLAG_TRANSLUCENT) != 0u;
@@ -352,8 +372,11 @@ fn cull_phase1_count(
                     is_active = true;
                     my_bucket = item.face_bucket;
                     my_band = band;
-                    out_u32[idx] =
-                        CULL_VIS_PREV | CULL_VIS_DRAWN_P1 | CULL_VIS_PASSED_FS | (band << 8u);
+                    out_u32[idx] = CULL_VIS_PREV
+                        | CULL_VIS_DRAWN_P1
+                        | CULL_VIS_PASSED_FS
+                        | CULL_VIS_DIAG_P1
+                        | (band << 8u);
                 } else {
                     out_u32[idx] = CULL_VIS_PASSED_FS;
                 }
@@ -885,7 +908,13 @@ fn cull_phase2(
                     edge_emit = true;
                 }
             }
-            out_u32[idx] = select(0u, CULL_VIS_PREV, face_vis && !translucent);
+            var diag = state & CULL_VIS_DIAG_P1;
+            if (!face_vis) {
+                diag |= CULL_VIS_CULLED_HIZ;
+            } else if (face_emit) {
+                diag |= CULL_VIS_DIAG_P2;
+            }
+            out_u32[idx] = select(0u, CULL_VIS_PREV, face_vis && !translucent) | diag;
         }
     }
 
@@ -1149,14 +1178,22 @@ pub(crate) struct GpuCullBucket {
     pub(crate) hidden_instance_base: u32,
 }
 
+/// Optional uniform-color pipeline lookup & expanded-buffer table for single-chunk paged draws.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PagedRenderContext<'a> {
+    pub(crate) root: Option<&'a crate::shading::ScenePipelines>,
+    pub(crate) expanded: Option<&'a std::collections::HashMap<usize, wgpu::Buffer>>,
+}
+
 /// Returns whether `vbuf` is handled by GPU culling (as opposed to `extra_chunks`).
 pub(crate) fn face_in_gpu_cull(vbuf: &VertexRange, has_face_ranges: bool) -> bool {
-    matches!(
-        vbuf,
-        VertexRange::Packed { page, .. }
-            if page.repeated_elements() == 0
-                || (page.is_repeated_instanced() && !has_face_ranges)
-    )
+    matches!(vbuf, VertexRange::Paged(_))
+        || matches!(
+            vbuf,
+            VertexRange::Packed { page, .. }
+                if page.repeated_elements() == 0
+                    || (page.is_repeated_instanced() && !has_face_ranges)
+        )
 }
 
 /// Returns whether `ebuf` is handled by GPU culling (as opposed to `extra_chunks`).
@@ -1444,6 +1481,14 @@ pub(crate) struct GpuCullScene {
     /// pass uses `multi_draw_*_indirect_count` (works around Mesa Lavapipe leaking a previous
     /// zero-count `vkCmdDrawIndexedIndirectCount` into a subsequent `vkCmdDrawIndirect`).
     one_draw_count_buf: wgpu::Buffer,
+    #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+    pub(crate) paged_pages: usize,
+    #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+    pub(crate) paged_slices: usize,
+    #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+    pub(crate) paged_clusters: usize,
+    #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+    pub(crate) paged_metadata_bytes: usize,
 }
 
 impl GpuCullScene {
@@ -1555,6 +1600,9 @@ impl GpuCullScene {
         let mut packed_chunk_count = 0usize;
         let mut has_edges = false;
         let mut scene_world_bounds = Bounds3::EMPTY;
+        #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+        let (mut paged_pages, mut paged_slices, mut paged_clusters, mut paged_metadata_bytes) =
+            (0usize, 0usize, 0usize, 0usize);
 
         let mut get_or_add_bucket = |page: &Arc<GeometryPage>,
                                      kind: BucketKind,
@@ -1746,6 +1794,81 @@ impl GpuCullScene {
                                     face_count: count,
                                     cone_cutoff: CONE_DISABLED_CUTOFF,
                                     face_base_vertex: *base_vertex,
+                                    ..ChunkCullItem::default()
+                                });
+                            }
+                        }
+                    }
+                    VertexRange::Paged(paged) => {
+                        let kind = if input.translucent {
+                            BucketKind::TranslucentFace
+                        } else {
+                            BucketKind::OpaqueFace
+                        };
+                        let bucket_closed = kind == BucketKind::OpaqueFace
+                            && input.closed_solid
+                            && !input.translucent;
+                        let trans_flag = if input.translucent {
+                            FLAG_TRANSLUCENT
+                        } else {
+                            0
+                        };
+                        let closed_flag = if bucket_closed { FLAG_CLOSED_SOLID } else { 0 };
+                        has_packed_item = true;
+                        #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+                        {
+                            paged_pages = paged_pages.saturating_add(paged.pages.len());
+                            paged_slices = paged_slices.saturating_add(paged.slices.len());
+                            paged_clusters = paged_clusters.saturating_add(paged.cluster_count);
+                            paged_metadata_bytes =
+                                paged_metadata_bytes.saturating_add(paged.metadata_bytes);
+                        }
+                        for slice in &paged.slices {
+                            let non_empty_clusters = u32::try_from(
+                                slice.clusters.iter().filter(|c| c.count != 0).count(),
+                            )
+                            .ok()?;
+                            if non_empty_clusters == 0 {
+                                continue;
+                            }
+                            let indexed_flag = if slice.page.indices().is_some() {
+                                FLAG_FACE_INDEXED
+                            } else {
+                                0
+                            };
+                            let bucket = get_or_add_bucket(
+                                &slice.page,
+                                kind,
+                                bucket_closed,
+                                0,
+                                non_empty_clusters,
+                                chunk_world_bounds,
+                            )?;
+                            items.reserve(non_empty_clusters as usize);
+                            for cluster in &slice.clusters {
+                                if cluster.count == 0 {
+                                    continue;
+                                }
+                                let sub_bounds = cluster.bounds;
+                                let start = slice.elements.start.saturating_add(cluster.start);
+                                let trusted = input.trusted && !sub_bounds.is_empty();
+                                let flags = FLAG_HAS_FACES
+                                    | indexed_flag
+                                    | trans_flag
+                                    | closed_flag
+                                    | if trusted { FLAG_TRUSTED } else { 0 };
+                                items.push(ChunkCullItem {
+                                    local_min: sub_bounds.min.to_f32(),
+                                    chunk_index,
+                                    local_max: sub_bounds.max.to_f32(),
+                                    flags,
+                                    face_bucket: bucket,
+                                    face_first: start,
+                                    face_count: cluster.count,
+                                    cone_axis: cluster.cone_axis,
+                                    cone_cutoff: cluster.cone_cutoff,
+                                    cone_radius_cos: cluster.cone_radius_cos,
+                                    face_base_vertex: slice.base_vertex,
                                     ..ChunkCullItem::default()
                                 });
                             }
@@ -2036,6 +2159,14 @@ impl GpuCullScene {
             edge_wg_init,
             items_buf,
             one_draw_count_buf,
+            #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+            paged_pages,
+            #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+            paged_slices,
+            #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+            paged_clusters,
+            #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+            paged_metadata_bytes,
         })
     }
 
@@ -2047,10 +2178,11 @@ impl GpuCullScene {
         view: &GpuCullView,
         storage_bg: &wgpu::BindGroup,
         pipelines: &PaintPipelines<'_>,
+        paged_ctx: PagedRenderContext<'_>,
     ) {
         let mut group_bound = false;
-        let mut active_pipeline: Option<(bool, bool, bool)> = None;
-        let mut bound_page: Option<(*const GeometryPage, bool)> = None;
+        let mut active_pipeline: Option<(bool, bool, bool, bool)> = None;
+        let mut bound_page: Option<(*const GeometryPage, bool, bool)> = None;
 
         for &bucket_idx in &view.opaque_order {
             let Some(bucket) = self.buckets.get(bucket_idx) else {
@@ -2065,6 +2197,7 @@ impl GpuCullScene {
                 &self.one_draw_count_buf,
                 storage_bg,
                 pipelines,
+                paged_ctx,
                 bucket_idx,
                 bucket,
                 &mut group_bound,
@@ -2082,12 +2215,14 @@ impl GpuCullScene {
         storage_bg: &wgpu::BindGroup,
         face_pipelines: &PaintPipelines<'_>,
         edge_pipelines: Option<&PaintPipelines<'_>>,
+        paged_ctx: PagedRenderContext<'_>,
     ) {
         self.paint_buckets(
             pass,
             view,
             storage_bg,
             face_pipelines,
+            paged_ctx,
             BucketKind::OpaqueFace,
         );
         self.paint_buckets(
@@ -2095,12 +2230,20 @@ impl GpuCullScene {
             view,
             storage_bg,
             face_pipelines,
+            paged_ctx,
             BucketKind::TranslucentFace,
         );
         if self.has_edges
             && let Some(edge_pipelines) = edge_pipelines
         {
-            self.paint_buckets(pass, view, storage_bg, edge_pipelines, BucketKind::Edge);
+            self.paint_buckets(
+                pass,
+                view,
+                storage_bg,
+                edge_pipelines,
+                PagedRenderContext::default(),
+                BucketKind::Edge,
+            );
         }
     }
 
@@ -2114,7 +2257,14 @@ impl GpuCullScene {
         edge_pipelines: &PaintPipelines<'_>,
     ) {
         if self.has_edges {
-            self.paint_buckets(pass, view, storage_bg, edge_pipelines, BucketKind::Edge);
+            self.paint_buckets(
+                pass,
+                view,
+                storage_bg,
+                edge_pipelines,
+                PagedRenderContext::default(),
+                BucketKind::Edge,
+            );
         }
     }
 
@@ -2256,11 +2406,12 @@ impl GpuCullScene {
         view: &GpuCullView,
         storage_bg: &wgpu::BindGroup,
         pipelines: &PaintPipelines<'_>,
+        paged_ctx: PagedRenderContext<'_>,
         target_kind: BucketKind,
     ) {
         let mut group_bound = false;
-        let mut active_pipeline: Option<(bool, bool, bool)> = None;
-        let mut bound_page: Option<(*const GeometryPage, bool)> = None;
+        let mut active_pipeline: Option<(bool, bool, bool, bool)> = None;
+        let mut bound_page: Option<(*const GeometryPage, bool, bool)> = None;
 
         for (bucket_idx, bucket) in self.buckets.iter().enumerate() {
             if bucket.kind != target_kind || bucket.max_draws == 0 {
@@ -2272,6 +2423,7 @@ impl GpuCullScene {
                 &self.one_draw_count_buf,
                 storage_bg,
                 pipelines,
+                paged_ctx,
                 bucket_idx,
                 bucket,
                 &mut group_bound,
@@ -2288,13 +2440,16 @@ impl GpuCullScene {
         one_draw_count_buf: &wgpu::Buffer,
         storage_bg: &wgpu::BindGroup,
         pipelines: &PaintPipelines<'_>,
+        paged_ctx: PagedRenderContext<'_>,
         bucket_idx: usize,
         bucket: &GpuCullBucket,
         group_bound: &mut bool,
-        active_pipeline: &mut Option<(bool, bool, bool)>,
-        bound_page: &mut Option<(*const GeometryPage, bool)>,
+        active_pipeline: &mut Option<(bool, bool, bool, bool)>,
+        bound_page: &mut Option<(*const GeometryPage, bool, bool)>,
     ) {
         let is_repeated = bucket.repeated_elements != 0;
+        let is_single = bucket.page.is_single_chunk();
+        let use_rep = is_repeated || is_single;
         let cull_set = bucket.closed_solid.then_some(pipelines.cull).flatten();
         let use_cull = cull_set.is_some();
         let (smooth, flat, rep_smooth, rep_flat) = match cull_set {
@@ -2307,12 +2462,12 @@ impl GpuCullScene {
             ),
         };
         let use_flat = bucket.flat
-            && if is_repeated {
+            && if use_rep {
                 rep_flat.is_some()
             } else {
                 flat.is_some()
             };
-        let pipeline = if is_repeated {
+        let base_pl = if use_rep {
             let Some(pl) = (if use_flat {
                 rep_flat.or(rep_smooth)
             } else {
@@ -2327,16 +2482,25 @@ impl GpuCullScene {
             };
             pl
         };
+        let uniform_pl = if is_single && bucket.page.is_uniform_color() {
+            paged_ctx
+                .root
+                .and_then(|r| r.uniform_color_variant(base_pl))
+        } else {
+            None
+        };
+        let use_uniform_color = uniform_pl.is_some();
+        let pipeline = uniform_pl.unwrap_or(base_pl);
         if !*group_bound {
             pass.set_bind_group(1, storage_bg, &[]);
             *group_bound = true;
         }
-        let key = (use_flat, is_repeated, use_cull);
+        let key = (use_flat, use_rep, use_cull, use_uniform_color);
         if *active_pipeline != Some(key) {
             pass.set_pipeline(pipeline);
             *active_pipeline = Some(key);
         }
-        let page_key = (Arc::as_ptr(&bucket.page), is_repeated);
+        let page_key = (Arc::as_ptr(&bucket.page), is_repeated, use_uniform_color);
         let indexed_base_bytes = u64::from(view.out_indexed_off).saturating_mul(4);
         let non_indexed_base_bytes = u64::from(view.out_non_indexed_off).saturating_mul(4);
         let repeated_base_bytes = u64::from(view.out_repeated_off).saturating_mul(4);
@@ -2375,7 +2539,22 @@ impl GpuCullScene {
             *bound_page = None;
         } else {
             if *bound_page != Some(page_key) {
-                let slot_binding = bucket.page.bind_vertices(pass);
+                let slot_binding = if is_single && use_uniform_color {
+                    if !bucket.page.bind_vertices_uniform_color(pass) {
+                        return;
+                    }
+                    3
+                } else if is_single {
+                    let Some(binding) = bucket
+                        .page
+                        .bind_vertices_with_expanded(pass, paged_ctx.expanded)
+                    else {
+                        return;
+                    };
+                    binding
+                } else {
+                    bucket.page.bind_vertices(pass)
+                };
                 pass.set_vertex_buffer(slot_binding, bucket.page.slots().slice(..));
                 if let Some(indices) = bucket.page.indices() {
                     pass.set_index_buffer(indices.slice(..), bucket.page.index_format());
@@ -2427,6 +2606,10 @@ pub(crate) struct GpuCullView {
     opaque_sort_scratch: Vec<(f64, f64, usize)>,
     /// The hidden-edge list, only while the view draws hidden edges.
     hidden: Option<HiddenEdgeLists>,
+    #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+    stats_staging: Option<(wgpu::Buffer, usize)>,
+    #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+    stats_pending: bool,
 }
 
 /// One view's hidden-edge indirect list ([`GpuCullScene::paint_hidden_edges`]).
@@ -2568,13 +2751,18 @@ impl GpuCullView {
                     | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
+            let mut out_usage = wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::INDIRECT
+                | wgpu::BufferUsages::VERTEX
+                | wgpu::BufferUsages::COPY_DST;
+            #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+            if cull_stats_enabled() {
+                out_usage |= wgpu::BufferUsages::COPY_SRC;
+            }
             let out_buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("iletki-3d gpu cull packed output"),
                 size: layout.total_bytes,
-                usage: wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::INDIRECT
-                    | wgpu::BufferUsages::VERTEX
-                    | wgpu::BufferUsages::COPY_DST,
+                usage: out_usage,
                 mapped_at_creation: false,
             });
             // Initialize every item to prev_vis = 1 so frame 0 renders full occluders with zero
@@ -2633,11 +2821,26 @@ impl GpuCullView {
                 cached_hiz: None,
                 opaque_order,
                 opaque_sort_scratch,
+                #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+                stats_staging: cull_stats_enabled().then(|| {
+                    let count = (scene.item_count as usize).max(1);
+                    let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("iletki-3d gpu cull stats staging"),
+                        size: (count as u64).saturating_mul(4),
+                        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                        mapped_at_creation: false,
+                    });
+                    (buf, count)
+                }),
+                #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+                stats_pending: false,
             });
             return slot.as_ref();
         }
 
         let view = slot.as_mut()?;
+        #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+        view.flush_cull_stats(device);
         queue.write_buffer(&view.uniform_buf, 0, bytemuck::bytes_of(uniforms));
         match (hidden_pipelines, view.hidden.is_some()) {
             (Some(hp), false) => {
@@ -2672,6 +2875,59 @@ impl GpuCullView {
     #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
     pub(crate) fn hidden_list_bytes(&self) -> u64 {
         self.hidden.as_ref().map_or(0, HiddenEdgeLists::bytes)
+    }
+
+    #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+    fn flush_cull_stats(&mut self, device: &wgpu::Device) {
+        if !self.stats_pending {
+            return;
+        }
+        self.stats_pending = false;
+        let Some((staging, count)) = self.stats_staging.as_ref() else {
+            return;
+        };
+        let slice = staging.slice(0..(*count as u64).saturating_mul(4));
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        if let Ok(Ok(())) = rx.recv() {
+            if let Ok(data) = slice.get_mapped_range() {
+                let mut hidden = 0usize;
+                let mut frustum = 0usize;
+                let mut cone = 0usize;
+                let mut hiz = 0usize;
+                let mut p1 = 0usize;
+                let mut p2 = 0usize;
+                for &bytes in data.as_chunks::<4>().0 {
+                    let s = u32::from_le_bytes(bytes);
+                    if (s & CULL_VIS_CULLED_HIDDEN) != 0 {
+                        hidden += 1;
+                    } else if (s & CULL_VIS_CULLED_FRUSTUM) != 0 {
+                        frustum += 1;
+                    } else if (s & CULL_VIS_CULLED_CONE) != 0 {
+                        cone += 1;
+                    } else if (s & CULL_VIS_CULLED_HIZ) != 0 {
+                        hiz += 1;
+                    }
+                    if (s & CULL_VIS_DIAG_P1) != 0 {
+                        p1 += 1;
+                    }
+                    if (s & CULL_VIS_DIAG_P2) != 0 {
+                        p2 += 1;
+                    }
+                }
+                drop(data);
+                iletki_wgpu::profiling::count("gpu_cull.culled_hidden", hidden);
+                iletki_wgpu::profiling::count("gpu_cull.culled_frustum", frustum);
+                iletki_wgpu::profiling::count("gpu_cull.culled_cone", cone);
+                iletki_wgpu::profiling::count("gpu_cull.culled_hiz", hiz);
+                iletki_wgpu::profiling::count("gpu_cull.drawn_p1", p1);
+                iletki_wgpu::profiling::count("gpu_cull.drawn_p2", p2);
+            }
+            staging.unmap();
+        }
     }
 
     fn clear_repeated_args(&self, encoder: &mut wgpu::CommandEncoder, scene: &GpuCullScene) {
@@ -2956,6 +3212,14 @@ impl GpuCullView {
                 pass.set_bind_group(0, &self.group0_bg, &[]);
                 pass.dispatch_workgroups(finalize_count.div_ceil(64), 1, 1);
             }
+        }
+        #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+        if let Some((staging, count)) = self.stats_staging.as_ref()
+            && !self.stats_pending
+        {
+            let bytes = (*count as u64).saturating_mul(4);
+            encoder.copy_buffer_to_buffer(&self.out_buf, 0, staging, 0, bytes);
+            self.stats_pending = true;
         }
     }
 }

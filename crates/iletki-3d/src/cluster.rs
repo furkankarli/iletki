@@ -10,6 +10,254 @@ use iletki_core::Bounds3;
 
 pub(crate) use iletki_wgpu::cull::{CONE_DISABLED_CUTOFF, ClusterInfo, MIN_CLUSTER_TRIS};
 
+/// Spatial triangle ordering strategy evaluated for large paged meshes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClusterOrdering {
+    InputOrder,
+    Morton30,
+    Hilbert30,
+    NormalMorton,
+}
+
+/// Active cluster triangle count (`64`, `128`, `256`, or `512`).
+/// Reads `ILETKI_SWEEP_CLUSTER_TRIS` once on native targets for controlled experiments.
+pub(crate) fn active_cluster_tris() -> usize {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        static VAL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *VAL.get_or_init(
+            || match std::env::var("ILETKI_SWEEP_CLUSTER_TRIS").as_deref() {
+                Ok("64") => 64,
+                Ok("128") => 128,
+                Ok("256") => 256,
+                Ok("512") => 512,
+                _ => iletki_wgpu::cull::CLUSTER_TRIS,
+            },
+        )
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        iletki_wgpu::cull::CLUSTER_TRIS
+    }
+}
+
+/// Active spatial ordering strategy for paged clustering.
+/// Reads `ILETKI_SWEEP_CLUSTER_ORDER` once on native targets for controlled experiments.
+pub(crate) fn active_cluster_ordering() -> ClusterOrdering {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        static VAL: std::sync::OnceLock<ClusterOrdering> = std::sync::OnceLock::new();
+        *VAL.get_or_init(
+            || match std::env::var("ILETKI_SWEEP_CLUSTER_ORDER").as_deref() {
+                Ok("input") => ClusterOrdering::InputOrder,
+                Ok("hilbert") => ClusterOrdering::Hilbert30,
+                Ok("normal_morton") => ClusterOrdering::NormalMorton,
+                _ => ClusterOrdering::Morton30,
+            },
+        )
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        ClusterOrdering::Morton30
+    }
+}
+
+#[inline]
+fn quantize_bits(val: f64, min: f64, inv_span: f64, max_q: u32) -> u32 {
+    if inv_span <= 0.0 || !val.is_finite() {
+        return 0;
+    }
+    let u = ((val - min) * inv_span).clamp(0.0, 1.0);
+    ((u * f64::from(max_q) + 0.5) as u32).min(max_q)
+}
+
+/// Converts 10-bit `(x, y, z)` coordinates into a 30-bit 3D Hilbert curve index (Skilling transpose).
+#[inline]
+pub(crate) fn hilbert30(x: u32, y: u32, z: u32) -> u32 {
+    const BITS: u32 = 10;
+    let mut c = [x & 0x3ff, y & 0x3ff, z & 0x3ff];
+    let m = 1u32 << (BITS - 1);
+
+    // Inverse undo
+    let mut q = m;
+    while q > 1 {
+        let p = q - 1;
+        for i in 0..3 {
+            if let Some(ci) = c.get_mut(i)
+                && (*ci & q) != 0
+            {
+                if let Some(c0) = c.get_mut(0) {
+                    *c0 ^= p;
+                }
+            } else if let Some(&ci) = c.get(i)
+                && let Some(&c0) = c.first()
+            {
+                let t = (c0 ^ ci) & p;
+                if let Some(c0_m) = c.get_mut(0) {
+                    *c0_m ^= t;
+                }
+                if let Some(ci_m) = c.get_mut(i) {
+                    *ci_m ^= t;
+                }
+            }
+        }
+        q >>= 1;
+    }
+    // Gray encode
+    for i in 1..3 {
+        let prev = c.get(i - 1).copied().unwrap_or(0);
+        if let Some(ci) = c.get_mut(i) {
+            *ci ^= prev;
+        }
+    }
+    let mut t = 0u32;
+    q = m;
+    let c2 = c.get(2).copied().unwrap_or(0);
+    while q > 1 {
+        if (c2 & q) != 0 {
+            t ^= q - 1;
+        }
+        q >>= 1;
+    }
+    for ci in &mut c {
+        *ci ^= t;
+    }
+    // Interleave transposed bits (c[0], c[1], c[2]) into 30-bit index.
+    let mut idx = 0u32;
+    for b in (0..BITS).rev() {
+        let bit0 = (c.first().copied().unwrap_or(0) >> b) & 1;
+        let bit1 = (c.get(1).copied().unwrap_or(0) >> b) & 1;
+        let bit2 = (c.get(2).copied().unwrap_or(0) >> b) & 1;
+        idx = (idx << 3) | (bit0 << 2) | (bit1 << 1) | bit2;
+    }
+    idx
+}
+
+#[inline]
+fn normal_morton27(qx8: u32, qy8: u32, qz8: u32, normal: [f32; 3]) -> u32 {
+    let octant = (u32::from(normal[0] < 0.0))
+        | (u32::from(normal[1] < 0.0) << 1)
+        | (u32::from(normal[2] < 0.0) << 2);
+    let m24 = iletki_wgpu::cull::morton30(qx8 & 0xff, qy8 & 0xff, qz8 & 0xff) & 0x00ff_ffff;
+    (octant << 24) | m24
+}
+
+/// Computes a deterministic triangle permutation `order: Vec<u32>` without copying the vertex soup.
+///
+/// Within each `cluster_tris`-triangle cluster, original triangle indices are sorted ascending so
+/// draw submission order inside every cluster stays deterministic. Returns `None` if `vertices`
+/// is not a triangle list or contains non-finite positions.
+pub(crate) fn compute_triangle_order(
+    vertices: &[Vertex3D],
+    hint_bounds: Bounds3,
+    ordering: ClusterOrdering,
+    cluster_tris: usize,
+) -> Option<Vec<u32>> {
+    if !vertices.len().is_multiple_of(3) {
+        return None;
+    }
+    let tri_count = vertices.len() / 3;
+    if tri_count == 0 || u32::try_from(tri_count).is_err() {
+        return None;
+    }
+    if ordering == ClusterOrdering::InputOrder {
+        return Some((0..tri_count as u32).collect());
+    }
+
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut min_z = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    let mut max_z = f32::NEG_INFINITY;
+    for v in vertices {
+        let a = v.position;
+        if !a[0].is_finite() || !a[1].is_finite() || !a[2].is_finite() {
+            return None;
+        }
+        min_x = min_x.min(a[0]);
+        min_y = min_y.min(a[1]);
+        min_z = min_z.min(a[2]);
+        max_x = max_x.max(a[0]);
+        max_y = max_y.max(a[1]);
+        max_z = max_z.max(a[2]);
+    }
+    let mut bounds = if min_x <= max_x {
+        Bounds3::from_corners(
+            iletki_core::Vec3::new(f64::from(min_x), f64::from(min_y), f64::from(min_z)),
+            iletki_core::Vec3::new(f64::from(max_x), f64::from(max_y), f64::from(max_z)),
+        )
+    } else {
+        Bounds3::EMPTY
+    };
+    if bounds.is_empty() {
+        bounds = hint_bounds;
+    }
+    if bounds.is_empty() {
+        return Some((0..tri_count as u32).collect());
+    }
+    let extent = bounds.max - bounds.min;
+    let inv_x = if extent.x > 1e-12 {
+        1.0 / extent.x
+    } else {
+        0.0
+    };
+    let inv_y = if extent.y > 1e-12 {
+        1.0 / extent.y
+    } else {
+        0.0
+    };
+    let inv_z = if extent.z > 1e-12 {
+        1.0 / extent.z
+    } else {
+        0.0
+    };
+
+    let (tris, _) = vertices.as_chunks::<3>();
+    let mut pairs: Vec<(u32, u32)> = Vec::with_capacity(tri_count);
+    for (tri_idx, [v0, v1, v2]) in tris.iter().enumerate() {
+        let cx =
+            (f64::from(v0.position[0]) + f64::from(v1.position[0]) + f64::from(v2.position[0]))
+                * (1.0 / 3.0);
+        let cy =
+            (f64::from(v0.position[1]) + f64::from(v1.position[1]) + f64::from(v2.position[1]))
+                * (1.0 / 3.0);
+        let cz =
+            (f64::from(v0.position[2]) + f64::from(v1.position[2]) + f64::from(v2.position[2]))
+                * (1.0 / 3.0);
+        let key = match ordering {
+            ClusterOrdering::InputOrder => tri_idx as u32,
+            ClusterOrdering::Morton30 => {
+                let qx = quantize_bits(cx, bounds.min.x, inv_x, 1023);
+                let qy = quantize_bits(cy, bounds.min.y, inv_y, 1023);
+                let qz = quantize_bits(cz, bounds.min.z, inv_z, 1023);
+                iletki_wgpu::cull::morton30(qx, qy, qz)
+            }
+            ClusterOrdering::Hilbert30 => {
+                let qx = quantize_bits(cx, bounds.min.x, inv_x, 1023);
+                let qy = quantize_bits(cy, bounds.min.y, inv_y, 1023);
+                let qz = quantize_bits(cz, bounds.min.z, inv_z, 1023);
+                hilbert30(qx, qy, qz)
+            }
+            ClusterOrdering::NormalMorton => {
+                let qx = quantize_bits(cx, bounds.min.x, inv_x, 255);
+                let qy = quantize_bits(cy, bounds.min.y, inv_y, 255);
+                let qz = quantize_bits(cz, bounds.min.z, inv_z, 255);
+                normal_morton27(qx, qy, qz, v0.normal)
+            }
+        };
+        pairs.push((key, tri_idx as u32));
+    }
+    iletki_wgpu::cull::sort_morton30_stable(&mut pairs);
+    let mut order: Vec<u32> = pairs.into_iter().map(|(_, idx)| idx).collect();
+    if cluster_tris > 1 {
+        for chunk in order.chunks_mut(cluster_tris) {
+            chunk.sort_unstable();
+        }
+    }
+    Some(order)
+}
+
 /// Computes tight bounds and a mathematically conservative outward normal cone for a slice of
 /// triangle vertices (`3 * k` vertices).
 pub(crate) fn compute_cluster_info(start: u32, vertices: &[Vertex3D]) -> ClusterInfo {

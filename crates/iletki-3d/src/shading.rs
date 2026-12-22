@@ -3120,8 +3120,8 @@ impl ScenePipelines {
         }
     }
 
-    /// A lazy sibling with the same states, layouts and role whose direct face
-    /// pipelines read [`VertexLayout::SeparateUniformColor`]; it builds no page pipelines.
+    /// A lazy sibling with the same states, layouts and role whose direct and single-chunk
+    /// storage-repeated face pipelines read [`VertexLayout::SeparateUniformColor`].
     fn new_uniform_color_sibling(&self) -> Self {
         Self {
             vertex_layout: VertexLayout::SeparateUniformColor,
@@ -3129,13 +3129,12 @@ impl ScenePipelines {
             face_bias: self.face_bias,
             depth_role: self.depth_role,
             packed: None,
-            storage: None,
             ..self.new_depth_read_only_sharing_layouts()
         }
     }
 
-    /// The uniform-colour variant of the direct face pipeline `pl` of `self`,
-    /// when the sibling has it (lit, select and section families).
+    /// The uniform-colour variant of the face pipeline `pl` of `self`, when the sibling has it
+    /// (direct lit/select/section and storage-repeated lit/select/section families).
     pub(crate) fn uniform_color_variant(
         &self,
         pl: &wgpu::RenderPipeline,
@@ -3168,6 +3167,28 @@ impl ScenePipelines {
         {
             return Some(found);
         }
+        if let (Some(a), Some(b)) = (
+            self.storage.as_ref().and_then(|s| s.repeated.as_ref()),
+            sibling.storage.as_ref().and_then(|s| s.repeated.as_ref()),
+        ) {
+            let rep_pairs = [
+                (&a.base.faces, &b.base.faces),
+                (&a.unclipped.faces, &b.unclipped.faces),
+                (&a.unclipped_cull, &b.unclipped_cull),
+                (&a.flat_base, &b.flat_base),
+                (&a.flat_unclipped, &b.flat_unclipped),
+                (&a.flat_unclipped_cull, &b.flat_unclipped_cull),
+                (&a.flat_section, &b.flat_section),
+            ];
+            if let Some(found) = rep_pairs.into_iter().find_map(|(pa, pb)| pairs(pa, pb)) {
+                return Some(found);
+            }
+            if let (Some(sa), Some(sb)) = (&a.section, &b.section)
+                && let Some(found) = pairs(&sa.faces, &sb.faces)
+            {
+                return Some(found);
+            }
+        }
         let (a, b) = (self.select.as_ref()?, sibling.select.as_ref()?);
         let select = [
             (&a.lit, &b.lit),
@@ -3177,11 +3198,33 @@ impl ScenePipelines {
             (&a.lit_flat_unclipped, &b.lit_flat_unclipped),
             (&a.lit_flat_unclipped_cull, &b.lit_flat_unclipped_cull),
         ];
-        if let Some(found) = select.into_iter().find_map(|(a, b)| pairs(a, b)) {
+        if let Some(found) = select.into_iter().find_map(|(pa, pb)| pairs(pa, pb)) {
             return Some(found);
         }
-        let (a, b) = (a.section.as_ref()?, b.section.as_ref()?);
-        pairs(&a.lit, &b.lit).or_else(|| pairs(&a.lit_flat, &b.lit_flat))
+        if let (Some(sa), Some(sb)) = (&a.section, &b.section)
+            && let Some(found) =
+                pairs(&sa.lit, &sb.lit).or_else(|| pairs(&sa.lit_flat, &sb.lit_flat))
+        {
+            return Some(found);
+        }
+        let (ra, rb) = (
+            a.storage.as_ref().and_then(|s| s.repeated.as_ref())?,
+            b.storage.as_ref().and_then(|s| s.repeated.as_ref())?,
+        );
+        let sel_rep_pairs = [
+            (&ra.base.faces, &rb.base.faces),
+            (&ra.unclipped.faces, &rb.unclipped.faces),
+            (&ra.unclipped_cull, &rb.unclipped_cull),
+            (&ra.flat_base, &rb.flat_base),
+            (&ra.flat_unclipped, &rb.flat_unclipped),
+            (&ra.flat_unclipped_cull, &rb.flat_unclipped_cull),
+            (&ra.flat_section, &rb.flat_section),
+        ];
+        if let Some(found) = sel_rep_pairs.into_iter().find_map(|(pa, pb)| pairs(pa, pb)) {
+            return Some(found);
+        }
+        let (sa, sb) = (ra.section.as_ref()?, rb.section.as_ref()?);
+        pairs(&sa.faces, &sb.faces)
     }
 
     fn ensure_base_wgsl(&mut self) {
@@ -3288,7 +3331,9 @@ impl ScenePipelines {
         let _role = depth_prepass::scope(self.depth_role);
         let _depth = depth_write::scope(self.depth_write);
         let _bias = face_bias::scope(self.face_bias);
-        if demand.need_uniform_color_faces && demand.need_direct_faces {
+        if demand.need_uniform_color_faces
+            && (demand.need_direct_faces || demand.need_repeated_faces)
+        {
             #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
             let _profile = iletki_wgpu::profiling::scope("pipelines.uniform_color_sibling");
             let sibling_demand = PipelineDemand {
@@ -3302,7 +3347,6 @@ impl ScenePipelines {
                 need_storage_faces: false,
                 need_storage_edges: false,
                 need_storage_pick: false,
-                need_repeated_faces: false,
                 need_repeated_edges: false,
                 need_repeated_mask: false,
                 ..demand

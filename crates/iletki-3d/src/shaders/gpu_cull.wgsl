@@ -14,6 +14,13 @@ const FLAG_CLOSED_SOLID: u32 = 256u;
 const CULL_FLAG_BACKFACE: u32 = 1u;
 const CULL_FLAG_PERSPECTIVE: u32 = 2u;
 
+const CULL_VIS_CULLED_HIDDEN: u32 = 65536u;
+const CULL_VIS_CULLED_FRUSTUM: u32 = 131072u;
+const CULL_VIS_CULLED_CONE: u32 = 262144u;
+const CULL_VIS_CULLED_HIZ: u32 = 524288u;
+const CULL_VIS_DIAG_P1: u32 = 1048576u;
+const CULL_VIS_DIAG_P2: u32 = 2097152u;
+
 struct CullViewUniforms {
     view_proj: mat4x4<f32>,
     frustum: array<vec4<f32>, 6>,

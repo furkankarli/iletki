@@ -181,7 +181,7 @@ pub(crate) struct UniformColorBuffers {
     positions: wgpu::Buffer,
     normals: wgpu::Buffer,
     color: wgpu::Buffer,
-    vertices: u32,
+    pub(crate) vertices: u32,
     expanded: Option<wgpu::Buffer>,
 }
 
@@ -237,7 +237,7 @@ impl UniformColorExpander {
 
     /// Records the expansion of `buffers` into `encoder` (segments within the storage binding
     /// and dispatch limits) and returns the new attribute buffer.
-    fn expand(
+    pub(crate) fn expand(
         &self,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
@@ -393,6 +393,36 @@ impl VertexBuffers {
         }
     }
 
+    /// Uploads pre-split separate position and normal streams sharing one uniform RGBA8 color.
+    fn upload_uniform_separate_slices(
+        device: &wgpu::Device,
+        positions: &[[f32; 3]],
+        normals: &[[f32; 3]],
+        color: [u8; 4],
+        extra: wgpu::BufferUsages,
+    ) -> Self {
+        let usage = wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE | extra;
+        Self::SeparateUniform(Box::new(UniformColorBuffers {
+            positions: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("iletki-3d positions"),
+                contents: bytemuck::cast_slice(positions),
+                usage,
+            }),
+            normals: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("iletki-3d normals"),
+                contents: bytemuck::cast_slice(normals),
+                usage,
+            }),
+            color: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("iletki-3d uniform colour"),
+                contents: &color,
+                usage,
+            }),
+            vertices: u32::try_from(positions.len()).unwrap_or(0),
+            expanded: None,
+        }))
+    }
+
     /// Uploads pre-split separate position and shading attribute streams directly without an extra
     /// de-interleave allocation.
     fn upload_separate_slices(
@@ -539,10 +569,16 @@ pub(crate) struct GeometryPage {
     index_format: wgpu::IndexFormat,
     slots: wgpu::Buffer,
     picks: Option<wgpu::Buffer>,
+    /// Optional 12-byte `[chunk_index, pick_lo, pick_hi]` instance buffer for single-chunk paged
+    /// meshes whose vertices all share one pick ID.
+    single_chunk_pick: Option<wgpu::Buffer>,
     kind: PageKind,
     repeated_elements: u32,
     repeated_chunk_ids: Option<wgpu::Buffer>,
     is_prototype: bool,
+    /// `true` for mega-pages owned exclusively by one large chunk (`slots` holds 4 bytes:
+    /// `[chunk_index]` with `VertexStepMode::Instance`).
+    single_chunk: bool,
 }
 
 impl GeometryPage {
@@ -611,10 +647,12 @@ impl GeometryPage {
             index_format,
             slots,
             picks: picks_buf,
+            single_chunk_pick: None,
             kind,
             repeated_elements,
             repeated_chunk_ids: None,
             is_prototype: true,
+            single_chunk: false,
         }))
     }
 
@@ -640,6 +678,49 @@ impl GeometryPage {
 
     pub(crate) fn picks(&self) -> Option<&wgpu::Buffer> {
         self.picks.as_ref()
+    }
+
+    pub(crate) fn single_chunk_pick(&self) -> Option<&wgpu::Buffer> {
+        self.single_chunk_pick.as_ref()
+    }
+
+    pub(crate) fn is_single_chunk(&self) -> bool {
+        self.single_chunk
+    }
+
+    pub(crate) fn is_uniform_color(&self) -> bool {
+        matches!(self.vertices, VertexBuffers::SeparateUniform(_))
+    }
+
+    pub(crate) fn uniform_color_buffers(&self) -> Option<&UniformColorBuffers> {
+        match &self.vertices {
+            VertexBuffers::SeparateUniform(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn bind_vertices_uniform_color(&self, pass: &mut wgpu::RenderPass<'_>) -> bool {
+        self.vertices.bind_uniform_color(pass)
+    }
+
+    pub(crate) fn bind_vertices_with_expanded(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        expanded: Option<&std::collections::HashMap<usize, wgpu::Buffer>>,
+    ) -> Option<u32> {
+        if let VertexBuffers::SeparateUniform(b) = &self.vertices {
+            let key = std::ptr::from_ref(self) as usize;
+            let buf = expanded.and_then(|m| m.get(&key)).or(b.expanded.as_ref());
+            let Some(exp_buf) = buf else {
+                count_uniform_color(2);
+                return None;
+            };
+            count_uniform_color(1);
+            pass.set_vertex_buffer(0, b.positions.slice(..));
+            pass.set_vertex_buffer(1, exp_buf.slice(..));
+            return Some(2);
+        }
+        Some(self.vertices.bind(pass, None))
     }
 
     pub(crate) fn repeated_elements(&self) -> u32 {
@@ -676,6 +757,32 @@ impl GeometryPage {
     }
 }
 
+/// One contiguous slice of a large chunk stored inside an immutable single-chunk [`GeometryPage`].
+pub(crate) struct GeometryPageSlice {
+    pub(crate) page: Arc<GeometryPage>,
+    /// Vertex range for unindexed slices; index range for indexed slices.
+    pub(crate) elements: Range<u32>,
+    /// Base vertex offset added to `u16` indices in indexed mega-pages (`0` for unindexed).
+    pub(crate) base_vertex: i32,
+    /// Tight local AABB covering every triangle in this slice.
+    pub(crate) local_bounds: iletki_core::Bounds3,
+    /// Cluster bounds and normal cones (offsets relative to `elements.start`).
+    pub(crate) clusters: Box<[crate::cluster::ClusterInfo]>,
+}
+
+/// Multi-slice spatial mega-page geometry owned by a single large `Chunk3DId`.
+pub(crate) struct PagedGeometry {
+    pub(crate) pages: Box<[Arc<GeometryPage>]>,
+    pub(crate) slices: Box<[GeometryPageSlice]>,
+    pub(crate) flat: bool,
+    pub(crate) uniform_color: bool,
+    pub(crate) uniform_pick: Option<[u32; 2]>,
+    pub(crate) cluster_count: usize,
+    pub(crate) stored_vertices: usize,
+    pub(crate) stored_indices: usize,
+    pub(crate) metadata_bytes: usize,
+}
+
 pub(crate) enum VertexRange {
     // Keep buffer handles out of the chunk table that visibility scans every frame.
     Direct(Box<VertexBuffers>),
@@ -696,6 +803,8 @@ pub(crate) enum VertexRange {
         base_vertex: i32,
         slot: usize,
     },
+    /// Large single-chunk geometry split into spatial mega-page slices with per-cluster culling.
+    Paged(Box<PagedGeometry>),
 }
 
 impl VertexRange {
@@ -706,6 +815,7 @@ impl VertexRange {
             Self::DirectPage(page) | Self::Packed { page, .. } => {
                 page.kind == PageKind::IndexedFlat
             }
+            Self::Paged(paged) => paged.flat,
         }
     }
 
@@ -760,19 +870,30 @@ impl VertexRange {
     }
 
     pub(crate) fn is_uniform_color(&self) -> bool {
-        self.uniform_color_buffers().is_some()
+        match self {
+            Self::Paged(paged) => paged.uniform_color,
+            _ => self.uniform_color_buffers().is_some(),
+        }
     }
 
     /// GPU bytes the uniform-colour streams save against [`VertexLayout::Separate`]
     /// (`0` while the expanded stream exists).
     pub(crate) fn uniform_color_saved_bytes(&self) -> u64 {
-        self.uniform_color_buffers().map_or(0, |b| {
-            if b.expanded.is_some() {
-                0
-            } else {
-                u64::from(b.vertices) * 4
-            }
-        })
+        match self {
+            Self::Paged(paged) => paged
+                .pages
+                .iter()
+                .filter_map(|p| p.uniform_color_buffers())
+                .map(|b| u64::from(b.vertices) * 4)
+                .sum(),
+            _ => self.uniform_color_buffers().map_or(0, |b| {
+                if b.expanded.is_some() {
+                    0
+                } else {
+                    u64::from(b.vertices) * 4
+                }
+            }),
+        }
     }
 
     fn uniform_color_buffers_mut(&mut self) -> Option<&mut UniformColorBuffers> {
@@ -897,6 +1018,25 @@ impl VertexRange {
                     pass.draw(0..count, instances);
                 }
             }
+            Self::Paged(paged) => {
+                for slice in &paged.slices {
+                    if let Some(indices) = &slice.page.indices {
+                        slice.page.vertices.bind(pass, None);
+                        pass.set_index_buffer(indices.slice(..), slice.page.index_format);
+                        pass.draw_indexed(
+                            slice.elements.clone(),
+                            slice.base_vertex,
+                            instances.clone(),
+                        );
+                    } else {
+                        slice.page.vertices.bind(pass, Some(&slice.elements));
+                        pass.draw(
+                            0..slice.elements.end.saturating_sub(slice.elements.start),
+                            instances.clone(),
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -942,6 +1082,24 @@ impl VertexRange {
                     pass.draw(0..count, 0..1);
                 }
             }
+            Self::Paged(paged) => {
+                for slice in &paged.slices {
+                    if let Some(indices) = &slice.page.indices {
+                        slice.page.vertices.bind_position(pass, None);
+                        pass.set_index_buffer(indices.slice(..), slice.page.index_format);
+                        pass.draw_indexed(slice.elements.clone(), slice.base_vertex, 0..1);
+                    } else {
+                        slice
+                            .page
+                            .vertices
+                            .bind_position(pass, Some(&slice.elements));
+                        pass.draw(
+                            0..slice.elements.end.saturating_sub(slice.elements.start),
+                            0..1,
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -965,6 +1123,24 @@ impl VertexRange {
                 pass.draw_indexed(0..*index_count, 0, 0..1);
             }
             Self::DirectPage(_) | Self::Packed { .. } => {}
+            Self::Paged(paged) => {
+                for slice in &paged.slices {
+                    if let Some(indices) = &slice.page.indices {
+                        slice.page.vertices.bind_position(pass, None);
+                        pass.set_index_buffer(indices.slice(..), slice.page.index_format);
+                        pass.draw_indexed(slice.elements.clone(), slice.base_vertex, 0..1);
+                    } else {
+                        slice
+                            .page
+                            .vertices
+                            .bind_position(pass, Some(&slice.elements));
+                        pass.draw(
+                            0..slice.elements.end.saturating_sub(slice.elements.start),
+                            0..1,
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -1036,6 +1212,36 @@ impl VertexRange {
                         ),
                     );
                     pass.draw(0..count, 0..1);
+                }
+            }
+            Self::Paged(paged) => {
+                for slice in &paged.slices {
+                    let Some(picks) = direct_picks.or(slice.page.picks.as_ref()) else {
+                        continue;
+                    };
+                    if let Some(indices) = &slice.page.indices {
+                        slice.page.vertices.bind_position(pass, None);
+                        pass.set_vertex_buffer(1, picks.slice(..));
+                        pass.set_index_buffer(indices.slice(..), slice.page.index_format);
+                        pass.draw_indexed(slice.elements.clone(), slice.base_vertex, 0..1);
+                    } else {
+                        let stride = size_of::<[u32; 2]>() as u64;
+                        slice
+                            .page
+                            .vertices
+                            .bind_position(pass, Some(&slice.elements));
+                        pass.set_vertex_buffer(
+                            1,
+                            picks.slice(
+                                (u64::from(slice.elements.start) * stride)
+                                    ..(u64::from(slice.elements.end) * stride),
+                            ),
+                        );
+                        pass.draw(
+                            0..slice.elements.end.saturating_sub(slice.elements.start),
+                            0..1,
+                        );
+                    }
                 }
             }
         }
@@ -1485,10 +1691,12 @@ impl PageBuilder {
                     wgpu::BufferUsages::VERTEX,
                 )
             }),
+            single_chunk_pick: None,
             kind: self.kind,
             repeated_elements,
             repeated_chunk_ids,
             is_prototype: false,
+            single_chunk: false,
         });
         for (slot, (chunk, elements, _, base_vertex)) in self.objects.drain(..).enumerate() {
             uploaded.push((
@@ -2126,10 +2334,12 @@ pub(crate) fn pack_and_upload_stream(
             index_format: wgpu::IndexFormat::Uint16,
             slots: slots_buf,
             picks: picks_buf,
+            single_chunk_pick: None,
             kind: cfg.kind,
             repeated_elements: page.repeated_elements,
             repeated_chunk_ids,
             is_prototype: false,
+            single_chunk: false,
         });
         (gpu_page, page.entries)
     };
@@ -2148,6 +2358,358 @@ pub(crate) fn pack_and_upload_stream(
             ));
         }
     }
+}
+
+/// Streaming single-chunk spatial mega-page builder for large meshes (`> MAX_VERTICES`).
+///
+/// Reorders triangles via `order: Vec<u32>` (4 B/tri, avoiding a second copy of the vertex soup),
+/// packs spatial slices (`<= 65,536` vertices each so indexed slices use `u16` indices +
+/// `base_vertex`) into storage-compatible mega-pages bounded by `MAX_STORAGE_INDEXED_VERTICES`,
+/// `MAX_STORAGE_INDEXED_INDICES`, and `max_buffer_size`, and preserves uniform-color / uniform-pick
+/// optimizations.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_paged_geometry(
+    device: &wgpu::Device,
+    layout: VertexLayout,
+    chunk_index: usize,
+    vertices: &[Vertex3D],
+    picks: Option<&[[u32; 2]]>,
+    hint_bounds: iletki_core::Bounds3,
+    use_indexed: bool,
+    max_buffer_size: u64,
+    extra_usage: wgpu::BufferUsages,
+    scratch: &mut crate::provoking::DedupScratch,
+) -> Option<PagedGeometry> {
+    if layout != VertexLayout::Separate
+        || vertices.is_empty()
+        || !vertices.len().is_multiple_of(3)
+        || picks.is_some_and(|p| p.len() != vertices.len())
+    {
+        return None;
+    }
+    let chunk_u32 = u32::try_from(chunk_index).ok()?;
+    let cluster_tris = crate::cluster::active_cluster_tris().clamp(64, 512);
+    let ordering = crate::cluster::active_cluster_ordering();
+    let order =
+        crate::cluster::compute_triangle_order(vertices, hint_bounds, ordering, cluster_tris)?;
+    let tri_count = order.len();
+    let slice_max_tris = ((MAX_VERTICES / 3) / cluster_tris).max(1) * cluster_tris;
+
+    // Detect chunk-wide uniform color (A2b) and uniform pick (A3) in one linear pass.
+    let uniform_color = uniform_colors_supported(device)
+        .then(|| {
+            let first = vertices.first()?.color;
+            vertices.iter().all(|v| v.color == first).then_some(first)
+        })
+        .flatten();
+    let uniform_pick = picks.and_then(|p| {
+        let first = *p.first()?;
+        p.iter().all(|&id| id == first).then_some(first)
+    });
+    let has_picks = picks.is_some();
+    let store_vert_picks = has_picks && uniform_pick.is_none();
+
+    let (max_page_verts, max_page_indices) =
+        PageBuilder::compute_limits(layout, PageKind::IndexedSmooth, true, max_buffer_size);
+    let max_page_verts = max_page_verts.min(i32::MAX as usize);
+    let max_page_indices = max_page_indices.min(u32::MAX as usize);
+
+    let slot_buf_bytes = chunk_u32.to_le_bytes();
+    let make_page = |kind: PageKind,
+                     positions: &[[f32; 3]],
+                     normals: &[[f32; 3]],
+                     attrs: &[ShadeAttributes],
+                     indices: &mut Vec<u16>,
+                     page_picks: &[[u32; 2]]|
+     -> Arc<GeometryPage> {
+        let vert_buffers = if let Some(col) = uniform_color {
+            VertexBuffers::upload_uniform_separate_slices(
+                device,
+                positions,
+                normals,
+                col,
+                extra_usage,
+            )
+        } else {
+            VertexBuffers::upload_separate_slices(device, positions, attrs, extra_usage)
+        };
+        let idx_buf = (kind != PageKind::Unindexed && !indices.is_empty()).then(|| {
+            if !indices.len().is_multiple_of(2) {
+                indices.push(0);
+            }
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("iletki-3d paged indices u16"),
+                contents: bytemuck::cast_slice(indices),
+                usage: wgpu::BufferUsages::INDEX,
+            })
+        });
+        let slots = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("iletki-3d paged single-chunk slot"),
+            contents: &slot_buf_bytes,
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let single_chunk_pick = uniform_pick.map(|up| {
+            let data = [chunk_u32, up[0], up[1]];
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("iletki-3d paged single-chunk pick"),
+                contents: bytemuck::cast_slice(&data),
+                usage: wgpu::BufferUsages::VERTEX,
+            })
+        });
+        let picks_buf = (!page_picks.is_empty()).then(|| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("iletki-3d paged pick IDs"),
+                contents: bytemuck::cast_slice(page_picks),
+                usage: wgpu::BufferUsages::VERTEX,
+            })
+        });
+        Arc::new(GeometryPage {
+            vertices: vert_buffers,
+            indices: idx_buf,
+            index_format: wgpu::IndexFormat::Uint16,
+            slots,
+            picks: picks_buf,
+            single_chunk_pick,
+            kind,
+            repeated_elements: 0,
+            repeated_chunk_ids: None,
+            is_prototype: false,
+            single_chunk: true,
+        })
+    };
+
+    type PendingSlice = (
+        Range<u32>,
+        i32,
+        iletki_core::Bounds3,
+        Box<[crate::cluster::ClusterInfo]>,
+    );
+    let mut pages: Vec<Arc<GeometryPage>> = Vec::new();
+    let mut slices: Vec<GeometryPageSlice> = Vec::new();
+    let mut pending_slices: Vec<PendingSlice> = Vec::new();
+
+    let mut cur_kind: Option<PageKind> = None;
+    let mut page_pos: Vec<[f32; 3]> = Vec::new();
+    let mut page_norm: Vec<[f32; 3]> = Vec::new();
+    let mut page_attrs: Vec<ShadeAttributes> = Vec::new();
+    let mut page_idx: Vec<u16> = Vec::new();
+    let mut page_picks: Vec<[u32; 2]> = Vec::new();
+
+    let mut stored_vertices = 0usize;
+    let mut stored_indices = 0usize;
+    let mut cluster_count = 0usize;
+    let mut metadata_bytes = 0usize;
+
+    let flush_page = |kind: PageKind,
+                      pos: &mut Vec<[f32; 3]>,
+                      norm: &mut Vec<[f32; 3]>,
+                      attrs: &mut Vec<ShadeAttributes>,
+                      idx: &mut Vec<u16>,
+                      pk: &mut Vec<[u32; 2]>,
+                      pending: &mut Vec<PendingSlice>,
+                      pages: &mut Vec<Arc<GeometryPage>>,
+                      slices: &mut Vec<GeometryPageSlice>| {
+        if pos.is_empty() || pending.is_empty() {
+            return;
+        }
+        let page = make_page(kind, pos, norm, attrs, idx, pk);
+        for (elements, base_vertex, local_bounds, clusters) in pending.drain(..) {
+            slices.push(GeometryPageSlice {
+                page: page.clone(),
+                elements,
+                base_vertex,
+                local_bounds,
+                clusters,
+            });
+        }
+        pages.push(page);
+        pos.clear();
+        norm.clear();
+        attrs.clear();
+        idx.clear();
+        pk.clear();
+    };
+
+    // Probe indexing on slice 0 (Config B: exact-record only, no P1b).
+    let mut try_exact_indexing = use_indexed;
+    let mut slice_verts: Vec<Vertex3D> = Vec::with_capacity(slice_max_tris * 3);
+    let mut slice_picks: Vec<[u32; 2]> = Vec::with_capacity(if store_vert_picks {
+        slice_max_tris * 3
+    } else {
+        0
+    });
+
+    let mut tri_cursor = 0usize;
+    while tri_cursor < tri_count {
+        let tri_end = (tri_cursor + slice_max_tris).min(tri_count);
+        let Some(tri_order) = order.get(tri_cursor..tri_end) else {
+            break;
+        };
+        slice_verts.clear();
+        slice_picks.clear();
+        for &ti in tri_order {
+            let base = (ti as usize).saturating_mul(3);
+            if let Some(tri) = vertices.get(base..base.saturating_add(3)) {
+                slice_verts.extend_from_slice(tri);
+            }
+            if store_vert_picks
+                && let Some(p) = picks.and_then(|all| all.get(base..base.saturating_add(3)))
+            {
+                slice_picks.extend_from_slice(p);
+            }
+        }
+        if slice_verts.is_empty() {
+            break;
+        }
+
+        // Compute tight per-cluster metadata and slice bounds on the slice's triangles.
+        let cluster_verts = cluster_tris.saturating_mul(3);
+        let mut slice_clusters = Vec::with_capacity(slice_verts.len().div_ceil(cluster_verts));
+        let mut slice_bounds = iletki_core::Bounds3::EMPTY;
+        for (ci, c_verts) in slice_verts.chunks(cluster_verts).enumerate() {
+            let start = u32::try_from(ci.saturating_mul(cluster_verts)).unwrap_or(0);
+            let info = iletki_wgpu::cull::compute_cluster_info_by(start, c_verts, |v| v.position);
+            slice_bounds.include_bounds(info.bounds);
+            slice_clusters.push(info);
+        }
+        cluster_count = cluster_count.saturating_add(slice_clusters.len());
+        metadata_bytes = metadata_bytes.saturating_add(
+            slice_clusters
+                .len()
+                .saturating_mul(size_of::<crate::cluster::ClusterInfo>()),
+        );
+
+        let mut indexed = false;
+        if try_exact_indexing {
+            let p_ref = store_vert_picks.then_some(slice_picks.as_slice());
+            if crate::provoking::build_exact_indexed(&slice_verts, p_ref, scratch)
+                && scratch.vertices.len() <= MAX_VERTICES
+                && scratch.indices.len() == slice_verts.len()
+            {
+                indexed = true;
+            } else if tri_cursor == 0 {
+                // First-slice probe failed: skip exact indexing for the rest of this chunk.
+                try_exact_indexing = false;
+            }
+        }
+
+        let (slice_kind, add_verts, add_indices) = if indexed {
+            (
+                PageKind::IndexedSmooth,
+                scratch.vertices.len(),
+                scratch.indices.len(),
+            )
+        } else {
+            (PageKind::Unindexed, slice_verts.len(), 0)
+        };
+
+        let need_flush = cur_kind != Some(slice_kind)
+            || page_pos.len().saturating_add(add_verts) > max_page_verts
+            || page_idx.len().saturating_add(add_indices) > max_page_indices;
+        if need_flush && let Some(prev_kind) = cur_kind {
+            flush_page(
+                prev_kind,
+                &mut page_pos,
+                &mut page_norm,
+                &mut page_attrs,
+                &mut page_idx,
+                &mut page_picks,
+                &mut pending_slices,
+                &mut pages,
+                &mut slices,
+            );
+        }
+        cur_kind = Some(slice_kind);
+
+        let base_vertex = if indexed {
+            i32::try_from(page_pos.len()).unwrap_or(0)
+        } else {
+            0
+        };
+        let elem_start = if indexed {
+            u32::try_from(page_idx.len()).unwrap_or(0)
+        } else {
+            u32::try_from(page_pos.len()).unwrap_or(0)
+        };
+        let elem_count = if indexed {
+            u32::try_from(add_indices).unwrap_or(0)
+        } else {
+            u32::try_from(add_verts).unwrap_or(0)
+        };
+
+        if indexed {
+            if uniform_color.is_some() {
+                page_pos.extend(scratch.vertices.iter().map(|v| v.position));
+                page_norm.extend(scratch.vertices.iter().map(|v| v.normal));
+            } else {
+                page_pos.extend(scratch.vertices.iter().map(|v| v.position));
+                page_attrs.extend(scratch.vertices.iter().map(|v| ShadeAttributes {
+                    normal: v.normal,
+                    color: v.color,
+                }));
+            }
+            page_idx.extend(scratch.indices.iter().map(|&i| i as u16));
+            if store_vert_picks {
+                page_picks.extend_from_slice(&scratch.picks);
+            }
+        } else {
+            if uniform_color.is_some() {
+                page_pos.extend(slice_verts.iter().map(|v| v.position));
+                page_norm.extend(slice_verts.iter().map(|v| v.normal));
+            } else {
+                page_pos.extend(slice_verts.iter().map(|v| v.position));
+                page_attrs.extend(slice_verts.iter().map(|v| ShadeAttributes {
+                    normal: v.normal,
+                    color: v.color,
+                }));
+            }
+            if store_vert_picks {
+                page_picks.extend_from_slice(&slice_picks);
+            }
+        }
+
+        stored_vertices = stored_vertices.saturating_add(add_verts);
+        stored_indices = stored_indices.saturating_add(add_indices);
+        pending_slices.push((
+            elem_start..elem_start.saturating_add(elem_count),
+            base_vertex,
+            slice_bounds,
+            slice_clusters.into_boxed_slice(),
+        ));
+
+        tri_cursor = tri_end;
+    }
+
+    if let Some(last_kind) = cur_kind {
+        flush_page(
+            last_kind,
+            &mut page_pos,
+            &mut page_norm,
+            &mut page_attrs,
+            &mut page_idx,
+            &mut page_picks,
+            &mut pending_slices,
+            &mut pages,
+            &mut slices,
+        );
+    }
+
+    if pages.is_empty() || slices.is_empty() {
+        return None;
+    }
+    metadata_bytes =
+        metadata_bytes.saturating_add(slices.len().saturating_mul(size_of::<GeometryPageSlice>()));
+    Some(PagedGeometry {
+        pages: pages.into_boxed_slice(),
+        slices: slices.into_boxed_slice(),
+        flat: false,
+        uniform_color: uniform_color.is_some(),
+        uniform_pick,
+        cluster_count,
+        stored_vertices,
+        stored_indices,
+        metadata_bytes,
+    })
 }
 
 fn unreachable_fallback_empty_buffers(
