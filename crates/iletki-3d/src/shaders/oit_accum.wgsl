@@ -18,12 +18,9 @@ fn oit_default_material() -> MaterialGpu {
     );
 }
 
-fn unpack_chunk_opacity(flags: u32) -> f32 {
-    let code = (flags >> 3u) & 31u;
-    if (code == 0u) {
-        return 1.0;
-    }
-    return f32(code - 1u) / 30.0;
+// `object_flags` holds the bits of an `f32` in [0, 1] above its two flag bits.
+fn unpack_chunk_opacity(object_flags: u32) -> f32 {
+    return bitcast<f32>(object_flags >> 2u);
 }
 
 // Reversed-Z depth weighting tuned to keep fp16 accumulation overflow-free across 20+ layers

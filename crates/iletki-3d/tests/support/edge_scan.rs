@@ -116,7 +116,7 @@ fn phase2_writes_visibility_masks_only_for_edge_groups() {
             item_count: N,
             bucket_count: 1,
             edge_wg_count: groups,
-            edge_vertex_scale: 2,
+            edge_vertex_scale: crate::wide_edges::VERTEX_SCALE,
             out_edge_meta_off: layout.edge_meta_off,
             ..CullViewUniforms::zeroed()
         };
@@ -144,7 +144,8 @@ fn phase2_writes_visibility_masks_only_for_edge_groups() {
                 edge_count: if edged { 2 } else { 0 },
                 ..Default::default()
             });
-            expected[i] = u32::from(visible);
+            // Visible for the next frame, or the reason it was culled.
+            expected[i] = if visible { 1 } else { CULL_VIS_CULLED_HIZ };
             if visible && edged {
                 expected[meta + (i / 64) * 4 + 1 + (i % 64) / 32] |= 1 << (i % 32);
             }
@@ -199,7 +200,7 @@ fn segmented_edge_draws_match_serial_filter_across_word_workgroup_and_block_boun
                 item_count: n,
                 bucket_count: buckets,
                 edge_wg_count: groups,
-                edge_vertex_scale: 2,
+                edge_vertex_scale: crate::wide_edges::VERTEX_SCALE,
                 wide_edge_repeated_count: 1,
                 out_indexed_off: layout.indexed_off,
                 out_repeated_off: layout.repeated_off,

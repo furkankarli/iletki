@@ -635,6 +635,26 @@ pub trait ViewportLayer<W = ()>: wgpu::WasmNotSendSync {
     ) {
     }
 
+    /// Returns an occlusion query set when this layer wants [`Self::paint_phase2_ties`] drawn into
+    /// its query `0` on `viewport_id` this frame.
+    fn phase2_tie_query(&self, _viewport_id: ViewportId) -> Option<&wgpu::QuerySet> {
+        None
+    }
+
+    /// Draws the geometry that phase 2 adds against the phase-1 depth, testing `Equal` and writing
+    /// nothing. The pass has the attachments of the color pass.
+    fn paint_phase2_ties(&self, _pass: &mut wgpu::RenderPass<'_>, _ctx: &PaintCtx<'_, W>) {}
+
+    /// Records GPU work between [`Self::encode_gpu_cull_phase2`] (and the optional tie query) and
+    /// the second scene render pass. `tie_query` tells whether the query was drawn.
+    fn encode_phase2_order(
+        &mut self,
+        _encoder: &mut wgpu::CommandEncoder,
+        _ctx: &GpuCullCtx<'_, W>,
+        _tie_query: bool,
+    ) {
+    }
+
     /// Records optional GPU compute work (such as frustum/clip culling for large instanced layers)
     /// inside the picking command encoder immediately before the [`DrawPhase::Picking`] render pass.
     fn encode_pick_prepare(

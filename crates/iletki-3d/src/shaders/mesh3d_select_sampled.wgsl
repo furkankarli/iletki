@@ -8,6 +8,18 @@ struct SampledColorSelectOut {
     @location(4) @interpolate(flat) slot_id: u32,
 };
 
+// Cut samples leave through the sample mask, not `discard`: on Metal (seen on the virtual GPU of
+// macOS guests) a discarded invocation still writes its slot id to every sample but the first.
+struct SampledLitSelectOut {
+    @location(0) color: vec4<f32>,
+    @location(1) slot_id: vec2<u32>,
+    @builtin(sample_mask) mask: u32,
+};
+
+fn section_sample_mask(sample_pos_rel: vec3<f32>) -> u32 {
+    return select(0xFFFFFFFFu, 0u, iletki_is_clipped(sample_pos_rel));
+}
+
 fn sampled_color_select(out: ColorOut, slot_id: u32) -> SampledColorSelectOut {
     return SampledColorSelectOut(
         out.clip_pos,
@@ -33,23 +45,19 @@ fn vs_edge_select_sampled(v: EdgeVertIn) -> SampledColorSelectOut {
 fn fs_lit_select_sampled(
     in: SampledColorSelectOut,
     @builtin(front_facing) is_front: bool,
-) -> LitSelectOut {
-    if (iletki_is_clipped(in.sample_pos_rel)) {
-        discard;
-    }
-    return LitSelectOut(
+) -> SampledLitSelectOut {
+    return SampledLitSelectOut(
         shade_mesh(in.pos_rel, in.normal, in.color, is_front),
         pack_slot_id(in.slot_id),
+        section_sample_mask(in.sample_pos_rel),
     );
 }
 
 @fragment
-fn fs_edge_select_sampled(in: SampledColorSelectOut) -> LitSelectOut {
-    if (iletki_is_clipped(in.sample_pos_rel)) {
-        discard;
-    }
-    return LitSelectOut(
+fn fs_edge_select_sampled(in: SampledColorSelectOut) -> SampledLitSelectOut {
+    return SampledLitSelectOut(
         vec4<f32>(iletki_color_to_target(in.color.rgb), in.color.a),
         vec2<u32>(0u, 0u),
+        section_sample_mask(in.sample_pos_rel),
     );
 }

@@ -611,6 +611,17 @@ struct SceneEnvelope {
     has_packed: bool,
 }
 
+/// What a scan of all chunks found about single-colour streams, kept so still scenes skip it.
+#[derive(Clone, Copy)]
+struct UniformColorScan {
+    geometry_revision: u64,
+    /// Whether a single-colour chunk has its own material or is translucent.
+    shaded_chunks: bool,
+    /// Whether the expanded streams were kept at the last sync, and the bytes saved; `None` before
+    /// the first sync.
+    synced: Option<(bool, u64)>,
+}
+
 /// Camera-relative Reversed-Z 3D scene layer implementing [`ViewportLayer`].
 ///
 /// Each chunk keeps its own `f64` world origin. Preparation computes
@@ -637,9 +648,17 @@ pub struct Scene3DLayer {
     sorted_alpha_pipelines: Option<ScenePipelines>,
     /// Depth-only and depth-`Equal` siblings of the active pipelines for a depth prepass.
     depth_prepass_pipelines: Option<DepthPrepassPipelines>,
+    /// Pipelines of the phase-2 depth tie query, with the `active_pipelines_id` they mirror.
+    tie_probe_pipelines: Option<(u64, ScenePipelines)>,
+    /// Views whose tie query can run this frame.
+    tie_probe_views: Vec<ViewportId>,
     /// Viewports whose last frame preparation supports a depth prepass.
     depth_prepass_views: Vec<ViewportId>,
     shared_oit_draws: StorageDraws,
+    /// Large translucent chunks by slot, drawn in slot order with `shared_oit_direct` and before
+    /// `shared_oit_draws`: the accumulation target rounds every addition, so another order
+    /// changes the image.
+    shared_oit_paged: Vec<(usize, StorageDraws)>,
     shared_oit_direct: Vec<usize>,
     shared_oit_rev: u64,
     shared_oit_mode: u8,
@@ -712,6 +731,10 @@ pub struct Scene3DLayer {
     has_uniform_colors: bool,
     /// Compute pipeline that rebuilds the standard attribute stream of single-colour chunks.
     uniform_color_expander: Option<face_batch::UniformColorExpander>,
+    /// What the last scan for single-colour chunks found; `None` after a chunk's material changed.
+    uniform_color_scan: Option<UniformColorScan>,
+    /// Expanded standard attribute streams for immutable single-chunk uniform-colour pages.
+    paged_expanded_bufs: HashMap<usize, wgpu::Buffer>,
     has_direct_edges: bool,
     has_packed_faces: bool,
     has_packed_edges: bool,
@@ -749,6 +772,8 @@ pub struct Scene3DLayer {
     #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
     profile_gpu_culling: bool,
     #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+    profile_min_culled_page_elements: usize,
+    #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
     profile_batch_picking: bool,
     #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
     profile_repeated_pages: bool,
@@ -770,6 +795,19 @@ pub struct Scene3DLayer {
     uploaded_stored_vertices: usize,
     #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
     uploaded_preprocess_us: usize,
+}
+
+/// `demand` without edges and selection masks, for passes that draw only the depth of faces.
+fn faces_only(demand: crate::shading::PipelineDemand) -> crate::shading::PipelineDemand {
+    crate::shading::PipelineDemand {
+        has_selection: false,
+        need_color_edges: false,
+        need_direct_edges: false,
+        need_packed_edges: false,
+        need_storage_edges: false,
+        need_repeated_edges: false,
+        ..demand
+    }
 }
 
 /// Depth prepass siblings of the active [`ScenePipelines`] ([`iletki_wgpu::DepthPrepass`]).
@@ -811,8 +849,11 @@ impl Scene3DLayer {
             oit_pipelines: None,
             sorted_alpha_pipelines: None,
             depth_prepass_pipelines: None,
+            tie_probe_pipelines: None,
+            tie_probe_views: Vec::new(),
             depth_prepass_views: Vec::new(),
             shared_oit_draws: StorageDraws::default(),
+            shared_oit_paged: Vec::new(),
             shared_oit_direct: Vec::new(),
             shared_oit_rev: 0,
             shared_oit_mode: 0,
@@ -868,6 +909,8 @@ impl Scene3DLayer {
             has_uniform_picks: false,
             has_uniform_colors: false,
             uniform_color_expander: None,
+            uniform_color_scan: None,
+            paged_expanded_bufs: HashMap::new(),
             has_direct_edges: false,
             has_packed_faces: false,
             has_packed_edges: false,
@@ -909,6 +952,8 @@ impl Scene3DLayer {
             profile_storage_transforms: true,
             #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
             profile_gpu_culling: true,
+            #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+            profile_min_culled_page_elements: gpu_cull::MIN_CULLED_PAGE_ELEMENTS,
             #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
             profile_batch_picking: true,
             #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
@@ -979,6 +1024,18 @@ impl Scene3DLayer {
     pub fn set_profile_gpu_culling(&mut self, enabled: bool) {
         if self.profile_gpu_culling != enabled {
             self.profile_gpu_culling = enabled;
+            self.views.clear();
+            self.revision.mark_static();
+        }
+    }
+
+    /// Sets how many vertices or indices the pages of large chunks need in total to go through GPU
+    /// culling, for A/B profiling; `0` always culls them.
+    #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+    pub fn set_profile_min_culled_page_elements(&mut self, elements: usize) {
+        if self.profile_min_culled_page_elements != elements {
+            self.profile_min_culled_page_elements = elements;
+            self.geometry_revision = self.geometry_revision.wrapping_add(1);
             self.views.clear();
             self.revision.mark_static();
         }
@@ -1895,6 +1952,12 @@ impl Scene3DLayer {
                 if removed.clip_exempt {
                     self.clip_exempt_chunks = self.clip_exempt_chunks.saturating_sub(1);
                 }
+                if let Some(VertexRange::Paged(paged)) = &removed.vertex_buf {
+                    for page in &paged.pages {
+                        self.paged_expanded_bufs
+                            .remove(&(Arc::as_ptr(page) as usize));
+                    }
+                }
             }
             if let Some(gen_slot) = self.chunk_generations.get_mut(id.index) {
                 *gen_slot = 0;
@@ -1922,6 +1985,7 @@ impl Scene3DLayer {
             self.shared_mask_bounds_rev = 0;
             self.shared_selected_envelope = None;
             self.shared_oit_draws.clear();
+            self.shared_oit_paged.clear();
             self.shared_oit_direct.clear();
             self.shared_oit_rev = 0;
             for view in &mut self.views {
@@ -2242,6 +2306,9 @@ impl Scene3DLayer {
                 any_reset = true;
             }
         }
+        if any_reset {
+            self.uniform_color_scan = None;
+        }
         if any_reset && was_translucent {
             self.geometry_revision = self.geometry_revision.wrapping_add(1);
         }
@@ -2284,6 +2351,7 @@ impl Scene3DLayer {
             self.transform_table.mark_chunk(
                 id.index, origin, visible, has_picks, ghost, opacity, material,
             );
+            self.uniform_color_scan = None;
             if was_translucent != now_translucent {
                 self.geometry_revision = self.geometry_revision.wrapping_add(1);
             }
@@ -2698,12 +2766,20 @@ impl Scene3DLayer {
             )
     }
 
-    /// Whether some edges draw as quads this frame (wide edges, or hidden edges): an
-    /// [`EdgeStyle`] that needs them on a device and path that can pull edge vertices from
-    /// storage buffers.
+    /// Whether a view with these settings draws its edges as pulled 1 px lines
+    /// ([`crate::wide_edges::WideEdgePipelines::lines`]) where [`Self::wide_edges_active`]. Only
+    /// multisampled lines need it: without MSAA a line covers no sample outside its segment.
+    fn wants_line_edges(&self, has_clip_planes: bool, msaa_samples: u32) -> bool {
+        !self.edge_style.is_wide()
+            && self.edge_style.hidden.is_none()
+            && !has_clip_planes
+            && msaa_samples > 1
+    }
+
+    /// Whether edges can pull their vertices from storage buffers this frame, on this device and
+    /// path: as quads (wide or hidden edges) or as 1 px lines ([`Self::wants_line_edges`]).
     fn wide_edges_active(&self) -> bool {
-        (self.edge_style.is_wide() || self.edge_style.hidden.is_some())
-            && self.draws_edges()
+        self.draws_edges()
             && !self.uses_style_pipelines()
             && self
                 .pipelines
@@ -2727,7 +2803,50 @@ impl Scene3DLayer {
         self.edge_style.is_wide() && self.wide_edges_ready()
     }
 
-    /// Whether this frame's quad edges are prepared for the current geometry.
+    /// The pipelines of pulled 1 px lines, when the view being prepared draws its edges so.
+    fn prepared_line_edges<W>(
+        &self,
+        ctx: &PrepareCtx<'_, W>,
+    ) -> Option<crate::wide_edges::PipelineKey> {
+        let wanted = self.wants_line_edges(!ctx.camera.clip_planes().is_empty(), ctx.msaa_samples);
+        (wanted && self.wide_edges_ready())
+            .then(|| self.wide_edges.as_ref()?.pipeline_key())
+            .flatten()
+    }
+
+    /// How `view` draws its visible edges when they pull their vertices (wide quads or 1 px
+    /// lines); `None` when it draws them from vertex buffers.
+    fn pulled_visible_edges(
+        &self,
+        view: &ViewObjects,
+        use_select: bool,
+    ) -> Option<(
+        &WideEdges,
+        &crate::wide_edges::WideEdgeTargets,
+        crate::wide_edges::EdgePattern<'_>,
+    )> {
+        let wide = self.wide_edges.as_ref()?;
+        if let Some(key) = view.line_edges {
+            if self.wide_edges_rev != Some(self.geometry_revision) {
+                return None;
+            }
+            let (plain, select) = &wide.pipelines_for(key)?.lines;
+            let targets = if use_select { select } else { plain };
+            return Some((wide, targets, wide.line_pattern()?));
+        }
+        if !self.wide_visible_ready() {
+            return None;
+        }
+        let pipelines = wide.pipelines()?;
+        let targets = if use_select {
+            &pipelines.select
+        } else {
+            &pipelines.plain
+        };
+        Some((wide, targets, wide.quad_pattern()))
+    }
+
+    /// Whether this frame's pulled edges are prepared for the current geometry.
     fn wide_edges_ready(&self) -> bool {
         self.wide_edges_active()
             && self.wide_edges_rev == Some(self.geometry_revision)
@@ -2744,7 +2863,11 @@ impl Scene3DLayer {
                 view.hidden_edges = None;
             }
         }
-        if !self.wide_edges_active() {
+        let has_clips = !ctx.camera.clip_planes().is_empty();
+        let has_edges = self.has_direct_edges || self.has_packed_edges || self.has_repeated_edges;
+        let need_lines = has_edges && self.wants_line_edges(has_clips, ctx.msaa_samples);
+        let need_quads = self.edge_style.is_wide() || self.edge_style.hidden.is_some();
+        if !self.wide_edges_active() || !(need_lines || need_quads) {
             return;
         }
         let Some(p) = self.pipelines.as_ref() else {
@@ -2803,6 +2926,9 @@ impl Scene3DLayer {
             wide.ensure_pattern_segments(ctx.device, max_segments);
             self.wide_edges_rev = Some(self.geometry_revision);
         }
+        if need_lines {
+            wide.ensure_line_pattern(ctx.device);
+        }
         wide.write_params(ctx.queue, &self.edge_style);
         let hidden_dashed = self
             .edge_style
@@ -2812,8 +2938,9 @@ impl Scene3DLayer {
             .is_some();
         let demand = crate::wide_edges::WideEdgeDemand {
             select: ctx.selection_id_attachment() && !defer_edges,
-            has_clips: !ctx.camera.clip_planes().is_empty(),
+            has_clips,
             need_visible: self.edge_style.is_wide(),
+            need_lines,
             need_hidden: self.edge_style.hidden.is_some(),
             hidden_mask: self.draw_order != DrawOrder::Over,
             hard_visible: !self.edge_style.antialiased,
@@ -2848,27 +2975,26 @@ impl Scene3DLayer {
         hidden: bool,
         hidden_mask: bool,
     ) -> bool {
-        if !self.wide_edges_ready() {
-            return false;
-        }
-        let Some(wide) = self.wide_edges.as_ref() else {
-            return false;
-        };
-        let Some(pipelines) = wide.pipelines() else {
-            return false;
-        };
-        let targets = if hidden {
-            if hidden_mask {
-                &pipelines.hidden_mask
-            } else if use_select {
-                &pipelines.hidden.1
-            } else {
-                &pipelines.hidden.0
-            }
-        } else if use_select {
-            &pipelines.select
+        let edges = if hidden {
+            self.wide_edges
+                .as_ref()
+                .filter(|_| self.wide_edges_ready())
+                .and_then(|wide| {
+                    let pipelines = wide.pipelines()?;
+                    let targets = if hidden_mask {
+                        &pipelines.hidden_mask
+                    } else if use_select {
+                        &pipelines.hidden.1
+                    } else {
+                        &pipelines.hidden.0
+                    };
+                    Some((wide, targets, wide.quad_pattern()))
+                })
         } else {
-            &pipelines.plain
+            self.pulled_visible_edges(view, use_select)
+        };
+        let Some((wide, targets, pattern)) = edges else {
+            return false;
         };
         let storage_bg = view
             .storage_binding
@@ -2911,8 +3037,8 @@ impl Scene3DLayer {
             pass.set_bind_group(2, group, &[]);
             let segs = chunk.edge_count / 2;
             if segs > 0 {
-                pass.set_index_buffer(wide.index_buffer().slice(..), wgpu::IndexFormat::Uint32);
-                crate::wide_edges::draw_indexed_quads(pass, 0, segs, wide.pattern_segments(), 0..1);
+                pass.set_index_buffer(pattern.indices.slice(..), wgpu::IndexFormat::Uint32);
+                crate::wide_edges::draw_edge_pattern(pass, 0, segs, pattern, 0..1);
             }
         };
         let label = if hidden {
@@ -2941,7 +3067,7 @@ impl Scene3DLayer {
                 view.storage_edges.paint_wide_edges(
                     pass,
                     storage_bg,
-                    (wide.index_buffer(), wide.pattern_segments()),
+                    pattern,
                     page_pl,
                     rep_pl,
                     |page| wide.page_group(page),
@@ -3024,7 +3150,7 @@ impl Scene3DLayer {
                     pass,
                     gpu_view,
                     plain_bg,
-                    w.index_buffer(),
+                    w.quad_pattern().indices,
                     (page, repeated),
                     |pg| w.page_group(pg),
                 );
@@ -3067,11 +3193,7 @@ impl Scene3DLayer {
                     .and_then(StorageViewBinding::bind_group),
             )
         {
-            if self.wide_visible_ready()
-                && let Some(w) = self.wide_edges.as_ref()
-                && let Some(pl) = w.pipelines()
-            {
-                let targets = &pl.plain;
+            if let Some((w, targets, pattern)) = self.pulled_visible_edges(view, false) {
                 let page_pl = if has_clip_planes {
                     targets.page.as_ref()
                 } else {
@@ -3091,7 +3213,7 @@ impl Scene3DLayer {
                             pass,
                             gpu_view,
                             plain_bg,
-                            w.index_buffer(),
+                            pattern.indices,
                             (page_pl, rep_pl),
                             |pg| w.page_group(pg),
                         );
@@ -3122,9 +3244,7 @@ impl Scene3DLayer {
             return;
         }
         // 2. CPU-culled / retained path.
-        if self.wide_visible_ready()
-            && self.paint_wide_edges(pass, view, p, false, has_clip_planes, false)
-        {
+        if self.paint_wide_edges(pass, view, p, false, has_clip_planes, false) {
             return;
         }
         self.paint_thin_visible_edges(pass, view, p, has_clip_planes, aa);
@@ -3283,46 +3403,70 @@ impl Scene3DLayer {
         if let Some(globals_bg) = self.view_globals_bg(view) {
             pass.set_bind_group(3, globals_bg, &[]);
         }
-        if !view_oit.direct_chunks.is_empty() {
-            let mut active_unclipped: Option<bool> = None;
-            for (direct_idx, &chunk_idx) in view_oit.direct_chunks.iter().enumerate() {
-                if let Some(Some(chunk)) = self.chunks.get(chunk_idx)
-                    && chunk.visible
-                    && chunk.vertex_count != 0
-                    && chunk.has_picks
-                    && let Some(geometry) = chunk.vertex_buf.as_ref()
-                    && view_oit.bind_direct_object(&mut pass, direct_idx, p.dynamic_uniforms)
-                {
-                    let unclipped = !has_clip_planes || chunk.clip_exempt;
-                    if active_unclipped != Some(unclipped) {
-                        pass.set_pipeline(if unclipped {
-                            &sel_pl.direct_unclipped
-                        } else {
-                            &sel_pl.direct
-                        });
-                        active_unclipped = Some(unclipped);
-                    }
-                    let slot_id = u32::try_from(chunk_idx)
-                        .unwrap_or(u32::MAX - 1)
-                        .saturating_add(1);
-                    geometry.draw_direct_instance(&mut pass, chunk.vertex_count, slot_id);
+        let storage_pipes = view_oit
+            .use_storage
+            .then(|| sel_pl.storage.as_ref().zip(storage_bg))
+            .flatten()
+            .map(|(st_pl, st_bg)| {
+                let pipes = PaintPipelines {
+                    smooth: Some(st_pl),
+                    flat: None,
+                    repeated_smooth: sel_pl.repeated.as_ref(),
+                    repeated_flat: None,
+                    repeated_slots: None,
+                    cull: None,
+                };
+                (pipes, st_bg)
+            });
+        let paint_storage = |pass: &mut wgpu::RenderPass<'_>, draws: &StorageDraws| {
+            let Some((pipes, st_bg)) = &storage_pipes else {
+                return;
+            };
+            draws.paint_with_paged(
+                pass,
+                st_bg,
+                pipes,
+                gpu_cull::PagedRenderContext {
+                    root: None,
+                    expanded: Some(&self.paged_expanded_bufs),
+                },
+                |_, _| {},
+            );
+        };
+        let mut paged = self.shared_oit_paged.iter().peekable();
+        let mut active_unclipped: Option<bool> = None;
+        for (direct_idx, &chunk_idx) in view_oit.direct_chunks.iter().enumerate() {
+            while let Some((_, draws)) = paged.next_if(|(slot, _)| *slot < chunk_idx) {
+                paint_storage(&mut pass, draws);
+                active_unclipped = None;
+            }
+            if let Some(Some(chunk)) = self.chunks.get(chunk_idx)
+                && chunk.visible
+                && chunk.vertex_count != 0
+                && chunk.has_picks
+                && let Some(geometry) = chunk.vertex_buf.as_ref()
+                && view_oit.bind_direct_object(&mut pass, direct_idx, p.dynamic_uniforms)
+            {
+                let unclipped = !has_clip_planes || chunk.clip_exempt;
+                if active_unclipped != Some(unclipped) {
+                    pass.set_pipeline(if unclipped {
+                        &sel_pl.direct_unclipped
+                    } else {
+                        &sel_pl.direct
+                    });
+                    active_unclipped = Some(unclipped);
                 }
+                let slot_id = u32::try_from(chunk_idx)
+                    .unwrap_or(u32::MAX - 1)
+                    .saturating_add(1);
+                geometry.draw_direct_instance(&mut pass, chunk.vertex_count, slot_id);
             }
         }
-        if view_oit.use_storage
-            && self.shared_oit_draws.has_packed()
-            && let (Some(st_bg), Some(st_pl)) = (storage_bg, sel_pl.storage.as_ref())
-        {
-            let pipes = PaintPipelines {
-                smooth: Some(st_pl),
-                flat: None,
-                repeated_smooth: sel_pl.repeated.as_ref(),
-                repeated_flat: None,
-                repeated_slots: None,
-                cull: None,
-            };
-            self.shared_oit_draws
-                .paint(&mut pass, st_bg, &pipes, false, |_, _| {});
+        for (_, draws) in paged {
+            paint_storage(&mut pass, draws);
+        }
+        if self.shared_oit_draws.has_packed() {
+            paint_storage(&mut pass, &self.shared_oit_draws);
         }
     }
 
@@ -3330,7 +3474,7 @@ impl Scene3DLayer {
     /// uniform-colour direct chunk this frame, so it needs the expanded standard stream. Only
     /// opaque direct chunks drawn by the lit, select and section families (with or without
     /// the depth prepass) are covered; anything else keeps the standard stream.
-    fn uniform_colors_need_expansion(&self) -> bool {
+    fn uniform_colors_need_expansion(&self, shaded_chunks: bool) -> bool {
         // The outline mask draws only selected chunks.
         let uniform_selected = self.selected_slots.iter().any(|index| {
             self.chunks
@@ -3348,26 +3492,44 @@ impl Scene3DLayer {
             || self.oit_active_cached()
             || self.sorted_alpha_active_cached()
             || self.draw_order == DrawOrder::Over
-            || self.chunks.iter().flatten().any(|chunk| {
-                chunk
-                    .vertex_buf
-                    .as_ref()
-                    .is_some_and(VertexRange::is_uniform_color)
-                    && (chunk.material_id != MaterialId::DEFAULT
-                        || Self::chunk_is_translucent(chunk, &self.materials))
-            })
+            || shaded_chunks
     }
 
-    /// Builds the expanded standard streams of uniform-colour direct chunks when
-    /// `keep` ([`Self::uniform_colors_need_expansion`]) and drops them otherwise.
+    /// Scans the chunks for single-colour streams again when they changed since the last scan.
+    /// Changing a material does not always change `geometry_revision`, so it clears the scan.
+    fn refresh_uniform_color_scan(&mut self) -> UniformColorScan {
+        if let Some(scan) = self.uniform_color_scan
+            && scan.geometry_revision == self.geometry_revision
+        {
+            return scan;
+        }
+        let shaded_chunks = self.chunks.iter().flatten().any(|chunk| {
+            chunk
+                .vertex_buf
+                .as_ref()
+                .is_some_and(VertexRange::is_uniform_color)
+                && (chunk.material_id != MaterialId::DEFAULT
+                    || Self::chunk_is_translucent(chunk, &self.materials))
+        });
+        let scan = UniformColorScan {
+            geometry_revision: self.geometry_revision,
+            shaded_chunks,
+            synced: None,
+        };
+        self.uniform_color_scan = Some(scan);
+        scan
+    }
+
+    /// Builds the expanded standard streams of uniform-colour direct chunks and immutable
+    /// single-chunk pages when `keep` ([`Self::uniform_colors_need_expansion`]) and drops them
+    /// otherwise.
     fn sync_uniform_colors<W>(
         chunks: &mut [Option<ChunkEntry>],
         expander: &mut Option<face_batch::UniformColorExpander>,
+        paged_expanded: &mut HashMap<usize, wgpu::Buffer>,
         keep: bool,
         ctx: &PrepareCtx<'_, W>,
-    ) {
-        // Draws since the previous prepare: [sibling pipeline, expanded stream, skipped].
-        let draws = face_batch::take_uniform_color_counts();
+    ) -> u64 {
         let expander = match expander {
             Some(expander) => Some(&*expander),
             None if keep => {
@@ -3378,11 +3540,46 @@ impl Scene3DLayer {
         let mut encoder = None;
         let mut expanded = 0usize;
         let mut saved = 0u64;
+        let mut live_paged = if keep && !paged_expanded.is_empty() {
+            std::collections::HashSet::with_capacity(paged_expanded.len())
+        } else {
+            std::collections::HashSet::new()
+        };
         for range in chunks
             .iter_mut()
             .flatten()
             .filter_map(|c| c.vertex_buf.as_mut())
         {
+            if let VertexRange::Paged(paged) = range {
+                for page in &paged.pages {
+                    let Some(ub) = page.uniform_color_buffers() else {
+                        continue;
+                    };
+                    let key = Arc::as_ptr(page) as usize;
+                    match expander {
+                        Some(expander) if keep => {
+                            live_paged.insert(key);
+                            if let std::collections::hash_map::Entry::Vacant(slot) =
+                                paged_expanded.entry(key)
+                            {
+                                let encoder = encoder.get_or_insert_with(|| {
+                                    ctx.device.create_command_encoder(
+                                        &wgpu::CommandEncoderDescriptor {
+                                            label: Some("iletki-3d uniform colour expand"),
+                                        },
+                                    )
+                                });
+                                slot.insert(expander.expand(ctx.device, encoder, ub));
+                                expanded += 1;
+                            }
+                        }
+                        _ => {
+                            saved = saved.saturating_add(u64::from(ub.vertices) * 4);
+                        }
+                    }
+                }
+                continue;
+            }
             match expander {
                 Some(expander) if keep => {
                     let encoder = encoder.get_or_insert_with(|| {
@@ -3397,24 +3594,21 @@ impl Scene3DLayer {
             }
             saved += range.uniform_color_saved_bytes();
         }
+        if keep {
+            if !paged_expanded.is_empty() {
+                paged_expanded.retain(|k, _| live_paged.contains(k));
+            }
+        } else {
+            paged_expanded.clear();
+        }
         if expanded > 0
             && let Some(encoder) = encoder
         {
             ctx.queue.submit([encoder.finish()]);
         }
         #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
-        {
-            iletki_wgpu::profiling::count("scene.uniform_color_variant_draws", draws[0]);
-            iletki_wgpu::profiling::count("scene.uniform_color_expanded_draws", draws[1]);
-            iletki_wgpu::profiling::count("scene.uniform_color_missing_draws", draws[2]);
-            iletki_wgpu::profiling::count("scene.uniform_color_expanded_chunks", expanded);
-            iletki_wgpu::profiling::count("scene.uniform_color_expansion_kept", usize::from(keep));
-            iletki_wgpu::profiling::count(
-                "scene.uniform_color_saved_kib",
-                usize::try_from(saved / 1024).unwrap_or(usize::MAX),
-            );
-        }
-        let _ = (draws, expanded, saved);
+        iletki_wgpu::profiling::count("scene.uniform_color_expanded_chunks", expanded);
+        saved
     }
 
     #[inline]
@@ -3616,6 +3810,13 @@ impl Scene3DLayer {
     ) -> Option<&ScenePipelines> {
         if role == DepthRole::Shaded {
             return self.pipelines_for_view(view);
+        }
+        if role == DepthRole::TieProbe {
+            return self
+                .tie_probe_pipelines
+                .as_ref()
+                .filter(|(source_id, _)| *source_id == view.pipelines_id)
+                .map(|(_, pipelines)| pipelines);
         }
         let set = self
             .depth_prepass_pipelines
@@ -4248,6 +4449,7 @@ impl Scene3DLayer {
                     stashed.oit = None;
                 }
                 self.shared_oit_draws.clear();
+                self.shared_oit_paged.clear();
                 self.shared_oit_direct.clear();
                 self.shared_oit_rev = 0;
                 self.shared_oit_mode = 0;
@@ -4332,9 +4534,11 @@ impl Scene3DLayer {
                 || self.shared_oit_mode != desired_mode)
         {
             self.shared_oit_direct.clear();
+            self.shared_oit_paged.clear();
             let chunks = &self.chunks;
             let materials = &self.materials;
             let direct = &mut self.shared_oit_direct;
+            let paged = &mut self.shared_oit_paged;
             let packed_iter = chunks.iter().enumerate().filter_map(|(slot, entry)| {
                 let chunk = entry.as_ref()?;
                 if chunk.vertex_count == 0 {
@@ -4346,6 +4550,12 @@ impl Scene3DLayer {
                 let geometry = chunk.vertex_buf.as_ref()?;
                 if geometry.is_direct() {
                     direct.push(slot);
+                    return None;
+                }
+                if matches!(geometry, VertexRange::Paged(_)) {
+                    let mut draws = StorageDraws::default();
+                    draws.push(geometry, slot);
+                    paged.push((slot, draws));
                     return None;
                 }
                 Some((slot, geometry))
@@ -4666,7 +4876,7 @@ impl Scene3DLayer {
                     sa.draws.push_color(geometry, draw_idx, false, false, false);
                 }
             } else {
-                if geometry.repeats() {
+                if geometry.repeats() || matches!(geometry, VertexRange::Paged(_)) {
                     need_repeated = true;
                 } else {
                     need_storage = true;
@@ -4887,8 +5097,16 @@ impl Scene3DLayer {
                     repeated_slots: None,
                     cull: None,
                 };
-                sa.draws
-                    .paint(pass, storage_mat_bg, &paint_pipelines, false, draw_direct);
+                sa.draws.paint_with_paged(
+                    pass,
+                    storage_mat_bg,
+                    &paint_pipelines,
+                    gpu_cull::PagedRenderContext {
+                        root: None,
+                        expanded: Some(&self.paged_expanded_bufs),
+                    },
+                    draw_direct,
+                );
                 return;
             }
             if let Some(storage_bg) = view
@@ -4923,8 +5141,16 @@ impl Scene3DLayer {
                     repeated_slots: None,
                     cull: None,
                 };
-                sa.draws
-                    .paint(pass, storage_bg, &paint_pipelines, false, draw_direct);
+                sa.draws.paint_with_paged(
+                    pass,
+                    storage_bg,
+                    &paint_pipelines,
+                    gpu_cull::PagedRenderContext {
+                        root: None,
+                        expanded: Some(&self.paged_expanded_bufs),
+                    },
+                    draw_direct,
+                );
                 return;
             }
         }
@@ -5542,8 +5768,16 @@ impl Scene3DLayer {
                         cull: None,
                     };
                     pass.set_bind_group(2, face_bg, &[]);
-                    view.storage_faces
-                        .paint(pass, st_bg, &pipes, false, |_, _| {});
+                    view.storage_faces.paint_with_paged(
+                        pass,
+                        st_bg,
+                        &pipes,
+                        gpu_cull::PagedRenderContext {
+                            root: None,
+                            expanded: Some(&self.paged_expanded_bufs),
+                        },
+                        |_, _| {},
+                    );
                 } else if use_packed_faces
                     && let Some(pk_set) = packed_set
                     && let Some((smooth, flat)) = pick_style_face(pk_set, is_overdraw, is_wireframe)
@@ -5558,6 +5792,55 @@ impl Scene3DLayer {
                     };
                     pass.set_bind_group(2, face_bg, &[]);
                     view.faces.paint(pass, &pipes, false, |_, _| {});
+                } else if is_wireframe
+                    && let (Some(st_bg), Some(wire_pl)) = (
+                        storage_bg,
+                        repeated_set.and_then(|r| r.wireframe_line.as_ref()),
+                    )
+                {
+                    let mut bound_wire = false;
+                    let mut bound_page: Option<*const GeometryPage> = None;
+                    for chunk in self.chunks.iter().flatten() {
+                        if !chunk.visible || chunk.edge_buf.is_some() {
+                            continue;
+                        }
+                        let Some(VertexRange::Paged(paged)) = &chunk.vertex_buf else {
+                            continue;
+                        };
+                        if !bound_wire {
+                            pass.set_pipeline(wire_pl);
+                            pass.set_bind_group(1, st_bg, &[]);
+                            pass.set_bind_group(2, face_bg, &[]);
+                            bound_wire = true;
+                        }
+                        for slice in &paged.slices {
+                            if slice.elements.end <= slice.elements.start {
+                                continue;
+                            }
+                            let ptr = Arc::as_ptr(&slice.page);
+                            if bound_page != Some(ptr) {
+                                let Some(slot_binding) = slice.page.bind_vertices_with_expanded(
+                                    pass,
+                                    Some(&self.paged_expanded_bufs),
+                                ) else {
+                                    continue;
+                                };
+                                pass.set_vertex_buffer(slot_binding, slice.page.slots().slice(..));
+                                if let Some(indices) = slice.page.indices() {
+                                    pass.set_index_buffer(
+                                        indices.slice(..),
+                                        slice.page.index_format(),
+                                    );
+                                }
+                                bound_page = Some(ptr);
+                            }
+                            if slice.page.indices().is_some() {
+                                pass.draw_indexed(slice.elements.clone(), slice.base_vertex, 0..1);
+                            } else {
+                                pass.draw(slice.elements.clone(), 0..1);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -6069,7 +6352,16 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                                 repeated_slots: None,
                                 cull: None,
                             };
-                            plane_draws.paint(&mut pass, st_bg, &pipes, false, |_, _| {});
+                            plane_draws.paint_with_paged(
+                                &mut pass,
+                                st_bg,
+                                &pipes,
+                                gpu_cull::PagedRenderContext {
+                                    root: None,
+                                    expanded: Some(&self.paged_expanded_bufs),
+                                },
+                                |_, _| {},
+                            );
                         }
                     } else if let Some(plane_packed) = view_caps.plane_fallback_packed.get(slot)
                         && plane_packed.has_packed()
@@ -6401,40 +6693,18 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                 pass.set_bind_group(3, globals_bg, &[]);
             }
 
-            if !view_oit.direct_chunks.is_empty() {
-                let mut active_flat: Option<bool> = None;
-                for (direct_idx, &chunk_idx) in view_oit.direct_chunks.iter().enumerate() {
-                    if let Some(Some(chunk)) = self.chunks.get(chunk_idx)
-                        && chunk.visible
-                        && chunk.vertex_count != 0
-                        && let Some(geometry) = chunk.vertex_buf.as_ref()
-                        && view_oit.bind_direct(&mut pass, direct_idx, p.dynamic_uniforms)
-                    {
-                        let use_flat = geometry.is_flat() && oit_pl.direct_flat.is_some();
-                        if active_flat != Some(use_flat) {
-                            let pl = if use_flat {
-                                oit_pl.direct_flat.as_ref().unwrap_or(&oit_pl.direct_smooth)
-                            } else {
-                                &oit_pl.direct_smooth
-                            };
-                            pass.set_pipeline(pl);
-                            active_flat = Some(use_flat);
-                        }
-                        geometry.draw_direct(&mut pass, chunk.vertex_count);
-                    }
-                }
-            }
-
-            if view_oit.use_storage {
-                let variant = if view_oit.use_materials {
-                    oit_pl.storage_materials.as_ref()
-                } else {
-                    oit_pl.storage.as_ref()
-                };
-                if self.shared_oit_draws.has_packed()
-                    && let (Some(variant), Some(st_bg)) = (variant, storage_bg)
-                {
-                    pass.set_bind_group(2, view_oit.global_bind_group(), &[]);
+            let storage_pipes = view_oit
+                .use_storage
+                .then(|| {
+                    let variant = if view_oit.use_materials {
+                        oit_pl.storage_materials.as_ref()
+                    } else {
+                        oit_pl.storage.as_ref()
+                    };
+                    variant.zip(storage_bg)
+                })
+                .flatten()
+                .map(|(variant, st_bg)| {
                     let pipes = PaintPipelines {
                         smooth: Some(&variant.smooth),
                         flat: variant.flat.as_ref(),
@@ -6443,8 +6713,57 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                         repeated_slots: None,
                         cull: None,
                     };
-                    self.shared_oit_draws
-                        .paint(&mut pass, st_bg, &pipes, false, |_, _| {});
+                    (pipes, st_bg)
+                });
+            let paint_storage = |pass: &mut wgpu::RenderPass<'_>, draws: &StorageDraws| {
+                let Some((pipes, st_bg)) = &storage_pipes else {
+                    return;
+                };
+                pass.set_bind_group(2, view_oit.global_bind_group(), &[]);
+                draws.paint_with_paged(
+                    pass,
+                    st_bg,
+                    pipes,
+                    gpu_cull::PagedRenderContext {
+                        root: None,
+                        expanded: Some(&self.paged_expanded_bufs),
+                    },
+                    |_, _| {},
+                );
+            };
+            let mut paged = self.shared_oit_paged.iter().peekable();
+            let mut active_flat: Option<bool> = None;
+            for (direct_idx, &chunk_idx) in view_oit.direct_chunks.iter().enumerate() {
+                while let Some((_, draws)) = paged.next_if(|(slot, _)| *slot < chunk_idx) {
+                    paint_storage(&mut pass, draws);
+                    active_flat = None;
+                }
+                if let Some(Some(chunk)) = self.chunks.get(chunk_idx)
+                    && chunk.visible
+                    && chunk.vertex_count != 0
+                    && let Some(geometry) = chunk.vertex_buf.as_ref()
+                    && view_oit.bind_direct(&mut pass, direct_idx, p.dynamic_uniforms)
+                {
+                    let use_flat = geometry.is_flat() && oit_pl.direct_flat.is_some();
+                    if active_flat != Some(use_flat) {
+                        let pl = if use_flat {
+                            oit_pl.direct_flat.as_ref().unwrap_or(&oit_pl.direct_smooth)
+                        } else {
+                            &oit_pl.direct_smooth
+                        };
+                        pass.set_pipeline(pl);
+                        active_flat = Some(use_flat);
+                    }
+                    geometry.draw_direct(&mut pass, chunk.vertex_count);
+                }
+            }
+            for (_, draws) in paged {
+                paint_storage(&mut pass, draws);
+            }
+
+            if view_oit.use_storage {
+                if self.shared_oit_draws.has_packed() {
+                    paint_storage(&mut pass, &self.shared_oit_draws);
                 }
             } else if view_oit.fallback_packed.has_packed()
                 && let Some(packed_smooth) = &oit_pl.packed_smooth
@@ -6508,6 +6827,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
         if ctx.picking_rect_px().is_none() {
             let viewport_id = ctx.viewport_id;
             self.depth_prepass_views.retain(|id| *id != viewport_id);
+            self.tie_probe_views.retain(|id| *id != viewport_id);
         }
         self.ensure_pipelines(ctx);
         if self.clip_exempt_chunks > 0
@@ -6553,7 +6873,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
         let repeat_pages = repeat_pages && self.profile_repeated_pages;
         let vertex_layout = p.vertex_layout;
         let limits = ctx.device.limits();
-        let max_buffer_size = limits.max_buffer_size;
+        let max_buffer_size = face_batch::face_page_buffer_size(ctx.device);
         // Edge buffers are storage-readable where wide edges can be drawn ([`EdgeStyle`]).
         let edge_usage = if p.storage.is_some() {
             wgpu::BufferUsages::STORAGE
@@ -6561,9 +6881,11 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
             wgpu::BufferUsages::empty()
         };
         let edge_max_buffer_size = if edge_usage.contains(wgpu::BufferUsages::STORAGE) {
-            max_buffer_size.min(limits.max_storage_buffer_binding_size)
+            limits
+                .max_buffer_size
+                .min(limits.max_storage_buffer_binding_size)
         } else {
-            max_buffer_size
+            limits.max_buffer_size
         };
         let [
             mut flat_builder,
@@ -6850,6 +7172,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                 pack: bool,
                 pack_edges: bool,
                 can_cluster: bool,
+                can_page: bool,
                 /// `Some(translucent)` for palette-indexed chunks (alpha comes from the palette).
                 palette_translucent: Option<bool>,
             }
@@ -6860,6 +7183,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                 orig_has_picks: bool,
                 pack: bool,
                 pack_edges: bool,
+                use_paged: bool,
                 face_bounds: bool,
                 edge_bounds: bool,
                 has_translucent: bool,
@@ -6890,6 +7214,12 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                 let can_cluster = pack_geometry
                     && !chunk.clip_exempt
                     && mesh.vertices.len() <= MAX_CLUSTER_VERTICES;
+                let can_page = use_storage
+                    && pack_geometry
+                    && !chunk.clip_exempt
+                    && vertex_layout == face_batch::VertexLayout::Separate
+                    && mesh.vertices.len() > face_batch::MAX_VERTICES
+                    && mesh.vertices.len().is_multiple_of(3);
                 let picks_slice = (mesh.pick_ids.len() == mesh.vertices.len())
                     .then_some(mesh.pick_ids.as_slice());
                 let likely_indexed = use_indexed
@@ -6933,6 +7263,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                         pack,
                         pack_edges,
                         can_cluster,
+                        can_page,
                         palette_translucent: chunk.palette_colors.then_some(chunk.has_translucent),
                     });
                 }
@@ -6968,7 +7299,14 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                     let edge_bounds = bounds_cover_vertices(job.local_bounds, &job.mesh.edges);
                     #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
                     let prep_start = std::time::Instant::now();
-                    let clusters = if job.can_cluster
+                    let orig_vertex_len = job.mesh.vertices.len();
+                    let mut use_paged = job.can_page && !has_translucent;
+                    // Merged vertices may still fit a shared page, which is culled in clusters
+                    // together with the small chunks.
+                    let may_fit =
+                        use_paged && use_indexed && orig_vertex_len <= MAX_CLUSTER_VERTICES;
+                    let clusters = if (!use_paged || may_fit)
+                        && job.can_cluster
                         && !has_translucent
                         && job.mesh.vertices.len() >= cluster::MIN_CLUSTER_TRIS * 3
                     {
@@ -6981,11 +7319,10 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                     } else {
                         None
                     };
-                    let orig_vertex_len = job.mesh.vertices.len();
                     let orig_has_picks =
                         !job.mesh.pick_ids.is_empty() && job.mesh.pick_ids.len() == orig_vertex_len;
                     let mut indexed_mode: Option<bool> = None;
-                    if use_indexed && orig_vertex_len.is_multiple_of(3) {
+                    if (!use_paged || may_fit) && use_indexed && orig_vertex_len.is_multiple_of(3) {
                         let picks = (job.mesh.pick_ids.len() == orig_vertex_len)
                             .then_some(job.mesh.pick_ids.as_slice());
                         if orig_vertex_len > MAX_DEDUP_VERTICES {
@@ -7010,6 +7347,13 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                         } else if provoking::build_exact_indexed(&job.mesh.vertices, picks, scratch)
                         {
                             indexed_mode = Some(false);
+                        }
+                    }
+                    if may_fit {
+                        use_paged = indexed_mode.is_none()
+                            || scratch.vertices.len() > face_batch::MAX_VERTICES;
+                        if use_paged {
+                            indexed_mode = None;
                         }
                     }
                     let (dedup_verts, dedup_indices, dedup_picks) = if indexed_mode.is_some() {
@@ -7051,6 +7395,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                         orig_has_picks,
                         pack: job.pack,
                         pack_edges: job.pack_edges,
+                        use_paged,
                         face_bounds,
                         edge_bounds,
                         has_translucent,
@@ -7210,15 +7555,55 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                                         .uploaded_stored_vertices
                                         .saturating_add(done.dedup_verts.len());
                                 }
-                                None => {
+                                None if !done.use_paged => {
                                     self.uploaded_stored_vertices = self
                                         .uploaded_stored_vertices
                                         .saturating_add(orig_vertex_len);
                                 }
+                                None => {}
                             }
                         }
                         let face_ranges = done.face_ranges.take();
-                        if let Some(is_flat) = done.indexed_mode {
+                        let paged_built = done
+                            .use_paged
+                            .then(|| {
+                                face_batch::build_paged_geometry(
+                                    ctx.device,
+                                    vertex_layout,
+                                    chunk_index,
+                                    &done.mesh.vertices,
+                                    picks,
+                                    use_indexed,
+                                    max_buffer_size,
+                                    wgpu::BufferUsages::empty(),
+                                )
+                            })
+                            .flatten();
+                        if let Some(paged) = paged_built {
+                            #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+                            {
+                                self.uploaded_stored_vertices = self
+                                    .uploaded_stored_vertices
+                                    .saturating_add(paged.stored_vertices);
+                                if paged.stored_indices > 0 && !paged.flat {
+                                    self.uploaded_smooth_indexed_chunks =
+                                        self.uploaded_smooth_indexed_chunks.saturating_add(1);
+                                }
+                            }
+                            self.has_packed_faces = true;
+                            self.has_repeated_faces = true;
+                            self.has_uniform_colors |= paged.uniform_color;
+                            self.has_uniform_picks |= paged.uniform_pick.is_some();
+                            if paged.flat {
+                                self.has_flat_faces = true;
+                            } else {
+                                self.has_smooth_faces = true;
+                            }
+                            chunk.face_ranges = None;
+                            chunk.pick_buf = None;
+                            chunk.uniform_pick = paged.uniform_pick;
+                            chunk.vertex_buf = Some(VertexRange::Paged(Box::new(paged)));
+                        } else if let Some(is_flat) = done.indexed_mode {
                             let idx_verts = done.dedup_verts.as_slice();
                             let idx_indices = done.dedup_indices.as_slice();
                             let idx_picks = (!done.dedup_picks.is_empty())
@@ -7292,6 +7677,21 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                                 .vertex_buf
                                 .as_ref()
                                 .is_some_and(VertexRange::is_uniform_color);
+                        }
+                        if done.use_paged
+                            && self.dedup_scratch.indices.capacity() > MAX_DEDUP_VERTICES
+                        {
+                            self.dedup_scratch.release_outputs();
+                        }
+                        if done.use_paged
+                            && !matches!(chunk.vertex_buf, Some(VertexRange::Paged(_)))
+                        {
+                            #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+                            {
+                                self.uploaded_stored_vertices = self
+                                    .uploaded_stored_vertices
+                                    .saturating_add(orig_vertex_len);
+                            }
                         }
                         chunk.has_picks = done.orig_has_picks;
                     }
@@ -7559,7 +7959,18 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                     chunk.vertex_count = u32::try_from(mesh.vertices.len()).unwrap_or(0);
                     #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
                     let prep_start = std::time::Instant::now();
-                    let clusters = if pack_geometry
+                    let mut use_paged = use_storage
+                        && pack_geometry
+                        && !chunk.clip_exempt
+                        && !has_translucent
+                        && vertex_layout == face_batch::VertexLayout::Separate
+                        && mesh.vertices.len() > face_batch::MAX_VERTICES
+                        && mesh.vertices.len().is_multiple_of(3);
+                    // As above: merged vertices may still fit a shared page.
+                    let may_fit =
+                        use_paged && use_indexed && mesh.vertices.len() <= MAX_CLUSTER_VERTICES;
+                    let clusters = if (!use_paged || may_fit)
+                        && pack_geometry
                         && !chunk.clip_exempt
                         && !chunk.has_translucent
                         && mesh.vertices.len() >= cluster::MIN_CLUSTER_TRIS * 3
@@ -7575,7 +7986,10 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                         None
                     };
                     let mut indexed_mode: Option<bool> = None; // Some(true)=flat, Some(false)=smooth
-                    if use_indexed && mesh.vertices.len().is_multiple_of(3) {
+                    if (!use_paged || may_fit)
+                        && use_indexed
+                        && mesh.vertices.len().is_multiple_of(3)
+                    {
                         let picks = (mesh.pick_ids.len() == mesh.vertices.len())
                             .then_some(mesh.pick_ids.as_slice());
                         if mesh.vertices.len() > MAX_DEDUP_VERTICES {
@@ -7605,65 +8019,175 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                             indexed_mode = Some(false);
                         }
                     }
-                    // Unchanged when the chunk is not indexed, the only case that reads it.
-                    let picks = (mesh.pick_ids.len() == mesh.vertices.len())
-                        .then_some(mesh.pick_ids.as_slice());
-                    #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
-                    {
-                        self.uploaded_chunks = self.uploaded_chunks.saturating_add(1);
-                        // `vertex_count` holds the input length: indexing may have moved the
-                        // vertices out of `mesh`.
-                        self.uploaded_input_vertices = self
-                            .uploaded_input_vertices
-                            .saturating_add(chunk.vertex_count as usize);
-                        self.uploaded_preprocess_us = self
-                            .uploaded_preprocess_us
-                            .saturating_add(prep_start.elapsed().as_micros() as usize);
-                        match indexed_mode {
-                            Some(true) => {
-                                self.uploaded_flat_chunks =
-                                    self.uploaded_flat_chunks.saturating_add(1);
-                                self.uploaded_stored_vertices = self
-                                    .uploaded_stored_vertices
-                                    .saturating_add(self.dedup_scratch.vertices.len());
-                            }
-                            Some(false) => {
-                                self.uploaded_smooth_indexed_chunks =
-                                    self.uploaded_smooth_indexed_chunks.saturating_add(1);
-                                self.uploaded_stored_vertices = self
-                                    .uploaded_stored_vertices
-                                    .saturating_add(self.dedup_scratch.vertices.len());
-                            }
-                            None => {
-                                self.uploaded_stored_vertices = self
-                                    .uploaded_stored_vertices
-                                    .saturating_add(mesh.vertices.len());
-                            }
+                    if may_fit {
+                        use_paged = indexed_mode.is_none()
+                            || self.dedup_scratch.vertices.len() > face_batch::MAX_VERTICES;
+                        if use_paged {
+                            indexed_mode = None;
                         }
                     }
-
-                    if let Some(is_flat) = indexed_mode {
-                        let idx_verts = self.dedup_scratch.vertices.as_slice();
-                        let idx_indices = self.dedup_scratch.indices.as_slice();
-                        let idx_picks = (!self.dedup_scratch.picks.is_empty())
-                            .then_some(self.dedup_scratch.picks.as_slice());
-                        if pack_geometry
-                            && !chunk.clip_exempt
-                            && idx_verts.len() <= face_batch::MAX_VERTICES
+                    let single_picks = (mesh.pick_ids.len() == mesh.vertices.len()
+                        && !mesh.pick_ids.is_empty())
+                    .then_some(mesh.pick_ids.as_slice());
+                    let paged_built = use_paged
+                        .then(|| {
+                            face_batch::build_paged_geometry(
+                                ctx.device,
+                                vertex_layout,
+                                chunk_index,
+                                &mesh.vertices,
+                                single_picks,
+                                use_indexed,
+                                max_buffer_size,
+                                wgpu::BufferUsages::empty(),
+                            )
+                        })
+                        .flatten();
+                    if let Some(paged) = paged_built {
+                        #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
                         {
+                            self.uploaded_chunks = self.uploaded_chunks.saturating_add(1);
+                            self.uploaded_input_vertices = self
+                                .uploaded_input_vertices
+                                .saturating_add(chunk.vertex_count as usize);
+                            self.uploaded_preprocess_us = self
+                                .uploaded_preprocess_us
+                                .saturating_add(prep_start.elapsed().as_micros() as usize);
+                            self.uploaded_stored_vertices = self
+                                .uploaded_stored_vertices
+                                .saturating_add(paged.stored_vertices);
+                            if paged.stored_indices > 0 && !paged.flat {
+                                self.uploaded_smooth_indexed_chunks =
+                                    self.uploaded_smooth_indexed_chunks.saturating_add(1);
+                            }
+                        }
+                        self.has_packed_faces = true;
+                        self.has_repeated_faces = true;
+                        self.has_uniform_colors |= paged.uniform_color;
+                        self.has_uniform_picks |= paged.uniform_pick.is_some();
+                        if paged.flat {
+                            self.has_flat_faces = true;
+                        } else {
+                            self.has_smooth_faces = true;
+                        }
+                        chunk.face_ranges = None;
+                        chunk.pick_buf = None;
+                        chunk.uniform_pick = paged.uniform_pick;
+                        chunk.has_picks = single_picks.is_some();
+                        chunk.vertex_buf = Some(VertexRange::Paged(Box::new(paged)));
+                    } else {
+                        // Unchanged when the chunk is not indexed, the only case that reads it.
+                        let picks = (mesh.pick_ids.len() == mesh.vertices.len())
+                            .then_some(mesh.pick_ids.as_slice());
+                        #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+                        {
+                            self.uploaded_chunks = self.uploaded_chunks.saturating_add(1);
+                            // `vertex_count` holds the input length: indexing may have moved the
+                            // vertices out of `mesh`.
+                            self.uploaded_input_vertices = self
+                                .uploaded_input_vertices
+                                .saturating_add(chunk.vertex_count as usize);
+                            self.uploaded_preprocess_us = self
+                                .uploaded_preprocess_us
+                                .saturating_add(prep_start.elapsed().as_micros() as usize);
+                            match indexed_mode {
+                                Some(true) => {
+                                    self.uploaded_flat_chunks =
+                                        self.uploaded_flat_chunks.saturating_add(1);
+                                    self.uploaded_stored_vertices = self
+                                        .uploaded_stored_vertices
+                                        .saturating_add(self.dedup_scratch.vertices.len());
+                                }
+                                Some(false) => {
+                                    self.uploaded_smooth_indexed_chunks =
+                                        self.uploaded_smooth_indexed_chunks.saturating_add(1);
+                                    self.uploaded_stored_vertices = self
+                                        .uploaded_stored_vertices
+                                        .saturating_add(self.dedup_scratch.vertices.len());
+                                }
+                                None => {
+                                    self.uploaded_stored_vertices = self
+                                        .uploaded_stored_vertices
+                                        .saturating_add(mesh.vertices.len());
+                                }
+                            }
+                        }
+
+                        if let Some(is_flat) = indexed_mode {
+                            let idx_verts = self.dedup_scratch.vertices.as_slice();
+                            let idx_indices = self.dedup_scratch.indices.as_slice();
+                            let idx_picks = (!self.dedup_scratch.picks.is_empty())
+                                .then_some(self.dedup_scratch.picks.as_slice());
+                            if pack_geometry
+                                && !chunk.clip_exempt
+                                && idx_verts.len() <= face_batch::MAX_VERTICES
+                            {
+                                chunk.face_ranges = clusters
+                                    .map(|c| {
+                                        Box::new(FaceRanges::from_clusters(c, chunk.vertex_count))
+                                    })
+                                    .or_else(|| FaceRanges::new(&mesh.vertices).map(Box::new));
+                                let target_builder = if is_flat {
+                                    &mut flat_builder
+                                } else {
+                                    &mut smooth_idx_builder
+                                };
+                                target_builder.push_indexed(
+                                    chunk_index,
+                                    idx_verts,
+                                    idx_indices,
+                                    idx_picks,
+                                    ctx.device,
+                                    &mut uploaded_faces,
+                                );
+                                chunk.pick_buf = None;
+                                chunk.uniform_pick = None;
+                            } else {
+                                chunk.face_ranges = None;
+                                self.has_direct_faces = true;
+                                if is_flat {
+                                    self.has_flat_faces = true;
+                                } else {
+                                    self.has_smooth_faces = true;
+                                }
+                                let index_count = u32::try_from(idx_indices.len()).unwrap_or(0);
+                                chunk.vertex_buf = Some(VertexRange::DirectIndexed {
+                                    vertices: Box::new(VertexBuffers::upload_direct_faces(
+                                        ctx.device,
+                                        vertex_layout,
+                                        idx_verts,
+                                    )),
+                                    indices: Box::new(face_batch::upload_index_buffer_u32(
+                                        ctx.device,
+                                        idx_indices,
+                                    )),
+                                    index_format: wgpu::IndexFormat::Uint32,
+                                    index_count,
+                                    flat: is_flat,
+                                });
+                                (chunk.pick_buf, chunk.uniform_pick) = upload_direct_picks(
+                                    ctx.device,
+                                    idx_picks,
+                                    "iletki-3d indexed pick ids",
+                                );
+                                self.has_uniform_picks |= chunk.uniform_pick.is_some();
+                                self.has_uniform_colors |= chunk
+                                    .vertex_buf
+                                    .as_ref()
+                                    .is_some_and(VertexRange::is_uniform_color);
+                            }
+                            // A large chunk's indexed geometry is uploaded; keep no copy of it.
+                            if self.dedup_scratch.indices.capacity() > MAX_DEDUP_VERTICES {
+                                self.dedup_scratch.release_outputs();
+                            }
+                        } else if pack {
                             chunk.face_ranges = clusters
                                 .map(|c| Box::new(FaceRanges::from_clusters(c, chunk.vertex_count)))
                                 .or_else(|| FaceRanges::new(&mesh.vertices).map(Box::new));
-                            let target_builder = if is_flat {
-                                &mut flat_builder
-                            } else {
-                                &mut smooth_idx_builder
-                            };
-                            target_builder.push_indexed(
+                            builder.push(
                                 chunk_index,
-                                idx_verts,
-                                idx_indices,
-                                idx_picks,
+                                &mesh.vertices,
+                                picks,
                                 ctx.device,
                                 &mut uploaded_faces,
                             );
@@ -7672,74 +8196,24 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                         } else {
                             chunk.face_ranges = None;
                             self.has_direct_faces = true;
-                            if is_flat {
-                                self.has_flat_faces = true;
-                            } else {
-                                self.has_smooth_faces = true;
-                            }
-                            let index_count = u32::try_from(idx_indices.len()).unwrap_or(0);
-                            chunk.vertex_buf = Some(VertexRange::DirectIndexed {
-                                vertices: Box::new(VertexBuffers::upload_direct_faces(
+                            self.has_smooth_faces = true;
+                            chunk.vertex_buf = Some(VertexRange::Direct(Box::new(
+                                VertexBuffers::upload_direct_faces(
                                     ctx.device,
                                     vertex_layout,
-                                    idx_verts,
-                                )),
-                                indices: Box::new(face_batch::upload_index_buffer_u32(
-                                    ctx.device,
-                                    idx_indices,
-                                )),
-                                index_format: wgpu::IndexFormat::Uint32,
-                                index_count,
-                                flat: is_flat,
-                            });
-                            (chunk.pick_buf, chunk.uniform_pick) = upload_direct_picks(
-                                ctx.device,
-                                idx_picks,
-                                "iletki-3d indexed pick ids",
-                            );
+                                    &mesh.vertices,
+                                ),
+                            )));
+                            (chunk.pick_buf, chunk.uniform_pick) =
+                                upload_direct_picks(ctx.device, picks, "iletki-3d pick ids");
                             self.has_uniform_picks |= chunk.uniform_pick.is_some();
                             self.has_uniform_colors |= chunk
                                 .vertex_buf
                                 .as_ref()
                                 .is_some_and(VertexRange::is_uniform_color);
                         }
-                        // A large chunk's indexed geometry is uploaded; keep no copy of it.
-                        if self.dedup_scratch.indices.capacity() > MAX_DEDUP_VERTICES {
-                            self.dedup_scratch.release_outputs();
-                        }
-                    } else if pack {
-                        chunk.face_ranges = clusters
-                            .map(|c| Box::new(FaceRanges::from_clusters(c, chunk.vertex_count)))
-                            .or_else(|| FaceRanges::new(&mesh.vertices).map(Box::new));
-                        builder.push(
-                            chunk_index,
-                            &mesh.vertices,
-                            picks,
-                            ctx.device,
-                            &mut uploaded_faces,
-                        );
-                        chunk.pick_buf = None;
-                        chunk.uniform_pick = None;
-                    } else {
-                        chunk.face_ranges = None;
-                        self.has_direct_faces = true;
-                        self.has_smooth_faces = true;
-                        chunk.vertex_buf = Some(VertexRange::Direct(Box::new(
-                            VertexBuffers::upload_direct_faces(
-                                ctx.device,
-                                vertex_layout,
-                                &mesh.vertices,
-                            ),
-                        )));
-                        (chunk.pick_buf, chunk.uniform_pick) =
-                            upload_direct_picks(ctx.device, picks, "iletki-3d pick ids");
-                        self.has_uniform_picks |= chunk.uniform_pick.is_some();
-                        self.has_uniform_colors |= chunk
-                            .vertex_buf
-                            .as_ref()
-                            .is_some_and(VertexRange::is_uniform_color);
+                        chunk.has_picks = picks.is_some();
                     }
-                    chunk.has_picks = picks.is_some();
                 }
                 let new_has_picks = chunk.has_picks;
                 let new_has_verts = chunk.vertex_count != 0;
@@ -7895,7 +8369,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
             && let Some(pipelines) = self.pipelines.as_mut()
         {
             pipelines.ensure_materials(ctx, ctx.selection_id_attachment());
-            if self.has_repeated_pages
+            if (self.has_repeated_pages || self.has_repeated_faces)
                 && let Some(mat_storage) = pipelines
                     .materials
                     .as_mut()
@@ -7909,23 +8383,31 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
         let uses_style = self.uses_style_pipelines();
         let is_xray = self.is_xray_active();
         let draws_edges = self.draws_edges();
-        let wide_visible_ready = self.wide_visible_ready();
+        let wide_visible_ready =
+            self.wide_visible_ready() || self.prepared_line_edges(ctx).is_some();
         let defer_edges_post_opaque = self.defer_edges_to_post_opaque();
         // The depth prepass covers opaque faces without custom materials or styles. Clipped faces
         // run the same clip test (`discard` or clip distances) in both passes, since both passes
         // run the same shaders. Section caps need nothing more: they run after the opaque passes,
         // read only the depth those leave, which the prepass keeps exact, and clear the stencil
         // themselves, which no face pipeline writes.
-        let prepass_wanted = picking.is_none()
-            && ctx.depth_prepass_requested()
+        let depth_roles_exact = picking.is_none()
             && self.draw_order == DrawOrder::Normal
             && !uses_style
             && !is_xray
             && !has_custom_materials
             && (skip_translucent_opaque || !self.has_translucent_faces)
             && self.pipelines.as_ref().is_some_and(|p| p.depth_write);
+        let prepass_wanted = depth_roles_exact && ctx.depth_prepass_requested();
+        // Known from the previous frame: the first frame draws without the query's pipelines.
+        let tie_probe_wanted = depth_roles_exact
+            && self
+                .gpu_cull_scene
+                .as_ref()
+                .is_some_and(|scene| scene.has_ordered);
         let active_pipelines_id = self.active_pipelines_id;
         let mut prepass_ready = false;
+        let mut tie_probe_ready = false;
         if let Some(pipelines) = self.pipelines.as_mut() {
             let has_clip_planes = !ctx.camera.clip_planes().is_empty();
             let is_picking = picking.is_some();
@@ -8025,7 +8507,8 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                 need_direct_edges,
                 need_direct_pick,
                 need_direct_object_pick: need_direct_pick && self.has_uniform_picks,
-                need_uniform_color_faces: need_direct_faces && self.has_uniform_colors,
+                need_uniform_color_faces: (need_direct_faces || need_repeated_faces)
+                    && self.has_uniform_colors,
                 need_packed_faces,
                 need_packed_edges,
                 need_packed_pick,
@@ -8049,6 +8532,19 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
             if let Some(plain_edge_demand) = plain_edge_demand {
                 pipelines.ensure_for_demand(ctx, plain_edge_demand);
             }
+            if tie_probe_wanted {
+                #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+                let _profile = iletki_wgpu::profiling::scope("scene.tie_probe_pipelines");
+                let (_, probe) = match &mut self.tie_probe_pipelines {
+                    Some(set) if set.0 == active_pipelines_id => set,
+                    slot => slot.insert((
+                        active_pipelines_id,
+                        pipelines.new_depth_prepass_sharing_layouts(DepthRole::TieProbe),
+                    )),
+                };
+                probe.ensure_for_demand(ctx, faces_only(demand));
+                tie_probe_ready = true;
+            }
             if prepass_wanted {
                 #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
                 let _profile = iletki_wgpu::profiling::scope("scene.depth_prepass_pipelines");
@@ -8069,35 +8565,58 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                 if let Some(plain_edge_demand) = plain_edge_demand {
                     set.equal.ensure_for_demand(ctx, plain_edge_demand);
                 }
-                set.depth_only.ensure_for_demand(
-                    ctx,
-                    crate::shading::PipelineDemand {
-                        need_color_edges: false,
-                        need_direct_edges: false,
-                        need_packed_edges: false,
-                        need_storage_edges: false,
-                        need_repeated_edges: false,
-                        ..no_masks
-                    },
-                );
+                set.depth_only.ensure_for_demand(ctx, faces_only(demand));
                 prepass_ready = true;
             }
         }
         // Single-colour chunks, before the early returns below: every chunk is uploaded by now.
         if self.has_uniform_colors {
-            let keep = self.uniform_colors_need_expansion();
-            Self::sync_uniform_colors(
-                &mut self.chunks,
-                &mut self.uniform_color_expander,
-                keep,
-                ctx,
-            );
+            // Draws since the previous prepare: [sibling pipeline, expanded stream, skipped].
+            let draws = face_batch::take_uniform_color_counts();
+            let scan = self.refresh_uniform_color_scan();
+            let keep = self.uniform_colors_need_expansion(scan.shaded_chunks);
+            let saved = match scan.synced {
+                Some((synced, saved)) if synced == keep => {
+                    #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+                    iletki_wgpu::profiling::count("scene.uniform_color_expanded_chunks", 0);
+                    saved
+                }
+                _ => Self::sync_uniform_colors(
+                    &mut self.chunks,
+                    &mut self.uniform_color_expander,
+                    &mut self.paged_expanded_bufs,
+                    keep,
+                    ctx,
+                ),
+            };
+            self.uniform_color_scan = Some(UniformColorScan {
+                synced: Some((keep, saved)),
+                ..scan
+            });
+            #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+            {
+                iletki_wgpu::profiling::count("scene.uniform_color_variant_draws", draws[0]);
+                iletki_wgpu::profiling::count("scene.uniform_color_expanded_draws", draws[1]);
+                iletki_wgpu::profiling::count("scene.uniform_color_missing_draws", draws[2]);
+                iletki_wgpu::profiling::count(
+                    "scene.uniform_color_expansion_kept",
+                    usize::from(keep),
+                );
+                iletki_wgpu::profiling::count(
+                    "scene.uniform_color_saved_kib",
+                    usize::try_from(saved / 1024).unwrap_or(usize::MAX),
+                );
+            }
+            let _ = draws;
         } else {
             let _ = face_batch::take_uniform_color_counts();
         }
         // Later early returns keep this frame's answer.
         if prepass_ready {
             self.depth_prepass_views.push(ctx.viewport_id);
+        }
+        if tie_probe_ready {
+            self.tie_probe_views.push(ctx.viewport_id);
         }
         if use_storage {
             self.transform_table.sync(ctx.device, ctx.queue);
@@ -8155,6 +8674,10 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                 #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
                 let _profile = iletki_wgpu::profiling::scope("scene.gpu_cull_scene");
                 let materials = &self.materials;
+                #[cfg(not(all(feature = "profiling", not(target_arch = "wasm32"))))]
+                let min_culled_page_elements = gpu_cull::MIN_CULLED_PAGE_ELEMENTS;
+                #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+                let min_culled_page_elements = self.profile_min_culled_page_elements;
                 self.gpu_cull_scene = GpuCullScene::build(
                     ctx.device,
                     self.geometry_revision,
@@ -8188,6 +8711,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                                 edge_buf,
                             })
                         }),
+                    min_culled_page_elements,
                 );
                 self.gpu_cull_built_key = cull_key;
                 self.gpu_cull_bounds_dirty = false;
@@ -8331,10 +8855,16 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
         let draws_edges = self.draws_edges();
         let hidden_edges = self.hidden_edges_active();
         // Wide edges and deferred hidden+visible edges draw outside the face render bundle.
-        let bundle_edges =
-            draws_edges && !self.wide_visible_ready() && !self.defer_edges_to_post_opaque();
-        let edge_vertex_scale = if self.wide_visible_ready() {
+        let line_edges = self.prepared_line_edges(ctx);
+        let wide_edges = self.wide_visible_ready();
+        let bundle_edges = draws_edges
+            && !wide_edges
+            && line_edges.is_none()
+            && !self.defer_edges_to_post_opaque();
+        let edge_vertex_scale = if wide_edges {
             crate::wide_edges::VERTEX_SCALE
+        } else if line_edges.is_some() {
+            crate::wide_edges::LINE_VERTEX_SCALE
         } else {
             0
         };
@@ -8345,6 +8875,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
         let Some(view) = self.views.get_mut(index) else {
             return pending;
         };
+        view.line_edges = line_edges;
         if picking.is_none() {
             let update = {
                 #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
@@ -8515,7 +9046,11 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                             let face_extra = (!skip_face)
                                 .then(|| {
                                     chunk.vertex_buf.as_ref().filter(|v| {
-                                        !gpu_cull::face_in_gpu_cull(v, chunk.face_ranges.is_some())
+                                        !gpu_cull::face_in_gpu_cull(
+                                            v,
+                                            chunk.face_ranges.is_some(),
+                                            gpu_scene.cull_pages,
+                                        )
                                     })
                                 })
                                 .flatten();
@@ -8563,6 +9098,22 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                             iletki_wgpu::profiling::count(
                                 "scene.gpu_cull_items",
                                 gpu_scene.item_count as usize,
+                            );
+                            iletki_wgpu::profiling::count(
+                                "scene.paged_pages",
+                                gpu_scene.paged_pages,
+                            );
+                            iletki_wgpu::profiling::count(
+                                "scene.paged_slices",
+                                gpu_scene.paged_slices,
+                            );
+                            iletki_wgpu::profiling::count(
+                                "scene.paged_clusters",
+                                gpu_scene.paged_clusters,
+                            );
+                            iletki_wgpu::profiling::count(
+                                "scene.paged_metadata_bytes",
+                                gpu_scene.paged_metadata_bytes,
                             );
                             iletki_wgpu::profiling::count(
                                 "scene.gpu_cull_hidden_list_bytes",
@@ -9018,6 +9569,99 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                         if let Some(geometry) = face_buf {
                             if !section_culled
                                 && !face_direct
+                                && let VertexRange::Paged(paged) = geometry
+                            {
+                                let section_ref = section_volume.as_ref().filter(|_| {
+                                    relation != SectionRelation::Inside
+                                        || !chunk.section_bounds_trusted
+                                });
+                                let volume = (!inside_frustum || !chunk.section_bounds_trusted)
+                                    .then_some(&viewport_volume);
+                                let cull_backfaces = self.backface_culling
+                                    && chunk.closed_solid
+                                    && !Self::chunk_is_translucent(chunk, &self.materials)
+                                    && ctx.camera.clip_planes().is_empty();
+                                if volume.is_some() || section_ref.is_some() || cull_backfaces {
+                                    let offset = offset_rel();
+                                    let cam_fwd = ctx.camera.forward_3d().to_f32();
+                                    let is_perspective = matches!(
+                                        ctx.camera.projection,
+                                        Projection::Perspective3D { .. }
+                                    );
+                                    let (cone_offset, cone_fwd) =
+                                        chunk.local_cone_frame(offset, cam_fwd);
+                                    for slice in &paged.slices {
+                                        let slice_bounds =
+                                            chunk.place_local_bounds(slice.local_bounds);
+                                        let slice_vis = volume.map_or_else(
+                                            || {
+                                                section_ref.is_none_or(|s| {
+                                                    !s.excludes(slice_bounds, offset)
+                                                })
+                                            },
+                                            |v| v.intersects(slice_bounds, offset, section_ref),
+                                        );
+                                        if !slice_vis {
+                                            continue;
+                                        }
+                                        let mut run: Option<std::ops::Range<u32>> = None;
+                                        for c in &slice.clusters {
+                                            if c.count == 0 {
+                                                continue;
+                                            }
+                                            let vis = (!cull_backfaces
+                                                || !c.is_backfacing(
+                                                    cone_offset,
+                                                    cone_fwd,
+                                                    is_perspective,
+                                                ))
+                                                && {
+                                                    let b = chunk.place_local_bounds(c.bounds);
+                                                    volume.map_or_else(
+                                                        || {
+                                                            section_ref.is_none_or(|s| {
+                                                                !s.excludes(b, offset)
+                                                            })
+                                                        },
+                                                        |v| v.intersects(b, offset, section_ref),
+                                                    )
+                                                };
+                                            if vis {
+                                                let start =
+                                                    slice.elements.start.saturating_add(c.start);
+                                                let end = start.saturating_add(c.count);
+                                                if let Some(r) = run.as_mut()
+                                                    && r.end == start
+                                                {
+                                                    r.end = end;
+                                                } else if let Some(prev) = run.replace(start..end) {
+                                                    view.storage_faces.push_paged_slice_subrange(
+                                                        &slice.page,
+                                                        slice.base_vertex,
+                                                        prev,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        if let Some(r) = run {
+                                            view.storage_faces.push_paged_slice_subrange(
+                                                &slice.page,
+                                                slice.base_vertex,
+                                                r,
+                                            );
+                                        }
+                                    }
+                                } else {
+                                    view.storage_faces.push_color(
+                                        geometry,
+                                        draw_index,
+                                        false,
+                                        bridge_group,
+                                        true,
+                                    );
+                                }
+                            } else if !section_culled
+                                && !face_direct
                                 && let Some(ranges) = &chunk.face_ranges
                             {
                                 let section_ref = section_volume.as_ref().filter(|_| {
@@ -9262,6 +9906,19 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                             chunk_idx,
                             chunk.instance_pick().map(PickId::to_rg32u),
                         );
+                    } else if let VertexRange::Paged(paged) = geometry
+                        && (!pick_inside || !sec_inside)
+                    {
+                        push_paged_pick(
+                            &mut view.storage_faces,
+                            paged,
+                            chunk,
+                            offset_rel.unwrap_or_else(|| (chunk.origin - cam_pos).to_f32()),
+                            pick_volume.as_ref().filter(|_| !pick_inside),
+                            section_volume
+                                .as_ref()
+                                .filter(|_| !sec_inside && !chunk.clip_exempt),
+                        );
                     } else if let Some(ranges) = &chunk.face_ranges
                         && (!pick_inside || !sec_inside)
                     {
@@ -9462,6 +10119,17 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                                 geometry,
                                 chunk_idx,
                                 chunk.instance_pick().map(PickId::to_rg32u),
+                            );
+                        } else if let Some(VertexRange::Paged(paged)) = &chunk.vertex_buf {
+                            push_paged_pick(
+                                &mut view.storage_faces,
+                                paged,
+                                chunk,
+                                offset_rel.unwrap_or_else(|| (chunk.origin - cam_pos).to_f32()),
+                                pick_volume.as_ref().filter(|_| !pick_inside),
+                                section_volume
+                                    .as_ref()
+                                    .filter(|_| !sec_inside && !chunk.clip_exempt),
                             );
                         } else {
                             let offset =
@@ -10073,6 +10741,39 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
         self.paint_layer(phase, pass, ctx, role);
     }
 
+    fn phase2_tie_query(&self, viewport_id: ViewportId) -> Option<&wgpu::QuerySet> {
+        let view = self
+            .views
+            .iter()
+            .find(|v| v.id == viewport_id && !v.picking && v.gpu_cull_active)?;
+        if !self.tie_probe_views.contains(&viewport_id) {
+            return None;
+        }
+        self.depth_pipelines_for_view(view, DepthRole::TieProbe)?;
+        view.gpu_cull.as_ref()?.tie_query()
+    }
+
+    fn paint_phase2_ties(&self, pass: &mut wgpu::RenderPass<'_>, ctx: &PaintCtx<'_, W>) {
+        self.paint_phase2_layer(DrawPhase::Opaque, pass, ctx, DepthRole::TieProbe);
+    }
+
+    fn encode_phase2_order(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        ctx: &GpuCullCtx<'_, W>,
+        tie_query: bool,
+    ) {
+        if let (Some(pipelines), Some(scene)) = (&self.gpu_cull_pipelines, &self.gpu_cull_scene)
+            && let Some(gpu_view) = self
+                .views
+                .iter()
+                .find(|v| v.id == ctx.viewport_id && !v.picking && v.gpu_cull_active)
+                .and_then(|view| view.gpu_cull.as_ref())
+        {
+            gpu_view.encode_ordered_redraw(encoder, pipelines, scene, tie_query);
+        }
+    }
+
     fn depth_prepass_ready(&self, viewport_id: ViewportId) -> bool {
         self.depth_prepass_views.contains(&viewport_id)
             && self.views.iter().any(|view| {
@@ -10210,20 +10911,23 @@ impl Scene3DLayer {
             repeated_slots: None,
             cull: None,
         };
-        if role == DepthRole::DepthOnly
-            || (self.defer_edges_to_post_opaque() && self.wide_edges_ready())
-        {
-            gpu_scene.paint_phase2(pass, gpu_view, storage_bg, &face_pipelines, None);
+        if role.skips_color() || (self.defer_edges_to_post_opaque() && self.wide_edges_ready()) {
+            gpu_scene.paint_phase2(
+                pass,
+                gpu_view,
+                storage_bg,
+                &face_pipelines,
+                None,
+                gpu_cull::PagedRenderContext {
+                    root: Some(p),
+                    expanded: Some(&self.paged_expanded_bufs),
+                },
+            );
             return;
         }
         let wide = self
-            .wide_edges
-            .as_ref()
-            .filter(|_| self.wide_visible_ready())
-            .and_then(|w| {
-                let targets = w
-                    .pipelines()
-                    .map(|p| if use_select { &p.select } else { &p.plain })?;
+            .pulled_visible_edges(view, use_select)
+            .and_then(|(w, targets, pattern)| {
                 let plain_bg = view
                     .storage_binding
                     .as_ref()
@@ -10241,16 +10945,31 @@ impl Scene3DLayer {
                         .as_ref()
                         .or(targets.repeated.as_ref())
                 };
-                (page_pl.is_some() || rep_pl.is_some()).then_some((w, (page_pl, rep_pl), plain_bg))
+                (page_pl.is_some() || rep_pl.is_some()).then_some((
+                    w,
+                    pattern,
+                    (page_pl, rep_pl),
+                    plain_bg,
+                ))
             });
-        if let Some((w, (page, repeated), plain_bg)) = wide {
-            gpu_scene.paint_phase2(pass, gpu_view, storage_bg, &face_pipelines, None);
+        if let Some((w, pattern, (page, repeated), plain_bg)) = wide {
+            gpu_scene.paint_phase2(
+                pass,
+                gpu_view,
+                storage_bg,
+                &face_pipelines,
+                None,
+                gpu_cull::PagedRenderContext {
+                    root: Some(p),
+                    expanded: Some(&self.paged_expanded_bufs),
+                },
+            );
             crate::trace::in_pass(pass, "iletki-3d wide edges gpu cull", |pass| {
                 gpu_scene.paint_wide_edges(
                     pass,
                     gpu_view,
                     plain_bg,
-                    w.index_buffer(),
+                    pattern.indices,
                     (page, repeated),
                     |pg| w.page_group(pg),
                 );
@@ -10276,6 +10995,10 @@ impl Scene3DLayer {
             storage_bg,
             &face_pipelines,
             Some(&edge_pipelines),
+            gpu_cull::PagedRenderContext {
+                root: Some(p),
+                expanded: Some(&self.paged_expanded_bufs),
+            },
         );
 
         // Draw any extra direct/repeated edges (hybrid scenes).
@@ -10600,7 +11323,16 @@ impl Scene3DLayer {
                         repeated_slots: None,
                         cull: cull_faces,
                     };
-                    gpu_scene.paint_phase1(pass, gpu_view, storage_bg, &face_pipelines);
+                    gpu_scene.paint_phase1(
+                        pass,
+                        gpu_view,
+                        storage_bg,
+                        &face_pipelines,
+                        gpu_cull::PagedRenderContext {
+                            root: Some(p),
+                            expanded: Some(&self.paged_expanded_bufs),
+                        },
+                    );
                     // Draw any direct/repeated face extras in Phase 1 (hybrid scenes).
                     if view.storage_faces.has_packed() || !view.draws.is_empty() {
                         let draw_direct_face = |pass: &mut wgpu::RenderPass<'_>, index: usize| {
@@ -10684,11 +11416,14 @@ impl Scene3DLayer {
                                     cull: None,
                                 }
                             };
-                            view.storage_faces.paint(
+                            view.storage_faces.paint_with_paged(
                                 pass,
                                 storage_bg,
                                 &extra_pipelines,
-                                false,
+                                gpu_cull::PagedRenderContext {
+                                    root: Some(p),
+                                    expanded: Some(&self.paged_expanded_bufs),
+                                },
                                 draw_direct_face,
                             );
                         } else {
@@ -10713,7 +11448,7 @@ impl Scene3DLayer {
                     && bundle_key.backface_cull == all_closed_cull
                     && bundle_key.draws_edges
                         == (draws_edges
-                            && !self.wide_visible_ready()
+                            && self.pulled_visible_edges(view, use_select).is_none()
                             && !self.defer_edges_to_post_opaque())
                     && bundle_key.oit_active == skip_translucent_opaque
                 {
@@ -10723,21 +11458,12 @@ impl Scene3DLayer {
                     if !self.defer_edges_to_post_opaque()
                         && draws_edges
                         && view.has_edges
-                        && self.wide_edges_ready()
+                        && (self.wide_edges_ready() || view.line_edges.is_some())
                     {
                         if let Some(globals_bg) = self.view_globals_bg(view) {
                             pass.set_bind_group(3, globals_bg, &[]);
                         }
-                        if self.wide_visible_ready() {
-                            self.paint_wide_edges(
-                                pass,
-                                view,
-                                p,
-                                use_select,
-                                has_clip_planes,
-                                false,
-                            );
-                        }
+                        self.paint_wide_edges(pass, view, p, use_select, has_clip_planes, false);
                         if self.hidden_edges_active() {
                             self.paint_wide_edges(pass, view, p, use_select, has_clip_planes, true);
                         }
@@ -10807,7 +11533,6 @@ impl Scene3DLayer {
                         continue;
                     }
                     if edges
-                        && self.wide_visible_ready()
                         && self.paint_wide_edges(pass, view, p, use_select, has_clip_planes, false)
                     {
                         continue;
@@ -10948,11 +11673,14 @@ impl Scene3DLayer {
                             cull: if edges { None } else { cull_faces },
                         }
                         .for_faces(!edges && all_closed_cull);
-                        storage_draws.paint(
+                        storage_draws.paint_with_paged(
                             pass,
                             storage_bg,
                             &paint_pipelines,
-                            false,
+                            gpu_cull::PagedRenderContext {
+                                root: Some(p),
+                                expanded: Some(&self.paged_expanded_bufs),
+                            },
                             |pass, index| {
                                 let mut active_direct = None;
                                 draw_direct(pass, index, &mut active_direct);
@@ -11180,6 +11908,46 @@ impl Scene3DLayer {
                 }
             }
             _ => {}
+        }
+    }
+}
+
+/// Adds the clusters of a paged chunk that `pick` and `section` may contain to a pick draw list.
+/// `None` contains every cluster.
+fn push_paged_pick(
+    draws: &mut StorageDraws,
+    paged: &face_batch::PagedGeometry,
+    chunk: &ChunkEntry,
+    offset: [f32; 3],
+    pick: Option<&PickVolume>,
+    section: Option<&SectionVolume>,
+) {
+    let visible = |bounds: Bounds3| {
+        let bounds = chunk.place_local_bounds(bounds);
+        pick.map_or_else(
+            || section.is_none_or(|s| !s.excludes(bounds, offset)),
+            |v| v.intersects(bounds, offset, section),
+        )
+    };
+    let all = pick.is_none() && section.is_none();
+    for slice in &paged.slices {
+        if all {
+            draws.push_paged_slice_subrange(&slice.page, slice.base_vertex, slice.elements.clone());
+            continue;
+        }
+        if !visible(slice.local_bounds) {
+            continue;
+        }
+        // Adjacent ranges are merged by the list.
+        for c in &slice.clusters {
+            if c.count != 0 && visible(c.bounds) {
+                let start = slice.elements.start.saturating_add(c.start);
+                draws.push_paged_slice_subrange(
+                    &slice.page,
+                    slice.base_vertex,
+                    start..start.saturating_add(c.count),
+                );
+            }
         }
     }
 }

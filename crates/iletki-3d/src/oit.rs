@@ -1276,6 +1276,7 @@ struct OitStorageOut {
     @location(1) normal: vec3<f32>,
     @location(2) color: vec4<f32>,
     @location(3) @interpolate(flat) chunk_flags: u32,
+    @location(4) @interpolate(flat) object_flags: u32,
 };
 @vertex
 fn vs_oit_storage(v: VertIn, @location(3) slot: u32) -> OitStorageOut {
@@ -1286,12 +1287,12 @@ fn vs_oit_storage(v: VertIn, @location(3) slot: u32) -> OitStorageOut {
     if ((t.flags & 1u) == 0u) {
         clip = vec4<f32>(2.0, 2.0, 2.0, 1.0);
     }
-    return OitStorageOut(clip, base.pos_rel, base.normal, base.color, t.flags);
+    return OitStorageOut(clip, base.pos_rel, base.normal, base.color, t.flags, t.object_flags);
 }
 @fragment
 fn fs_oit_storage(in: OitStorageOut, @builtin(front_facing) is_front: bool) -> OitFragOut {
     __MAT_FETCH__
-    let chunk_opacity = unpack_chunk_opacity(in.chunk_flags);
+    let chunk_opacity = unpack_chunk_opacity(in.object_flags);
     let chunk_ghost = (in.chunk_flags & 4u) != 0u;
     return evaluate_oit(
         in.clip_pos.z, in.pos_rel, in.normal, in.color, is_front,
@@ -1344,24 +1345,18 @@ mod tests {
     }
 
     #[test]
-    fn chunk_opacity_5bit_packing_preserves_exact_tenths_and_guards_hostile_values() {
-        let unpack = |code: u32| -> f32 {
-            if code == 0 {
-                1.0
-            } else {
-                (code - 1) as f32 / 30.0
-            }
-        };
-        assert_eq!(pack_chunk_opacity(1.0), 0);
-        assert_eq!(unpack(pack_chunk_opacity(1.0)), 1.0);
-        assert_eq!(pack_chunk_opacity(f32::NAN), 0);
-        assert_eq!(pack_chunk_opacity(f32::INFINITY), 0);
-        assert_eq!(unpack(pack_chunk_opacity(0.0)), 0.0);
-        assert_eq!(unpack(pack_chunk_opacity(-5.0)), 0.0);
-        for tenths in 1..=9 {
-            let v = tenths as f32 / 10.0;
-            let round = unpack(pack_chunk_opacity(v));
-            assert!((round - v).abs() < 1e-6, "v={v} round={round}");
+    fn packed_chunk_opacity_is_exact_and_leaves_the_flag_bits_free() {
+        let unpack = |packed: u32| f32::from_bits(packed >> 2);
+        for hostile in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 7.0] {
+            assert_eq!(unpack(pack_chunk_opacity(hostile)), 1.0);
+        }
+        assert_eq!(pack_chunk_opacity(-5.0), 0);
+        assert_eq!(pack_chunk_opacity(-0.0), 0);
+        for step in 0..=10_000 {
+            let v = step as f32 / 10_000.0;
+            let packed = pack_chunk_opacity(v);
+            assert_eq!(unpack(packed).to_bits(), v.to_bits());
+            assert_eq!(packed & 3, 0);
         }
     }
 }

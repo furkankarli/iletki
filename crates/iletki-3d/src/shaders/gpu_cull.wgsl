@@ -10,9 +10,19 @@ const FLAG_EDGE_INDEXED: u32 = 32u;
 const FLAG_FACE_REPEATED: u32 = 64u;
 const FLAG_EDGE_REPEATED: u32 = 128u;
 const FLAG_CLOSED_SOLID: u32 = 256u;
+// Draws the item in submission order (see `FLAG_KEEP_ORDER` in `gpu_cull.rs`).
+const FLAG_KEEP_ORDER: u32 = 512u;
 
 const CULL_FLAG_BACKFACE: u32 = 1u;
 const CULL_FLAG_PERSPECTIVE: u32 = 2u;
+
+const CULL_VIS_CULLED_HIDDEN: u32 = 65536u;
+const CULL_VIS_CULLED_FRUSTUM: u32 = 131072u;
+const CULL_VIS_CULLED_CONE: u32 = 262144u;
+const CULL_VIS_CULLED_HIZ: u32 = 524288u;
+const CULL_VIS_DIAG_P1: u32 = 1048576u;
+const CULL_VIS_DIAG_P2: u32 = 2097152u;
+const CULL_VIS_REDRAW: u32 = 4194304u;
 
 struct CullViewUniforms {
     view_proj: mat4x4<f32>,
@@ -41,6 +51,10 @@ struct CullViewUniforms {
     out_edge_ranges_off: u32,
     out_edge_meta_off: u32,
     edge_wg_count: u32,
+    ordered_first_wg: u32,
+    _pad_u0: u32,
+    _pad_u1: u32,
+    _pad_u2: u32,
 };
 
 struct ChunkTransformGpu {

@@ -20,6 +20,28 @@
 
 ### Rendering
 
+- Fix 1 px `Scene3DLayer` edges that showed through surfaces in front of them with MSAA on some
+  GPUs (seen on a Radeon 680M with RADV). A segment seen almost end-on, shorter than a pixel, now
+  takes the depth of its nearer end, where the GPU could extrapolate its depth past that end. This
+  also draws such edges in dense, distant views where they were partly missing. It applies where
+  edges can be read from storage buffers, in views without clip planes; without MSAA nothing
+  changes.
+- Cull parts of large `Scene3DLayer` chunks on the GPU: those with more than 65,536 vertices after
+  merging, where the device supports GPU culling and they hold 2 million vertices or more
+  together. They were drawn whole. Chunks keep their submission order at equal depth. With a
+  camera at the model, a 5M-triangle box grid draws in 3.6 instead of 7.0 ms on an RTX 4050 and in
+  22.9 instead of 45.2 ms on a Radeon 680M (4x MSAA); a 5.3M-triangle building takes 1.3 instead of
+  3.2 ms and 5.6 instead of 7.2 ms. Such a chunk of up to 524,288 vertices keeps the corner order
+  of its triangles, which can change the last bit of a colour on some GPUs.
+- `ViewportLayer` gains `phase2_tie_query`, `paint_phase2_ties` and `encode_phase2_order`, with
+  defaults that do nothing.
+- Draw packed `Scene3DLayer` chunks with the exact opacity given to `set_chunk_opacity`. It was
+  rounded to steps of 1/30, so 0.45 showed as 0.467, while chunks drawn on their own were exact.
+- Fix the colour-frame selection preview behind section planes on Metal (seen on the virtual GPU of
+  macOS guests, with MSAA and without `CLIP_DISTANCES`): it could include geometry that a
+  section plane had cut away. Cut samples now leave through the sample mask, not `discard`.
+- Draw every face on the virtual GPU of macOS guests ("Apple Paravirtual device"). It draws nothing
+  for a `base_vertex` of 65,536 or more, so geometry pages stay below that there.
 - Index `Scene3DLayer` chunks above 524,288 vertices, which were drawn unindexed. Only vertex
   records that are identical bit for bit are merged, so the image, depth, selection preview and
   picks do not change. The vertices are compacted in place and indexed on worker threads with
@@ -54,14 +76,6 @@
   prepass. Materials, translucency, visual styles, section caps and selection outlines draw such
   chunks from a per-vertex stream rebuilt bit for bit on the GPU while they are in use. OpenGL
   keeps per-vertex colours.
-
-### Known issues
-
-- On Metal (macOS CI runners), the single pass itself does not repeat its selection preview at
-  exact depth ties between coplanar faces of different chunks when section planes draw through
-  per-sample shading with `discard` (no `CLIP_DISTANCES` path): two identical frames differ in
-  a few samples (never sample 0). The prepass comparison tests of section planes and caps fail
-  there for that reason; they stay enabled while this is investigated.
 
 ## 0.2.1
 

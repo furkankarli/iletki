@@ -457,8 +457,8 @@ fn color_select_pipeline_with_cull<W>(
         depth_prepass::current()
     };
     let writes_depth = !edges && depth_write::current();
-    let writes_color = role != depth_prepass::Role::DepthOnly;
-    let depth_only = (!edges && role == depth_prepass::Role::DepthOnly)
+    let writes_color = !role.skips_color();
+    let depth_only = (!edges && role.skips_color())
         .then(|| depth_only_entries(vertex, fragment))
         .flatten();
     #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
@@ -520,8 +520,8 @@ fn color_select_pipeline_with_cull<W>(
             },
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: ctx.depth_format,
-                depth_write_enabled: Some(writes_depth && role != depth_prepass::Role::Equal),
-                depth_compare: Some(if writes_depth && role == depth_prepass::Role::Equal {
+                depth_write_enabled: Some(writes_depth && !role.tests_equal()),
+                depth_compare: Some(if writes_depth && role.tests_equal() {
                     wgpu::CompareFunction::Equal
                 } else {
                     wgpu::CompareFunction::GreaterEqual
@@ -574,7 +574,7 @@ fn color_pipeline_with_cull<W>(
         depth_prepass::current()
     };
     let writes_depth = !edges && depth_write::current();
-    let depth_only = (!edges && role == depth_prepass::Role::DepthOnly)
+    let depth_only = (!edges && role.skips_color())
         .then(|| depth_only_entries(vertex, fragment))
         .flatten();
     #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
@@ -588,7 +588,7 @@ fn color_pipeline_with_cull<W>(
     let targets = [Some(wgpu::ColorTargetState {
         format: ctx.color_format,
         blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-        write_mask: if role == depth_prepass::Role::DepthOnly {
+        write_mask: if role.skips_color() {
             wgpu::ColorWrites::empty()
         } else {
             wgpu::ColorWrites::ALL
@@ -626,8 +626,8 @@ fn color_pipeline_with_cull<W>(
             },
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: ctx.depth_format,
-                depth_write_enabled: Some(writes_depth && role != depth_prepass::Role::Equal),
-                depth_compare: Some(if writes_depth && role == depth_prepass::Role::Equal {
+                depth_write_enabled: Some(writes_depth && !role.tests_equal()),
+                depth_compare: Some(if writes_depth && role.tests_equal() {
                     wgpu::CompareFunction::Equal
                 } else {
                     wgpu::CompareFunction::GreaterEqual
@@ -3107,8 +3107,7 @@ impl ScenePipelines {
         }
     }
 
-    /// Creates a lazy depth-prepass sibling ([`depth_prepass::Role::DepthOnly`] or
-    /// [`depth_prepass::Role::Equal`]) sharing every bind group layout with `self`. Its face
+    /// Creates a lazy sibling with another [`depth_prepass::Role`], sharing every bind group layout with `self`. Its face
     /// pipelines keep the depth writes, bias and culling of `self`, so they rasterize the same
     /// depth; its edge pipelines match those of `self`.
     pub(crate) fn new_depth_prepass_sharing_layouts(&self, role: depth_prepass::Role) -> Self {
@@ -3120,8 +3119,8 @@ impl ScenePipelines {
         }
     }
 
-    /// A lazy sibling with the same states, layouts and role whose direct face
-    /// pipelines read [`VertexLayout::SeparateUniformColor`]; it builds no page pipelines.
+    /// A lazy sibling with the same states, layouts and role whose direct and single-chunk
+    /// storage-repeated face pipelines read [`VertexLayout::SeparateUniformColor`].
     fn new_uniform_color_sibling(&self) -> Self {
         Self {
             vertex_layout: VertexLayout::SeparateUniformColor,
@@ -3129,13 +3128,12 @@ impl ScenePipelines {
             face_bias: self.face_bias,
             depth_role: self.depth_role,
             packed: None,
-            storage: None,
             ..self.new_depth_read_only_sharing_layouts()
         }
     }
 
-    /// The uniform-colour variant of the direct face pipeline `pl` of `self`,
-    /// when the sibling has it (lit, select and section families).
+    /// The uniform-colour variant of the face pipeline `pl` of `self`, when the sibling has it
+    /// (direct lit/select/section and storage-repeated lit/select/section families).
     pub(crate) fn uniform_color_variant(
         &self,
         pl: &wgpu::RenderPipeline,
@@ -3168,6 +3166,28 @@ impl ScenePipelines {
         {
             return Some(found);
         }
+        if let (Some(a), Some(b)) = (
+            self.storage.as_ref().and_then(|s| s.repeated.as_ref()),
+            sibling.storage.as_ref().and_then(|s| s.repeated.as_ref()),
+        ) {
+            let rep_pairs = [
+                (&a.base.faces, &b.base.faces),
+                (&a.unclipped.faces, &b.unclipped.faces),
+                (&a.unclipped_cull, &b.unclipped_cull),
+                (&a.flat_base, &b.flat_base),
+                (&a.flat_unclipped, &b.flat_unclipped),
+                (&a.flat_unclipped_cull, &b.flat_unclipped_cull),
+                (&a.flat_section, &b.flat_section),
+            ];
+            if let Some(found) = rep_pairs.into_iter().find_map(|(pa, pb)| pairs(pa, pb)) {
+                return Some(found);
+            }
+            if let (Some(sa), Some(sb)) = (&a.section, &b.section)
+                && let Some(found) = pairs(&sa.faces, &sb.faces)
+            {
+                return Some(found);
+            }
+        }
         let (a, b) = (self.select.as_ref()?, sibling.select.as_ref()?);
         let select = [
             (&a.lit, &b.lit),
@@ -3177,11 +3197,33 @@ impl ScenePipelines {
             (&a.lit_flat_unclipped, &b.lit_flat_unclipped),
             (&a.lit_flat_unclipped_cull, &b.lit_flat_unclipped_cull),
         ];
-        if let Some(found) = select.into_iter().find_map(|(a, b)| pairs(a, b)) {
+        if let Some(found) = select.into_iter().find_map(|(pa, pb)| pairs(pa, pb)) {
             return Some(found);
         }
-        let (a, b) = (a.section.as_ref()?, b.section.as_ref()?);
-        pairs(&a.lit, &b.lit).or_else(|| pairs(&a.lit_flat, &b.lit_flat))
+        if let (Some(sa), Some(sb)) = (&a.section, &b.section)
+            && let Some(found) =
+                pairs(&sa.lit, &sb.lit).or_else(|| pairs(&sa.lit_flat, &sb.lit_flat))
+        {
+            return Some(found);
+        }
+        let (ra, rb) = (
+            a.storage.as_ref().and_then(|s| s.repeated.as_ref())?,
+            b.storage.as_ref().and_then(|s| s.repeated.as_ref())?,
+        );
+        let sel_rep_pairs = [
+            (&ra.base.faces, &rb.base.faces),
+            (&ra.unclipped.faces, &rb.unclipped.faces),
+            (&ra.unclipped_cull, &rb.unclipped_cull),
+            (&ra.flat_base, &rb.flat_base),
+            (&ra.flat_unclipped, &rb.flat_unclipped),
+            (&ra.flat_unclipped_cull, &rb.flat_unclipped_cull),
+            (&ra.flat_section, &rb.flat_section),
+        ];
+        if let Some(found) = sel_rep_pairs.into_iter().find_map(|(pa, pb)| pairs(pa, pb)) {
+            return Some(found);
+        }
+        let (sa, sb) = (ra.section.as_ref()?, rb.section.as_ref()?);
+        pairs(&sa.faces, &sb.faces)
     }
 
     fn ensure_base_wgsl(&mut self) {
@@ -3288,7 +3330,9 @@ impl ScenePipelines {
         let _role = depth_prepass::scope(self.depth_role);
         let _depth = depth_write::scope(self.depth_write);
         let _bias = face_bias::scope(self.face_bias);
-        if demand.need_uniform_color_faces && demand.need_direct_faces {
+        if demand.need_uniform_color_faces
+            && (demand.need_direct_faces || demand.need_repeated_faces)
+        {
             #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
             let _profile = iletki_wgpu::profiling::scope("pipelines.uniform_color_sibling");
             let sibling_demand = PipelineDemand {
@@ -3302,7 +3346,6 @@ impl ScenePipelines {
                 need_storage_faces: false,
                 need_storage_edges: false,
                 need_storage_pick: false,
-                need_repeated_faces: false,
                 need_repeated_edges: false,
                 need_repeated_mask: false,
                 ..demand
@@ -4901,10 +4944,24 @@ pub(crate) mod depth_prepass {
         /// After a prepass: faces shade where their depth is `Equal` to the stored depth, without
         /// writing it.
         Equal,
+        /// Counts samples whose depth is `Equal` to the stored depth, and writes nothing.
+        TieProbe,
     }
 
     thread_local! {
         static ROLE: Cell<Role> = const { Cell::new(Role::Shaded) };
+    }
+
+    impl Role {
+        /// Draws faces without color, with the position-only shaders where they exist.
+        pub(crate) fn skips_color(self) -> bool {
+            matches!(self, Self::DepthOnly | Self::TieProbe)
+        }
+
+        /// Tests `Equal` and leaves depth unchanged.
+        pub(crate) fn tests_equal(self) -> bool {
+            matches!(self, Self::Equal | Self::TieProbe)
+        }
     }
 
     pub(crate) fn current() -> Role {

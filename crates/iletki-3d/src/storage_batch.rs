@@ -33,15 +33,17 @@ const MIN_INDIRECT_DRAWS: usize = 32;
 /// Chunk flag bit indicating per-chunk CAD ghost translucency.
 pub(crate) const CHUNK_FLAG_GHOST: u32 = 1 << 2;
 
-/// Packs a per-chunk opacity in `[0.0, 1.0]` into 5 bits (`0` = exact `1.0`, `1..=31` = `(k - 1) / 30.0`).
+/// Packs an opacity in `[0.0, 1.0]` into bits 2..=31 of [`ChunkTransformGpu::object_flags`]. The
+/// bit pattern of every `f32` up to `1.0` fits in 30 bits, so the value is exact.
 #[inline]
 pub(crate) fn pack_chunk_opacity(opacity: f32) -> u32 {
-    if !opacity.is_finite() || opacity >= 0.999 {
-        return 0;
-    }
-    let clamped = opacity.clamp(0.0, 1.0);
-    let step = (clamped * 30.0).round().clamp(0.0, 30.0) as u32;
-    step.saturating_add(1)
+    let clean = if opacity.is_finite() {
+        opacity.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    // `abs` clears the sign of -0.0.
+    clean.abs().to_bits() << 2
 }
 
 /// Per-chunk rotation and colour-source state stored next to the Q32.32 origin.
@@ -62,12 +64,12 @@ pub(crate) const CHUNK_OBJECT_PALETTE: u32 = 1 << 1;
 #[derive(Clone, Copy, Pod, Zeroable, Default)]
 pub(crate) struct ChunkTransformGpu {
     pub(crate) whole: [i32; 3],
-    /// `ObjectUniforms::flags` bits: rotated, palette colours (chunks are never scaled).
+    /// Bits 0..=1 = `ObjectUniforms::flags`: rotated, palette colours (chunks are never scaled);
+    /// bits 2..=31 = opacity ([`pack_chunk_opacity`]).
     pub(crate) object_flags: u32,
     pub(crate) frac: [u32; 3],
     /// Bit 0 = visible (`1` = drawn, `0` = clipped by vertex shader); bit 1 = pickable;
-    /// bit 2 = ghost; bits 3..=7 = 5-bit quantized opacity (`0` = 1.0, `1..=31` = `(k-1)/30`);
-    /// bits 8..=31 = 24-bit [`MaterialId`] index.
+    /// bit 2 = ghost; bits 8..=31 = 24-bit [`MaterialId`] index.
     pub(crate) flags: u32,
     /// Unit quaternion `(x, y, z, w)`, read only when [`CHUNK_OBJECT_ROTATED`] is set.
     pub(crate) rotation: [f32; 4],
@@ -88,7 +90,6 @@ impl ChunkTransformGpu {
         let (wy, fy) = to_q32_32(origin_rel.y);
         let (wz, fz) = to_q32_32(origin_rel.z);
         let ghost_bit = if ghost { CHUNK_FLAG_GHOST } else { 0 };
-        let op_bits = (pack_chunk_opacity(opacity) & 31) << 3;
         let mat_bits = (material_id.index().min(MAX_MATERIAL_ID)) << 8;
         let object_flags = (if extra.rotation.is_some() {
             CHUNK_OBJECT_ROTATED
@@ -98,12 +99,12 @@ impl ChunkTransformGpu {
             CHUNK_OBJECT_PALETTE
         } else {
             0
-        });
+        }) | pack_chunk_opacity(opacity);
         Self {
             whole: [wx, wy, wz],
             object_flags,
             frac: [fx, fy, fz],
-            flags: u32::from(visible) | (u32::from(pickable) << 1) | ghost_bit | op_bits | mat_bits,
+            flags: u32::from(visible) | (u32::from(pickable) << 1) | ghost_bit | mat_bits,
             rotation: extra.rotation.unwrap_or([0.0, 0.0, 0.0, 1.0]),
         }
     }
@@ -644,6 +645,12 @@ impl StorageDraws {
             && self.indirect.rep_groups.is_empty()
             && self.proto_slots.is_empty()
             && !self.has_direct()
+            && !self.commands.iter().any(|cmd| {
+                matches!(
+                    cmd,
+                    StorageDraw::Packed { geometry, .. } if geometry.is_single_chunk()
+                )
+            })
     }
 
     #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
@@ -837,6 +844,18 @@ impl StorageDraws {
     fn push_inner(&mut self, geometry: &VertexRange, draw_index: usize, repeat: bool) {
         self.indirect.active = false;
         let gap_end = self.section_gap_end.take();
+        if let VertexRange::Paged(paged) = geometry {
+            for slice in &paged.slices {
+                if slice.elements.end > slice.elements.start {
+                    self.push_paged_slice_subrange(
+                        &slice.page,
+                        slice.base_vertex,
+                        slice.elements.clone(),
+                    );
+                }
+            }
+            return;
+        }
         let VertexRange::Packed {
             page,
             elements,
@@ -962,6 +981,40 @@ impl StorageDraws {
             geometry: page.clone(),
             elements: start..end,
             base_vertex: *base_vertex,
+            instances: None,
+        });
+    }
+
+    /// Appends a subrange of a single-chunk paged slice, coalescing adjacent ranges on the same
+    /// page and base vertex.
+    pub(crate) fn push_paged_slice_subrange(
+        &mut self,
+        page: &Arc<GeometryPage>,
+        base_vertex: i32,
+        range: Range<u32>,
+    ) {
+        if range.start >= range.end {
+            return;
+        }
+        self.indirect.active = false;
+        self.section_gap_end = None;
+        if let Some(StorageDraw::Packed {
+            geometry: prev_page,
+            elements: prev_range,
+            base_vertex: prev_base_vertex,
+            instances: None,
+        }) = self.commands.last_mut()
+            && Arc::ptr_eq(prev_page, page)
+            && *prev_base_vertex == base_vertex
+            && prev_range.end == range.start
+        {
+            prev_range.end = range.end;
+            return;
+        }
+        self.commands.push(StorageDraw::Packed {
+            geometry: page.clone(),
+            elements: range,
+            base_vertex,
             instances: None,
         });
     }
@@ -1244,6 +1297,36 @@ impl StorageDraws {
                             *base_vertex,
                             elements.start,
                             elements.end,
+                        ));
+                    }
+                }
+                VertexRange::Paged(paged) => {
+                    for slice in &paged.slices {
+                        if slice.elements.end <= slice.elements.start {
+                            continue;
+                        }
+                        let ptr = Arc::as_ptr(&slice.page) as usize;
+                        let page_idx = if ptr == last_ptr {
+                            last_page_idx
+                        } else if let Some(&existing) = self.indirect.page_index.get(&ptr) {
+                            last_ptr = ptr;
+                            last_page_idx = existing;
+                            existing
+                        } else {
+                            let Ok(idx) = u32::try_from(self.indirect.page_table.len()) else {
+                                continue;
+                            };
+                            self.indirect.page_table.push(slice.page.clone());
+                            self.indirect.page_index.insert(ptr, idx);
+                            last_ptr = ptr;
+                            last_page_idx = idx;
+                            idx
+                        };
+                        self.indirect.raw_ranges.push((
+                            page_idx,
+                            slice.base_vertex,
+                            slice.elements.start,
+                            slice.elements.end,
                         ));
                     }
                 }
@@ -1570,9 +1653,8 @@ impl StorageDraws {
         }
     }
 
-    /// Replays a retained edge list as wide edges ([`crate::wide_edges`]): each packed range
-    /// draws indexed four-vertex quads using `pattern` `(index_buffer, segment_capacity)`, pulled
-    /// from the page bound at `@group(2)` by `page_group`. `page` and `repeated` are the wide
+    /// Replays a retained edge list as pulled edges ([`crate::wide_edges`]): each packed range
+    /// draws the quads or lines of `pattern`, pulled from the page bound at `@group(2)` by `page_group`. `page` and `repeated` are the wide
     /// pipelines for normal and repeated pages; `direct` draws a chunk with its own buffer. Pages
     /// without a group are skipped.
     #[allow(clippy::too_many_arguments)]
@@ -1580,13 +1662,12 @@ impl StorageDraws {
         &self,
         pass: &mut wgpu::RenderPass<'_>,
         storage_bg: &wgpu::BindGroup,
-        pattern: (&wgpu::Buffer, u32),
+        pattern: crate::wide_edges::EdgePattern<'_>,
         page: Option<&wgpu::RenderPipeline>,
         repeated: Option<&wgpu::RenderPipeline>,
         page_group: impl Fn(&GeometryPage) -> Option<&'a wgpu::BindGroup>,
         mut direct: impl FnMut(&mut wgpu::RenderPass<'_>, usize),
     ) {
-        let (index_buf, pattern_segments) = pattern;
         let mut group_bound = false;
         let mut bound_page: Option<(*const GeometryPage, bool)> = None;
         for command in &self.commands {
@@ -1605,7 +1686,7 @@ impl StorageDraws {
                 } => {
                     if !group_bound {
                         pass.set_bind_group(1, storage_bg, &[]);
-                        pass.set_index_buffer(index_buf.slice(..), wgpu::IndexFormat::Uint32);
+                        pass.set_index_buffer(pattern.indices.slice(..), wgpu::IndexFormat::Uint32);
                         group_bound = true;
                     }
                     let is_repeated = instances.is_some();
@@ -1633,11 +1714,11 @@ impl StorageDraws {
                     }
                     let first_seg = elements.start / 2;
                     let segs = elements.end.saturating_sub(elements.start) / 2;
-                    crate::wide_edges::draw_indexed_quads(
+                    crate::wide_edges::draw_edge_pattern(
                         pass,
                         first_seg,
                         segs,
-                        pattern_segments,
+                        pattern,
                         instances.clone().unwrap_or(0..1),
                     );
                 }
@@ -1656,7 +1737,7 @@ impl StorageDraws {
                     };
                     if !group_bound {
                         pass.set_bind_group(1, storage_bg, &[]);
-                        pass.set_index_buffer(index_buf.slice(..), wgpu::IndexFormat::Uint32);
+                        pass.set_index_buffer(pattern.indices.slice(..), wgpu::IndexFormat::Uint32);
                         group_bound = true;
                     }
                     let count = instances.end.saturating_sub(instances.start);
@@ -1669,13 +1750,7 @@ impl StorageDraws {
                     pass.set_bind_group(2, group, &[]);
                     pass.set_vertex_buffer(0, slots_buf.slice(byte_start..byte_end));
                     bound_page = None;
-                    crate::wide_edges::draw_indexed_quads(
-                        pass,
-                        0,
-                        *elements / 2,
-                        pattern_segments,
-                        0..count,
-                    );
+                    crate::wide_edges::draw_edge_pattern(pass, 0, *elements / 2, pattern, 0..count);
                 }
             }
         }
@@ -1690,7 +1765,57 @@ impl StorageDraws {
         picking: bool,
         direct: impl FnMut(&mut wgpu::RenderPass<'_>, usize),
     ) {
-        self.paint_inner(pass, storage_bg, pipelines, None, picking, picking, direct);
+        self.paint_inner(
+            pass,
+            storage_bg,
+            pipelines,
+            None,
+            crate::gpu_cull::PagedRenderContext::default(),
+            picking,
+            picking,
+            direct,
+        );
+    }
+
+    /// Replays the retained draw list with uniform-color pipeline lookup and expanded streams
+    /// for single-chunk paged geometries.
+    pub(crate) fn paint_with_paged(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        storage_bg: &wgpu::BindGroup,
+        pipelines: &PaintPipelines<'_>,
+        paged_ctx: crate::gpu_cull::PagedRenderContext<'_>,
+        direct: impl FnMut(&mut wgpu::RenderPass<'_>, usize),
+    ) {
+        self.paint_inner(
+            pass, storage_bg, pipelines, None, paged_ctx, false, false, direct,
+        );
+    }
+
+    /// Counts the paged draws that pick from one id per draw and from a per-vertex stream.
+    #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+    fn count_paged_picks(&self) {
+        let mut counts = [0usize; 2];
+        let mut add = |geometry: &GeometryPage| {
+            if geometry.is_single_chunk() {
+                if geometry.single_chunk_pick().is_some() {
+                    counts[0] += 1;
+                } else if geometry.picks().is_some() {
+                    counts[1] += 1;
+                }
+            }
+        };
+        // The same lists `paint_inner` draws: commands follow the groups when both exist.
+        if self.indirect.active {
+            self.indirect.groups.iter().for_each(|g| add(&g.geometry));
+        }
+        for command in &self.commands {
+            if let StorageDraw::Packed { geometry, .. } = command {
+                add(geometry);
+            }
+        }
+        iletki_wgpu::profiling::count("scene.pick_paged_uniform_draws", counts[0]);
+        iletki_wgpu::profiling::count("scene.pick_paged_stream_draws", counts[1]);
     }
 
     /// Replays the retained picking draw list into `pass`, including hardware-instanced prototype
@@ -1703,11 +1828,14 @@ impl StorageDraws {
         repeated_pick: Option<&RepeatedPickPipelines<'_>>,
         direct: impl FnMut(&mut wgpu::RenderPass<'_>, usize),
     ) {
+        #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+        self.count_paged_picks();
         self.paint_inner(
             pass,
             storage_bg,
             pipelines,
             repeated_pick,
+            crate::gpu_cull::PagedRenderContext::default(),
             true,
             true,
             direct,
@@ -1732,7 +1860,16 @@ impl StorageDraws {
             repeated_slots: None,
             cull: None,
         };
-        self.paint_inner(pass, storage_bg, &pipelines, None, true, false, direct);
+        self.paint_inner(
+            pass,
+            storage_bg,
+            &pipelines,
+            None,
+            crate::gpu_cull::PagedRenderContext::default(),
+            true,
+            false,
+            direct,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1742,6 +1879,7 @@ impl StorageDraws {
         storage_bg: &wgpu::BindGroup,
         pipelines: &PaintPipelines<'_>,
         repeated_pick: Option<&RepeatedPickPipelines<'_>>,
+        paged_ctx: crate::gpu_cull::PagedRenderContext<'_>,
         position_only: bool,
         picking: bool,
         mut direct: impl FnMut(&mut wgpu::RenderPass<'_>, usize),
@@ -1793,34 +1931,113 @@ impl StorageDraws {
             }
             if !self.indirect.groups.is_empty() {
                 pass.set_bind_group(1, storage_bg, &[]);
-                let mut active_flat: Option<bool> = None;
+                let mut active_key: Option<(bool, bool, bool, u8)> = None;
                 for group in &self.indirect.groups {
-                    let use_flat =
-                        group.geometry.kind() == PageKind::IndexedFlat && pipelines.flat.is_some();
-                    if active_flat != Some(use_flat) {
-                        let Some(pipeline) = (if use_flat {
-                            pipelines.flat.or(pipelines.smooth)
+                    let is_single = group.geometry.is_single_chunk();
+                    let use_flat = group.geometry.kind() == PageKind::IndexedFlat
+                        && if is_single {
+                            pipelines.repeated_flat.is_some()
                         } else {
-                            pipelines.smooth
-                        }) else {
+                            pipelines.flat.is_some()
+                        };
+                    let mut use_uniform_color = false;
+                    let pick_mode: u8 = if picking && is_single {
+                        let Some(rep_pick) = repeated_pick else {
                             continue;
                         };
-                        pass.set_pipeline(pipeline);
-                        active_flat = Some(use_flat);
-                    }
-                    let slot_binding = if position_only {
-                        group.geometry.bind_position(pass);
-                        1
+                        if let Some(sc_pick) = group.geometry.single_chunk_pick() {
+                            let Some(pl) = rep_pick.inst else {
+                                continue;
+                            };
+                            if active_key != Some((false, true, false, 1)) {
+                                pass.set_pipeline(pl);
+                                active_key = Some((false, true, false, 1));
+                            }
+                            group.geometry.bind_position(pass);
+                            pass.set_vertex_buffer(1, sc_pick.slice(..));
+                            1
+                        } else if let Some(vert_picks) = group.geometry.picks() {
+                            let Some(pl) = rep_pick.vert else {
+                                continue;
+                            };
+                            if active_key != Some((false, true, false, 2)) {
+                                pass.set_pipeline(pl);
+                                active_key = Some((false, true, false, 2));
+                            }
+                            group.geometry.bind_position(pass);
+                            pass.set_vertex_buffer(1, group.geometry.slots().slice(..));
+                            pass.set_vertex_buffer(2, vert_picks.slice(..));
+                            2
+                        } else {
+                            continue;
+                        }
                     } else {
-                        group.geometry.bind_vertices(pass)
-                    };
-                    pass.set_vertex_buffer(slot_binding, group.geometry.slots().slice(..));
-                    if picking {
-                        let Some(picks) = group.geometry.picks() else {
-                            continue;
+                        let base_pl = if is_single {
+                            let Some(pl) = (if use_flat {
+                                pipelines.repeated_flat.or(pipelines.repeated_smooth)
+                            } else {
+                                pipelines.repeated_smooth
+                            }) else {
+                                continue;
+                            };
+                            pl
+                        } else {
+                            let Some(pl) = (if use_flat {
+                                pipelines.flat.or(pipelines.smooth)
+                            } else {
+                                pipelines.smooth
+                            }) else {
+                                continue;
+                            };
+                            pl
                         };
-                        pass.set_vertex_buffer(slot_binding + 1, picks.slice(..));
-                    }
+                        let uniform_pl = if !position_only
+                            && !picking
+                            && is_single
+                            && group.geometry.is_uniform_color()
+                        {
+                            paged_ctx
+                                .root
+                                .and_then(|r| r.uniform_color_variant(base_pl))
+                        } else {
+                            None
+                        };
+                        use_uniform_color = uniform_pl.is_some();
+                        let pipeline = uniform_pl.unwrap_or(base_pl);
+                        let key = (use_flat, is_single, use_uniform_color, 0);
+                        if active_key != Some(key) {
+                            pass.set_pipeline(pipeline);
+                            active_key = Some(key);
+                        }
+                        let slot_binding = if position_only {
+                            group.geometry.bind_position(pass);
+                            1
+                        } else if is_single && use_uniform_color {
+                            if !group.geometry.bind_vertices_uniform_color(pass) {
+                                continue;
+                            }
+                            3
+                        } else if is_single {
+                            let Some(binding) = group
+                                .geometry
+                                .bind_vertices_with_expanded(pass, paged_ctx.expanded)
+                            else {
+                                continue;
+                            };
+                            binding
+                        } else {
+                            group.geometry.bind_vertices(pass)
+                        };
+                        pass.set_vertex_buffer(slot_binding, group.geometry.slots().slice(..));
+                        if picking {
+                            let Some(picks) = group.geometry.picks() else {
+                                continue;
+                            };
+                            pass.set_vertex_buffer(slot_binding + 1, picks.slice(..));
+                        }
+                        0
+                    };
+                    let _ = (use_uniform_color, pick_mode);
                     if group.indexed {
                         if let (Some(indices), Some(buf)) =
                             (group.geometry.indices(), self.indirect.indexed_buf.as_ref())
@@ -1843,7 +2060,7 @@ impl StorageDraws {
         }
 
         let mut group_bound = false;
-        let mut bound_page: Option<(*const GeometryPage, bool)> = None;
+        let mut bound_page: Option<(*const GeometryPage, bool, bool, bool, u8)> = None;
 
         let base = *pipelines;
         let mut pipelines = base;
@@ -1869,45 +2086,103 @@ impl StorageDraws {
                         group_bound = true;
                     }
                     let is_repeated = instances.is_some();
-                    let page_key = (Arc::as_ptr(geometry), is_repeated);
-                    if bound_page != Some(page_key) {
-                        let is_flat = geometry.kind() == PageKind::IndexedFlat;
-                        let slots = if is_repeated {
-                            let pipeline = if is_flat {
-                                pipelines.repeated_flat.or(pipelines.repeated_smooth)
-                            } else {
-                                pipelines.repeated_smooth
-                            };
-                            let (Some(pipeline), Some(slots)) =
-                                (pipeline, geometry.repeated_chunk_ids())
-                            else {
-                                continue;
-                            };
-                            pass.set_pipeline(pipeline);
-                            slots
-                        } else {
-                            let Some(pipeline) = (if is_flat {
-                                pipelines.flat.or(pipelines.smooth)
-                            } else {
-                                pipelines.smooth
-                            }) else {
-                                continue;
-                            };
-                            pass.set_pipeline(pipeline);
-                            geometry.slots()
-                        };
-                        let slot_binding = if position_only {
-                            geometry.bind_position(pass);
+                    let is_single = geometry.is_single_chunk();
+                    let use_rep = is_repeated || is_single;
+                    let pick_mode: u8 = if picking && is_single {
+                        if geometry.single_chunk_pick().is_some() {
                             1
+                        } else if geometry.picks().is_some() {
+                            2
                         } else {
-                            geometry.bind_vertices(pass)
+                            continue;
+                        }
+                    } else {
+                        0
+                    };
+                    let is_flat = geometry.kind() == PageKind::IndexedFlat;
+                    let base_pl_opt = if picking && is_single {
+                        repeated_pick.and_then(|rp| if pick_mode == 1 { rp.inst } else { rp.vert })
+                    } else if use_rep {
+                        if is_flat {
+                            pipelines.repeated_flat.or(pipelines.repeated_smooth)
+                        } else {
+                            pipelines.repeated_smooth
+                        }
+                    } else if is_flat {
+                        pipelines.flat.or(pipelines.smooth)
+                    } else {
+                        pipelines.smooth
+                    };
+                    let Some(base_pl) = base_pl_opt else {
+                        continue;
+                    };
+                    let uniform_pl =
+                        if !position_only && !picking && is_single && geometry.is_uniform_color() {
+                            paged_ctx
+                                .root
+                                .and_then(|r| r.uniform_color_variant(base_pl))
+                        } else {
+                            None
                         };
-                        pass.set_vertex_buffer(slot_binding, slots.slice(..));
-                        if picking {
-                            let Some(picks) = geometry.picks() else {
-                                continue;
+                    let use_uniform_color = uniform_pl.is_some();
+                    let page_key = (
+                        Arc::as_ptr(geometry),
+                        is_repeated,
+                        is_single,
+                        use_uniform_color,
+                        pick_mode,
+                    );
+                    if bound_page != Some(page_key) {
+                        if picking && is_single {
+                            pass.set_pipeline(base_pl);
+                            geometry.bind_position(pass);
+                            if pick_mode == 1 {
+                                let Some(sc_pick) = geometry.single_chunk_pick() else {
+                                    continue;
+                                };
+                                pass.set_vertex_buffer(1, sc_pick.slice(..));
+                            } else {
+                                let Some(vert_picks) = geometry.picks() else {
+                                    continue;
+                                };
+                                pass.set_vertex_buffer(1, geometry.slots().slice(..));
+                                pass.set_vertex_buffer(2, vert_picks.slice(..));
+                            }
+                        } else {
+                            let slots = if is_repeated {
+                                let Some(s) = geometry.repeated_chunk_ids() else {
+                                    continue;
+                                };
+                                s
+                            } else {
+                                geometry.slots()
                             };
-                            pass.set_vertex_buffer(slot_binding + 1, picks.slice(..));
+                            pass.set_pipeline(uniform_pl.unwrap_or(base_pl));
+                            let slot_binding = if position_only {
+                                geometry.bind_position(pass);
+                                1
+                            } else if is_single && use_uniform_color {
+                                if !geometry.bind_vertices_uniform_color(pass) {
+                                    continue;
+                                }
+                                3
+                            } else if is_single {
+                                let Some(binding) =
+                                    geometry.bind_vertices_with_expanded(pass, paged_ctx.expanded)
+                                else {
+                                    continue;
+                                };
+                                binding
+                            } else {
+                                geometry.bind_vertices(pass)
+                            };
+                            pass.set_vertex_buffer(slot_binding, slots.slice(..));
+                            if picking {
+                                let Some(picks) = geometry.picks() else {
+                                    continue;
+                                };
+                                pass.set_vertex_buffer(slot_binding + 1, picks.slice(..));
+                            }
                         }
                         if let Some(indices) = geometry.indices() {
                             pass.set_index_buffer(indices.slice(..), geometry.index_format());

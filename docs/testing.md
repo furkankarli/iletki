@@ -19,10 +19,6 @@ in their own jobs on software adapters (`vulkan-slow`, `opengl-slow`, `dx12-larg
 `ILETKI_CI_SKIP_TESTS` (space separated test names) keeps them out of `cargo xtask ci` there.
 Locally they have also run on NVIDIA and RADV.
 
-On Metal, the section plane and cap comparisons fail: the single pass does not repeat its own
-selection preview at exact coplanar depth ties on the per-sample `discard` path (a few samples,
-never sample 0). The tests report this ("Off again differs from Off") and stay enabled.
-
 ```sh
 WGPU_BACKEND=dx12 ILETKI_EXPECT_BACKEND=dx12 \
   cargo test --locked -p iletki-3d --all-features --test depth_prepass

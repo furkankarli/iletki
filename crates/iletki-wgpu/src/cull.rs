@@ -30,6 +30,8 @@ pub const MIN_CLUSTER_TRIS: usize = 256;
 /// Sentinel cutoff disabling normal-cone backface culling for a cluster (`dot <= 1.0 < 2.0`).
 pub const CONE_DISABLED_CUTOFF: f32 = 2.0;
 
+/// Stack-cached normal buffer capacity for [`compute_cluster_info_by`] (supports up to 512-tri clusters).
+const MAX_CLUSTER_NORMAL_CACHE: usize = 512;
 /// Minimum `cos(half_angle)` for a cluster normal cone to be worth culling (~84.3 degrees).
 const MIN_CONE_COS: f64 = 0.1;
 /// Conservative angular & spatial margins absorbing `f32` rounding in GPU shaders.
@@ -630,8 +632,8 @@ pub fn compute_cluster_info_by<V>(
     let mut sum_n = Vec3::ZERO;
     let mut non_degenerate = 0usize;
     let (tris, _) = vertices.as_chunks::<3>();
-    let cache_normals = tris.len() <= CLUSTER_TRIS;
-    let mut cached_normals = [Vec3::ZERO; CLUSTER_TRIS];
+    let cache_normals = tris.len() <= MAX_CLUSTER_NORMAL_CACHE;
+    let mut cached_normals = [Vec3::ZERO; MAX_CLUSTER_NORMAL_CACHE];
 
     for [v0, v1, v2] in tris {
         let a = pos(v0);

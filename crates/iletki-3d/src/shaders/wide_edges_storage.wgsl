@@ -117,3 +117,25 @@ fn vs_wide_hidden_repeated_unclipped(
         false,
     );
 }
+
+@vertex
+fn vs_wide_line_page_unclipped(@builtin(vertex_index) vertex_index: u32) -> LineEdgeOut {
+    let start = wide_segment_start(vertex_index);
+    let st = load_storage_transform(wide_slots[start]);
+    if (!st.visible) {
+        return line_edge_offscreen();
+    }
+    return line_edge_vertex(vertex_index, start, st.placement);
+}
+
+@vertex
+fn vs_wide_line_repeated_unclipped(
+    @builtin(vertex_index) vertex_index: u32,
+    @location(3) slot: u32,
+) -> LineEdgeOut {
+    let st = load_storage_transform(slot);
+    if (!st.visible) {
+        return line_edge_offscreen();
+    }
+    return line_edge_vertex(vertex_index, wide_segment_start(vertex_index), st.placement);
+}
