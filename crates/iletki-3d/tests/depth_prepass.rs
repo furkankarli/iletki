@@ -1840,6 +1840,22 @@ fn large_chunks_render_the_same_indexed_and_unindexed() {
     assert_indexing_exact("large chunks, cpu bvh", BASE, &[], &|i| {
         pair(i, SectionCapConfig::default(), true)
     });
+    // Slices that keep an odd number of vertices, then slices that share none and stay unindexed.
+    assert_indexing_exact("large chunk, mixed slices", BASE, &[], &|indexed| {
+        let mut layer = Scene3DLayer::new(1);
+        layer.set_profile_indexed_geometry(indexed);
+        let mut mesh = large_box_chunk(1, 255);
+        let half = mesh.vertices.len() / 2;
+        for (i, v) in mesh.vertices.iter_mut().enumerate() {
+            if i >= half {
+                v.color = [(i % 251) as u8, (i / 251 % 251) as u8, 90, 255];
+            } else if i % 30_011 == 0 {
+                v.color = [250, 40, 40, 255];
+            }
+        }
+        layer.insert(mesh);
+        vec![Box::new(layer) as Box<dyn ViewportLayer<()>>]
+    });
     for (path, features) in [
         ("clip distances", BASE),
         ("sample discard", wgpu::Features::DEPTH32FLOAT_STENCIL8),
@@ -2069,9 +2085,14 @@ fn direct_chunks_with_one_pick_id_pick_like_their_streams() {
     let cut = [plane(Vec3::new(1.0, 0.35, 0.2), Vec3::new(0.2, 0.0, 0.0))];
     // One id with a sub id (indexed and unindexed), one id per row, and a chunk sections never
     // cut; the twin of each keeps its pick stream.
-    let make = |twin: bool| {
+    // `small` chunks more make the scene pick through its bounding volume hierarchy.
+    let scene = |twin: bool, small: u32, batched: bool| {
         let twin = (false, twin);
         let mut layer = Scene3DLayer::new(1);
+        #[cfg(feature = "profiling")]
+        layer.set_profile_batch_picking(batched);
+        #[cfg(not(feature = "profiling"))]
+        let _ = batched;
         let chunks = [
             direct_grid(
                 16_384,
@@ -2110,10 +2131,82 @@ fn direct_chunks_with_one_pick_id_pick_like_their_streams() {
             mesh.origin = ORIGIN + Vec3::new(0.0, 0.0, -0.3 * k as f64);
             layer.insert_with_options(mesh, options);
         }
+        for i in 0..small {
+            let (x, y) = (f64::from(i % 32) * 0.1, f64::from(i / 32) * 0.1);
+            let mut mesh = Mesh3D::at_origin(ORIGIN + Vec3::new(x - 1.6, y - 1.6, -2.0));
+            mesh.push_box(
+                Vec3::ZERO,
+                Vec3::new(0.08, 0.08, 0.08),
+                [120, 120, 130, 255],
+                PickId::new(1, 2_000 + i, 0),
+                true,
+            );
+            layer.insert(mesh);
+        }
         vec![Box::new(layer) as Box<dyn ViewportLayer<()>>]
     };
+    let make = |twin: bool| scene(twin, 0, true);
     assert_same_frames("one pick id", Optimized::PickId, &[], &make);
     assert_same_frames("one pick id, section", Optimized::PickId, &cut, &make);
+    let many = |twin: bool| scene(twin, 600, true);
+    assert_same_frames("one pick id, many chunks", Optimized::PickId, &[], &many);
+    assert_same_frames(
+        "one pick id, many chunks, section",
+        Optimized::PickId,
+        &cut,
+        &many,
+    );
+    // Every chunk picked with its own draw, as on devices without batched picking.
+    let direct = |twin: bool| scene(twin, 0, false);
+    assert_same_frames("one pick id, direct", Optimized::PickId, &[], &direct);
+}
+
+/// A large chunk and a packed one share a face: the later one shows, whether the GPU or the CPU
+/// culls them and whichever is nearer.
+#[test]
+fn coplanar_large_and_packed_chunks_keep_their_order() {
+    let white = [235, 235, 235, 255];
+    let render = |gpu_cull: bool| {
+        let extra = if gpu_cull {
+            wgpu::Features::MULTI_DRAW_INDIRECT_COUNT
+        } else {
+            wgpu::Features::empty()
+        };
+        let (adapter, device, queue) = device_with(BASE | extra)?;
+        let mut layer = Scene3DLayer::new(1);
+        for i in 0..3u32 {
+            let mut small = Mesh3D::at_origin(ORIGIN);
+            quad(&mut small, 1.0, 1.5, white, PickId::new(1, 10 + i, 0));
+            layer.insert(small);
+            let color = [200, 40 + 60 * i as u8, 40, 255];
+            let pick = PickId::new(1, 20 + i, 0);
+            let (mut large, options) = direct_grid(8_192, pick, 0, color, (false, false), true);
+            large.origin = ORIGIN;
+            quad(&mut large, 1.0, 1.2, color, pick);
+            layer.insert_with_options(large, options);
+        }
+        let mut frames = Vec::new();
+        for setup in SETUPS {
+            let mut layers: [&mut dyn ViewportLayer<()>; 1] = [&mut layer];
+            let (captured, _, _) = capture(
+                &adapter,
+                &device,
+                &queue,
+                setup,
+                DepthPrepass::Off,
+                &[],
+                &mut layers,
+            );
+            frames.extend(captured.into_iter().map(|f| f.color));
+        }
+        Some(frames)
+    };
+    let (Some(gpu), Some(cpu)) = (render(true), render(false)) else {
+        return;
+    };
+    for (pose, (a, b)) in gpu.iter().zip(&cpu).enumerate() {
+        assert!(a == b, "frame {pose}: {}", differences(a, b));
+    }
 }
 
 /// Scene variants that draw single-colour chunks with the uniform-colour pipelines, and ones

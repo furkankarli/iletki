@@ -2278,7 +2278,8 @@ impl GpuCullScene {
     }
 
     /// Replays Phase 1 indirect draws for `OpaqueFace` buckets front-to-back by bucket distance
-    /// (with draws inside each bucket pre-ordered front-to-back across depth bands).
+    /// (with draws inside each bucket pre-ordered front-to-back across depth bands), then the
+    /// pages of large chunks in submission order.
     pub(crate) fn paint_phase1(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
@@ -3384,6 +3385,9 @@ fn align_ordered_items(items: &mut Vec<ChunkCullItem>) -> Option<bool> {
     Some(true)
 }
 
+/// Orders the opaque buckets front to back. The pages of large chunks follow in submission order:
+/// surfaces of different chunks can meet at exactly the same depth, where the last draw shows, and
+/// chunks drawn on their own come in that place and order too.
 fn sort_opaque_order(
     order: &mut Vec<usize>,
     scratch: &mut Vec<(f64, f64, usize)>,
@@ -3394,6 +3398,7 @@ fn sort_opaque_order(
     for &idx in order.iter() {
         let (near_d2, center_d2) = buckets
             .get(idx)
+            .filter(|bk| !bk.page.is_single_chunk())
             .map_or((f64::INFINITY, f64::INFINITY), |bk| {
                 bucket_distance_key(bk.world_bounds, cam_pos)
             });

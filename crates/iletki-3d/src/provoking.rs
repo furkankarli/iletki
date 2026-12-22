@@ -821,7 +821,7 @@ pub(crate) fn local_exact_index(
             (
                 k * LOCAL_SEGMENT_VERTICES,
                 chunk,
-                Vec::with_capacity(LOCAL_SEGMENT_VERTICES),
+                Vec::with_capacity(LOCAL_SEGMENT_VERTICES.min(vertices.len())),
             )
         })
         .collect();
@@ -870,13 +870,28 @@ pub(crate) fn local_exact_index(
     Some(LocalIndex { indices, sources })
 }
 
+/// [`local_exact_index`] for a run of at most `u16::MAX` vertices: one index per vertex and the
+/// position of each kept record.
+pub(crate) fn local_exact_index_u16(
+    vertices: &[Vertex3D],
+    picks: Option<&[[u32; 2]]>,
+) -> Option<(Vec<u16>, Vec<u16>)> {
+    if vertices.len() > usize::from(u16::MAX) {
+        return None;
+    }
+    let LocalIndex { indices, sources } = local_exact_index(vertices, picks, 1)?;
+    // Both hold positions below `vertices.len()`.
+    let narrow = |items: Vec<u32>| items.into_iter().map(|i| i as u16).collect();
+    Some((narrow(indices), narrow(sources)))
+}
+
 /// Runs `f` on every item and returns whether every call returned `true`, stopping at the
 /// first `false` within a thread. With the `threaded` feature and `workers > 1`, thread `t` takes
 /// items `t`, `t + workers`, ...
-fn all_in_parallel<T: Send>(
+pub(crate) fn all_in_parallel<T: Send>(
     items: &mut [T],
     workers: usize,
-    f: impl Fn(&mut T) -> bool + Sync,
+    f: impl Fn(&mut T) -> bool + iletki_wgpu::wgpu::WasmNotSync,
 ) -> bool {
     #[cfg(all(feature = "threaded", not(target_arch = "wasm32")))]
     if workers > 1 && items.len() > 1 {

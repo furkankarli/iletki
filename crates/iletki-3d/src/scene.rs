@@ -7446,7 +7446,6 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                                     use_indexed,
                                     max_buffer_size,
                                     wgpu::BufferUsages::empty(),
-                                    &mut self.dedup_scratch,
                                 )
                             })
                             .flatten();
@@ -7472,11 +7471,8 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                             }
                             chunk.face_ranges = None;
                             chunk.pick_buf = None;
-                            chunk.uniform_pick = None;
+                            chunk.uniform_pick = paged.uniform_pick;
                             chunk.vertex_buf = Some(VertexRange::Paged(Box::new(paged)));
-                            if self.dedup_scratch.indices.capacity() > MAX_DEDUP_VERTICES {
-                                self.dedup_scratch.release_outputs();
-                            }
                         } else if let Some(is_flat) = done.indexed_mode {
                             let idx_verts = done.dedup_verts.as_slice();
                             let idx_indices = done.dedup_indices.as_slice();
@@ -7854,7 +7850,6 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                                 use_indexed,
                                 max_buffer_size,
                                 wgpu::BufferUsages::empty(),
-                                &mut self.dedup_scratch,
                             )
                         })
                         .flatten();
@@ -7887,16 +7882,10 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                         }
                         chunk.face_ranges = None;
                         chunk.pick_buf = None;
-                        chunk.uniform_pick = None;
+                        chunk.uniform_pick = paged.uniform_pick;
                         chunk.has_picks = single_picks.is_some();
                         chunk.vertex_buf = Some(VertexRange::Paged(Box::new(paged)));
-                        if self.dedup_scratch.indices.capacity() > MAX_DEDUP_VERTICES {
-                            self.dedup_scratch.release_outputs();
-                        }
                     } else {
-                        if use_paged && self.dedup_scratch.indices.capacity() > MAX_DEDUP_VERTICES {
-                            self.dedup_scratch.release_outputs();
-                        }
                         let clusters = if pack_geometry
                             && !chunk.clip_exempt
                             && !chunk.has_translucent
@@ -9725,59 +9714,16 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                     } else if let VertexRange::Paged(paged) = geometry
                         && (!pick_inside || !sec_inside)
                     {
-                        let pick_ref = pick_volume.as_ref().filter(|_| !pick_inside);
-                        let sec_ref = section_volume
-                            .as_ref()
-                            .filter(|_| !sec_inside && !chunk.clip_exempt);
-                        if pick_ref.is_some() || sec_ref.is_some() {
-                            let offset =
-                                offset_rel.unwrap_or_else(|| (chunk.origin - cam_pos).to_f32());
-                            for slice in &paged.slices {
-                                let slice_bounds = chunk.place_local_bounds(slice.local_bounds);
-                                let slice_vis = pick_ref.map_or_else(
-                                    || sec_ref.is_none_or(|s| !s.excludes(slice_bounds, offset)),
-                                    |v| v.intersects(slice_bounds, offset, sec_ref),
-                                );
-                                if !slice_vis {
-                                    continue;
-                                }
-                                let mut run: Option<std::ops::Range<u32>> = None;
-                                for c in &slice.clusters {
-                                    if c.count == 0 {
-                                        continue;
-                                    }
-                                    let b = chunk.place_local_bounds(c.bounds);
-                                    let vis = pick_ref.map_or_else(
-                                        || sec_ref.is_none_or(|s| !s.excludes(b, offset)),
-                                        |v| v.intersects(b, offset, sec_ref),
-                                    );
-                                    if vis {
-                                        let start = slice.elements.start.saturating_add(c.start);
-                                        let end = start.saturating_add(c.count);
-                                        if let Some(r) = run.as_mut()
-                                            && r.end == start
-                                        {
-                                            r.end = end;
-                                        } else if let Some(prev) = run.replace(start..end) {
-                                            view.storage_faces.push_paged_slice_subrange(
-                                                &slice.page,
-                                                slice.base_vertex,
-                                                prev,
-                                            );
-                                        }
-                                    }
-                                }
-                                if let Some(r) = run {
-                                    view.storage_faces.push_paged_slice_subrange(
-                                        &slice.page,
-                                        slice.base_vertex,
-                                        r,
-                                    );
-                                }
-                            }
-                        } else {
-                            view.storage_faces.push(geometry, 0);
-                        }
+                        push_paged_pick(
+                            &mut view.storage_faces,
+                            paged,
+                            chunk,
+                            offset_rel.unwrap_or_else(|| (chunk.origin - cam_pos).to_f32()),
+                            pick_volume.as_ref().filter(|_| !pick_inside),
+                            section_volume
+                                .as_ref()
+                                .filter(|_| !sec_inside && !chunk.clip_exempt),
+                        );
                     } else if let Some(ranges) = &chunk.face_ranges
                         && (!pick_inside || !sec_inside)
                     {
@@ -9978,6 +9924,17 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                                 geometry,
                                 chunk_idx,
                                 chunk.instance_pick().map(PickId::to_rg32u),
+                            );
+                        } else if let Some(VertexRange::Paged(paged)) = &chunk.vertex_buf {
+                            push_paged_pick(
+                                &mut view.storage_faces,
+                                paged,
+                                chunk,
+                                offset_rel.unwrap_or_else(|| (chunk.origin - cam_pos).to_f32()),
+                                pick_volume.as_ref().filter(|_| !pick_inside),
+                                section_volume
+                                    .as_ref()
+                                    .filter(|_| !sec_inside && !chunk.clip_exempt),
                             );
                         } else {
                             let offset =
@@ -11725,6 +11682,46 @@ impl Scene3DLayer {
                 }
             }
             _ => {}
+        }
+    }
+}
+
+/// Adds the clusters of a paged chunk that `pick` and `section` may contain to a pick draw list.
+/// `None` contains every cluster.
+fn push_paged_pick(
+    draws: &mut StorageDraws,
+    paged: &face_batch::PagedGeometry,
+    chunk: &ChunkEntry,
+    offset: [f32; 3],
+    pick: Option<&PickVolume>,
+    section: Option<&SectionVolume>,
+) {
+    let visible = |bounds: Bounds3| {
+        let bounds = chunk.place_local_bounds(bounds);
+        pick.map_or_else(
+            || section.is_none_or(|s| !s.excludes(bounds, offset)),
+            |v| v.intersects(bounds, offset, section),
+        )
+    };
+    let all = pick.is_none() && section.is_none();
+    for slice in &paged.slices {
+        if all {
+            draws.push_paged_slice_subrange(&slice.page, slice.base_vertex, slice.elements.clone());
+            continue;
+        }
+        if !visible(slice.local_bounds) {
+            continue;
+        }
+        // Adjacent ranges are merged by the list.
+        for c in &slice.clusters {
+            if c.count != 0 && visible(c.bounds) {
+                let start = slice.elements.start.saturating_add(c.start);
+                draws.push_paged_slice_subrange(
+                    &slice.page,
+                    slice.base_vertex,
+                    start..start.saturating_add(c.count),
+                );
+            }
         }
     }
 }
