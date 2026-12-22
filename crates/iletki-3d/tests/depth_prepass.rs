@@ -1145,6 +1145,21 @@ fn quad(m: &mut Mesh3D, z: f64, half: f64, color: [u8; 4], pick: PickId) {
     m.push_triangle(v(-half, -half), v(half, half), v(-half, half), color, pick);
 }
 
+/// Shows every chunk in one plain colour: the draw order decides each pixel, and lighting adds no
+/// rounding that depends on which other triangles a software rasterizer draws.
+fn plain_lighting() -> iletki_3d::SceneLighting {
+    let mut lighting = iletki_3d::SceneLighting::default();
+    lighting.key_intensity = 0.0;
+    lighting.fill_intensity = 0.0;
+    lighting.headlight_intensity = 0.0;
+    lighting.specular_intensity = 0.0;
+    lighting.sky_color = [1.0; 3];
+    lighting.sky_intensity = 1.0;
+    lighting.ground_color = [1.0; 3];
+    lighting.ground_intensity = 1.0;
+    lighting
+}
+
 /// Boxes, coplanar quads and coincident boxes in several chunks: many exact depth ties.
 fn tie_layer(id: u16, shift: f64, edges: bool) -> Scene3DLayer {
     let mut layer = Scene3DLayer::new(id);
@@ -2239,18 +2254,7 @@ fn coplanar_chunks_keep_their_order_while_the_camera_moves() {
         let (adapter, device, queue) = device_with(BASE | extra)?;
         let culls = gpu_cull && device.features().contains(extra);
         let mut layer = Scene3DLayer::new(1);
-        // One plain colour per chunk: the order decides every pixel, and lighting adds no rounding
-        // that depends on which other triangles a software rasterizer draws.
-        let mut lighting = iletki_3d::SceneLighting::default();
-        lighting.key_intensity = 0.0;
-        lighting.fill_intensity = 0.0;
-        lighting.headlight_intensity = 0.0;
-        lighting.specular_intensity = 0.0;
-        lighting.sky_color = [1.0; 3];
-        lighting.sky_intensity = 1.0;
-        lighting.ground_color = [1.0; 3];
-        lighting.ground_intensity = 1.0;
-        layer.set_lighting(lighting);
+        layer.set_lighting(plain_lighting());
         let mut plate = Mesh3D::at_origin(Vec3::ZERO);
         quad(
             &mut plate,
@@ -2358,6 +2362,7 @@ fn revealed_chunks_stay_under_later_coplanar_ones() {
         let (adapter, device, queue) = device_with(BASE | extra)?;
         let culls = gpu_cull && device.features().contains(extra);
         let mut layer = Scene3DLayer::new(1);
+        layer.set_lighting(plain_lighting());
         let mut small = Mesh3D::at_origin(ORIGIN);
         quad(
             &mut small,
