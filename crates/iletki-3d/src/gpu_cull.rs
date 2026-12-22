@@ -848,9 +848,11 @@ fn cull_phase2_edge_scatter(
         }
     }
 
-    let wide_edge_indexed = u.edge_vertex_scale > 1u && (item.flags & FLAG_EDGE_INDEXED) == 0u;
+    // Pulled edges: `edge_vertex_scale` indices per edge vertex (1: lines, 3: quads).
+    let wide_edge_indexed = u.edge_vertex_scale > 0u && (item.flags & FLAG_EDGE_INDEXED) == 0u;
     if (wide_edge_indexed) {
-        let edge_idx_count = (item.edge_count >> 1u) * 6u;
+        let segment_indices = 2u * u.edge_vertex_scale;
+        let edge_idx_count = (item.edge_count >> 1u) * segment_indices;
         if ((item.flags & FLAG_EDGE_REPEATED) != 0u) {
             emit_repeated_at_slot(
                 edge_slot,
@@ -867,7 +869,7 @@ fn cull_phase2_edge_scatter(
             emit_draw_at_slot(
                 edge_slot,
                 u.wide_edge_indexed_base + item.hidden_edge_base,
-                (item.edge_first >> 1u) * 6u,
+                (item.edge_first >> 1u) * segment_indices,
                 edge_idx_count,
                 0,
                 true,
@@ -990,7 +992,7 @@ fn cull_phase2(
             face_emit = has_faces && face_vis && (state & CULL_VIS_DRAWN_P1) == 0u;
             if (has_edges && edge_vis) {
                 let wide_edge_indexed =
-                    u.edge_vertex_scale > 1u && (item.flags & FLAG_EDGE_INDEXED) == 0u;
+                    u.edge_vertex_scale > 0u && (item.flags & FLAG_EDGE_INDEXED) == 0u;
                 if (wide_edge_indexed) {
                     edge_emit = (item.edge_count >> 1u) != 0u;
                 } else {

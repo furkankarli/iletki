@@ -20,6 +20,12 @@
 
 ### Rendering
 
+- Fix 1 px `Scene3DLayer` edges that showed through surfaces in front of them with MSAA on some
+  GPUs (seen on a Radeon 680M with RADV). A segment seen almost end-on, shorter than a pixel, now
+  takes the depth of its nearer end, where the GPU could extrapolate its depth past that end. This
+  also draws such edges in dense, distant views where they were partly missing. It applies where
+  edges can be read from storage buffers, in views without clip planes; without MSAA nothing
+  changes.
 - Index `Scene3DLayer` chunks above 524,288 vertices, which were drawn unindexed. Only vertex
   records that are identical bit for bit are merged, so the image, depth, selection preview and
   picks do not change. The vertices are compacted in place and indexed on worker threads with

@@ -42,3 +42,8 @@ fn vs_wide_hidden_direct_unclipped(@builtin(vertex_index) vertex_index: u32) -> 
         false,
     );
 }
+
+@vertex
+fn vs_wide_line_direct_unclipped(@builtin(vertex_index) vertex_index: u32) -> LineEdgeOut {
+    return line_edge_vertex(vertex_index, wide_segment_start(vertex_index), object);
+}

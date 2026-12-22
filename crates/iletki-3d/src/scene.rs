@@ -2707,12 +2707,20 @@ impl Scene3DLayer {
             )
     }
 
-    /// Whether some edges draw as quads this frame (wide edges, or hidden edges): an
-    /// [`EdgeStyle`] that needs them on a device and path that can pull edge vertices from
-    /// storage buffers.
+    /// Whether a view with these settings draws its edges as pulled 1 px lines
+    /// ([`crate::wide_edges::WideEdgePipelines::lines`]) where [`Self::wide_edges_active`]. Only
+    /// multisampled lines need it: without MSAA a line covers no sample outside its segment.
+    fn wants_line_edges(&self, has_clip_planes: bool, msaa_samples: u32) -> bool {
+        !self.edge_style.is_wide()
+            && self.edge_style.hidden.is_none()
+            && !has_clip_planes
+            && msaa_samples > 1
+    }
+
+    /// Whether edges can pull their vertices from storage buffers this frame, on this device and
+    /// path: as quads (wide or hidden edges) or as 1 px lines ([`Self::wants_line_edges`]).
     fn wide_edges_active(&self) -> bool {
-        (self.edge_style.is_wide() || self.edge_style.hidden.is_some())
-            && self.draws_edges()
+        self.draws_edges()
             && !self.uses_style_pipelines()
             && self
                 .pipelines
@@ -2736,7 +2744,50 @@ impl Scene3DLayer {
         self.edge_style.is_wide() && self.wide_edges_ready()
     }
 
-    /// Whether this frame's quad edges are prepared for the current geometry.
+    /// The pipelines of pulled 1 px lines, when the view being prepared draws its edges so.
+    fn prepared_line_edges<W>(
+        &self,
+        ctx: &PrepareCtx<'_, W>,
+    ) -> Option<crate::wide_edges::PipelineKey> {
+        let wanted = self.wants_line_edges(!ctx.camera.clip_planes().is_empty(), ctx.msaa_samples);
+        (wanted && self.wide_edges_ready())
+            .then(|| self.wide_edges.as_ref()?.pipeline_key())
+            .flatten()
+    }
+
+    /// How `view` draws its visible edges when they pull their vertices (wide quads or 1 px
+    /// lines); `None` when it draws them from vertex buffers.
+    fn pulled_visible_edges(
+        &self,
+        view: &ViewObjects,
+        use_select: bool,
+    ) -> Option<(
+        &WideEdges,
+        &crate::wide_edges::WideEdgeTargets,
+        crate::wide_edges::EdgePattern<'_>,
+    )> {
+        let wide = self.wide_edges.as_ref()?;
+        if let Some(key) = view.line_edges {
+            if self.wide_edges_rev != Some(self.geometry_revision) {
+                return None;
+            }
+            let (plain, select) = &wide.pipelines_for(key)?.lines;
+            let targets = if use_select { select } else { plain };
+            return Some((wide, targets, wide.line_pattern()?));
+        }
+        if !self.wide_visible_ready() {
+            return None;
+        }
+        let pipelines = wide.pipelines()?;
+        let targets = if use_select {
+            &pipelines.select
+        } else {
+            &pipelines.plain
+        };
+        Some((wide, targets, wide.quad_pattern()))
+    }
+
+    /// Whether this frame's pulled edges are prepared for the current geometry.
     fn wide_edges_ready(&self) -> bool {
         self.wide_edges_active()
             && self.wide_edges_rev == Some(self.geometry_revision)
@@ -2753,7 +2804,11 @@ impl Scene3DLayer {
                 view.hidden_edges = None;
             }
         }
-        if !self.wide_edges_active() {
+        let has_clips = !ctx.camera.clip_planes().is_empty();
+        let has_edges = self.has_direct_edges || self.has_packed_edges || self.has_repeated_edges;
+        let need_lines = has_edges && self.wants_line_edges(has_clips, ctx.msaa_samples);
+        let need_quads = self.edge_style.is_wide() || self.edge_style.hidden.is_some();
+        if !self.wide_edges_active() || !(need_lines || need_quads) {
             return;
         }
         let Some(p) = self.pipelines.as_ref() else {
@@ -2812,6 +2867,9 @@ impl Scene3DLayer {
             wide.ensure_pattern_segments(ctx.device, max_segments);
             self.wide_edges_rev = Some(self.geometry_revision);
         }
+        if need_lines {
+            wide.ensure_line_pattern(ctx.device);
+        }
         wide.write_params(ctx.queue, &self.edge_style);
         let hidden_dashed = self
             .edge_style
@@ -2821,8 +2879,9 @@ impl Scene3DLayer {
             .is_some();
         let demand = crate::wide_edges::WideEdgeDemand {
             select: ctx.selection_id_attachment() && !defer_edges,
-            has_clips: !ctx.camera.clip_planes().is_empty(),
+            has_clips,
             need_visible: self.edge_style.is_wide(),
+            need_lines,
             need_hidden: self.edge_style.hidden.is_some(),
             hidden_mask: self.draw_order != DrawOrder::Over,
             hard_visible: !self.edge_style.antialiased,
@@ -2857,27 +2916,26 @@ impl Scene3DLayer {
         hidden: bool,
         hidden_mask: bool,
     ) -> bool {
-        if !self.wide_edges_ready() {
-            return false;
-        }
-        let Some(wide) = self.wide_edges.as_ref() else {
-            return false;
-        };
-        let Some(pipelines) = wide.pipelines() else {
-            return false;
-        };
-        let targets = if hidden {
-            if hidden_mask {
-                &pipelines.hidden_mask
-            } else if use_select {
-                &pipelines.hidden.1
-            } else {
-                &pipelines.hidden.0
-            }
-        } else if use_select {
-            &pipelines.select
+        let edges = if hidden {
+            self.wide_edges
+                .as_ref()
+                .filter(|_| self.wide_edges_ready())
+                .and_then(|wide| {
+                    let pipelines = wide.pipelines()?;
+                    let targets = if hidden_mask {
+                        &pipelines.hidden_mask
+                    } else if use_select {
+                        &pipelines.hidden.1
+                    } else {
+                        &pipelines.hidden.0
+                    };
+                    Some((wide, targets, wide.quad_pattern()))
+                })
         } else {
-            &pipelines.plain
+            self.pulled_visible_edges(view, use_select)
+        };
+        let Some((wide, targets, pattern)) = edges else {
+            return false;
         };
         let storage_bg = view
             .storage_binding
@@ -2920,8 +2978,8 @@ impl Scene3DLayer {
             pass.set_bind_group(2, group, &[]);
             let segs = chunk.edge_count / 2;
             if segs > 0 {
-                pass.set_index_buffer(wide.index_buffer().slice(..), wgpu::IndexFormat::Uint32);
-                crate::wide_edges::draw_indexed_quads(pass, 0, segs, wide.pattern_segments(), 0..1);
+                pass.set_index_buffer(pattern.indices.slice(..), wgpu::IndexFormat::Uint32);
+                crate::wide_edges::draw_edge_pattern(pass, 0, segs, pattern, 0..1);
             }
         };
         let label = if hidden {
@@ -2950,7 +3008,7 @@ impl Scene3DLayer {
                 view.storage_edges.paint_wide_edges(
                     pass,
                     storage_bg,
-                    (wide.index_buffer(), wide.pattern_segments()),
+                    pattern,
                     page_pl,
                     rep_pl,
                     |page| wide.page_group(page),
@@ -3033,7 +3091,7 @@ impl Scene3DLayer {
                     pass,
                     gpu_view,
                     plain_bg,
-                    w.index_buffer(),
+                    w.quad_pattern().indices,
                     (page, repeated),
                     |pg| w.page_group(pg),
                 );
@@ -3076,11 +3134,7 @@ impl Scene3DLayer {
                     .and_then(StorageViewBinding::bind_group),
             )
         {
-            if self.wide_visible_ready()
-                && let Some(w) = self.wide_edges.as_ref()
-                && let Some(pl) = w.pipelines()
-            {
-                let targets = &pl.plain;
+            if let Some((w, targets, pattern)) = self.pulled_visible_edges(view, false) {
                 let page_pl = if has_clip_planes {
                     targets.page.as_ref()
                 } else {
@@ -3100,7 +3154,7 @@ impl Scene3DLayer {
                             pass,
                             gpu_view,
                             plain_bg,
-                            w.index_buffer(),
+                            pattern.indices,
                             (page_pl, rep_pl),
                             |pg| w.page_group(pg),
                         );
@@ -3131,9 +3185,7 @@ impl Scene3DLayer {
             return;
         }
         // 2. CPU-culled / retained path.
-        if self.wide_visible_ready()
-            && self.paint_wide_edges(pass, view, p, false, has_clip_planes, false)
-        {
+        if self.paint_wide_edges(pass, view, p, false, has_clip_planes, false) {
             return;
         }
         self.paint_thin_visible_edges(pass, view, p, has_clip_planes, aa);
@@ -8198,7 +8250,8 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
         let uses_style = self.uses_style_pipelines();
         let is_xray = self.is_xray_active();
         let draws_edges = self.draws_edges();
-        let wide_visible_ready = self.wide_visible_ready();
+        let wide_visible_ready =
+            self.wide_visible_ready() || self.prepared_line_edges(ctx).is_some();
         let defer_edges_post_opaque = self.defer_edges_to_post_opaque();
         // The depth prepass covers opaque faces without custom materials or styles. Clipped faces
         // run the same clip test (`discard` or clip distances) in both passes, since both passes
@@ -8622,10 +8675,16 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
         let draws_edges = self.draws_edges();
         let hidden_edges = self.hidden_edges_active();
         // Wide edges and deferred hidden+visible edges draw outside the face render bundle.
-        let bundle_edges =
-            draws_edges && !self.wide_visible_ready() && !self.defer_edges_to_post_opaque();
-        let edge_vertex_scale = if self.wide_visible_ready() {
+        let line_edges = self.prepared_line_edges(ctx);
+        let wide_edges = self.wide_visible_ready();
+        let bundle_edges = draws_edges
+            && !wide_edges
+            && line_edges.is_none()
+            && !self.defer_edges_to_post_opaque();
+        let edge_vertex_scale = if wide_edges {
             crate::wide_edges::VERTEX_SCALE
+        } else if line_edges.is_some() {
+            crate::wide_edges::LINE_VERTEX_SCALE
         } else {
             0
         };
@@ -8636,6 +8695,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
         let Some(view) = self.views.get_mut(index) else {
             return pending;
         };
+        view.line_edges = line_edges;
         if picking.is_none() {
             let update = {
                 #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
@@ -10683,13 +10743,8 @@ impl Scene3DLayer {
             return;
         }
         let wide = self
-            .wide_edges
-            .as_ref()
-            .filter(|_| self.wide_visible_ready())
-            .and_then(|w| {
-                let targets = w
-                    .pipelines()
-                    .map(|p| if use_select { &p.select } else { &p.plain })?;
+            .pulled_visible_edges(view, use_select)
+            .and_then(|(w, targets, pattern)| {
                 let plain_bg = view
                     .storage_binding
                     .as_ref()
@@ -10707,9 +10762,14 @@ impl Scene3DLayer {
                         .as_ref()
                         .or(targets.repeated.as_ref())
                 };
-                (page_pl.is_some() || rep_pl.is_some()).then_some((w, (page_pl, rep_pl), plain_bg))
+                (page_pl.is_some() || rep_pl.is_some()).then_some((
+                    w,
+                    pattern,
+                    (page_pl, rep_pl),
+                    plain_bg,
+                ))
             });
-        if let Some((w, (page, repeated), plain_bg)) = wide {
+        if let Some((w, pattern, (page, repeated), plain_bg)) = wide {
             gpu_scene.paint_phase2(
                 pass,
                 gpu_view,
@@ -10726,7 +10786,7 @@ impl Scene3DLayer {
                     pass,
                     gpu_view,
                     plain_bg,
-                    w.index_buffer(),
+                    pattern.indices,
                     (page, repeated),
                     |pg| w.page_group(pg),
                 );
@@ -11205,7 +11265,7 @@ impl Scene3DLayer {
                     && bundle_key.backface_cull == all_closed_cull
                     && bundle_key.draws_edges
                         == (draws_edges
-                            && !self.wide_visible_ready()
+                            && self.pulled_visible_edges(view, use_select).is_none()
                             && !self.defer_edges_to_post_opaque())
                     && bundle_key.oit_active == skip_translucent_opaque
                 {
@@ -11215,21 +11275,12 @@ impl Scene3DLayer {
                     if !self.defer_edges_to_post_opaque()
                         && draws_edges
                         && view.has_edges
-                        && self.wide_edges_ready()
+                        && (self.wide_edges_ready() || view.line_edges.is_some())
                     {
                         if let Some(globals_bg) = self.view_globals_bg(view) {
                             pass.set_bind_group(3, globals_bg, &[]);
                         }
-                        if self.wide_visible_ready() {
-                            self.paint_wide_edges(
-                                pass,
-                                view,
-                                p,
-                                use_select,
-                                has_clip_planes,
-                                false,
-                            );
-                        }
+                        self.paint_wide_edges(pass, view, p, use_select, has_clip_planes, false);
                         if self.hidden_edges_active() {
                             self.paint_wide_edges(pass, view, p, use_select, has_clip_planes, true);
                         }
@@ -11299,7 +11350,6 @@ impl Scene3DLayer {
                         continue;
                     }
                     if edges
-                        && self.wide_visible_ready()
                         && self.paint_wide_edges(pass, view, p, use_select, has_clip_planes, false)
                     {
                         continue;

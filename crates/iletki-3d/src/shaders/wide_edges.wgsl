@@ -47,6 +47,12 @@ fn wide_unpack_position(v: vec4<u32>) -> vec3<f32> {
     return vec3<f32>(bitcast<f32>(v.x), bitcast<f32>(v.y), bitcast<f32>(v.z));
 }
 
+// 1 px edges are hardware lines whose vertices are pulled like the quads' (`line_edge_vertex`).
+struct LineEdgeOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) color: vec4<f32>,
+};
+
 // The first line-list vertex of the segment `vertex_index` belongs to (4 unique vertices/segment).
 fn wide_segment_start(vertex_index: u32) -> u32 {
     return (vertex_index >> 2u) << 1u;
@@ -387,4 +393,42 @@ fn fs_wide_hidden_mask(in: WideHiddenOut) -> @location(0) vec4<f32> {
 fn fs_wide_hidden_mask_solid(in: WideHiddenOut) -> @location(0) vec4<f32> {
     let subpixel = min(max(wide_params.hidden_width_px * iletki_camera.dpi_scale, 0.0), 1.0);
     return vec4<f32>(subpixel, 0.0, 0.0, 1.0);
+}
+
+fn line_edge_offscreen() -> LineEdgeOut {
+    return LineEdgeOut(vec4<f32>(2.0, 2.0, 2.0, 1.0), vec4<f32>(0.0));
+}
+
+// One end of a 1 px hardware line: the pattern uses quad corners 0 (start) and 1 (end).
+//
+// A segment seen almost end-on spans less than a pixel but a large depth range. The samples its
+// line covers can lie outside the segment, and some GPUs extrapolate the depth there, far enough
+// to show the edge through surfaces in front of it. Such a segment takes the depth of its nearer
+// end instead, so it has no slope to extrapolate.
+fn line_edge_vertex(vertex_index: u32, start: u32, placement: ObjectUniforms) -> LineEdgeOut {
+    let end = vertex_index & 1u;
+    let vertex = wide_edge_verts[start + end];
+    let e = edge_vertex_with_object(
+        EdgeVertIn(wide_unpack_position(vertex), unpack4x8unorm(vertex.w)),
+        placement,
+    );
+    var clip = e.clip_pos;
+    let other_vertex = wide_edge_verts[start + (1u - end)];
+    let other = edge_vertex_with_object(
+        EdgeVertIn(wide_unpack_position(other_vertex), vec4<f32>(0.0)),
+        placement,
+    ).clip_pos;
+    if (clip.w > 0.0 && other.w > 0.0) {
+        let span = (clip.xy / clip.w - other.xy / other.w) * iletki_camera.viewport_px * 0.5;
+        if (dot(span, span) < 1.0) {
+            // Reversed-Z: the nearer end has the larger depth.
+            clip.z = min(max(clip.z, other.z / other.w * clip.w), clip.w);
+        }
+    }
+    return LineEdgeOut(clip, e.color);
+}
+
+@fragment
+fn fs_line_edge(in: LineEdgeOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(iletki_color_to_target(in.color.rgb), in.color.a);
 }

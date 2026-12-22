@@ -2198,3 +2198,129 @@ fn direct_chunks_with_one_colour_render_like_their_streams() {
         );
     }
 }
+
+// Box edges seen end-on, 0.2 behind a wall, span less than a pixel. Their depth must not reach
+// past their ends at the samples they cover, or they show through the wall.
+#[test]
+fn edges_seen_end_on_stay_behind_a_wall() {
+    let Some((adapter, device, queue)) =
+        device_with(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT | BASE)
+    else {
+        return;
+    };
+    let mut back = Scene3DLayer::new(3);
+    for c in 0..146u32 {
+        let mut m = Mesh3D::at_origin(ORIGIN);
+        for i in c * 100..(c + 1) * 100 {
+            let min = Vec3::new(
+                f64::from(i % 121) * 0.06 - 3.6,
+                f64::from(i / 121) * 0.06 - 3.6,
+                f64::from(i % 5) * -0.05,
+            );
+            m.push_box_with_edges(
+                min,
+                min + Vec3::new(0.045, 0.045, 0.3),
+                [90, 90, 160, 255],
+                [20, 24, 30, 255],
+                PickId::new(3, i + 100, 0),
+                i.is_multiple_of(3),
+            );
+        }
+        back.insert(m);
+    }
+    let mut front = Scene3DLayer::new(1);
+    let mut wall = Mesh3D::at_origin(ORIGIN);
+    quad(
+        &mut wall,
+        0.5,
+        1.5,
+        [230, 230, 230, 255],
+        PickId::new(1, 5, 0),
+    );
+    front.insert(wall);
+    let mut layers: Vec<&mut dyn ViewportLayer<()>> = vec![&mut back, &mut front];
+    let mut host = ViewportHost::new_with_adapter(
+        &device,
+        &adapter,
+        ViewportConfig {
+            initial_px: [PX, PX],
+            msaa_samples: 4,
+            mode: ViewportMode::Continuous,
+            upload_budget: iletki_core::UploadBudget::UNLIMITED,
+            ..ViewportConfig::default()
+        },
+    )
+    .unwrap();
+    *host.camera_mut() = poses().into_iter().next().unwrap();
+    render(&device, &queue, &mut host, &mut layers);
+    let px = host.readback_rgba_blocking(&device, &queue).unwrap().pixels;
+    let dark = (40..56usize)
+        .flat_map(|y| (40..56usize).map(move |x| (y * PX as usize + x) * 4))
+        .filter(|&i| px[i] < 225)
+        .count();
+    assert_eq!(dark, 0, "edges show through the wall");
+}
+
+// Edges pull their vertices only in multisampled views without clip planes, so viewports that
+// share a layer can draw them differently in the same frame.
+#[test]
+fn viewports_sharing_a_layer_keep_their_own_edges() {
+    let Some((adapter, device, queue)) = device_with(wgpu::Features::empty()) else {
+        return;
+    };
+    let scene = || {
+        let mut layer = Scene3DLayer::new(1);
+        for i in 0..6u32 {
+            let at = f64::from(i) * 0.35 - 1.0;
+            let mut mesh = Mesh3D::at_origin(ORIGIN);
+            mesh.push_box_with_edges(
+                Vec3::new(at, at, 0.0),
+                Vec3::new(at + 0.3, at + 0.3, 0.3),
+                [90, 140, 200, 255],
+                [20, 24, 30, 255],
+                PickId::new(1, i + 1, 0),
+                true,
+            );
+            layer.insert(mesh);
+        }
+        layer
+    };
+    let clip = Plane::from_normal_point(Vec3::X, ORIGIN).unwrap();
+    let views = [(4u32, false), (1, false), (4, true), (1, true)];
+    let host = |(msaa_samples, clipped): (u32, bool)| {
+        let mut host = ViewportHost::new_with_adapter(
+            &device,
+            &adapter,
+            ViewportConfig {
+                initial_px: [PX, PX],
+                msaa_samples,
+                mode: ViewportMode::Continuous,
+                upload_budget: iletki_core::UploadBudget::UNLIMITED,
+                ..ViewportConfig::default()
+            },
+        )
+        .unwrap();
+        let mut camera = poses().into_iter().next().unwrap();
+        if clipped {
+            camera.set_clip_planes(&[clip]);
+        }
+        *host.camera_mut() = camera;
+        host
+    };
+    let shot = |host: &mut ViewportHost, layer: &mut Scene3DLayer| {
+        let mut layers: Vec<&mut dyn ViewportLayer<()>> = vec![layer];
+        render(&device, &queue, host, &mut layers);
+        host.readback_rgba_blocking(&device, &queue).unwrap().pixels
+    };
+    let alone = views.map(|view| shot(&mut host(view), &mut scene()));
+    let mut shared = scene();
+    let mut hosts = views.map(host);
+    for round in 0..3 {
+        for ((view, host), alone) in views.iter().zip(&mut hosts).zip(&alone) {
+            assert!(
+                shot(host, &mut shared) == *alone,
+                "round {round}: (MSAA, clipped) = {view:?} differs from a layer of its own"
+            );
+        }
+    }
+}

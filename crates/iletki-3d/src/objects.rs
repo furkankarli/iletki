@@ -287,6 +287,8 @@ pub(crate) struct ViewObjects {
     pub(crate) outline_bounds: OutlineBounds,
     pub(crate) section_caps: Option<ViewSectionCaps>,
     pub(crate) hidden_edges: Option<crate::wide_edges::ViewHiddenEdgeTargets>,
+    /// Set when this view draws its edges as pulled 1 px lines: the pipelines it was prepared with.
+    pub(crate) line_edges: Option<crate::wide_edges::PipelineKey>,
     pub(crate) oit: Option<ViewOitState>,
     pub(crate) sorted_alpha: Option<SortedAlphaState>,
     pub(crate) gtao: Option<ViewGtaoState>,
@@ -337,6 +339,7 @@ impl ViewObjects {
             outline_bounds: OutlineBounds::default(),
             section_caps: None,
             hidden_edges: None,
+            line_edges: None,
             oit: None,
             sorted_alpha: None,
             gtao: None,
