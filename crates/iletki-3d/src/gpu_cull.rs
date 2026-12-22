@@ -595,7 +595,7 @@ fn cull_phase1_scatter(
 // is nothing to repair.
 @compute @workgroup_size(64, 1, 1)
 fn cull_phase2_ordered_redraw(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let idx = gid.x;
+    let idx = gid.x + (u.ordered_first_wg << 6u);
     let tie_word = first_revealed_word() + 1u;
     let ties = atomicLoad(&bucket_counts[tie_word]) | atomicLoad(&bucket_counts[tie_word + 1u]);
     if (idx >= u.item_count || ties == 0u) {
@@ -620,7 +620,7 @@ fn cull_phase2_ordered_scatter(
     @builtin(global_invocation_id) gid: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
 ) {
-    let idx = gid.x;
+    let idx = gid.x + (u.ordered_first_wg << 6u);
     var emit = false;
     if (idx < u.item_count) {
         emit = (items[idx].flags & FLAG_KEEP_ORDER) != 0u
@@ -1186,6 +1186,9 @@ pub(crate) struct CullViewUniforms {
     pub(crate) out_edge_ranges_off: u32,
     pub(crate) out_edge_meta_off: u32,
     pub(crate) edge_wg_count: u32,
+    /// First workgroup with items that keep submission order.
+    pub(crate) ordered_first_wg: u32,
+    pub(crate) _pad: [u32; 3],
 }
 
 /// Word offsets of the sub-regions packed inside a single `out_u32` GPU cull buffer.
@@ -1275,6 +1278,8 @@ impl CullViewUniforms {
             out_edge_ranges_off: layout.edge_ranges_off,
             out_edge_meta_off: layout.edge_meta_off,
             edge_wg_count: scene.edge_item_count.div_ceil(64),
+            ordered_first_wg: scene.ordered_wgs.start,
+            _pad: [0; 3],
         }
     }
 }
@@ -1632,6 +1637,8 @@ pub(crate) struct GpuCullScene {
     pub(crate) edge_item_count: u32,
     /// Whether any item draws in submission order ([`FLAG_KEEP_ORDER`]).
     pub(crate) has_ordered: bool,
+    /// Workgroups of `items_buf` that hold those items.
+    ordered_wgs: std::ops::Range<u32>,
     /// Whether the opaque buckets draw in submission order instead of front to back.
     submission_order: bool,
     pub(crate) extra_chunks: Vec<usize>,
@@ -2229,16 +2236,31 @@ impl GpuCullScene {
         // Place all edged items first in contiguous `(edge_bucket, chunk_index)` order so Phase-2
         // deterministic edge prefix scans touch one short workgroup run per bucket (at most 2
         // mixed boundary workgroups) and `cull_phase2_edge_scatter` / `cull_hidden_edges` only
-        // dispatch edged workgroups; group remaining face-only clusters by `(face_bucket, chunk)`.
+        // dispatch edged workgroups; group remaining face-only clusters by `(face_bucket, chunk)`,
+        // with those that keep submission order last, so their passes dispatch only their workgroups.
         items.sort_unstable_by_key(|item| {
             let no_edges = (item.flags & FLAG_HAS_EDGES) == 0;
+            let ordered = (item.flags & FLAG_KEEP_ORDER) != 0;
             if no_edges {
-                (true, item.face_bucket, item.chunk_index, item.face_first)
+                (
+                    true,
+                    ordered,
+                    item.face_bucket,
+                    item.chunk_index,
+                    item.face_first,
+                )
             } else {
-                (false, item.edge_bucket, item.chunk_index, item.edge_first)
+                (
+                    false,
+                    false,
+                    item.edge_bucket,
+                    item.chunk_index,
+                    item.edge_first,
+                )
             }
         });
         let has_ordered = align_ordered_items(&mut items)?;
+        let ordered_wgs = ordered_workgroups(&items)?;
 
         let bucket_count = u32::try_from(buckets.len()).ok()?;
         let item_count = u32::try_from(items.len()).ok()?;
@@ -2339,6 +2361,7 @@ impl GpuCullScene {
             edge_wg_init,
             items_buf,
             has_ordered,
+            ordered_wgs,
             submission_order,
             one_draw_count_buf,
             #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
@@ -3416,7 +3439,7 @@ impl GpuCullView {
             });
             pass.set_bind_group(0, &self.group0_bg, &[]);
             pass.set_pipeline(&pipelines.phase2_ordered_scatter_pipeline);
-            pass.dispatch_workgroups(item_wgs, 1, 1);
+            pass.dispatch_workgroups(scene.ordered_wgs.len() as u32, 1, 1);
         }
         #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
         if let Some((staging, count)) = self.stats_staging.as_ref()
@@ -3454,7 +3477,7 @@ impl GpuCullView {
             &ties.assumed
         };
         encoder.copy_buffer_to_buffer(source, 0, &self.bucket_counts_buf, ties.word_offset, 8);
-        let item_wgs = scene.item_count.div_ceil(64);
+        let item_wgs = scene.ordered_wgs.len() as u32;
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("iletki-3d gpu cull phase2 ordered redraw"),
             timestamp_writes: None,
@@ -3575,6 +3598,16 @@ fn align_ordered_items(items: &mut Vec<ChunkCullItem>) -> Option<bool> {
     Some(true)
 }
 
+/// The workgroups from the first to the last of `items` that keep submission order.
+fn ordered_workgroups(items: &[ChunkCullItem]) -> Option<std::ops::Range<u32>> {
+    let ordered = |item: &ChunkCullItem| (item.flags & FLAG_KEEP_ORDER) != 0;
+    let Some(first) = items.iter().position(ordered) else {
+        return Some(0..0);
+    };
+    let last = items.iter().rposition(ordered)?;
+    Some(u32::try_from(first / 64).ok()?..u32::try_from(last / 64 + 1).ok()?)
+}
+
 /// Orders the opaque buckets front to back. The pages of large chunks follow in submission order:
 /// surfaces of different chunks can meet at exactly the same depth, where the last draw shows, and
 /// chunks drawn on their own come in that place and order too.
@@ -3655,6 +3688,7 @@ mod tests {
         let mut plain: Vec<_> = (0..70).map(|k| item(0, k, 0)).collect();
         assert_eq!(align_ordered_items(&mut plain), Some(false));
         assert_eq!(plain.len(), 70);
+        assert_eq!(ordered_workgroups(&plain), Some(0..0));
 
         let mut items = plain;
         items.extend((0..65).map(|k| item(1, k, FLAG_KEEP_ORDER)));
@@ -3662,6 +3696,8 @@ mod tests {
         items.push(item(3, 0, 0));
         assert_eq!(align_ordered_items(&mut items), Some(true));
         assert_eq!(items.iter().filter(|i| i.flags != 0).count(), 139);
+        // 70 unordered items take 2 workgroups, the ordered buckets 2 and 1, the last item 1.
+        assert_eq!(ordered_workgroups(&items), Some(2..5));
         for group in items.chunks(64) {
             let mut keys: Vec<_> = group
                 .iter()

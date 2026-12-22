@@ -51,6 +51,10 @@ struct CullViewUniforms {
     out_edge_ranges_off: u32,
     out_edge_meta_off: u32,
     edge_wg_count: u32,
+    ordered_first_wg: u32,
+    _pad_u0: u32,
+    _pad_u1: u32,
+    _pad_u2: u32,
 };
 
 struct ChunkTransformGpu {
