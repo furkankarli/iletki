@@ -2718,3 +2718,69 @@ fn viewports_sharing_a_layer_keep_their_own_edges() {
         }
     }
 }
+
+/// Temporary diagnosis: which part of the section scene leaves ids on samples that were cut away.
+#[test]
+fn zz_section_id_bisect() {
+    let oblique =
+        Plane::from_normal_point(Vec3::new(1.0, 0.2, 0.0), ORIGIN + Vec3::new(0.3, 0.0, 0.0))
+            .unwrap();
+    let floors = |n: u32, half_step: f64| {
+        let mut layer = Scene3DLayer::new(1);
+        for i in 0..n {
+            let mut m = Mesh3D::at_origin(ORIGIN);
+            let color = [40 + 50 * i as u8, 180, 90, 255];
+            quad(&mut m, -2.0, 3.0 - f64::from(i) * half_step, color, PickId::new(1, 30 + i, 0));
+            layer.insert(m);
+        }
+        layer
+    };
+    type Make = Box<dyn Fn() -> Scene3DLayer>;
+    let scenes: Vec<(&str, Make)> = vec![
+        ("1 floor", Box::new(move || floors(1, 0.0))),
+        ("2 floors", Box::new(move || floors(2, 0.0))),
+        ("4 floors", Box::new(move || floors(4, 0.0))),
+        ("4 floors, sizes", Box::new(move || floors(4, 0.4))),
+        ("ties, no edges", Box::new(|| tie_layer(1, 0.0, false))),
+        ("ties, edges", Box::new(|| tie_layer(1, 0.0, true))),
+        ("sections", Box::new(section_layer)),
+    ];
+    for (path, features) in [
+        ("discard", wgpu::Features::DEPTH32FLOAT_STENCIL8),
+        ("clip", BASE),
+    ] {
+        let (adapter, device, queue) = device_with(features).unwrap();
+        for (name, make) in &scenes {
+            for prepass in [DepthPrepass::Off, DepthPrepass::On] {
+                let run = || {
+                    let mut layer = make();
+                    let mut layers: Vec<&mut dyn ViewportLayer<()>> = vec![&mut layer];
+                    let clip = std::slice::from_ref(&oblique);
+                    capture(&adapter, &device, &queue, SETUPS[0], prepass, clip, &mut layers).0
+                };
+                let (a, b) = (run(), run());
+                for (pose, (a, b)) in a.iter().zip(&b).enumerate().take(2) {
+                    let (ids, depth) = (a.ids.as_ref().unwrap(), &a.depth);
+                    let (mut empty, mut kept) = ([0u32; 4], [0u32; 4]);
+                    let mut lost = [0u32; 4];
+                    for (i, id) in ids.iter().enumerate() {
+                        let d = depth.get(i).copied();
+                        let none = format!("{d:?}").contains("Some(0)") || d.is_none();
+                        empty[i % 4] += u32::from(none);
+                        kept[i % 4] += u32::from(none && *id != 0);
+                        lost[i % 4] += u32::from(!none && *id == 0);
+                    }
+                    let mut repeat = [0u32; 4];
+                    for (i, (x, y)) in ids.iter().zip(b.ids.as_ref().unwrap()).enumerate() {
+                        repeat[i % 4] += u32::from(x != y);
+                    }
+                    println!(
+                        "DIAG {path} | {name} | {prepass:?} pose {pose}: empty {empty:?}, with id \
+                         {kept:?}; drawn without id {lost:?}; repeat differs {repeat:?} color {}",
+                        a.color != b.color
+                    );
+                }
+            }
+        }
+    }
+}

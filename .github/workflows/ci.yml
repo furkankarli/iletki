@@ -18,5 +18,10 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      - name: Plain wgpu test of per-sample discard
-        run: cargo test -p iletki-3d --all-features --test zz_metal_discard -- --nocapture
+      - name: Section ids, by scene and shader variant
+        run: |
+          for v in none index both mask; do
+            git checkout --quiet crates/iletki-3d/src/shaders
+            [ $v = none ] || python3 zz_patch.py $v
+            cargo test -p iletki-3d --all-features --test depth_prepass -- --nocapture zz_section_id 2>&1 | grep -E 'DIAG|panicked|rror' | sed "s/^/[$v] /" || true
+          done
