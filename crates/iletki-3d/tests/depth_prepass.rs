@@ -16,7 +16,7 @@
 
 use iletki_3d::{
     ChunkOptions, EdgeStyle, Grid3DConfig, HiddenEdgeStyle, InfiniteGrid3DLayer, Material3D,
-    Mesh3D, Scene3DLayer, SectionCapConfig, TransparencyMode, VisualStyle,
+    MaterialId, Mesh3D, Scene3DLayer, SectionCapConfig, TransparencyMode, VisualStyle,
 };
 use iletki_core::{
     Camera, DrawPhase, DrawPhaseMask, PickId, Plane, Quat, RigidTransform3, Vec3, ViewportMode,
@@ -2673,6 +2673,93 @@ fn direct_chunks_with_one_colour_render_like_their_streams() {
             &make,
         );
     }
+}
+
+/// Changing the material of a single-colour chunk between frames shows the same image as a scene
+/// that had the material from the start, also when both materials are opaque.
+#[test]
+fn material_changes_between_frames_reach_single_colour_chunks() {
+    let Some((adapter, device, queue)) = device_with(BASE) else {
+        return;
+    };
+    let scene = || {
+        let mut layer = Scene3DLayer::new(1);
+        let (mut mesh, options) = direct_grid(
+            16_384,
+            PickId::new(1, 900, 7),
+            0,
+            [200, 120, 60, 255],
+            (false, false),
+            true,
+        );
+        mesh.origin = ORIGIN;
+        let chunk = layer.insert_with_options(mesh, options);
+        let material = layer.insert_material(Material3D {
+            metallic: 0.7,
+            roughness: 0.25,
+            ..Material3D::DEFAULT
+        });
+        (layer, chunk, material)
+    };
+    let host = || {
+        let mut host = ViewportHost::new_with_adapter(
+            &device,
+            &adapter,
+            ViewportConfig {
+                initial_px: [256, 256],
+                mode: ViewportMode::Continuous,
+                upload_budget: iletki_core::UploadBudget::UNLIMITED,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        *host.camera_mut() = Camera::perspective_3d(
+            ORIGIN + Vec3::new(1.0, -1.5, 6.0),
+            ORIGIN,
+            Vec3::Y,
+            0.9,
+            0.05,
+        );
+        host
+    };
+    let frames = |host: &mut ViewportHost, layer: &mut Scene3DLayer| {
+        for _ in 0..3 {
+            let mut layers: [&mut dyn ViewportLayer<()>; 1] = [&mut *layer];
+            let mut encoder = device.create_command_encoder(&Default::default());
+            host.render_to_texture(&device, &queue, &mut encoder, &(), &mut layers);
+            queue.submit([encoder.finish()]);
+        }
+        host.readback_rgba_blocking(&device, &queue).unwrap().pixels
+    };
+    let fresh = |shaded: bool| {
+        let (mut layer, chunk, material) = scene();
+        if shaded {
+            layer.set_chunk_material(chunk, material);
+        }
+        frames(&mut host(), &mut layer)
+    };
+    let (plain, shaded) = (fresh(false), fresh(true));
+    assert!(plain != shaded, "the material must show");
+
+    let (mut layer, chunk, material) = scene();
+    let mut live = host();
+    assert!(frames(&mut live, &mut layer) == plain, "first frames");
+    layer.set_chunk_material(chunk, material);
+    assert!(frames(&mut live, &mut layer) == shaded, "material set");
+    layer.set_chunk_material(chunk, MaterialId::DEFAULT);
+    assert!(frames(&mut live, &mut layer) == plain, "material reset");
+    layer.set_chunk_material(chunk, material);
+    assert!(
+        frames(&mut live, &mut layer) == shaded,
+        "material set again"
+    );
+    assert!(layer.remove_material(material));
+    let never = {
+        let (mut layer, _, material) = scene();
+        assert!(layer.remove_material(material));
+        frames(&mut host(), &mut layer)
+    };
+    assert!(frames(&mut live, &mut layer) == never, "material removed");
 }
 
 // Box edges seen end-on, 0.2 behind a wall, span less than a pixel. Their depth must not reach

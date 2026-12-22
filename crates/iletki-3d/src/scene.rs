@@ -611,6 +611,17 @@ struct SceneEnvelope {
     has_packed: bool,
 }
 
+/// What a scan of all chunks found about single-colour streams, kept so still scenes skip it.
+#[derive(Clone, Copy)]
+struct UniformColorScan {
+    geometry_revision: u64,
+    /// Whether a single-colour chunk has its own material or is translucent.
+    shaded_chunks: bool,
+    /// Whether the expanded streams were kept at the last sync, and the bytes saved; `None` before
+    /// the first sync.
+    synced: Option<(bool, u64)>,
+}
+
 /// Camera-relative Reversed-Z 3D scene layer implementing [`ViewportLayer`].
 ///
 /// Each chunk keeps its own `f64` world origin. Preparation computes
@@ -720,6 +731,8 @@ pub struct Scene3DLayer {
     has_uniform_colors: bool,
     /// Compute pipeline that rebuilds the standard attribute stream of single-colour chunks.
     uniform_color_expander: Option<face_batch::UniformColorExpander>,
+    /// What the last scan for single-colour chunks found; `None` after a chunk's material changed.
+    uniform_color_scan: Option<UniformColorScan>,
     /// Expanded standard attribute streams for immutable single-chunk uniform-colour pages.
     paged_expanded_bufs: HashMap<usize, wgpu::Buffer>,
     has_direct_edges: bool,
@@ -894,6 +907,7 @@ impl Scene3DLayer {
             has_uniform_picks: false,
             has_uniform_colors: false,
             uniform_color_expander: None,
+            uniform_color_scan: None,
             paged_expanded_bufs: HashMap::new(),
             has_direct_edges: false,
             has_packed_faces: false,
@@ -2276,6 +2290,9 @@ impl Scene3DLayer {
                 any_reset = true;
             }
         }
+        if any_reset {
+            self.uniform_color_scan = None;
+        }
         if any_reset && was_translucent {
             self.geometry_revision = self.geometry_revision.wrapping_add(1);
         }
@@ -2318,6 +2335,7 @@ impl Scene3DLayer {
             self.transform_table.mark_chunk(
                 id.index, origin, visible, has_picks, ghost, opacity, material,
             );
+            self.uniform_color_scan = None;
             if was_translucent != now_translucent {
                 self.geometry_revision = self.geometry_revision.wrapping_add(1);
             }
@@ -3440,7 +3458,7 @@ impl Scene3DLayer {
     /// uniform-colour direct chunk this frame, so it needs the expanded standard stream. Only
     /// opaque direct chunks drawn by the lit, select and section families (with or without
     /// the depth prepass) are covered; anything else keeps the standard stream.
-    fn uniform_colors_need_expansion(&self) -> bool {
+    fn uniform_colors_need_expansion(&self, shaded_chunks: bool) -> bool {
         // The outline mask draws only selected chunks.
         let uniform_selected = self.selected_slots.iter().any(|index| {
             self.chunks
@@ -3458,14 +3476,32 @@ impl Scene3DLayer {
             || self.oit_active_cached()
             || self.sorted_alpha_active_cached()
             || self.draw_order == DrawOrder::Over
-            || self.chunks.iter().flatten().any(|chunk| {
-                chunk
-                    .vertex_buf
-                    .as_ref()
-                    .is_some_and(VertexRange::is_uniform_color)
-                    && (chunk.material_id != MaterialId::DEFAULT
-                        || Self::chunk_is_translucent(chunk, &self.materials))
-            })
+            || shaded_chunks
+    }
+
+    /// Scans the chunks for single-colour streams again when they changed since the last scan.
+    /// Changing a material does not always change `geometry_revision`, so it clears the scan.
+    fn refresh_uniform_color_scan(&mut self) -> UniformColorScan {
+        if let Some(scan) = self.uniform_color_scan
+            && scan.geometry_revision == self.geometry_revision
+        {
+            return scan;
+        }
+        let shaded_chunks = self.chunks.iter().flatten().any(|chunk| {
+            chunk
+                .vertex_buf
+                .as_ref()
+                .is_some_and(VertexRange::is_uniform_color)
+                && (chunk.material_id != MaterialId::DEFAULT
+                    || Self::chunk_is_translucent(chunk, &self.materials))
+        });
+        let scan = UniformColorScan {
+            geometry_revision: self.geometry_revision,
+            shaded_chunks,
+            synced: None,
+        };
+        self.uniform_color_scan = Some(scan);
+        scan
     }
 
     /// Builds the expanded standard streams of uniform-colour direct chunks and immutable
@@ -3477,9 +3513,7 @@ impl Scene3DLayer {
         paged_expanded: &mut HashMap<usize, wgpu::Buffer>,
         keep: bool,
         ctx: &PrepareCtx<'_, W>,
-    ) {
-        // Draws since the previous prepare: [sibling pipeline, expanded stream, skipped].
-        let draws = face_batch::take_uniform_color_counts();
+    ) -> u64 {
         let expander = match expander {
             Some(expander) => Some(&*expander),
             None if keep => {
@@ -3557,18 +3591,8 @@ impl Scene3DLayer {
             ctx.queue.submit([encoder.finish()]);
         }
         #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
-        {
-            iletki_wgpu::profiling::count("scene.uniform_color_variant_draws", draws[0]);
-            iletki_wgpu::profiling::count("scene.uniform_color_expanded_draws", draws[1]);
-            iletki_wgpu::profiling::count("scene.uniform_color_missing_draws", draws[2]);
-            iletki_wgpu::profiling::count("scene.uniform_color_expanded_chunks", expanded);
-            iletki_wgpu::profiling::count("scene.uniform_color_expansion_kept", usize::from(keep));
-            iletki_wgpu::profiling::count(
-                "scene.uniform_color_saved_kib",
-                usize::try_from(saved / 1024).unwrap_or(usize::MAX),
-            );
-        }
-        let _ = (draws, expanded, saved);
+        iletki_wgpu::profiling::count("scene.uniform_color_expanded_chunks", expanded);
+        saved
     }
 
     #[inline]
@@ -8506,14 +8530,43 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
         }
         // Single-colour chunks, before the early returns below: every chunk is uploaded by now.
         if self.has_uniform_colors {
-            let keep = self.uniform_colors_need_expansion();
-            Self::sync_uniform_colors(
-                &mut self.chunks,
-                &mut self.uniform_color_expander,
-                &mut self.paged_expanded_bufs,
-                keep,
-                ctx,
-            );
+            // Draws since the previous prepare: [sibling pipeline, expanded stream, skipped].
+            let draws = face_batch::take_uniform_color_counts();
+            let scan = self.refresh_uniform_color_scan();
+            let keep = self.uniform_colors_need_expansion(scan.shaded_chunks);
+            let saved = match scan.synced {
+                Some((synced, saved)) if synced == keep => {
+                    #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+                    iletki_wgpu::profiling::count("scene.uniform_color_expanded_chunks", 0);
+                    saved
+                }
+                _ => Self::sync_uniform_colors(
+                    &mut self.chunks,
+                    &mut self.uniform_color_expander,
+                    &mut self.paged_expanded_bufs,
+                    keep,
+                    ctx,
+                ),
+            };
+            self.uniform_color_scan = Some(UniformColorScan {
+                synced: Some((keep, saved)),
+                ..scan
+            });
+            #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+            {
+                iletki_wgpu::profiling::count("scene.uniform_color_variant_draws", draws[0]);
+                iletki_wgpu::profiling::count("scene.uniform_color_expanded_draws", draws[1]);
+                iletki_wgpu::profiling::count("scene.uniform_color_missing_draws", draws[2]);
+                iletki_wgpu::profiling::count(
+                    "scene.uniform_color_expansion_kept",
+                    usize::from(keep),
+                );
+                iletki_wgpu::profiling::count(
+                    "scene.uniform_color_saved_kib",
+                    usize::try_from(saved / 1024).unwrap_or(usize::MAX),
+                );
+            }
+            let _ = draws;
         } else {
             let _ = face_batch::take_uniform_color_counts();
         }
