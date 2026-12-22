@@ -16,8 +16,23 @@ use iletki_wgpu::{CAMERA_WGSL, PrepareCtx, SELECTION_ID_FORMAT, wgpu};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// Indices drawn per edge vertex: six per two-vertex segment.
+/// Indices drawn per edge vertex of a quad edge: six per two-vertex segment.
 pub(crate) const VERTEX_SCALE: u32 = 3;
+
+/// Indices drawn per edge vertex of a 1 px line edge: two per two-vertex segment.
+pub(crate) const LINE_VERTEX_SCALE: u32 = 1;
+
+/// Pipeline sets kept for viewports that share a layer: the active one and as many as
+/// [`crate::Scene3DLayer`] stashes.
+const MAX_PIPELINE_SETS: usize = 5;
+
+/// A shared pattern index buffer: `vertex_scale * 2` indices for each of `segments` segments.
+#[derive(Clone, Copy)]
+pub(crate) struct EdgePattern<'a> {
+    pub(crate) indices: &'a wgpu::Buffer,
+    pub(crate) segments: u32,
+    pub(crate) vertex_scale: u32,
+}
 
 /// Initial segment capacity of the shared quad pattern index buffer (`96 KiB`).
 const INITIAL_PATTERN_SEGMENTS: u32 = 4_096;
@@ -193,23 +208,23 @@ pub(crate) fn supports(device: &wgpu::Device) -> bool {
         && device.limits().max_storage_buffers_per_shader_stage >= VERTEX_STORAGE_BINDINGS
 }
 
-/// Draws `segment_count` wide-edge quads starting at `first_segment` using the bound shared
-/// pattern index buffer (`pattern_segments` capacity), slicing cleanly if `segment_count` exceeds
+/// Draws `segment_count` edges starting at `first_segment` with `pattern`, whose index buffer the
+/// caller has bound, slicing cleanly if `segment_count` exceeds
 /// the buffer and skipping safely on zero segments or `i32` base-vertex overflow.
-pub(crate) fn draw_indexed_quads(
+pub(crate) fn draw_edge_pattern(
     pass: &mut wgpu::RenderPass<'_>,
     first_segment: u32,
     segment_count: u32,
-    pattern_segments: u32,
+    pattern: EdgePattern<'_>,
     instances: std::ops::Range<u32>,
 ) {
-    if segment_count == 0 || pattern_segments == 0 || instances.is_empty() {
+    if segment_count == 0 || pattern.segments == 0 || instances.is_empty() {
         return;
     }
     let mut drawn: u32 = 0;
     while drawn < segment_count {
-        let batch = (segment_count - drawn).min(pattern_segments);
-        let Some(index_count) = batch.checked_mul(6) else {
+        let batch = (segment_count - drawn).min(pattern.segments);
+        let Some(index_count) = batch.checked_mul(pattern.vertex_scale.saturating_mul(2)) else {
             break;
         };
         let Some(base_vertex) = first_segment
@@ -260,6 +275,8 @@ pub(crate) struct WideEdgeDemand {
     pub(crate) select: bool,
     pub(crate) has_clips: bool,
     pub(crate) need_visible: bool,
+    /// Visible edges as 1 px lines ([`WideEdgePipelines::lines`]); only without clip planes.
+    pub(crate) need_lines: bool,
     pub(crate) need_hidden: bool,
     /// Render hidden edges through the offscreen `R8Unorm` Max-coverage mask + composite pass.
     pub(crate) hidden_mask: bool,
@@ -279,6 +296,8 @@ pub(crate) struct WideEdgePipelines {
     storage_parts: Option<(wgpu::ShaderModule, wgpu::PipelineLayout)>,
     pub(crate) plain: WideEdgeTargets,
     pub(crate) select: WideEdgeTargets,
+    /// 1 px line edges without section clipping (plain, or with the selection-ID attachment).
+    pub(crate) lines: (WideEdgeTargets, WideEdgeTargets),
     /// Inline hidden edges (used only by `DrawOrder::Over` overlay layers).
     pub(crate) hidden: (WideEdgeTargets, WideEdgeTargets),
     /// Offscreen `R8Unorm` Max-blending hidden-edge coverage mask pipelines.
@@ -289,7 +308,7 @@ pub(crate) struct WideEdgePipelines {
 
 /// What the pipelines were built for.
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct PipelineKey {
+pub(crate) struct PipelineKey {
     color: wgpu::TextureFormat,
     depth: wgpu::TextureFormat,
     msaa: u32,
@@ -308,7 +327,10 @@ pub(crate) struct WideEdges {
     params_value: Option<WideEdgeParamsGpu>,
     pattern_indices: wgpu::Buffer,
     pattern_segments: u32,
-    pipelines: Option<(PipelineKey, WideEdgePipelines)>,
+    /// Line pattern (`[0, 1] + 4k`) covering `pattern_segments`, made with the first line edges.
+    line_indices: Option<wgpu::Buffer>,
+    /// Most recently prepared first: viewports sharing the layer can differ in format or MSAA.
+    pipelines: Vec<(PipelineKey, WideEdgePipelines)>,
     /// Bind groups of packed pages, by page address (the page is kept alive with its group).
     pages: HashMap<usize, (Arc<GeometryPage>, wgpu::BindGroup)>,
     /// Bind groups of chunks with their own edge buffers, by chunk index.
@@ -417,7 +439,8 @@ impl WideEdges {
             params_value: None,
             pattern_indices,
             pattern_segments,
-            pipelines: None,
+            line_indices: None,
+            pipelines: Vec::new(),
             pages: HashMap::new(),
             direct: HashMap::new(),
         }
@@ -432,7 +455,7 @@ impl WideEdges {
     }
 
     /// Grows the shared quad pattern index buffer to cover at least `segments` per draw,
-    /// capped to device limits (larger draws slice across `pattern_segments()`).
+    /// capped to device limits (larger draws are sliced).
     pub(crate) fn ensure_pattern_segments(&mut self, device: &wgpu::Device, segments: u32) {
         let target = segments.min(max_pattern_segments(device));
         if target <= self.pattern_segments {
@@ -446,16 +469,44 @@ impl WideEdges {
         let (buf, count) = build_pattern_indices(device, next);
         self.pattern_indices = buf;
         self.pattern_segments = count;
+        self.line_indices = None;
     }
 
-    /// Shared `u32` quad pattern index buffer (`[0, 1, 2, 0, 2, 3] + 4k`).
-    pub(crate) fn index_buffer(&self) -> &wgpu::Buffer {
-        &self.pattern_indices
+    /// Makes the pattern of 1 px line edges for the current [`Self::pattern_segments`].
+    pub(crate) fn ensure_line_pattern(&mut self, device: &wgpu::Device) {
+        if self.line_indices.is_some() {
+            return;
+        }
+        let mut indices = Vec::with_capacity((self.pattern_segments as usize).saturating_mul(2));
+        for segment in 0..self.pattern_segments {
+            let base = segment.saturating_mul(4);
+            indices.extend_from_slice(&[base, base.saturating_add(1)]);
+        }
+        self.line_indices = Some(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("iletki-3d line edge pattern indices"),
+                contents: bytemuck::cast_slice(&indices),
+                usage: wgpu::BufferUsages::INDEX,
+            }),
+        );
     }
 
-    /// Maximum segments covered by a single `draw_indexed` against [`Self::index_buffer`].
-    pub(crate) fn pattern_segments(&self) -> u32 {
-        self.pattern_segments
+    /// The pattern of quad edges (`[0, 1, 2, 0, 2, 3] + 4k`).
+    pub(crate) fn quad_pattern(&self) -> EdgePattern<'_> {
+        EdgePattern {
+            indices: &self.pattern_indices,
+            segments: self.pattern_segments,
+            vertex_scale: VERTEX_SCALE,
+        }
+    }
+
+    /// The pattern of 1 px line edges, once [`Self::ensure_line_pattern`] has made it.
+    pub(crate) fn line_pattern(&self) -> Option<EdgePattern<'_>> {
+        self.line_indices.as_ref().map(|indices| EdgePattern {
+            indices,
+            segments: self.pattern_segments,
+            vertex_scale: LINE_VERTEX_SCALE,
+        })
     }
 
     /// Writes the style's widths, coverage mode, hidden-edge colour and dashes.
@@ -504,34 +555,42 @@ impl WideEdges {
             hard_visible: demand.hard_visible,
             solid_hidden: demand.solid_hidden,
         };
-        if !self.pipelines.as_ref().is_some_and(|(k, _)| *k == key) {
+        if let Some(found) = self.pipelines.iter().position(|(k, _)| *k == key) {
+            if let Some(recent) = self.pipelines.get_mut(..=found) {
+                recent.rotate_right(1);
+            }
+        } else {
             let base_wgsl = format!(
                 "{CAMERA_WGSL}\n{}\n{}",
                 crate::globals::mesh3d_with_globals(custom_lighting),
                 include_str!("shaders/wide_edges.wgsl")
             );
-            self.pipelines = Some((
-                key,
-                WideEdgePipelines {
-                    base_wgsl,
-                    direct_parts: None,
-                    storage_parts: None,
-                    plain: WideEdgeTargets::default(),
-                    select: WideEdgeTargets::default(),
-                    hidden: (WideEdgeTargets::default(), WideEdgeTargets::default()),
-                    hidden_mask: WideEdgeTargets::default(),
-                    hidden_composite: None,
-                },
-            ));
+            self.pipelines.truncate(MAX_PIPELINE_SETS - 1);
+            self.pipelines.insert(
+                0,
+                (
+                    key,
+                    WideEdgePipelines {
+                        base_wgsl,
+                        direct_parts: None,
+                        storage_parts: None,
+                        plain: WideEdgeTargets::default(),
+                        select: WideEdgeTargets::default(),
+                        lines: (WideEdgeTargets::default(), WideEdgeTargets::default()),
+                        hidden: (WideEdgeTargets::default(), WideEdgeTargets::default()),
+                        hidden_mask: WideEdgeTargets::default(),
+                        hidden_composite: None,
+                    },
+                ),
+            );
         }
-        let Some((_, pl)) = self.pipelines.as_mut() else {
+        let Some((_, pl)) = self.pipelines.first_mut() else {
             return;
         };
 
-        let need_any_direct = (demand.need_visible || demand.need_hidden) && demand.has_direct;
-        let need_any_storage = storage
-            && (demand.need_visible || demand.need_hidden)
-            && (demand.has_pages || demand.has_repeated);
+        let needed = demand.need_visible || demand.need_lines || demand.need_hidden;
+        let need_any_direct = needed && demand.has_direct;
+        let need_any_storage = storage && needed && (demand.has_pages || demand.has_repeated);
 
         if need_any_direct && pl.direct_parts.is_none() {
             let shader = ctx
@@ -616,6 +675,9 @@ impl WideEdges {
                     },
                     wgpu::CompareFunction::GreaterEqual,
                 ),
+                EdgePassMode::Lines => {
+                    ("line", "fs_line_edge", wgpu::CompareFunction::GreaterEqual)
+                }
                 EdgePassMode::HiddenInline => {
                     ("hidden", "fs_wide_hidden", wgpu::CompareFunction::Less)
                 }
@@ -639,7 +701,7 @@ impl WideEdges {
                     buffers,
                     select,
                     compare,
-                    matches!(mode, EdgePassMode::HiddenMask),
+                    mode,
                 )
             };
             if demand.has_direct
@@ -691,6 +753,20 @@ impl WideEdges {
                 EdgePassMode::Visible,
             );
         }
+        if demand.need_lines && !demand.has_clips {
+            let dst = if demand.select {
+                &mut pl.lines.1
+            } else {
+                &mut pl.lines.0
+            };
+            ensure_targets(
+                dst,
+                direct_ref,
+                storage_ref,
+                demand.select,
+                EdgePassMode::Lines,
+            );
+        }
         if demand.need_hidden {
             if demand.hidden_mask {
                 ensure_targets(
@@ -726,7 +802,20 @@ impl WideEdges {
     }
 
     pub(crate) fn pipelines(&self) -> Option<&WideEdgePipelines> {
-        self.pipelines.as_ref().map(|(_, p)| p)
+        self.pipelines.first().map(|(_, p)| p)
+    }
+
+    /// What the last prepared pipelines were built for.
+    pub(crate) fn pipeline_key(&self) -> Option<PipelineKey> {
+        self.pipelines.first().map(|(key, _)| *key)
+    }
+
+    /// The pipelines a view was prepared with, which another viewport may have replaced as the
+    /// last prepared ones since.
+    pub(crate) fn pipelines_for(&self, key: PipelineKey) -> Option<&WideEdgePipelines> {
+        self.pipelines
+            .iter()
+            .find_map(|(k, p)| (*k == key).then_some(p))
     }
 
     /// Forgets every bind group (their buffers changed).
@@ -802,6 +891,7 @@ impl WideEdges {
 #[derive(Clone, Copy)]
 enum EdgePassMode {
     Visible,
+    Lines,
     HiddenInline,
     HiddenMask,
 }
@@ -816,8 +906,9 @@ fn pipeline<W>(
     buffers: &[Option<wgpu::VertexBufferLayout<'_>>],
     select: bool,
     compare: wgpu::CompareFunction,
-    hidden_mask: bool,
+    mode: EdgePassMode,
 ) -> wgpu::RenderPipeline {
+    let hidden_mask = matches!(mode, EdgePassMode::HiddenMask);
     let color = if hidden_mask {
         Some(wgpu::ColorTargetState {
             format: HIDDEN_MASK_FORMAT,
@@ -875,7 +966,11 @@ fn pipeline<W>(
                 },
             }),
             primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
+                topology: if matches!(mode, EdgePassMode::Lines) {
+                    wgpu::PrimitiveTopology::LineList
+                } else {
+                    wgpu::PrimitiveTopology::TriangleList
+                },
                 cull_mode: None,
                 ..wgpu::PrimitiveState::default()
             },

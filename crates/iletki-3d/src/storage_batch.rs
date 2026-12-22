@@ -1570,9 +1570,8 @@ impl StorageDraws {
         }
     }
 
-    /// Replays a retained edge list as wide edges ([`crate::wide_edges`]): each packed range
-    /// draws indexed four-vertex quads using `pattern` `(index_buffer, segment_capacity)`, pulled
-    /// from the page bound at `@group(2)` by `page_group`. `page` and `repeated` are the wide
+    /// Replays a retained edge list as pulled edges ([`crate::wide_edges`]): each packed range
+    /// draws the quads or lines of `pattern`, pulled from the page bound at `@group(2)` by `page_group`. `page` and `repeated` are the wide
     /// pipelines for normal and repeated pages; `direct` draws a chunk with its own buffer. Pages
     /// without a group are skipped.
     #[allow(clippy::too_many_arguments)]
@@ -1580,13 +1579,12 @@ impl StorageDraws {
         &self,
         pass: &mut wgpu::RenderPass<'_>,
         storage_bg: &wgpu::BindGroup,
-        pattern: (&wgpu::Buffer, u32),
+        pattern: crate::wide_edges::EdgePattern<'_>,
         page: Option<&wgpu::RenderPipeline>,
         repeated: Option<&wgpu::RenderPipeline>,
         page_group: impl Fn(&GeometryPage) -> Option<&'a wgpu::BindGroup>,
         mut direct: impl FnMut(&mut wgpu::RenderPass<'_>, usize),
     ) {
-        let (index_buf, pattern_segments) = pattern;
         let mut group_bound = false;
         let mut bound_page: Option<(*const GeometryPage, bool)> = None;
         for command in &self.commands {
@@ -1605,7 +1603,7 @@ impl StorageDraws {
                 } => {
                     if !group_bound {
                         pass.set_bind_group(1, storage_bg, &[]);
-                        pass.set_index_buffer(index_buf.slice(..), wgpu::IndexFormat::Uint32);
+                        pass.set_index_buffer(pattern.indices.slice(..), wgpu::IndexFormat::Uint32);
                         group_bound = true;
                     }
                     let is_repeated = instances.is_some();
@@ -1633,11 +1631,11 @@ impl StorageDraws {
                     }
                     let first_seg = elements.start / 2;
                     let segs = elements.end.saturating_sub(elements.start) / 2;
-                    crate::wide_edges::draw_indexed_quads(
+                    crate::wide_edges::draw_edge_pattern(
                         pass,
                         first_seg,
                         segs,
-                        pattern_segments,
+                        pattern,
                         instances.clone().unwrap_or(0..1),
                     );
                 }
@@ -1656,7 +1654,7 @@ impl StorageDraws {
                     };
                     if !group_bound {
                         pass.set_bind_group(1, storage_bg, &[]);
-                        pass.set_index_buffer(index_buf.slice(..), wgpu::IndexFormat::Uint32);
+                        pass.set_index_buffer(pattern.indices.slice(..), wgpu::IndexFormat::Uint32);
                         group_bound = true;
                     }
                     let count = instances.end.saturating_sub(instances.start);
@@ -1669,13 +1667,7 @@ impl StorageDraws {
                     pass.set_bind_group(2, group, &[]);
                     pass.set_vertex_buffer(0, slots_buf.slice(byte_start..byte_end));
                     bound_page = None;
-                    crate::wide_edges::draw_indexed_quads(
-                        pass,
-                        0,
-                        *elements / 2,
-                        pattern_segments,
-                        0..count,
-                    );
+                    crate::wide_edges::draw_edge_pattern(pass, 0, *elements / 2, pattern, 0..count);
                 }
             }
         }
