@@ -24,6 +24,7 @@ use crate::oit::{
     self, OitDirectUniform, OitGlobalUniform, OitPipelines, ViewOitState, ViewOitTargets,
 };
 use crate::outline_bounds::OutlineUpdate;
+use crate::overdraw::{self, Overdraw};
 use crate::pick_bvh::{
     PICK_FLAG_INSIDE_BOTH, PICK_FLAG_INSIDE_PICK, PackedPickSpan, PickBvh, PickBvhEntry,
     PickCandidateSet,
@@ -67,6 +68,20 @@ use std::sync::{
 
 static NEXT_CHUNK_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_PROTOTYPE_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Most chunks the depth prepass sorts near to far in a frame; more draw in submission order.
+const MAX_SORTED_DEPTH_CHUNKS: usize = 4096;
+
+fn set_face_areas(all: &mut Vec<[f32; 3]>, index: usize, areas: [f32; 3]) {
+    if index < overdraw::MAX_CHUNKS {
+        if all.len() <= index {
+            all.resize(index + 1, [0.0; 3]);
+        }
+        if let Some(slot) = all.get_mut(index) {
+            *slot = areas;
+        }
+    }
+}
 
 fn compose_pick_id(inst: PickId, vert: PickId) -> PickId {
     let inst_rg = inst.to_rg32u();
@@ -412,7 +427,19 @@ struct ChunkExtras {
     pending_prototype: bool,
 }
 
+/// Whether the depth prepass pays off in one viewport, and the view that answer is for.
+struct AutoPrepass {
+    viewport: ViewportId,
+    geometry_revision: u64,
+    view_proj: iletki_core::Mat4,
+    camera: Vec3,
+    active_px: [u32; 2],
+    on: bool,
+}
+
 struct PrototypeEntry {
+    /// [`overdraw::projected_areas`] of the mesh.
+    face_areas: [f32; 3],
     generation: u64,
     removed: bool,
     local_bounds: Bounds3,
@@ -654,6 +681,13 @@ pub struct Scene3DLayer {
     tie_probe_views: Vec<ViewportId>,
     /// Viewports whose last frame preparation supports a depth prepass.
     depth_prepass_views: Vec<ViewportId>,
+    /// Per-viewport answers of [`Self::depth_prepass_pays_off`].
+    auto_prepass: Vec<AutoPrepass>,
+    /// [`overdraw::projected_areas`] of the first [`overdraw::MAX_CHUNKS`] chunk slots.
+    face_areas: Vec<[f32; 3]>,
+    overdraw: Overdraw,
+    /// The geometry revision `overdraw` lists.
+    overdraw_revision: Option<u64>,
     shared_oit_draws: StorageDraws,
     /// Large translucent chunks by slot, drawn in slot order with `shared_oit_direct` and before
     /// `shared_oit_draws`: the accumulation target rounds every addition, so another order
@@ -852,6 +886,10 @@ impl Scene3DLayer {
             tie_probe_pipelines: None,
             tie_probe_views: Vec::new(),
             depth_prepass_views: Vec::new(),
+            auto_prepass: Vec::new(),
+            face_areas: Vec::new(),
+            overdraw: Overdraw::default(),
+            overdraw_revision: None,
             shared_oit_draws: StorageDraws::default(),
             shared_oit_paged: Vec::new(),
             shared_oit_direct: Vec::new(),
@@ -1292,6 +1330,7 @@ impl Scene3DLayer {
         used.dedup();
         let index = self.prototypes.len();
         self.prototypes.push(PrototypeEntry {
+            face_areas: overdraw::projected_areas(&mesh.vertices),
             generation,
             removed: false,
             local_bounds,
@@ -1342,6 +1381,7 @@ impl Scene3DLayer {
         let edge_bounds_trusted = proto.edge_bounds_trusted;
         let has_vert_picks = proto.has_vert_picks;
         let proto_translucent = proto.has_translucent;
+        let face_areas = proto.face_areas;
         let palette_colors = options.palette_indexed;
         let clip_exempt = !options.clipped;
         let palette_used: Box<[u32]> = if palette_colors {
@@ -1425,6 +1465,7 @@ impl Scene3DLayer {
             self.chunks.push(Some(entry));
             index
         };
+        set_face_areas(&mut self.face_areas, index, face_areas);
         self.pending_prototype_instances
             .push((index, prototype.index));
         if has_picks {
@@ -3777,6 +3818,8 @@ impl Scene3DLayer {
             .prune_views(|id| views.iter().any(|view| view.id == id));
         self.contact_shadow_pass
             .retain(|id| views.iter().any(|view| view.id == id));
+        self.auto_prepass
+            .retain(|auto| views.iter().any(|view| view.id == auto.viewport));
         previous - self.views.len()
     }
 
@@ -5157,6 +5200,146 @@ impl Scene3DLayer {
         for draw_idx in 0..sa.direct.len() {
             draw_direct(pass, draw_idx);
         }
+    }
+
+    /// Whether the depth prepass saves more shading in this view than its second geometry pass
+    /// costs. The answer picks between two exact paths, so it affects only speed.
+    fn depth_prepass_pays_off<W>(&mut self, ctx: &PrepareCtx<'_, W>) -> bool {
+        // Only Vulkan promises invariant fragments across the two passes; elsewhere the prepass
+        // stays opt-in. A pass over many chunks is GPU culling's job.
+        if self.chunks.len() > overdraw::MAX_CHUNKS
+            || ctx.device.adapter_info().backend != wgpu::Backend::Vulkan
+        {
+            return false;
+        }
+        let view_proj = ctx.camera.view_proj_relative(ctx.logical_size);
+        let camera = ctx.camera.position_3d();
+        let known = self
+            .auto_prepass
+            .iter()
+            .position(|v| v.viewport == ctx.viewport_id);
+        let last = known.and_then(|at| self.auto_prepass.get(at));
+        if let Some(v) = last
+            && v.geometry_revision == self.geometry_revision
+            && v.view_proj == view_proj
+            && v.camera == camera
+            && v.active_px == ctx.active_px
+        {
+            return v.on;
+        }
+        let was_on = last.is_some_and(|v| v.on);
+        if self.overdraw_revision != Some(self.geometry_revision) {
+            self.overdraw_revision = Some(self.geometry_revision);
+            self.overdraw.clear();
+            let mut paged = 0_usize;
+            for (chunk, areas) in self.chunks.iter().zip(&self.face_areas) {
+                let Some(chunk) = chunk else { continue };
+                if chunk.visible && chunk.vertex_count != 0 {
+                    if matches!(chunk.vertex_buf, Some(VertexRange::Paged(_))) {
+                        paged = paged.saturating_add(chunk.vertex_count as usize);
+                    }
+                    let placed = chunk.placed_bounds();
+                    self.overdraw.push(
+                        Bounds3::from_corners(chunk.origin + placed.min, chunk.origin + placed.max),
+                        chunk.vertex_count,
+                        overdraw::rotate_areas(*areas, chunk.rotation()),
+                    );
+                }
+            }
+            // GPU culling already drops what large chunks hide.
+            if paged >= gpu_cull::MIN_CULLED_PAGE_ELEMENTS
+                && ctx.supports_gpu_culling()
+                && gpu_cull::supports(ctx.device)
+            {
+                self.overdraw.clear();
+            }
+        }
+        let [w, h] = ctx.active_px.map(f64::from);
+        let on = self.overdraw.pays_off(camera, view_proj, w * h, was_on);
+        let answer = AutoPrepass {
+            viewport: ctx.viewport_id,
+            geometry_revision: self.geometry_revision,
+            view_proj,
+            camera,
+            active_px: ctx.active_px,
+            on,
+        };
+        match known.and_then(|at| self.auto_prepass.get_mut(at)) {
+            Some(v) => *v = answer,
+            None => self.auto_prepass.push(answer),
+        }
+        on
+    }
+
+    /// Lists the opaque faces near to far for the depth prepass, so the depth test rejects most of
+    /// what lies behind before it is shaded and written. The prepass leaves the same depth in any
+    /// order, and the colour pass keeps submission order, so ties resolve as without sorting.
+    fn sort_depth_faces(
+        chunks: &[Option<ChunkEntry>],
+        materials: &MaterialTable,
+        view: &mut ViewObjects,
+        frustum: &iletki_core::Frustum,
+        cam_pos: Vec3,
+        mixed_culling: bool,
+        skip_translucent: bool,
+    ) {
+        view.depth_keys.clear();
+        for (index, chunk) in chunks.iter().enumerate() {
+            let Some(chunk) = chunk else { continue };
+            if !chunk.visible
+                || chunk.vertex_count == 0
+                || chunk.vertex_buf.is_none()
+                || (skip_translucent && Self::chunk_is_translucent(chunk, materials))
+            {
+                continue;
+            }
+            let mut distance = 0.0;
+            if chunk.section_bounds_trusted {
+                let placed = chunk.placed_bounds();
+                let bounds =
+                    Bounds3::from_corners(chunk.origin + placed.min, chunk.origin + placed.max);
+                if !bounds.is_empty() {
+                    if !frustum.intersects_bounds_world(bounds, cam_pos) {
+                        continue;
+                    }
+                    distance = iletki_wgpu::cull::bucket_distance_key(bounds, cam_pos).0;
+                }
+            }
+            if view.depth_keys.len() == MAX_SORTED_DEPTH_CHUNKS {
+                return;
+            }
+            view.depth_keys.push((distance, index));
+        }
+        view.depth_keys
+            .sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        view.depth_faces.clear();
+        debug_assert!(view.draws.is_sorted_by_key(|o| o.chunk));
+        let mut previous_cull = false;
+        for &(_, index) in &view.depth_keys {
+            let Some(Some(chunk)) = chunks.get(index) else {
+                continue;
+            };
+            let Some(geometry) = chunk.vertex_buf.as_ref() else {
+                continue;
+            };
+            let draw_index = if geometry.is_direct() {
+                // Objects are listed by chunk index; culled chunks are not among them.
+                let Ok(at) = view.draws.binary_search_by_key(&index, |o| o.chunk) else {
+                    continue;
+                };
+                at
+            } else {
+                0
+            };
+            let cull = chunk.closed_solid && !Self::chunk_is_translucent(chunk, materials);
+            if mixed_culling && cull != previous_cull {
+                view.depth_faces.switch_face_culling(cull);
+                previous_cull = cull;
+            }
+            view.depth_faces
+                .push_color(geometry, draw_index, false, false, true);
+        }
+        view.depth_faces_ready = true;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -7185,6 +7368,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                 pack_edges: bool,
                 use_paged: bool,
                 face_bounds: bool,
+                face_areas: [f32; 3],
                 edge_bounds: bool,
                 has_translucent: bool,
                 face_ranges: Option<Box<FaceRanges>>,
@@ -7297,6 +7481,11 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                             check_flat,
                         );
                     let edge_bounds = bounds_cover_vertices(job.local_bounds, &job.mesh.edges);
+                    let face_areas = if job.chunk_index < overdraw::MAX_CHUNKS {
+                        overdraw::projected_areas(&job.mesh.vertices)
+                    } else {
+                        [0.0; 3]
+                    };
                     #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
                     let prep_start = std::time::Instant::now();
                     let orig_vertex_len = job.mesh.vertices.len();
@@ -7397,6 +7586,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                         pack_edges: job.pack_edges,
                         use_paged,
                         face_bounds,
+                        face_areas,
                         edge_bounds,
                         has_translucent,
                         face_ranges,
@@ -7508,6 +7698,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                     let pack = done.pack;
                     let pack_edges = done.pack_edges;
                     chunk.pick_bounds_trusted = done.face_bounds;
+                    set_face_areas(&mut self.face_areas, chunk_index, done.face_areas);
                     // Unclipped chunks are never culled or capped by a section.
                     chunk.section_bounds_trusted =
                         done.face_bounds && done.edge_bounds && !chunk.clip_exempt;
@@ -7938,6 +8129,10 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                         check_flat,
                     );
                 chunk.pick_bounds_trusted = face_bounds;
+                if chunk_index < overdraw::MAX_CHUNKS {
+                    let areas = overdraw::projected_areas(&mesh.vertices);
+                    set_face_areas(&mut self.face_areas, chunk_index, areas);
+                }
                 // Unclipped chunks are never culled or capped by a section.
                 chunk.section_bounds_trusted = face_bounds
                     && bounds_cover_vertices(chunk.local_bounds, &mesh.edges)
@@ -8386,6 +8581,8 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
         let wide_visible_ready =
             self.wide_visible_ready() || self.prepared_line_edges(ctx).is_some();
         let defer_edges_post_opaque = self.defer_edges_to_post_opaque();
+        let prepass_requested = ctx.depth_prepass_requested()
+            || (ctx.depth_prepass_auto() && use_storage && self.depth_prepass_pays_off(ctx));
         // The depth prepass covers opaque faces without custom materials or styles. Clipped faces
         // run the same clip test (`discard` or clip distances) in both passes, since both passes
         // run the same shaders. Section caps need nothing more: they run after the opaque passes,
@@ -8398,7 +8595,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
             && !has_custom_materials
             && (skip_translucent_opaque || !self.has_translucent_faces)
             && self.pipelines.as_ref().is_some_and(|p| p.depth_write);
-        let prepass_wanted = depth_roles_exact && ctx.depth_prepass_requested();
+        let prepass_wanted = depth_roles_exact && prepass_requested;
         // Known from the previous frame: the first frame draws without the query's pipelines.
         let tie_probe_wanted = depth_roles_exact
             && self
@@ -8934,6 +9131,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
             }
         }
 
+        view.depth_faces_ready = false;
         let projection = ctx.camera.view_proj_relative(ctx.logical_size);
         let frustum = iletki_core::Frustum::from_view_proj_reverse_z(projection);
         let pick_volume = picking.map(|rect| PickVolume::new(projection, ctx.active_px, rect));
@@ -9361,6 +9559,18 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                             }
                         }
                     }
+                    if prepass_ready {
+                        Self::sort_depth_faces(
+                            &self.chunks,
+                            &self.materials,
+                            view,
+                            &frustum,
+                            cam_pos,
+                            mixed_culling,
+                            skip_translucent_opaque,
+                        );
+                        view.depth_faces.upload_proto_buffers(ctx.device, ctx.queue);
+                    }
                     let bundle_backface_cull = self.backface_culling
                         && ctx.camera.clip_planes().is_empty()
                         && self.open_solid_chunks == 0
@@ -9747,6 +9957,18 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                 }
                 #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
                 drop(visibility);
+                if prepass_ready {
+                    Self::sort_depth_faces(
+                        &self.chunks,
+                        &self.materials,
+                        view,
+                        &frustum,
+                        cam_pos,
+                        mixed_culling,
+                        skip_translucent_opaque,
+                    );
+                    view.depth_faces.upload_proto_buffers(ctx.device, ctx.queue);
+                }
                 view.storage_faces
                     .upload_proto_buffers(ctx.device, ctx.queue);
                 view.storage_edges
@@ -11673,6 +11895,11 @@ impl Scene3DLayer {
                             cull: if edges { None } else { cull_faces },
                         }
                         .for_faces(!edges && all_closed_cull);
+                        let storage_draws = if depth_only && view.depth_faces_ready {
+                            &view.depth_faces
+                        } else {
+                            storage_draws
+                        };
                         storage_draws.paint_with_paged(
                             pass,
                             storage_bg,

@@ -176,13 +176,15 @@ impl UploadTracker {
 /// generation invariant across those states, as the Vulkan invariance rules require. The tests
 /// check bit-exact color, depth, selection and picks on the Vulkan drivers they run on.
 ///
-/// The prepass saves shading and costs a second geometry pass: it pays off where fragment
-/// shading dominates (heavy overdraw at 4x MSAA on integrated GPUs) and loses where vertex and
-/// rasterization work dominates (large meshes on discrete GPUs).
+/// The prepass saves shading and costs a second geometry pass: it pays off where many layers hide
+/// each other and loses where vertex and rasterization work dominates (large meshes).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum DepthPrepass {
-    /// Lets the viewport choose. Currently the single-pass path.
+    /// Lets each layer choose per view ([`PrepareCtx::depth_prepass_auto`]); the prepass runs on
+    /// frames where every opaque layer asks for it. `iletki-3d` scenes of up to 1024 chunks ask
+    /// for it on Vulkan where they estimate that submission order shades many hidden layers. Other
+    /// layers keep the single pass.
     #[default]
     Auto,
     /// Uses the prepass on every frame whose opaque layers all support it
@@ -195,7 +197,7 @@ pub enum DepthPrepass {
 /// Context handed to [`ViewportLayer::prepare`] before drawing a frame or pick pass.
 pub struct PrepareCtx<'a, W = ()> {
     pub(crate) viewport_lifetime: &'a Arc<()>,
-    pub(crate) depth_prepass: bool,
+    pub(crate) depth_prepass: DepthPrepass,
     pub(crate) section_antialiasing: bool,
     pub(crate) selection_id_attachment: bool,
     pub(crate) gpu_culling: bool,
@@ -283,7 +285,15 @@ impl<'a, W> PrepareCtx<'a, W> {
     /// [`ViewportLayer::depth_prepass_ready`]. Always `false` while preparing a pick pass.
     #[must_use]
     pub const fn depth_prepass_requested(&self) -> bool {
-        self.depth_prepass
+        matches!(self.depth_prepass, DepthPrepass::On)
+    }
+
+    /// Returns whether the layer itself decides if a depth prepass pays off for this frame
+    /// ([`DepthPrepass::Auto`]), by what it reports from [`ViewportLayer::depth_prepass_ready`].
+    /// Always `false` while preparing a pick pass.
+    #[must_use]
+    pub const fn depth_prepass_auto(&self) -> bool {
+        matches!(self.depth_prepass, DepthPrepass::Auto)
     }
 }
 
