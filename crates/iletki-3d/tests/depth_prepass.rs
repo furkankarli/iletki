@@ -1843,21 +1843,25 @@ fn large_chunks_render_the_same_indexed_and_unindexed() {
         pair(i, SectionCapConfig::default(), true)
     });
     // Slices that keep an odd number of vertices, then slices that share none and stay unindexed.
-    assert_indexing_exact("large chunk, mixed slices", BASE, &[], &|indexed| {
-        let mut layer = Scene3DLayer::new(1);
-        layer.set_profile_indexed_geometry(indexed);
-        let mut mesh = large_box_chunk(1, 255);
-        let half = mesh.vertices.len() / 2;
-        for (i, v) in mesh.vertices.iter_mut().enumerate() {
-            if i >= half {
-                v.color = [(i % 251) as u8, (i / 251 % 251) as u8, 90, 255];
-            } else if i % 30_011 == 0 {
-                v.color = [250, 40, 40, 255];
+    // OpenGL does not split chunks and keeps this one unindexed as a whole.
+    let splits = device_with(BASE).is_some_and(|(a, ..)| a.get_info().backend != wgpu::Backend::Gl);
+    if splits {
+        assert_indexing_exact("large chunk, mixed slices", BASE, &[], &|indexed| {
+            let mut layer = Scene3DLayer::new(1);
+            layer.set_profile_indexed_geometry(indexed);
+            let mut mesh = large_box_chunk(1, 255);
+            let half = mesh.vertices.len() / 2;
+            for (i, v) in mesh.vertices.iter_mut().enumerate() {
+                if i >= half {
+                    v.color = [(i % 251) as u8, (i / 251 % 251) as u8, 90, 255];
+                } else if i % 30_011 == 0 {
+                    v.color = [250, 40, 40, 255];
+                }
             }
-        }
-        layer.insert(mesh);
-        vec![Box::new(layer) as Box<dyn ViewportLayer<()>>]
-    });
+            layer.insert(mesh);
+            vec![Box::new(layer) as Box<dyn ViewportLayer<()>>]
+        });
+    }
     for (path, features) in [
         ("clip distances", BASE),
         ("sample discard", wgpu::Features::DEPTH32FLOAT_STENCIL8),
@@ -2233,7 +2237,20 @@ fn coplanar_chunks_keep_their_order_while_the_camera_moves() {
             wgpu::Features::empty()
         };
         let (adapter, device, queue) = device_with(BASE | extra)?;
+        let culls = gpu_cull && device.features().contains(extra);
         let mut layer = Scene3DLayer::new(1);
+        // One plain colour per chunk: the order decides every pixel, and lighting adds no rounding
+        // that depends on which other triangles a software rasterizer draws.
+        let mut lighting = iletki_3d::SceneLighting::default();
+        lighting.key_intensity = 0.0;
+        lighting.fill_intensity = 0.0;
+        lighting.headlight_intensity = 0.0;
+        lighting.specular_intensity = 0.0;
+        lighting.sky_color = [1.0; 3];
+        lighting.sky_intensity = 1.0;
+        lighting.ground_color = [1.0; 3];
+        lighting.ground_intensity = 1.0;
+        layer.set_lighting(lighting);
         let mut plate = Mesh3D::at_origin(Vec3::ZERO);
         quad(
             &mut plate,
@@ -2301,12 +2318,15 @@ fn coplanar_chunks_keep_their_order_while_the_camera_moves() {
             .unwrap();
             for step in 0..60u32 {
                 let x = f64::from(step) * 0.23 - 7.0;
-                *host.camera_mut() = camera(Vec3::new(x, -0.5, 6.0), Vec3::new(x * 0.6, 0.0, 1.0));
+                // Off the planes of the box sides (multiples of 0.05): software rasterizers let a
+                // side seen exactly edge-on show through the wall, which culling prevents.
+                let eye = Vec3::new(x, -0.53, 6.0);
+                *host.camera_mut() = camera(eye, Vec3::new(x * 0.6, 0.0, 1.0));
                 let mut layers: [&mut dyn ViewportLayer<()>; 1] = [&mut layer];
                 let mut enc = device.create_command_encoder(&Default::default());
                 host.render_to_texture(&device, &queue, &mut enc, &(), &mut layers);
                 queue.submit([enc.finish()]);
-                assert_eq!(layers[0].uses_gpu_culling(host.id()), gpu_cull);
+                assert_eq!(layers[0].uses_gpu_culling(host.id()), culls);
                 frames.push(host.readback_rgba_blocking(&device, &queue).unwrap());
             }
         }
@@ -2323,6 +2343,80 @@ fn coplanar_chunks_keep_their_order_while_the_camera_moves() {
         .map(|(step, (a, b))| format!("{step}: {}", differences(&a.pixels, &b.pixels)))
         .collect();
     assert!(wrong.is_empty(), "{} frames: {wrong:#?}", wrong.len());
+}
+
+/// A small chunk comes out from behind a wall onto a wide surface that a later large chunk drew
+/// at the same depth and that was in view all along: the later one still shows.
+#[test]
+fn revealed_chunks_stay_under_later_coplanar_ones() {
+    let render = |gpu_cull: bool| {
+        let extra = if gpu_cull {
+            wgpu::Features::MULTI_DRAW_INDIRECT_COUNT
+        } else {
+            wgpu::Features::empty()
+        };
+        let (adapter, device, queue) = device_with(BASE | extra)?;
+        let culls = gpu_cull && device.features().contains(extra);
+        let mut layer = Scene3DLayer::new(1);
+        let mut small = Mesh3D::at_origin(ORIGIN);
+        quad(
+            &mut small,
+            1.0,
+            0.3,
+            [230, 60, 40, 255],
+            PickId::new(1, 10, 0),
+        );
+        layer.insert(small);
+        let (color, pick) = ([60, 90, 230, 255], PickId::new(1, 20, 0));
+        let (mut large, options) = direct_grid(12_288, pick, 0, color, (false, false), true);
+        large.origin = ORIGIN;
+        quad(&mut large, 1.0, 3.0, color, pick);
+        layer.insert_with_options(large, options);
+        let mut wall = Mesh3D::at_origin(ORIGIN);
+        quad(
+            &mut wall,
+            3.0,
+            0.8,
+            [120, 120, 120, 255],
+            PickId::new(1, 30, 0),
+        );
+        layer.insert(wall);
+        let mut frames = Vec::new();
+        for msaa in [1, 4] {
+            let mut host = ViewportHost::new_with_adapter(
+                &device,
+                &adapter,
+                ViewportConfig {
+                    initial_px: [PX, PX],
+                    msaa_samples: msaa,
+                    mode: ViewportMode::OnDemand,
+                    upload_budget: iletki_core::UploadBudget::UNLIMITED,
+                    ..ViewportConfig::default()
+                },
+            )
+            .unwrap();
+            for x in [0.0, 0.0, 0.0, 4.0, 4.0, 0.0, 0.0, 2.5] {
+                *host.camera_mut() = camera(Vec3::new(x, -0.53, 7.0), Vec3::new(0.0, 0.0, 1.0));
+                let mut layers: [&mut dyn ViewportLayer<()>; 1] = [&mut layer];
+                let mut enc = device.create_command_encoder(&Default::default());
+                host.render_to_texture(&device, &queue, &mut enc, &(), &mut layers);
+                queue.submit([enc.finish()]);
+                assert_eq!(layers[0].uses_gpu_culling(host.id()), culls);
+                frames.push(host.readback_rgba_blocking(&device, &queue).unwrap());
+            }
+        }
+        Some(frames)
+    };
+    let (Some(gpu), Some(cpu)) = (render(true), render(false)) else {
+        return;
+    };
+    for (step, (a, b)) in gpu.iter().zip(&cpu).enumerate() {
+        assert!(
+            a.pixels == b.pixels,
+            "frame {step}: {}",
+            differences(&a.pixels, &b.pixels)
+        );
+    }
 }
 
 /// A translucent chunk shows the opacity it was given, whether it is packed or drawn on its own,

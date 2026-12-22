@@ -165,6 +165,9 @@ fn paged_large_chunks_match_unpaged_reference_with_zero_pixel_diff() {
                 let mut ref_layer = Scene3DLayer::new(1);
                 ref_layer.set_backface_culling(backface_culling);
                 ref_layer.set_profile_batch_geometry(false);
+                // The reference draws the input triangles as they are. Indexing a chunk of this
+                // size on its own rotates their corners, which can change the last bit of a colour.
+                ref_layer.set_profile_indexed_geometry(false);
                 ref_layer.insert(make_large_box_field(1, 11_500, uniform_color, uniform_pick));
                 let mut ref_host = make_host();
                 let ref_img = render_frame(&device, &queue, &mut ref_host, &mut ref_layer);

@@ -22,6 +22,7 @@ const CULL_VIS_CULLED_CONE: u32 = 262144u;
 const CULL_VIS_CULLED_HIZ: u32 = 524288u;
 const CULL_VIS_DIAG_P1: u32 = 1048576u;
 const CULL_VIS_DIAG_P2: u32 = 2097152u;
+const CULL_VIS_REDRAW: u32 = 4194304u;
 
 struct CullViewUniforms {
     view_proj: mat4x4<f32>,
