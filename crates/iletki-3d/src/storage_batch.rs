@@ -33,15 +33,17 @@ const MIN_INDIRECT_DRAWS: usize = 32;
 /// Chunk flag bit indicating per-chunk CAD ghost translucency.
 pub(crate) const CHUNK_FLAG_GHOST: u32 = 1 << 2;
 
-/// Packs a per-chunk opacity in `[0.0, 1.0]` into 5 bits (`0` = exact `1.0`, `1..=31` = `(k - 1) / 30.0`).
+/// Packs an opacity in `[0.0, 1.0]` into bits 2..=31 of [`ChunkTransformGpu::object_flags`]. The
+/// bit pattern of every `f32` up to `1.0` fits in 30 bits, so the value is exact.
 #[inline]
 pub(crate) fn pack_chunk_opacity(opacity: f32) -> u32 {
-    if !opacity.is_finite() || opacity >= 0.999 {
-        return 0;
-    }
-    let clamped = opacity.clamp(0.0, 1.0);
-    let step = (clamped * 30.0).round().clamp(0.0, 30.0) as u32;
-    step.saturating_add(1)
+    let clean = if opacity.is_finite() {
+        opacity.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    // `abs` clears the sign of -0.0.
+    clean.abs().to_bits() << 2
 }
 
 /// Per-chunk rotation and colour-source state stored next to the Q32.32 origin.
@@ -62,12 +64,12 @@ pub(crate) const CHUNK_OBJECT_PALETTE: u32 = 1 << 1;
 #[derive(Clone, Copy, Pod, Zeroable, Default)]
 pub(crate) struct ChunkTransformGpu {
     pub(crate) whole: [i32; 3],
-    /// `ObjectUniforms::flags` bits: rotated, palette colours (chunks are never scaled).
+    /// Bits 0..=1 = `ObjectUniforms::flags`: rotated, palette colours (chunks are never scaled);
+    /// bits 2..=31 = opacity ([`pack_chunk_opacity`]).
     pub(crate) object_flags: u32,
     pub(crate) frac: [u32; 3],
     /// Bit 0 = visible (`1` = drawn, `0` = clipped by vertex shader); bit 1 = pickable;
-    /// bit 2 = ghost; bits 3..=7 = 5-bit quantized opacity (`0` = 1.0, `1..=31` = `(k-1)/30`);
-    /// bits 8..=31 = 24-bit [`MaterialId`] index.
+    /// bit 2 = ghost; bits 8..=31 = 24-bit [`MaterialId`] index.
     pub(crate) flags: u32,
     /// Unit quaternion `(x, y, z, w)`, read only when [`CHUNK_OBJECT_ROTATED`] is set.
     pub(crate) rotation: [f32; 4],
@@ -88,7 +90,6 @@ impl ChunkTransformGpu {
         let (wy, fy) = to_q32_32(origin_rel.y);
         let (wz, fz) = to_q32_32(origin_rel.z);
         let ghost_bit = if ghost { CHUNK_FLAG_GHOST } else { 0 };
-        let op_bits = (pack_chunk_opacity(opacity) & 31) << 3;
         let mat_bits = (material_id.index().min(MAX_MATERIAL_ID)) << 8;
         let object_flags = (if extra.rotation.is_some() {
             CHUNK_OBJECT_ROTATED
@@ -98,12 +99,12 @@ impl ChunkTransformGpu {
             CHUNK_OBJECT_PALETTE
         } else {
             0
-        });
+        }) | pack_chunk_opacity(opacity);
         Self {
             whole: [wx, wy, wz],
             object_flags,
             frac: [fx, fy, fz],
-            flags: u32::from(visible) | (u32::from(pickable) << 1) | ghost_bit | op_bits | mat_bits,
+            flags: u32::from(visible) | (u32::from(pickable) << 1) | ghost_bit | mat_bits,
             rotation: extra.rotation.unwrap_or([0.0, 0.0, 0.0, 1.0]),
         }
     }
