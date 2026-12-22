@@ -36,6 +36,9 @@
   defaults that do nothing.
 - Draw packed `Scene3DLayer` chunks with the exact opacity given to `set_chunk_opacity`. It was
   rounded to steps of 1/30, so 0.45 showed as 0.467, while chunks drawn on their own were exact.
+- Fix the colour-frame selection preview behind section planes on Metal (seen on the virtual GPU of
+  macOS guests, with MSAA and without `CLIP_DISTANCES`): it could include geometry that a
+  section plane had cut away. Cut samples now leave through the sample mask, not `discard`.
 - Draw every face on the virtual GPU of macOS guests ("Apple Paravirtual device"). It draws nothing
   for a `base_vertex` of 65,536 or more, so geometry pages stay below that there.
 - Index `Scene3DLayer` chunks above 524,288 vertices, which were drawn unindexed. Only vertex
@@ -72,14 +75,6 @@
   prepass. Materials, translucency, visual styles, section caps and selection outlines draw such
   chunks from a per-vertex stream rebuilt bit for bit on the GPU while they are in use. OpenGL
   keeps per-vertex colours.
-
-### Known issues
-
-- On Metal (macOS CI runners), the single pass itself does not repeat its selection preview at
-  exact depth ties between coplanar faces of different chunks when section planes draw through
-  per-sample shading with `discard` (no `CLIP_DISTANCES` path): two identical frames differ in
-  a few samples (never sample 0). The prepass comparison tests of section planes and caps fail
-  there for that reason; they stay enabled while this is investigated.
 
 ## 0.2.1
 

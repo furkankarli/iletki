@@ -1383,6 +1383,83 @@ fn section_layer() -> Scene3DLayer {
     layer
 }
 
+/// A sample that a section cuts away keeps no selection id, and a frame that draws selection ids
+/// shows the same colours as one that does not.
+#[test]
+fn sections_leave_no_selection_ids_on_cut_samples() {
+    let cut = Plane::from_normal_point(Vec3::new(1.0, 0.2, 0.0), ORIGIN + Vec3::new(0.3, 0.0, 0.0))
+        .unwrap();
+    for features in [BASE, wgpu::Features::DEPTH32FLOAT_STENCIL8] {
+        let Some((adapter, device, queue)) = device_with(features) else {
+            return;
+        };
+        for materials in [false, true] {
+            for setup in SETUPS {
+                let label = format!("{features:?} {materials} {:?} {}", setup.mode, setup.msaa);
+                let mut layer = section_layer();
+                if materials {
+                    let id = layer.insert_material(Material3D::default());
+                    let mut metal = Mesh3D::at_origin(ORIGIN);
+                    quad(
+                        &mut metal,
+                        0.4,
+                        1.0,
+                        [90, 90, 90, 255],
+                        PickId::new(1, 60, 0),
+                    );
+                    let chunk = layer.insert(metal);
+                    layer.set_chunk_material(chunk, id);
+                }
+                let mut host = ViewportHost::new_with_adapter(
+                    &device,
+                    &adapter,
+                    ViewportConfig {
+                        initial_px: [PX, PX],
+                        msaa_samples: setup.msaa,
+                        mode: setup.mode,
+                        upload_budget: iletki_core::UploadBudget::UNLIMITED,
+                        ..ViewportConfig::default()
+                    },
+                )
+                .unwrap();
+                if !host.supports_color_frame_selection(&device) {
+                    return;
+                }
+                for (pose, camera) in poses().into_iter().enumerate() {
+                    let mut probe = DepthProbe::default();
+                    *host.camera_mut() = camera;
+                    host.camera_mut().set_clip_planes(&[cut]);
+                    let mut frame = |rect| {
+                        host.set_color_frame_selection_rect(rect);
+                        host.mark_dirty(iletki_core::DirtyFlags::STATIC_SCENE);
+                        let mut layers: [&mut dyn ViewportLayer<()>; 2] = [&mut layer, &mut probe];
+                        render(&device, &queue, &mut host, &mut layers);
+                        host.readback_rgba_blocking(&device, &queue).unwrap().pixels
+                    };
+                    let plain = frame(None);
+                    let selecting = frame(Some([PX / 4, PX / 4, PX / 2, PX / 2]));
+                    assert!(
+                        plain == selecting,
+                        "{label} pose {pose}: {}",
+                        differences(&plain, &selecting)
+                    );
+                    let depth = probe.read(&device);
+                    let ids = probe.ids.as_ref().unwrap().read(&device).unwrap();
+                    assert_eq!(ids.len(), depth.len());
+                    let empty = |depth| depth == 0 || depth == FLUSHED_ZERO;
+                    let stray = ids
+                        .iter()
+                        .zip(&depth)
+                        .filter(|(id, depth)| **id != 0 && empty(**depth))
+                        .count();
+                    assert_eq!(stray, 0, "{label} pose {pose}: ids on empty samples");
+                    assert!(ids.iter().any(|id| *id != 0) && depth.iter().any(|d| empty(*d)));
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn section_planes_render_the_same_with_and_without_prepass() {
     let plane = |n: Vec3, p: Vec3| Plane::from_normal_point(n, ORIGIN + p).unwrap();

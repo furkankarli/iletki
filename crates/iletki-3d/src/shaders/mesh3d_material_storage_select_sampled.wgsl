@@ -35,12 +35,10 @@ fn vs_mesh_storage_mat_select_sampled(
 fn fs_lit_storage_mat_select_sampled(
     in: SampledStorageMatSelectOut,
     @builtin(front_facing) is_front: bool,
-) -> LitSelectOut {
-    if (iletki_is_clipped(in.sample_pos_rel)) {
-        discard;
-    }
-    return LitSelectOut(
+) -> SampledLitSelectOut {
+    return SampledLitSelectOut(
         shade_storage_material(in.pos_rel, in.normal, in.color, is_front, in.mat_id),
         pack_slot_id(in.slot_id),
+        section_sample_mask(in.sample_pos_rel),
     );
 }
