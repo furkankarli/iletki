@@ -10,6 +10,8 @@ const FLAG_EDGE_INDEXED: u32 = 32u;
 const FLAG_FACE_REPEATED: u32 = 64u;
 const FLAG_EDGE_REPEATED: u32 = 128u;
 const FLAG_CLOSED_SOLID: u32 = 256u;
+// Draws the item in submission order (see `FLAG_KEEP_ORDER` in `gpu_cull.rs`).
+const FLAG_KEEP_ORDER: u32 = 512u;
 
 const CULL_FLAG_BACKFACE: u32 = 1u;
 const CULL_FLAG_PERSPECTIVE: u32 = 2u;

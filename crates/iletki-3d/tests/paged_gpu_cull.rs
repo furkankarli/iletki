@@ -137,7 +137,12 @@ fn paged_large_chunks_match_unpaged_reference_with_zero_pixel_diff() {
 
     for &(uniform_color, uniform_pick) in &[(true, true), (false, false)] {
         for &msaa in &[1u32, 4u32] {
-            for &prepass in &[DepthPrepass::Off, DepthPrepass::On] {
+            for &(prepass, backface_culling) in &[
+                (DepthPrepass::Off, true),
+                (DepthPrepass::On, true),
+                (DepthPrepass::Off, false),
+                (DepthPrepass::On, false),
+            ] {
                 let make_host = || {
                     let mut h = ViewportHost::new_with_adapter(
                         &device,
@@ -156,14 +161,14 @@ fn paged_large_chunks_match_unpaged_reference_with_zero_pixel_diff() {
                 };
 
                 let mut ref_layer = Scene3DLayer::new(1);
-                ref_layer.set_backface_culling(true);
+                ref_layer.set_backface_culling(backface_culling);
                 ref_layer.set_profile_batch_geometry(false);
                 ref_layer.insert(make_large_box_field(1, 11_500, uniform_color, uniform_pick));
                 let mut ref_host = make_host();
                 let ref_img = render_frame(&device, &queue, &mut ref_host, &mut ref_layer);
 
                 let mut paged_layer = Scene3DLayer::new(1);
-                paged_layer.set_backface_culling(true);
+                paged_layer.set_backface_culling(backface_culling);
                 paged_layer.insert(make_large_box_field(1, 11_500, uniform_color, uniform_pick));
                 let mut paged_host = make_host();
                 iletki_wgpu::profiling::begin(&device);
@@ -191,7 +196,7 @@ fn paged_large_chunks_match_unpaged_reference_with_zero_pixel_diff() {
                 let diffs = diff_count(&ref_img, &paged_img);
                 assert_eq!(
                     diffs, 0,
-                    "uniform_color={uniform_color} uniform_pick={uniform_pick} msaa={msaa} prepass={prepass:?}: {diffs} pixels differ"
+                    "uniform_color={uniform_color} uniform_pick={uniform_pick} msaa={msaa} prepass={prepass:?} backface_culling={backface_culling}: {diffs} pixels differ"
                 );
             }
         }

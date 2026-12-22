@@ -144,7 +144,8 @@ fn phase2_writes_visibility_masks_only_for_edge_groups() {
                 edge_count: if edged { 2 } else { 0 },
                 ..Default::default()
             });
-            expected[i] = u32::from(visible);
+            // Visible for the next frame, or the reason it was culled.
+            expected[i] = if visible { 1 } else { CULL_VIS_CULLED_HIZ };
             if visible && edged {
                 expected[meta + (i / 64) * 4 + 1 + (i % 64) / 32] |= 1 << (i % 32);
             }

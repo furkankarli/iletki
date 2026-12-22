@@ -41,7 +41,10 @@ pub(crate) fn active_cluster_tris() -> usize {
     }
 }
 
-/// Active spatial ordering strategy for paged clustering.
+/// Active triangle ordering strategy for paged clustering.
+///
+/// Input order is the default: the depth test keeps the last of several fragments at equal depth,
+/// so reordering triangles changes which face shows where surfaces meet.
 /// Reads `ILETKI_SWEEP_CLUSTER_ORDER` once on native targets for controlled experiments.
 pub(crate) fn active_cluster_ordering() -> ClusterOrdering {
     #[cfg(not(target_arch = "wasm32"))]
@@ -49,16 +52,16 @@ pub(crate) fn active_cluster_ordering() -> ClusterOrdering {
         static VAL: std::sync::OnceLock<ClusterOrdering> = std::sync::OnceLock::new();
         *VAL.get_or_init(
             || match std::env::var("ILETKI_SWEEP_CLUSTER_ORDER").as_deref() {
-                Ok("input") => ClusterOrdering::InputOrder,
+                Ok("morton") => ClusterOrdering::Morton30,
                 Ok("hilbert") => ClusterOrdering::Hilbert30,
                 Ok("normal_morton") => ClusterOrdering::NormalMorton,
-                _ => ClusterOrdering::Morton30,
+                _ => ClusterOrdering::InputOrder,
             },
         )
     }
     #[cfg(target_arch = "wasm32")]
     {
-        ClusterOrdering::Morton30
+        ClusterOrdering::InputOrder
     }
 }
 

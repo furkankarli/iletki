@@ -38,6 +38,9 @@ const FLAG_EDGE_INDEXED: u32 = 1 << 5;
 const FLAG_FACE_REPEATED: u32 = 1 << 6;
 const FLAG_EDGE_REPEATED: u32 = 1 << 7;
 const FLAG_CLOSED_SOLID: u32 = 1 << 8;
+/// Draws the item in submission order: the last fragment wins at equal depth, so any other order
+/// changes which face shows where surfaces meet. Ordered buckets fill whole workgroups.
+const FLAG_KEEP_ORDER: u32 = 1 << 9;
 
 const CULL_FLAG_BACKFACE: u32 = 1 << 0;
 const CULL_FLAG_PERSPECTIVE: u32 = 1 << 1;
@@ -203,6 +206,34 @@ var<storage, read_write> bucket_counts: array<atomic<u32>>;
 @group(0) @binding(4)
 var<storage, read_write> out_u32: array<u32>;
 
+// Ordered draw lists. `bucket_counts` continues after the bucket and band counters with the emitted
+// items of every workgroup, then of every 64 workgroups. Sums do not depend on the order in which
+// invocations add, so neither do the slots.
+fn count_ordered(wg: u32, n: u32) {
+    let base = u.bucket_count * 5u;
+    let wg_count = (u.item_count + 63u) >> 6u;
+    atomicAdd(&bucket_counts[base + wg], n);
+    atomicAdd(&bucket_counts[base + wg_count + (wg >> 6u)], n);
+}
+
+// Emitted items in workgroups `[first, wg)`.
+fn ordered_base(first: u32, wg: u32) -> u32 {
+    let base = u.bucket_count * 5u;
+    let wg_count = (u.item_count + 63u) >> 6u;
+    var sum = 0u;
+    var i = first;
+    while (i < wg) {
+        if ((i & 63u) == 0u && i + 64u <= wg) {
+            sum += atomicLoad(&bucket_counts[base + wg_count + (i >> 6u)]);
+            i += 64u;
+        } else {
+            sum += atomicLoad(&bucket_counts[base + i]);
+            i += 1u;
+        }
+    }
+    return sum;
+}
+
 fn write_indexed_arg(
     dst: u32,
     index_count: u32,
@@ -332,6 +363,15 @@ var<workgroup> wg_bucket: atomic<u32>;
 var<workgroup> wg_uniform: atomic<u32>;
 var<workgroup> wg_band_counts: array<atomic<u32>, 4>;
 var<workgroup> wg_band_bases: array<u32, 4>;
+var<workgroup> wg_ordered_mask: array<atomic<u32>, 2>;
+
+// Slot of an emitted ordered item: the emitted items of its bucket before it.
+fn ordered_slot(item: ChunkCullItem, wg: u32, lane: u32) -> u32 {
+    let lo = atomicLoad(&wg_ordered_mask[0]);
+    let hi = atomicLoad(&wg_ordered_mask[1]);
+    // `edge_indirect_base` holds the first workgroup of an ordered bucket.
+    return ordered_base(item.edge_indirect_base, wg) + popcnt_below64(lo, hi, lane);
+}
 
 @compute @workgroup_size(64, 1, 1)
 fn cull_phase1_count(
@@ -362,7 +402,7 @@ fn cull_phase1_count(
                 let has_faces = (item.flags & FLAG_HAS_FACES) != 0u;
                 if (prev_vis && !translucent && has_faces) {
                     var band: u32 = 0u;
-                    if (trusted) {
+                    if (trusted && (item.flags & FLAG_KEEP_ORDER) == 0u) {
                         let center_rel = item_center_rel(item, t, offset_rel);
                         let depth_z = dot(center_rel, u.cam_forward.xyz);
                         band = select(0u, 1u, depth_z >= u.depth_cuts.x)
@@ -372,6 +412,9 @@ fn cull_phase1_count(
                     is_active = true;
                     my_bucket = item.face_bucket;
                     my_band = band;
+                    if ((item.flags & FLAG_KEEP_ORDER) != 0u) {
+                        count_ordered(idx >> 6u, 1u);
+                    }
                     out_u32[idx] = CULL_VIS_PREV
                         | CULL_VIS_DRAWN_P1
                         | CULL_VIS_PASSED_FS
@@ -467,10 +510,14 @@ fn cull_phase1_scatter(
     if (lid.x < 4u) {
         atomicStore(&wg_band_counts[lid.x], 0u);
     }
+    if (lid.x < 2u) {
+        atomicStore(&wg_ordered_mask[lid.x], 0u);
+    }
     workgroupBarrier();
 
     if (is_active) {
         atomicMin(&wg_bucket, my_bucket);
+        atomicOr(&wg_ordered_mask[lid.x >> 5u], 1u << (lid.x & 31u));
     }
     workgroupBarrier();
 
@@ -505,6 +552,9 @@ fn cull_phase1_scatter(
         } else {
             slot = atomicAdd(&bucket_counts[u.bucket_count + item.face_bucket * 4u + my_band], 1u);
         }
+        if ((item.flags & FLAG_KEEP_ORDER) != 0u) {
+            slot = ordered_slot(item, idx >> 6u, lid.x);
+        }
         let dst = item.face_indirect_base + slot;
         if ((item.flags & FLAG_FACE_REPEATED) != 0u) {
             out_u32[u.out_repeated_off + dst] = item.chunk_index;
@@ -521,6 +571,39 @@ fn cull_phase1_scatter(
         } else {
             write_non_indexed_arg(dst, item.face_count, 1u, item.face_first, 0u);
         }
+    }
+}
+
+// Emits the ordered items that phase 2 found visible.
+@compute @workgroup_size(64, 1, 1)
+fn cull_phase2_ordered_scatter(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let idx = gid.x;
+    var emit = false;
+    if (idx < u.item_count) {
+        emit = (items[idx].flags & FLAG_KEEP_ORDER) != 0u
+            && (out_u32[idx] & CULL_VIS_DIAG_P2) != 0u;
+    }
+    if (lid.x < 2u) {
+        atomicStore(&wg_ordered_mask[lid.x], 0u);
+    }
+    workgroupBarrier();
+    if (emit) {
+        atomicOr(&wg_ordered_mask[lid.x >> 5u], 1u << (lid.x & 31u));
+    }
+    workgroupBarrier();
+    if (emit) {
+        let item = items[idx];
+        emit_draw_at_slot(
+            ordered_slot(item, idx >> 6u, lid.x),
+            item.face_indirect_base,
+            item.face_first,
+            item.face_count,
+            item.face_base_vertex,
+            (item.flags & FLAG_FACE_INDEXED) != 0u,
+        );
     }
 }
 
@@ -915,6 +998,12 @@ fn cull_phase2(
                 diag |= CULL_VIS_DIAG_P2;
             }
             out_u32[idx] = select(0u, CULL_VIS_PREV, face_vis && !translucent) | diag;
+            if (face_emit && (item.flags & FLAG_KEEP_ORDER) != 0u) {
+                // `cull_phase2_ordered_scatter` emits it once every count is known.
+                count_ordered(idx >> 6u, 1u);
+                atomicAdd(&bucket_counts[item.face_bucket], 1u);
+                face_emit = false;
+            }
         }
     }
 
@@ -1225,6 +1314,7 @@ pub(crate) struct GpuCullPipelines {
     phase1_count_pipeline: wgpu::ComputePipeline,
     phase1_prefix_pipeline: wgpu::ComputePipeline,
     phase1_scatter_pipeline: wgpu::ComputePipeline,
+    phase2_ordered_scatter_pipeline: wgpu::ComputePipeline,
     phase2_pipeline: wgpu::ComputePipeline,
     phase2_edge_block_scan_pipeline: wgpu::ComputePipeline,
     phase2_edge_block_carry_pipeline: wgpu::ComputePipeline,
@@ -1382,6 +1472,10 @@ impl GpuCullPipelines {
             make_p1("iletki-3d gpu cull phase1 prefix", "cull_phase1_prefix");
         let phase1_scatter_pipeline =
             make_p1("iletki-3d gpu cull phase1 scatter", "cull_phase1_scatter");
+        let phase2_ordered_scatter_pipeline = make_p1(
+            "iletki-3d gpu cull phase2 ordered scatter",
+            "cull_phase2_ordered_scatter",
+        );
         let phase2_edge_block_scan_pipeline = make_p1(
             "iletki-3d gpu cull phase2 edge block scan",
             "cull_phase2_edge_block_scan",
@@ -1415,6 +1509,7 @@ impl GpuCullPipelines {
             phase1_count_pipeline,
             phase1_prefix_pipeline,
             phase1_scatter_pipeline,
+            phase2_ordered_scatter_pipeline,
             phase2_pipeline,
             phase2_edge_block_scan_pipeline,
             phase2_edge_block_carry_pipeline,
@@ -1469,6 +1564,8 @@ pub(crate) struct GpuCullScene {
     pub(crate) has_edges: bool,
     /// Number of leading items in `items_buf` that carry `FLAG_HAS_EDGES`.
     pub(crate) edge_item_count: u32,
+    /// Whether any item draws in submission order ([`FLAG_KEEP_ORDER`]).
+    has_ordered: bool,
     pub(crate) extra_chunks: Vec<usize>,
     /// Per-bucket static `[item_start, item_end, 0, 0]` spans in `items_buf` for O(1) 3-region
     /// deterministic Phase-2 edge prefix + popcount scatter.
@@ -1853,6 +1950,7 @@ impl GpuCullScene {
                                 let start = slice.elements.start.saturating_add(cluster.start);
                                 let trusted = input.trusted && !sub_bounds.is_empty();
                                 let flags = FLAG_HAS_FACES
+                                    | FLAG_KEEP_ORDER
                                     | indexed_flag
                                     | trans_flag
                                     | closed_flag
@@ -2058,6 +2156,7 @@ impl GpuCullScene {
                 (false, item.edge_bucket, item.chunk_index, item.edge_first)
             }
         });
+        let has_ordered = align_ordered_items(&mut items)?;
 
         let bucket_count = u32::try_from(buckets.len()).ok()?;
         let item_count = u32::try_from(items.len()).ok()?;
@@ -2086,9 +2185,8 @@ impl GpuCullScene {
             total_repeated_instances,
             hidden_draws,
         )?;
-        let counts_bytes = u64::from(bucket_count.max(1))
-            .checked_mul(u64::from(1 + P1_DEPTH_BANDS))?
-            .checked_mul(4)?;
+        let counts_bytes =
+            count_words(bucket_count, has_ordered.then_some(item_count)).checked_mul(4)?;
         if items_bytes > max_ssbo || out_layout.total_bytes > max_ssbo || counts_bytes > max_ssbo {
             return None;
         }
@@ -2158,6 +2256,7 @@ impl GpuCullScene {
             edge_bucket_ranges,
             edge_wg_init,
             items_buf,
+            has_ordered,
             one_draw_count_buf,
             #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
             paged_pages,
@@ -2731,9 +2830,11 @@ impl GpuCullView {
             let max_ssbo = limits
                 .max_storage_buffer_binding_size
                 .min(limits.max_buffer_size);
-            let count_words =
-                u64::from(scene.bucket_count.max(1)).saturating_mul(u64::from(1 + P1_DEPTH_BANDS));
-            let counts_bytes = count_words.saturating_mul(4);
+            let counts_bytes = count_words(
+                scene.bucket_count,
+                scene.has_ordered.then_some(scene.item_count),
+            )
+            .saturating_mul(4);
             if layout.total_bytes > max_ssbo || counts_bytes > max_ssbo {
                 *slot = None;
                 return None;
@@ -3132,6 +3233,10 @@ impl GpuCullView {
             pass.set_bind_group(0, &self.group0_bg, &[]);
             pass.set_bind_group(1, hiz_bg, &[]);
             pass.dispatch_workgroups(item_wgs, 1, 1);
+            if scene.has_ordered {
+                pass.set_pipeline(&pipelines.phase2_ordered_scatter_pipeline);
+                pass.dispatch_workgroups(item_wgs, 1, 1);
+            }
             if edge_wgs != 0 {
                 pass.set_pipeline(&pipelines.phase2_edge_block_scan_pipeline);
                 pass.dispatch_workgroups(edge_blocks, 1, 1);
@@ -3164,6 +3269,10 @@ impl GpuCullView {
                 pass.set_bind_group(0, &self.group0_bg, &[]);
                 pass.set_bind_group(1, hiz_bg, &[]);
                 pass.dispatch_workgroups(item_wgs, 1, 1);
+                if scene.has_ordered {
+                    pass.set_pipeline(&pipelines.phase2_ordered_scatter_pipeline);
+                    pass.dispatch_workgroups(item_wgs, 1, 1);
+                }
             }
             if edge_wgs != 0 {
                 {
@@ -3222,6 +3331,47 @@ impl GpuCullView {
             self.stats_pending = true;
         }
     }
+}
+
+/// Words of the bucket counter buffer: draws and depth bands per bucket, then, for ordered items,
+/// emitted items per workgroup and per 64 workgroups.
+fn count_words(bucket_count: u32, ordered_items: Option<u32>) -> u64 {
+    let buckets = u64::from(bucket_count.max(1)).saturating_mul(u64::from(1 + P1_DEPTH_BANDS));
+    let workgroups = u64::from(ordered_items.unwrap_or(0).div_ceil(64));
+    buckets
+        .saturating_add(workgroups)
+        .saturating_add(workgroups.div_ceil(64))
+}
+
+/// Pads sorted `items` so every ordered bucket starts and ends on a workgroup boundary, and stores
+/// its first workgroup in the unused `edge_indirect_base`. Returns whether there are ordered items.
+fn align_ordered_items(items: &mut Vec<ChunkCullItem>) -> Option<bool> {
+    let ordered =
+        |item: &ChunkCullItem| ((item.flags & FLAG_KEEP_ORDER) != 0).then_some(item.face_bucket);
+    if !items.iter().any(|item| ordered(item).is_some()) {
+        return Some(false);
+    }
+    // Padding has no faces and no edges, so no pass emits it.
+    let align = |out: &mut Vec<ChunkCullItem>| {
+        out.resize(out.len().next_multiple_of(64), ChunkCullItem::default());
+    };
+    let mut out: Vec<ChunkCullItem> = Vec::with_capacity(items.len().saturating_add(128));
+    let mut current = None;
+    let mut first_workgroup = 0u32;
+    for mut item in items.drain(..) {
+        let bucket = ordered(&item);
+        if bucket != current {
+            align(&mut out);
+            first_workgroup = u32::try_from(out.len() / 64).ok()?;
+            current = bucket;
+        }
+        if bucket.is_some() {
+            item.edge_indirect_base = first_workgroup;
+        }
+        out.push(item);
+    }
+    *items = out;
+    Some(true)
 }
 
 fn sort_opaque_order(
@@ -3288,6 +3438,44 @@ fn make_group0_bg(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordered_buckets_fill_whole_workgroups() {
+        let item = |bucket, first, flags| ChunkCullItem {
+            face_bucket: bucket,
+            face_first: first,
+            flags: FLAG_HAS_FACES | flags,
+            ..ChunkCullItem::default()
+        };
+        let mut plain: Vec<_> = (0..70).map(|k| item(0, k, 0)).collect();
+        assert_eq!(align_ordered_items(&mut plain), Some(false));
+        assert_eq!(plain.len(), 70);
+
+        let mut items = plain;
+        items.extend((0..65).map(|k| item(1, k, FLAG_KEEP_ORDER)));
+        items.extend((0..3).map(|k| item(2, k, FLAG_KEEP_ORDER)));
+        items.push(item(3, 0, 0));
+        assert_eq!(align_ordered_items(&mut items), Some(true));
+        assert_eq!(items.iter().filter(|i| i.flags != 0).count(), 139);
+        for group in items.chunks(64) {
+            let mut keys: Vec<_> = group
+                .iter()
+                .filter(|i| i.flags != 0)
+                .map(|i| (i.flags & FLAG_KEEP_ORDER, i.face_bucket))
+                .collect();
+            keys.dedup();
+            assert!(keys.len() == 1, "{keys:?}");
+        }
+        for (at, i) in items.iter().enumerate() {
+            if (i.flags & FLAG_KEEP_ORDER) != 0 {
+                let first = i.edge_indirect_base as usize * 64;
+                assert_eq!(at - first, i.face_first as usize);
+            }
+        }
+        // 5 words per bucket, then 65 workgroups and 2 groups of 64.
+        assert_eq!(count_words(4, None), 20);
+        assert_eq!(count_words(4, Some(64 * 65)), 20 + 65 + 2);
+    }
 
     #[test]
     fn depth_cuts_handle_hostile_inputs_and_order_front_loaded_bands() {
