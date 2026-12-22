@@ -150,39 +150,29 @@ pub(crate) enum VertexBuffers {
     SeparateUniform(Box<UniformColorBuffers>),
 }
 
-/// Profiling counters of single-colour chunks since the last [`take_uniform_color_counts`]: draws
-/// with a uniform-colour sibling pipeline, draws with the expanded standard stream, and draws
-/// skipped because the expanded stream was missing (must stay 0).
-/// Kept per thread, like the profiling capture, so that parallel tests do not take each other's.
-#[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
-mod uniform_color_counts {
-    use std::cell::Cell;
-    thread_local! {
-        pub(super) static COUNTS: [Cell<usize>; 3] = const { [const { Cell::new(0) }; 3] };
+thread_local! {
+    /// Profiling counters of single-colour chunks since the last [`take_uniform_color_counts`] on
+    /// this thread, like the recording they go to: draws with a uniform-colour sibling pipeline,
+    /// draws with the expanded standard stream, and draws skipped because the expanded stream was
+    /// missing (must stay 0).
+    static UNIFORM_COLOR_COUNTS: std::cell::Cell<[usize; 3]> = const { std::cell::Cell::new([0; 3]) };
+}
+
+fn count_uniform_color(kind: usize) {
+    if cfg!(all(feature = "profiling", not(target_arch = "wasm32"))) {
+        UNIFORM_COLOR_COUNTS.with(|counts| {
+            let mut now = counts.get();
+            if let Some(c) = now.get_mut(kind) {
+                *c += 1;
+            }
+            counts.set(now);
+        });
     }
 }
 
-#[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
-fn count_uniform_color(kind: usize) {
-    uniform_color_counts::COUNTS.with(|counts| {
-        if let Some(c) = counts.get(kind) {
-            c.set(c.get().saturating_add(1));
-        }
-    });
-}
-
-#[cfg(not(all(feature = "profiling", not(target_arch = "wasm32"))))]
-fn count_uniform_color(_kind: usize) {}
-
 /// `[variant, expanded, missing]` draw counts, reset to 0.
-#[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
 pub(crate) fn take_uniform_color_counts() -> [usize; 3] {
-    uniform_color_counts::COUNTS.with(|counts| counts.each_ref().map(|c| c.replace(0)))
-}
-
-#[cfg(not(all(feature = "profiling", not(target_arch = "wasm32"))))]
-pub(crate) fn take_uniform_color_counts() -> [usize; 3] {
-    [0; 3]
+    UNIFORM_COLOR_COUNTS.take()
 }
 
 /// Streams of a direct chunk whose vertices share one colour. `expanded` is the standard
