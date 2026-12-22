@@ -1589,6 +1589,60 @@ impl ViewportHost {
         }
     }
 
+    /// Draws `layer`'s depth tie query against the first-phase depth, if it wants one. The pass
+    /// leaves every attachment unchanged.
+    fn encode_tie_query<W>(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        [aw, ah]: [u32; 2],
+        color_view: &wgpu::TextureView,
+        selection_id_view: Option<&wgpu::TextureView>,
+        layer: &dyn ViewportLayer<W>,
+        paint_ctx: &PaintCtx<'_, W>,
+    ) -> bool {
+        let Some(query) = layer.phase2_tie_query(self.id) else {
+            return false;
+        };
+        let label = "iletki phase2 depth ties";
+        let gpu_timer = crate::trace::pass(label);
+        let attachment = |view| {
+            Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })
+        };
+        let single = [attachment(color_view)];
+        let mrt = selection_id_view.map(|id_view| [single[0].clone(), attachment(id_view)]);
+        let color_attachments: &[Option<wgpu::RenderPassColorAttachment<'_>>] = match &mrt {
+            Some(pair) => pair,
+            None => &single,
+        };
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some(label),
+            color_attachments,
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: self.targets.depth_view(),
+                depth_ops: None,
+                stencil_ops: None,
+            }),
+            timestamp_writes: gpu_timer.as_ref().and_then(|timer| timer.writes()),
+            occlusion_query_set: Some(query),
+            multiview_mask: None,
+        });
+        pass.set_viewport(0.0, 0.0, aw as f32, ah as f32, 0.0, 1.0);
+        pass.set_scissor_rect(0, 0, aw, ah);
+        pass.set_bind_group(0, self.camera_gpu.bind_group(), &[]);
+        pass.begin_occlusion_query(0);
+        layer.paint_phase2_ties(&mut pass, paint_ctx);
+        pass.end_occlusion_query();
+        true
+    }
+
     /// Draws the opaque layers' depth writers into the scene depth attachment.
     ///
     /// The color attachments are those of the scene color pass, so layers can draw with the color
@@ -1834,6 +1888,19 @@ impl ViewportHost {
 
         hiz.encode(encoder);
         Self::encode_gpu_cull_phase2(encoder, hiz, layers, &cull_ctx, self.id);
+        for layer in layers.iter_mut() {
+            if layer.uses_gpu_culling(self.id) {
+                let tie_query = self.encode_tie_query(
+                    encoder,
+                    [aw, ah],
+                    color_view,
+                    selection_id_view,
+                    &**layer,
+                    paint_ctx,
+                );
+                layer.encode_phase2_order(encoder, &cull_ctx, tie_query);
+            }
+        }
         if prepass {
             self.encode_depth_prepass(
                 encoder,

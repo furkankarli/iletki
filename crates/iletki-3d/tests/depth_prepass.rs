@@ -2367,6 +2367,21 @@ fn revealed_chunks_stay_under_later_coplanar_ones() {
             PickId::new(1, 10, 0),
         );
         layer.insert(small);
+        let mut repeated = Mesh3D::at_origin(Vec3::ZERO);
+        quad(
+            &mut repeated,
+            1.0,
+            0.12,
+            [240, 220, 40, 255],
+            PickId::new(1, 11, 0),
+        );
+        let prototype = layer.register_prototype(repeated);
+        for x in [-0.45, 0.45] {
+            let at = RigidTransform3::new(Quat::IDENTITY, ORIGIN + Vec3::new(x, 0.0, 0.0));
+            layer
+                .insert_instance(prototype, at, ChunkOptions::new())
+                .unwrap();
+        }
         let (color, pick) = ([60, 90, 230, 255], PickId::new(1, 20, 0));
         let (mut large, options) = direct_grid(12_288, pick, 0, color, (false, false), true);
         large.origin = ORIGIN;
@@ -2382,7 +2397,16 @@ fn revealed_chunks_stay_under_later_coplanar_ones() {
         );
         layer.insert(wall);
         let mut frames = Vec::new();
-        for msaa in [1, 4] {
+        let section =
+            Plane::from_normal_point(Vec3::X, ORIGIN + Vec3::new(-0.2, 0.0, 0.0)).unwrap();
+        for (msaa, prepass, sections, select) in [
+            (1, false, false, false),
+            (4, false, false, false),
+            (4, true, false, false),
+            (4, false, true, false),
+            (1, true, true, false),
+            (4, false, false, true),
+        ] {
             let mut host = ViewportHost::new_with_adapter(
                 &device,
                 &adapter,
@@ -2395,8 +2419,19 @@ fn revealed_chunks_stay_under_later_coplanar_ones() {
                 },
             )
             .unwrap();
+            host.set_depth_prepass(if prepass {
+                DepthPrepass::On
+            } else {
+                DepthPrepass::Off
+            });
+            if select {
+                host.set_color_frame_selection_rect(Some([PX / 4, PX / 4, PX / 2, PX / 2]));
+            }
             for x in [0.0, 0.0, 0.0, 4.0, 4.0, 0.0, 0.0, 2.5] {
                 *host.camera_mut() = camera(Vec3::new(x, -0.53, 7.0), Vec3::new(0.0, 0.0, 1.0));
+                if sections {
+                    host.camera_mut().set_clip_planes(&[section]);
+                }
                 let mut layers: [&mut dyn ViewportLayer<()>; 1] = [&mut layer];
                 let mut enc = device.create_command_encoder(&Default::default());
                 host.render_to_texture(&device, &queue, &mut enc, &(), &mut layers);
