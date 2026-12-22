@@ -1145,6 +1145,21 @@ fn quad(m: &mut Mesh3D, z: f64, half: f64, color: [u8; 4], pick: PickId) {
     m.push_triangle(v(-half, -half), v(half, half), v(-half, half), color, pick);
 }
 
+/// Shows every chunk in one plain colour: the draw order decides each pixel, and lighting adds no
+/// rounding that depends on which other triangles a software rasterizer draws.
+fn plain_lighting() -> iletki_3d::SceneLighting {
+    let mut lighting = iletki_3d::SceneLighting::default();
+    lighting.key_intensity = 0.0;
+    lighting.fill_intensity = 0.0;
+    lighting.headlight_intensity = 0.0;
+    lighting.specular_intensity = 0.0;
+    lighting.sky_color = [1.0; 3];
+    lighting.sky_intensity = 1.0;
+    lighting.ground_color = [1.0; 3];
+    lighting.ground_intensity = 1.0;
+    lighting
+}
+
 /// Boxes, coplanar quads and coincident boxes in several chunks: many exact depth ties.
 fn tie_layer(id: u16, shift: f64, edges: bool) -> Scene3DLayer {
     let mut layer = Scene3DLayer::new(id);
@@ -1366,6 +1381,83 @@ fn section_layer() -> Scene3DLayer {
     );
     layer.insert_with_options(exempt, ChunkOptions::new().clipped(false));
     layer
+}
+
+/// A sample that a section cuts away keeps no selection id, and a frame that draws selection ids
+/// shows the same colours as one that does not.
+#[test]
+fn sections_leave_no_selection_ids_on_cut_samples() {
+    let cut = Plane::from_normal_point(Vec3::new(1.0, 0.2, 0.0), ORIGIN + Vec3::new(0.3, 0.0, 0.0))
+        .unwrap();
+    for features in [BASE, wgpu::Features::DEPTH32FLOAT_STENCIL8] {
+        let Some((adapter, device, queue)) = device_with(features) else {
+            return;
+        };
+        for materials in [false, true] {
+            for setup in SETUPS {
+                let label = format!("{features:?} {materials} {:?} {}", setup.mode, setup.msaa);
+                let mut layer = section_layer();
+                if materials {
+                    let id = layer.insert_material(Material3D::default());
+                    let mut metal = Mesh3D::at_origin(ORIGIN);
+                    quad(
+                        &mut metal,
+                        0.4,
+                        1.0,
+                        [90, 90, 90, 255],
+                        PickId::new(1, 60, 0),
+                    );
+                    let chunk = layer.insert(metal);
+                    layer.set_chunk_material(chunk, id);
+                }
+                let mut host = ViewportHost::new_with_adapter(
+                    &device,
+                    &adapter,
+                    ViewportConfig {
+                        initial_px: [PX, PX],
+                        msaa_samples: setup.msaa,
+                        mode: setup.mode,
+                        upload_budget: iletki_core::UploadBudget::UNLIMITED,
+                        ..ViewportConfig::default()
+                    },
+                )
+                .unwrap();
+                if !host.supports_color_frame_selection(&device) {
+                    return;
+                }
+                for (pose, camera) in poses().into_iter().enumerate() {
+                    let mut probe = DepthProbe::default();
+                    *host.camera_mut() = camera;
+                    host.camera_mut().set_clip_planes(&[cut]);
+                    let mut frame = |rect| {
+                        host.set_color_frame_selection_rect(rect);
+                        host.mark_dirty(iletki_core::DirtyFlags::STATIC_SCENE);
+                        let mut layers: [&mut dyn ViewportLayer<()>; 2] = [&mut layer, &mut probe];
+                        render(&device, &queue, &mut host, &mut layers);
+                        host.readback_rgba_blocking(&device, &queue).unwrap().pixels
+                    };
+                    let plain = frame(None);
+                    let selecting = frame(Some([PX / 4, PX / 4, PX / 2, PX / 2]));
+                    assert!(
+                        plain == selecting,
+                        "{label} pose {pose}: {}",
+                        differences(&plain, &selecting)
+                    );
+                    let depth = probe.read(&device);
+                    let ids = probe.ids.as_ref().unwrap().read(&device).unwrap();
+                    assert_eq!(ids.len(), depth.len());
+                    let empty = |depth| depth == 0 || depth == FLUSHED_ZERO;
+                    let stray = ids
+                        .iter()
+                        .zip(&depth)
+                        .filter(|(id, depth)| **id != 0 && empty(**depth))
+                        .count();
+                    assert_eq!(stray, 0, "{label} pose {pose}: ids on empty samples");
+                    assert!(ids.iter().any(|id| *id != 0) && depth.iter().any(|d| empty(*d)));
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -2239,18 +2331,7 @@ fn coplanar_chunks_keep_their_order_while_the_camera_moves() {
         let (adapter, device, queue) = device_with(BASE | extra)?;
         let culls = gpu_cull && device.features().contains(extra);
         let mut layer = Scene3DLayer::new(1);
-        // One plain colour per chunk: the order decides every pixel, and lighting adds no rounding
-        // that depends on which other triangles a software rasterizer draws.
-        let mut lighting = iletki_3d::SceneLighting::default();
-        lighting.key_intensity = 0.0;
-        lighting.fill_intensity = 0.0;
-        lighting.headlight_intensity = 0.0;
-        lighting.specular_intensity = 0.0;
-        lighting.sky_color = [1.0; 3];
-        lighting.sky_intensity = 1.0;
-        lighting.ground_color = [1.0; 3];
-        lighting.ground_intensity = 1.0;
-        layer.set_lighting(lighting);
+        layer.set_lighting(plain_lighting());
         let mut plate = Mesh3D::at_origin(Vec3::ZERO);
         quad(
             &mut plate,
@@ -2358,6 +2439,7 @@ fn revealed_chunks_stay_under_later_coplanar_ones() {
         let (adapter, device, queue) = device_with(BASE | extra)?;
         let culls = gpu_cull && device.features().contains(extra);
         let mut layer = Scene3DLayer::new(1);
+        layer.set_lighting(plain_lighting());
         let mut small = Mesh3D::at_origin(ORIGIN);
         quad(
             &mut small,
@@ -2715,72 +2797,6 @@ fn viewports_sharing_a_layer_keep_their_own_edges() {
                 shot(host, &mut shared) == *alone,
                 "round {round}: (MSAA, clipped) = {view:?} differs from a layer of its own"
             );
-        }
-    }
-}
-
-/// Temporary diagnosis: which part of the section scene leaves ids on samples that were cut away.
-#[test]
-fn zz_section_id_bisect() {
-    let oblique =
-        Plane::from_normal_point(Vec3::new(1.0, 0.2, 0.0), ORIGIN + Vec3::new(0.3, 0.0, 0.0))
-            .unwrap();
-    let floors = |n: u32, half_step: f64| {
-        let mut layer = Scene3DLayer::new(1);
-        for i in 0..n {
-            let mut m = Mesh3D::at_origin(ORIGIN);
-            let color = [40 + 50 * i as u8, 180, 90, 255];
-            quad(&mut m, -2.0, 3.0 - f64::from(i) * half_step, color, PickId::new(1, 30 + i, 0));
-            layer.insert(m);
-        }
-        layer
-    };
-    type Make = Box<dyn Fn() -> Scene3DLayer>;
-    let scenes: Vec<(&str, Make)> = vec![
-        ("1 floor", Box::new(move || floors(1, 0.0))),
-        ("2 floors", Box::new(move || floors(2, 0.0))),
-        ("4 floors", Box::new(move || floors(4, 0.0))),
-        ("4 floors, sizes", Box::new(move || floors(4, 0.4))),
-        ("ties, no edges", Box::new(|| tie_layer(1, 0.0, false))),
-        ("ties, edges", Box::new(|| tie_layer(1, 0.0, true))),
-        ("sections", Box::new(section_layer)),
-    ];
-    for (path, features) in [
-        ("discard", wgpu::Features::DEPTH32FLOAT_STENCIL8),
-        ("clip", BASE),
-    ] {
-        let (adapter, device, queue) = device_with(features).unwrap();
-        for (name, make) in &scenes {
-            for prepass in [DepthPrepass::Off, DepthPrepass::On] {
-                let run = || {
-                    let mut layer = make();
-                    let mut layers: Vec<&mut dyn ViewportLayer<()>> = vec![&mut layer];
-                    let clip = std::slice::from_ref(&oblique);
-                    capture(&adapter, &device, &queue, SETUPS[0], prepass, clip, &mut layers).0
-                };
-                let (a, b) = (run(), run());
-                for (pose, (a, b)) in a.iter().zip(&b).enumerate().take(2) {
-                    let (ids, depth) = (a.ids.as_ref().unwrap(), &a.depth);
-                    let (mut empty, mut kept) = ([0u32; 4], [0u32; 4]);
-                    let mut lost = [0u32; 4];
-                    for (i, id) in ids.iter().enumerate() {
-                        let d = depth.get(i).copied();
-                        let none = format!("{d:?}").contains("Some(0)") || d.is_none();
-                        empty[i % 4] += u32::from(none);
-                        kept[i % 4] += u32::from(none && *id != 0);
-                        lost[i % 4] += u32::from(!none && *id == 0);
-                    }
-                    let mut repeat = [0u32; 4];
-                    for (i, (x, y)) in ids.iter().zip(b.ids.as_ref().unwrap()).enumerate() {
-                        repeat[i % 4] += u32::from(x != y);
-                    }
-                    println!(
-                        "DIAG {path} | {name} | {prepass:?} pose {pose}: empty {empty:?}, with id \
-                         {kept:?}; drawn without id {lost:?}; repeat differs {repeat:?} color {}",
-                        a.color != b.color
-                    );
-                }
-            }
         }
     }
 }

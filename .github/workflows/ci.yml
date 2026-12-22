@@ -18,10 +18,14 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      - name: Section ids, by scene and shader variant
+      - name: Whole 3D suite with the fix
+        run: cargo test -p iletki-3d --all-features --no-fail-fast
+      - name: Section tests five times with the fix
+        if: always()
+        run: for i in 1 2 3 4 5; do cargo test -q -p iletki-3d --all-features --test depth_prepass -- section || exit 1; done
+      - name: The new test must fail with the old shaders
+        if: always()
         run: |
-          for v in none index both mask; do
-            git checkout --quiet crates/iletki-3d/src/shaders
-            [ $v = none ] || python3 zz_patch.py $v
-            cargo test -p iletki-3d --all-features --test depth_prepass -- --nocapture zz_section_id 2>&1 | grep -E 'DIAG|panicked|rror' | sed "s/^/[$v] /" || true
-          done
+          git fetch -q --depth 1 origin 72688d9f || git fetch -q origin exp/p1-edge-fix
+          git checkout -q FETCH_HEAD -- crates/iletki-3d/src/shaders
+          if cargo test -p iletki-3d --all-features --test depth_prepass -- sections_leave; then echo "UNEXPECTED PASS"; exit 1; fi
