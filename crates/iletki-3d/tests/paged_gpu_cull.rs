@@ -172,37 +172,50 @@ fn paged_large_chunks_match_unpaged_reference_with_zero_pixel_diff() {
                 let mut ref_host = make_host();
                 let ref_img = render_frame(&device, &queue, &mut ref_host, &mut ref_layer);
 
-                let mut paged_layer = Scene3DLayer::new(1);
-                paged_layer.set_backface_culling(backface_culling);
-                paged_layer.insert(make_large_box_field(1, 11_500, uniform_color, uniform_pick));
-                let mut paged_host = make_host();
-                iletki_wgpu::profiling::begin(&device);
-                let paged_img = render_frame(&device, &queue, &mut paged_host, &mut paged_layer);
-                let cap = iletki_wgpu::profiling::finish(&device, &queue).unwrap();
-                let count = |name| {
-                    cap.counters
-                        .iter()
-                        .filter(|(n, _)| *n == name)
-                        .map(|&(_, v)| v)
-                        .max()
-                        .unwrap_or(0)
-                };
-                if adapter
-                    .features()
-                    .contains(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT)
-                {
-                    assert!(
-                        count("scene.paged_clusters") > 1000,
-                        "expected >1000 paged clusters, got {}",
-                        count("scene.paged_clusters")
+                // This chunk is too small for GPU culling to pay off, so it draws on its own unless forced.
+                for cull_pages in [true, false] {
+                    let mut paged_layer = Scene3DLayer::new(1);
+                    paged_layer.set_backface_culling(backface_culling);
+                    if cull_pages {
+                        paged_layer.set_profile_min_culled_page_elements(0);
+                    }
+                    paged_layer.insert(make_large_box_field(
+                        1,
+                        11_500,
+                        uniform_color,
+                        uniform_pick,
+                    ));
+                    let mut paged_host = make_host();
+                    iletki_wgpu::profiling::begin(&device);
+                    let paged_img =
+                        render_frame(&device, &queue, &mut paged_host, &mut paged_layer);
+                    let cap = iletki_wgpu::profiling::finish(&device, &queue).unwrap();
+                    let count = |name| {
+                        cap.counters
+                            .iter()
+                            .filter(|(n, _)| *n == name)
+                            .map(|&(_, v)| v)
+                            .max()
+                            .unwrap_or(0)
+                    };
+                    if adapter
+                        .features()
+                        .contains(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT)
+                    {
+                        let clusters = count("scene.paged_clusters");
+                        assert_eq!(clusters > 1000, cull_pages, "{clusters} paged clusters");
+                        assert_eq!(
+                            ViewportLayer::<()>::uses_gpu_culling(&paged_layer, paged_host.id()),
+                            cull_pages
+                        );
+                    }
+
+                    let diffs = diff_count(&ref_img, &paged_img);
+                    assert_eq!(
+                        diffs, 0,
+                        "cull_pages={cull_pages} uniform_color={uniform_color} uniform_pick={uniform_pick} msaa={msaa} prepass={prepass:?} backface_culling={backface_culling}: {diffs} pixels differ"
                     );
                 }
-
-                let diffs = diff_count(&ref_img, &paged_img);
-                assert_eq!(
-                    diffs, 0,
-                    "uniform_color={uniform_color} uniform_pick={uniform_pick} msaa={msaa} prepass={prepass:?} backface_culling={backface_culling}: {diffs} pixels differ"
-                );
             }
         }
     }
@@ -232,6 +245,8 @@ fn paged_large_chunk_preserves_transforms_selection_materials_oit_styles_caps_pi
         *host.camera_mut() = default_cam();
 
         let mut layer = Scene3DLayer::new(1);
+        #[cfg(feature = "profiling")]
+        layer.set_profile_min_culled_page_elements(0);
         layer.set_cpu_bvh_enabled(true);
         layer.set_backface_culling(true);
         let id = layer.insert_with_options(

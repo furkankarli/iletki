@@ -1863,12 +1863,21 @@ fn assert_indexing_exact(
     }
 }
 
+/// Sends large chunks through GPU culling however little geometry they hold.
+fn cull_all_pages(layer: &mut Scene3DLayer) {
+    #[cfg(feature = "profiling")]
+    layer.set_profile_min_culled_page_elements(0);
+    #[cfg(not(feature = "profiling"))]
+    let _ = layer;
+}
+
 /// Large translucent and opaque chunks with hidden edges and backface culling, small indexed
 /// chunks, the grid and a GPU-culled layer. The first layer's four pending chunks upload as one
 /// batch, on worker threads with `threaded`.
 #[cfg(feature = "profiling")]
 fn mixed_large(indexed: bool, mode: TransparencyMode) -> Vec<Box<dyn ViewportLayer<()>>> {
     let mut layer = Scene3DLayer::new(2);
+    cull_all_pages(&mut layer);
     layer.set_profile_indexed_geometry(indexed);
     layer.set_transparency_mode(mode);
     layer.set_edge_style(
@@ -1918,6 +1927,7 @@ fn large_chunks_render_the_same_indexed_and_unindexed() {
     // Two pending chunks upload one by one, compacted in place.
     let pair = |indexed: bool, caps: SectionCapConfig, bvh: bool| {
         let mut layer = Scene3DLayer::new(1);
+        cull_all_pages(&mut layer);
         layer.set_profile_indexed_geometry(indexed);
         // A CPU BVH shares each mesh, so indexing copies instead of compacting.
         layer.set_cpu_bvh_enabled(bvh);
@@ -1940,6 +1950,7 @@ fn large_chunks_render_the_same_indexed_and_unindexed() {
     if splits {
         assert_indexing_exact("large chunk, mixed slices", BASE, &[], &|indexed| {
             let mut layer = Scene3DLayer::new(1);
+            cull_all_pages(&mut layer);
             layer.set_profile_indexed_geometry(indexed);
             let mut mesh = large_box_chunk(1, 255);
             let half = mesh.vertices.len() / 2;
@@ -2264,7 +2275,7 @@ fn direct_chunks_with_one_pick_id_pick_like_their_streams() {
 #[test]
 fn coplanar_large_and_packed_chunks_keep_their_order() {
     let white = [235, 235, 235, 255];
-    let render = |gpu_cull: bool, large_last: bool| {
+    let render = |gpu_cull: bool, all_pages: bool, large_last: bool| {
         let extra = if gpu_cull {
             wgpu::Features::MULTI_DRAW_INDIRECT_COUNT
         } else {
@@ -2272,6 +2283,9 @@ fn coplanar_large_and_packed_chunks_keep_their_order() {
         };
         let (adapter, device, queue) = device_with(BASE | extra)?;
         let mut layer = Scene3DLayer::new(1);
+        if all_pages {
+            cull_all_pages(&mut layer);
+        }
         for i in 0..3u32 {
             let mut small = Mesh3D::at_origin(ORIGIN);
             quad(&mut small, 1.0, 1.5, white, PickId::new(1, 10 + i, 0));
@@ -2305,15 +2319,21 @@ fn coplanar_large_and_packed_chunks_keep_their_order() {
         Some(frames)
     };
     for large_last in [true, false] {
-        let (Some(gpu), Some(cpu)) = (render(true, large_last), render(false, large_last)) else {
+        let Some(cpu) = render(false, false, large_last) else {
             return;
         };
-        for (pose, (a, b)) in gpu.iter().zip(&cpu).enumerate() {
-            assert!(
-                a == b,
-                "large last {large_last}, frame {pose}: {}",
-                differences(a, b)
-            );
+        // The large chunks go through GPU culling, or draw on their own as small totals do.
+        for all_pages in [true, false] {
+            let Some(gpu) = render(true, all_pages, large_last) else {
+                return;
+            };
+            for (pose, (a, b)) in gpu.iter().zip(&cpu).enumerate() {
+                assert!(
+                    a == b,
+                    "all pages {all_pages}, large last {large_last}, frame {pose}: {}",
+                    differences(a, b)
+                );
+            }
         }
     }
 }
@@ -2331,6 +2351,7 @@ fn coplanar_chunks_keep_their_order_while_the_camera_moves() {
         let (adapter, device, queue) = device_with(BASE | extra)?;
         let culls = gpu_cull && device.features().contains(extra);
         let mut layer = Scene3DLayer::new(1);
+        cull_all_pages(&mut layer);
         layer.set_lighting(plain_lighting());
         let mut plate = Mesh3D::at_origin(Vec3::ZERO);
         quad(
@@ -2439,6 +2460,7 @@ fn revealed_chunks_stay_under_later_coplanar_ones() {
         let (adapter, device, queue) = device_with(BASE | extra)?;
         let culls = gpu_cull && device.features().contains(extra);
         let mut layer = Scene3DLayer::new(1);
+        cull_all_pages(&mut layer);
         layer.set_lighting(plain_lighting());
         let mut small = Mesh3D::at_origin(ORIGIN);
         quad(

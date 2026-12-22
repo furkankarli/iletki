@@ -27,6 +27,9 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 
 const MIN_GPU_CULL_ITEMS: usize = 1024;
+/// Fewest vertices or indices in the pages of large chunks for which GPU culling pays for itself.
+/// Below it they draw in submission order with the other chunks left out of GPU culling.
+pub(crate) const MIN_CULLED_PAGE_ELEMENTS: usize = 2_000_000;
 const P1_DEPTH_BANDS: u32 = 4;
 
 const FLAG_TRUSTED: u32 = 1 << 0;
@@ -1340,8 +1343,12 @@ pub(crate) struct PagedRenderContext<'a> {
 }
 
 /// Returns whether `vbuf` is handled by GPU culling (as opposed to `extra_chunks`).
-pub(crate) fn face_in_gpu_cull(vbuf: &VertexRange, has_face_ranges: bool) -> bool {
-    matches!(vbuf, VertexRange::Paged(_))
+pub(crate) fn face_in_gpu_cull(
+    vbuf: &VertexRange,
+    has_face_ranges: bool,
+    cull_pages: bool,
+) -> bool {
+    (cull_pages && matches!(vbuf, VertexRange::Paged(_)))
         || matches!(
             vbuf,
             VertexRange::Packed { page, .. }
@@ -1637,6 +1644,8 @@ pub(crate) struct GpuCullScene {
     pub(crate) edge_item_count: u32,
     /// Whether any item draws in submission order ([`FLAG_KEEP_ORDER`]).
     pub(crate) has_ordered: bool,
+    /// Whether the pages of large chunks are among the items.
+    pub(crate) cull_pages: bool,
     /// Workgroups of `items_buf` that hold those items.
     ordered_wgs: std::ops::Range<u32>,
     /// Whether the opaque buckets draw in submission order instead of front to back.
@@ -1762,12 +1771,14 @@ impl GpuCullScene {
         device: &wgpu::Device,
         generation: u64,
         chunks: impl Iterator<Item = CullChunkInput<'a>>,
+        min_culled_page_elements: usize,
     ) -> Option<Self> {
         let chunks: Vec<_> = chunks.collect();
         // Scenes with few chunks besides the large ones draw them all in submission order, as they
         // do without GPU culling.
         let submission_order = !reaches_gpu_cull_minimum(&chunks);
-        if submission_order && !faces_keep_submission_order(&chunks) {
+        let cull_pages = page_elements(&chunks) >= min_culled_page_elements;
+        if submission_order && !faces_keep_submission_order(&chunks, cull_pages) {
             return None;
         }
         let order_flag = if submission_order { FLAG_KEEP_ORDER } else { 0 };
@@ -1985,7 +1996,7 @@ impl GpuCullScene {
                             }
                         }
                     }
-                    VertexRange::Paged(paged) => {
+                    VertexRange::Paged(paged) if cull_pages => {
                         let kind = if input.translucent {
                             BucketKind::TranslucentFace
                         } else {
@@ -2361,6 +2372,7 @@ impl GpuCullScene {
             edge_wg_init,
             items_buf,
             has_ordered,
+            cull_pages,
             ordered_wgs,
             submission_order,
             one_draw_count_buf,
@@ -3541,9 +3553,9 @@ fn reaches_gpu_cull_minimum(chunks: &[CullChunkInput<'_>]) -> bool {
     let (mut packed_chunks, mut items) = (0usize, 0usize);
     for chunk in chunks {
         let has_ranges = chunk.face_ranges.is_some();
-        let faces = chunk
-            .vertex_buf
-            .filter(|v| matches!(v, VertexRange::Packed { .. }) && face_in_gpu_cull(v, has_ranges));
+        let faces = chunk.vertex_buf.filter(|v| {
+            matches!(v, VertexRange::Packed { .. }) && face_in_gpu_cull(v, has_ranges, false)
+        });
         let edges = chunk.edge_buf.is_some_and(edge_in_gpu_cull);
         let face_items = faces.map_or(0, |_| {
             chunk.face_ranges.map_or(1, |r| {
@@ -3559,11 +3571,31 @@ fn reaches_gpu_cull_minimum(chunks: &[CullChunkInput<'_>]) -> bool {
     packed_chunks >= MIN_GPU_CULL_ITEMS || items >= MIN_GPU_CULL_ITEMS
 }
 
-/// Whether drawing the faces left out of GPU culling after the others keeps submission order.
-fn faces_keep_submission_order(chunks: &[CullChunkInput<'_>]) -> bool {
+/// Vertices or indices in the pages of large chunks.
+fn page_elements(chunks: &[CullChunkInput<'_>]) -> usize {
     chunks
         .iter()
-        .filter_map(|c| Some(face_in_gpu_cull(c.vertex_buf?, c.face_ranges.is_some())))
+        .filter_map(|c| match c.vertex_buf {
+            Some(VertexRange::Paged(paged)) => Some(&paged.slices),
+            _ => None,
+        })
+        .flatten()
+        .fold(0usize, |sum, slice| {
+            sum.saturating_add(slice.elements.len())
+        })
+}
+
+/// Whether drawing the faces left out of GPU culling after the others keeps submission order.
+fn faces_keep_submission_order(chunks: &[CullChunkInput<'_>], cull_pages: bool) -> bool {
+    chunks
+        .iter()
+        .filter_map(|c| {
+            Some(face_in_gpu_cull(
+                c.vertex_buf?,
+                c.face_ranges.is_some(),
+                cull_pages,
+            ))
+        })
         .is_sorted_by(|a, b| a >= b)
 }
 

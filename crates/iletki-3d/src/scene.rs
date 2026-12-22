@@ -772,6 +772,8 @@ pub struct Scene3DLayer {
     #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
     profile_gpu_culling: bool,
     #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+    profile_min_culled_page_elements: usize,
+    #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
     profile_batch_picking: bool,
     #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
     profile_repeated_pages: bool,
@@ -951,6 +953,8 @@ impl Scene3DLayer {
             #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
             profile_gpu_culling: true,
             #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+            profile_min_culled_page_elements: gpu_cull::MIN_CULLED_PAGE_ELEMENTS,
+            #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
             profile_batch_picking: true,
             #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
             profile_repeated_pages: true,
@@ -1020,6 +1024,18 @@ impl Scene3DLayer {
     pub fn set_profile_gpu_culling(&mut self, enabled: bool) {
         if self.profile_gpu_culling != enabled {
             self.profile_gpu_culling = enabled;
+            self.views.clear();
+            self.revision.mark_static();
+        }
+    }
+
+    /// Sets how many vertices or indices the pages of large chunks need in total to go through GPU
+    /// culling, for A/B profiling; `0` always culls them.
+    #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+    pub fn set_profile_min_culled_page_elements(&mut self, elements: usize) {
+        if self.profile_min_culled_page_elements != elements {
+            self.profile_min_culled_page_elements = elements;
+            self.geometry_revision = self.geometry_revision.wrapping_add(1);
             self.views.clear();
             self.revision.mark_static();
         }
@@ -8633,6 +8649,10 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                 #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
                 let _profile = iletki_wgpu::profiling::scope("scene.gpu_cull_scene");
                 let materials = &self.materials;
+                #[cfg(not(all(feature = "profiling", not(target_arch = "wasm32"))))]
+                let min_culled_page_elements = gpu_cull::MIN_CULLED_PAGE_ELEMENTS;
+                #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+                let min_culled_page_elements = self.profile_min_culled_page_elements;
                 self.gpu_cull_scene = GpuCullScene::build(
                     ctx.device,
                     self.geometry_revision,
@@ -8666,6 +8686,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                                 edge_buf,
                             })
                         }),
+                    min_culled_page_elements,
                 );
                 self.gpu_cull_built_key = cull_key;
                 self.gpu_cull_bounds_dirty = false;
@@ -9000,7 +9021,11 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                             let face_extra = (!skip_face)
                                 .then(|| {
                                     chunk.vertex_buf.as_ref().filter(|v| {
-                                        !gpu_cull::face_in_gpu_cull(v, chunk.face_ranges.is_some())
+                                        !gpu_cull::face_in_gpu_cull(
+                                            v,
+                                            chunk.face_ranges.is_some(),
+                                            gpu_scene.cull_pages,
+                                        )
                                     })
                                 })
                                 .flatten();
