@@ -1269,6 +1269,21 @@ impl Default for PageBuilder {
     }
 }
 
+/// Buffer size that bounds the face pages on `device`.
+///
+/// The virtual GPU of macOS guests ("Apple Paravirtual device") draws nothing when `base_vertex` is
+/// 65,536 or more, whatever the index format. Pages of at most [`MAX_VERTICES`] vertices keep it at
+/// zero there.
+pub(crate) fn face_page_buffer_size(device: &wgpu::Device) -> u64 {
+    let info = device.adapter_info();
+    let size = device.limits().max_buffer_size;
+    if info.backend == wgpu::Backend::Metal && info.name.contains("Paravirtual") {
+        size.min(MAX_VERTICES as u64 * 32)
+    } else {
+        size
+    }
+}
+
 impl PageBuilder {
     fn compute_limits(
         layout: VertexLayout,
@@ -3233,6 +3248,11 @@ mod tests {
                 PageBuilder::compute_limits(VertexLayout::Separate, kind, false, large);
             assert_eq!(non_global_v, MAX_VERTICES);
         }
+        // `face_page_buffer_size` on virtual macOS GPUs: every page starts its own vertices.
+        let small = MAX_VERTICES as u64 * 32;
+        let (small_v, _) =
+            PageBuilder::compute_limits(VertexLayout::Separate, PageKind::IndexedFlat, true, small);
+        assert_eq!(small_v, MAX_VERTICES);
         let (edge_max_v, _) = PageBuilder::compute_limits(
             VertexLayout::CompactEdge,
             PageKind::Unindexed,

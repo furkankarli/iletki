@@ -6806,7 +6806,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
         let repeat_pages = repeat_pages && self.profile_repeated_pages;
         let vertex_layout = p.vertex_layout;
         let limits = ctx.device.limits();
-        let max_buffer_size = limits.max_buffer_size;
+        let max_buffer_size = face_batch::face_page_buffer_size(ctx.device);
         // Edge buffers are storage-readable where wide edges can be drawn ([`EdgeStyle`]).
         let edge_usage = if p.storage.is_some() {
             wgpu::BufferUsages::STORAGE
@@ -6814,9 +6814,11 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
             wgpu::BufferUsages::empty()
         };
         let edge_max_buffer_size = if edge_usage.contains(wgpu::BufferUsages::STORAGE) {
-            max_buffer_size.min(limits.max_storage_buffer_binding_size)
+            limits
+                .max_buffer_size
+                .min(limits.max_storage_buffer_binding_size)
         } else {
-            max_buffer_size
+            limits.max_buffer_size
         };
         let [
             mut flat_builder,

@@ -28,6 +28,8 @@
   changes.
 - Draw packed `Scene3DLayer` chunks with the exact opacity given to `set_chunk_opacity`. It was
   rounded to steps of 1/30, so 0.45 showed as 0.467, while chunks drawn on their own were exact.
+- Draw every face on the virtual GPU of macOS guests ("Apple Paravirtual device"). It draws nothing
+  for a `base_vertex` of 65,536 or more, so geometry pages stay below that there.
 - Index `Scene3DLayer` chunks above 524,288 vertices, which were drawn unindexed. Only vertex
   records that are identical bit for bit are merged, so the image, depth, selection preview and
   picks do not change. The vertices are compacted in place and indexed on worker threads with
