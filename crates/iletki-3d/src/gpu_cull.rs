@@ -308,11 +308,17 @@ struct HiddenEdgeParams {
     _pad: [u32; 2],
 }
 
+#[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
 const CULL_VIS_CULLED_HIDDEN: u32 = 1 << 16;
+#[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
 const CULL_VIS_CULLED_FRUSTUM: u32 = 1 << 17;
+#[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
 const CULL_VIS_CULLED_CONE: u32 = 1 << 18;
+#[cfg(all(any(test, feature = "profiling"), not(target_arch = "wasm32")))]
 const CULL_VIS_CULLED_HIZ: u32 = 1 << 19;
+#[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
 const CULL_VIS_DIAG_P1: u32 = 1 << 20;
+#[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
 const CULL_VIS_DIAG_P2: u32 = 1 << 21;
 
 #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
@@ -2852,14 +2858,16 @@ impl GpuCullView {
                     | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            let mut out_usage = wgpu::BufferUsages::STORAGE
+            let out_usage = wgpu::BufferUsages::STORAGE
                 | wgpu::BufferUsages::INDIRECT
                 | wgpu::BufferUsages::VERTEX
                 | wgpu::BufferUsages::COPY_DST;
             #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
-            if cull_stats_enabled() {
-                out_usage |= wgpu::BufferUsages::COPY_SRC;
-            }
+            let out_usage = if cull_stats_enabled() {
+                out_usage | wgpu::BufferUsages::COPY_SRC
+            } else {
+                out_usage
+            };
             let out_buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("iletki-3d gpu cull packed output"),
                 size: layout.total_bytes,

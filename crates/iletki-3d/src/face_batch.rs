@@ -153,25 +153,36 @@ pub(crate) enum VertexBuffers {
 /// Profiling counters of single-colour chunks since the last [`take_uniform_color_counts`]: draws
 /// with a uniform-colour sibling pipeline, draws with the expanded standard stream, and draws
 /// skipped because the expanded stream was missing (must stay 0).
-static UNIFORM_COLOR_COUNTS: [std::sync::atomic::AtomicUsize; 3] = [
-    std::sync::atomic::AtomicUsize::new(0),
-    std::sync::atomic::AtomicUsize::new(0),
-    std::sync::atomic::AtomicUsize::new(0),
-];
-
-fn count_uniform_color(kind: usize) {
-    if cfg!(all(feature = "profiling", not(target_arch = "wasm32")))
-        && let Some(c) = UNIFORM_COLOR_COUNTS.get(kind)
-    {
-        c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+/// Kept per thread, like the profiling capture, so that parallel tests do not take each other's.
+#[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+mod uniform_color_counts {
+    use std::cell::Cell;
+    thread_local! {
+        pub(super) static COUNTS: [Cell<usize>; 3] = const { [const { Cell::new(0) }; 3] };
     }
 }
 
+#[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+fn count_uniform_color(kind: usize) {
+    uniform_color_counts::COUNTS.with(|counts| {
+        if let Some(c) = counts.get(kind) {
+            c.set(c.get().saturating_add(1));
+        }
+    });
+}
+
+#[cfg(not(all(feature = "profiling", not(target_arch = "wasm32"))))]
+fn count_uniform_color(_kind: usize) {}
+
 /// `[variant, expanded, missing]` draw counts, reset to 0.
+#[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
 pub(crate) fn take_uniform_color_counts() -> [usize; 3] {
-    UNIFORM_COLOR_COUNTS
-        .each_ref()
-        .map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed))
+    uniform_color_counts::COUNTS.with(|counts| counts.each_ref().map(|c| c.replace(0)))
+}
+
+#[cfg(not(all(feature = "profiling", not(target_arch = "wasm32"))))]
+pub(crate) fn take_uniform_color_counts() -> [usize; 3] {
+    [0; 3]
 }
 
 /// Streams of a direct chunk whose vertices share one colour. `expanded` is the standard
@@ -777,9 +788,13 @@ pub(crate) struct PagedGeometry {
     pub(crate) flat: bool,
     pub(crate) uniform_color: bool,
     pub(crate) uniform_pick: Option<[u32; 2]>,
+    #[cfg_attr(not(feature = "profiling"), allow(dead_code))]
     pub(crate) cluster_count: usize,
+    #[cfg_attr(not(feature = "profiling"), allow(dead_code))]
     pub(crate) stored_vertices: usize,
+    #[cfg_attr(not(feature = "profiling"), allow(dead_code))]
     pub(crate) stored_indices: usize,
+    #[cfg_attr(not(feature = "profiling"), allow(dead_code))]
     pub(crate) metadata_bytes: usize,
 }
 
@@ -2374,7 +2389,6 @@ pub(crate) fn build_paged_geometry(
     chunk_index: usize,
     vertices: &[Vertex3D],
     picks: Option<&[[u32; 2]]>,
-    hint_bounds: iletki_core::Bounds3,
     use_indexed: bool,
     max_buffer_size: u64,
     extra_usage: wgpu::BufferUsages,
@@ -2388,11 +2402,11 @@ pub(crate) fn build_paged_geometry(
         return None;
     }
     let chunk_u32 = u32::try_from(chunk_index).ok()?;
-    let cluster_tris = crate::cluster::active_cluster_tris().clamp(64, 512);
-    let ordering = crate::cluster::active_cluster_ordering();
-    let order =
-        crate::cluster::compute_triangle_order(vertices, hint_bounds, ordering, cluster_tris)?;
-    let tri_count = order.len();
+    // Triangles keep their input order: the depth test keeps the last of several fragments at equal
+    // depth, so reordering them would change which face shows where surfaces meet.
+    let cluster_tris = iletki_wgpu::cull::CLUSTER_TRIS;
+    let tri_count = vertices.len() / 3;
+    u32::try_from(tri_count).ok()?;
     let slice_max_tris = ((MAX_VERTICES / 3) / cluster_tris).max(1) * cluster_tris;
 
     // Detect chunk-wide uniform color (A2b) and uniform pick (A3) in one linear pass.
@@ -2532,32 +2546,17 @@ pub(crate) fn build_paged_geometry(
 
     // Probe indexing on slice 0 (Config B: exact-record only, no P1b).
     let mut try_exact_indexing = use_indexed;
-    let mut slice_verts: Vec<Vertex3D> = Vec::with_capacity(slice_max_tris * 3);
-    let mut slice_picks: Vec<[u32; 2]> = Vec::with_capacity(if store_vert_picks {
-        slice_max_tris * 3
-    } else {
-        0
-    });
-
     let mut tri_cursor = 0usize;
     while tri_cursor < tri_count {
         let tri_end = (tri_cursor + slice_max_tris).min(tri_count);
-        let Some(tri_order) = order.get(tri_cursor..tri_end) else {
+        let range = tri_cursor * 3..tri_end * 3;
+        let Some(slice_verts) = vertices.get(range.clone()) else {
             break;
         };
-        slice_verts.clear();
-        slice_picks.clear();
-        for &ti in tri_order {
-            let base = (ti as usize).saturating_mul(3);
-            if let Some(tri) = vertices.get(base..base.saturating_add(3)) {
-                slice_verts.extend_from_slice(tri);
-            }
-            if store_vert_picks
-                && let Some(p) = picks.and_then(|all| all.get(base..base.saturating_add(3)))
-            {
-                slice_picks.extend_from_slice(p);
-            }
-        }
+        let slice_picks = picks
+            .filter(|_| store_vert_picks)
+            .and_then(|all| all.get(range))
+            .unwrap_or_default();
         if slice_verts.is_empty() {
             break;
         }
@@ -2581,8 +2580,8 @@ pub(crate) fn build_paged_geometry(
 
         let mut indexed = false;
         if try_exact_indexing {
-            let p_ref = store_vert_picks.then_some(slice_picks.as_slice());
-            if crate::provoking::build_exact_indexed(&slice_verts, p_ref, scratch)
+            let p_ref = store_vert_picks.then_some(slice_picks);
+            if crate::provoking::build_exact_indexed(slice_verts, p_ref, scratch)
                 && scratch.vertices.len() <= MAX_VERTICES
                 && scratch.indices.len() == slice_verts.len()
             {
@@ -2664,7 +2663,7 @@ pub(crate) fn build_paged_geometry(
                 }));
             }
             if store_vert_picks {
-                page_picks.extend_from_slice(&slice_picks);
+                page_picks.extend_from_slice(slice_picks);
             }
         }
 

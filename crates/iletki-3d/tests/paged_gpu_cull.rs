@@ -20,7 +20,9 @@ use iletki_3d::{
     SectionCapConfig, TransparencyMode, VisualStyle,
 };
 use iletki_core::{Camera, PickId, Plane, Quat, Ray, RigidTransform3, Vec3};
-use iletki_wgpu::{DepthPrepass, RgbaImage, ViewportConfig, ViewportHost, ViewportLayer, wgpu};
+#[cfg(feature = "profiling")]
+use iletki_wgpu::DepthPrepass;
+use iletki_wgpu::{RgbaImage, ViewportConfig, ViewportHost, ViewportLayer, wgpu};
 mod support;
 
 const ORIGIN: Vec3 = Vec3::new(661_858.0, 4_491_159.0, 120.0);

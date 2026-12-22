@@ -1943,7 +1943,7 @@ enum Optimized {
 }
 
 /// Path counters of a capture (profiling): `[depth-only prepass pipelines built, direct picks
-/// from the object uniforms, direct picks from the stream, draws of single-colour chunks (with
+/// from one id per draw, direct and paged picks from the stream, draws of single-colour chunks (with
 /// their pipelines, or their expanded stream where a style or material needs it)]`.
 #[cfg(feature = "profiling")]
 fn counted<T>(
@@ -1958,8 +1958,8 @@ fn counted<T>(
     for (name, value) in capture.counters {
         let slot = match name {
             "scene.depth_only_pipelines" => 0,
-            "scene.pick_direct_object_draws" => 1,
-            "scene.pick_direct_stream_draws" => 2,
+            "scene.pick_direct_object_draws" | "scene.pick_paged_uniform_draws" => 1,
+            "scene.pick_direct_stream_draws" | "scene.pick_paged_stream_draws" => 2,
             "scene.uniform_color_variant_draws" | "scene.uniform_color_expanded_draws" => 3,
             _ => continue,
         };
@@ -2012,10 +2012,7 @@ fn assert_same_frames(
                 }
                 match optimized {
                     Optimized::PickId => {
-                        assert!(
-                            object_picks > 0,
-                            "{label}: no pick from the object uniforms"
-                        );
+                        assert!(object_picks > 0, "{label}: no pick from one id per draw");
                         assert_eq!(
                             twin_paths[1], 0,
                             "{label}: a twin picked without its stream"

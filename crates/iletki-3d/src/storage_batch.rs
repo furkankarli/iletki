@@ -1799,6 +1799,32 @@ impl StorageDraws {
         );
     }
 
+    /// Counts the paged draws that pick from one id per draw and from a per-vertex stream.
+    #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+    fn count_paged_picks(&self) {
+        let mut counts = [0usize; 2];
+        let mut add = |geometry: &GeometryPage| {
+            if geometry.is_single_chunk() {
+                if geometry.single_chunk_pick().is_some() {
+                    counts[0] += 1;
+                } else if geometry.picks().is_some() {
+                    counts[1] += 1;
+                }
+            }
+        };
+        // The same lists `paint_inner` draws: commands follow the groups when both exist.
+        if self.indirect.active {
+            self.indirect.groups.iter().for_each(|g| add(&g.geometry));
+        }
+        for command in &self.commands {
+            if let StorageDraw::Packed { geometry, .. } = command {
+                add(geometry);
+            }
+        }
+        iletki_wgpu::profiling::count("scene.pick_paged_uniform_draws", counts[0]);
+        iletki_wgpu::profiling::count("scene.pick_paged_stream_draws", counts[1]);
+    }
+
     /// Replays the retained picking draw list into `pass`, including hardware-instanced prototype
     /// picks with per-vertex, per-instance, or composed pick IDs.
     pub(crate) fn paint_picking(
@@ -1809,6 +1835,8 @@ impl StorageDraws {
         repeated_pick: Option<&RepeatedPickPipelines<'_>>,
         direct: impl FnMut(&mut wgpu::RenderPass<'_>, usize),
     ) {
+        #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+        self.count_paged_picks();
         self.paint_inner(
             pass,
             storage_bg,
