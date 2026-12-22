@@ -14,7 +14,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: large-chunk-culling, rev: 9600000 }
+          - { name: large-chunk-culling, rev: 7a34be9 }
           - { name: main, rev: 2bdd605 }
     env:
       WGPU_BACKEND: metal
@@ -25,9 +25,18 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
-      - name: Test the revision with the diagnosis test
+      - name: Repeat the section tests with the prepass comparison only
         run: |
-          cp crates/iletki-3d/tests/zz_metal_diagnosis.rs "$RUNNER_TEMP/"
           git checkout --quiet ${{ matrix.rev }}
-          cp "$RUNNER_TEMP/zz_metal_diagnosis.rs" crates/iletki-3d/tests/
-          cargo test -p iletki-3d --all-features --test zz_metal_diagnosis -- --nocapture
+          python3 - <<'PY'
+          p = "crates/iletki-3d/tests/depth_prepass.rs"
+          s = open(p).read()
+          a = '[("Auto", auto), ("On", on)]'
+          assert s.count(a) == 1
+          open(p, "w").write(s.replace(a, '[("On", on)]'))
+          PY
+          cargo test -p iletki-3d --all-features --test depth_prepass --no-run
+          for i in $(seq 25); do
+            cargo test -q -p iletki-3d --all-features --test depth_prepass -- section_planes_render section_caps_render 2>&1 \
+              | grep -E 'differ|test result' | sed "s/^/RUN $i /" || true
+          done
