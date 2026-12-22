@@ -15,7 +15,6 @@ jobs:
       matrix:
         include:
           - { name: large-chunk-culling, rev: 9600000 }
-          - { name: edge-fix-only, rev: 1b72e82 }
           - { name: main, rev: 2bdd605 }
     env:
       WGPU_BACKEND: metal
@@ -32,8 +31,3 @@ jobs:
           git checkout --quiet ${{ matrix.rev }}
           cp "$RUNNER_TEMP/zz_metal_diagnosis.rs" crates/iletki-3d/tests/
           cargo test -p iletki-3d --all-features --test zz_metal_diagnosis -- --nocapture
-      - name: Existing comparisons
-        if: always()
-        run: >-
-          cargo test -p iletki-3d --all-features --test depth_prepass -- --nocapture
-          coplanar large_chunks_render direct_chunks_with_one

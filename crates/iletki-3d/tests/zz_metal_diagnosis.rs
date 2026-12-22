@@ -73,31 +73,55 @@ fn diff_count(a: &RgbaImage, b: &RgbaImage) -> usize {
         .count()
 }
 
+
 #[test]
-fn zz_metal_diagnosis() {
-    let wanted = wgpu::Features::DEPTH32FLOAT_STENCIL8 | wgpu::Features::CLIP_DISTANCES | wgpu::Features::MULTI_DRAW_INDIRECT_COUNT;
-    let Some((adapter, device, queue)) = device_with(wanted) else { return };
-    let info = adapter.get_info();
-    println!("DIAG adapter {:?} {:?} features {:?}", info.name, info.driver_info, device.features());
-    let l = device.limits();
-    println!("DIAG limits storage/stage {} buffer {}", l.max_storage_buffers_per_shader_stage, l.max_buffer_size);
-    for (boxes, uniform) in [(1_500u32, true), (1_900, true), (1_900, false), (11_500, true)] { for edges in [true, false] { for msaa in [1u32, 4] {
-        // Each configuration renders every pose, then every pose again in the same host.
-        let shots = |packed: bool, indexed: bool, storage: bool| {
-            let mut h = ViewportHost::new_with_adapter(&device, &adapter, ViewportConfig { initial_px: [PX, PX], msaa_samples: msaa, upload_budget: iletki_core::UploadBudget::UNLIMITED, ..ViewportConfig::default() }).unwrap();
-            let mut l = Scene3DLayer::new(1);
-            l.set_profile_batch_geometry(packed); l.set_profile_indexed_geometry(indexed); l.set_profile_storage_transforms(storage);
-            let mut m = make_large_box_field(1, boxes, uniform, uniform); if !edges { m.edges.clear(); } l.insert(m);
-            (0..8).map(|p| { let a = f64::from(p % 4) * 1.3; *h.camera_mut() = Camera::perspective_3d(ORIGIN + Vec3::new(6.0 * a.cos(), 6.0 * a.sin(), 6.5), ORIGIN + Vec3::new(0.2, 0.2, -0.1), Vec3::Z, 45.0_f64.to_radians(), 0.1); render_frame(&device, &queue, &mut h, &mut l) }).collect::<Vec<_>>()
-        };
-        let v = [("DU", shots(false, false, true)), ("DU2", shots(false, false, true)), ("DI", shots(false, true, true)), ("PI", shots(true, true, true)), ("PI2", shots(true, true, true)), ("PU", shots(true, false, true)), ("PInoS", shots(true, true, false))];
-        for (name, a) in &v {
-            let row: Vec<_> = v.iter().map(|(_, b)| a[..4].iter().zip(&b[..4]).map(|(a, b)| diff_count(a, b)).sum::<usize>()).collect();
-            let again: usize = (0..4).map(|p| diff_count(&a[p], &a[p + 4])).sum();
-            println!("DIAG boxes {boxes} uniform {uniform} edges {edges} msaa {msaa} {name:5} vs all {row:?} own repeat {again}");
-        }
-        let (a, b) = (&v[0].1[0], &v[3].1[0]);
-        let first: Vec<_> = a.pixels.chunks(4).zip(b.pixels.chunks(4)).enumerate().filter(|(_, (x, y))| x != y).take(6).map(|(i, (x, y))| (i as u32 % PX, i as u32 / PX, x[..3].to_vec(), y[..3].to_vec())).collect();
-        println!("DIAG   DU/PI pose 0 {first:?}");
+fn zz_raw_base_vertex() {
+    let Some((adapter, device, queue)) = device_with(wgpu::Features::empty()) else { return };
+    println!("RAW adapter {:?}", adapter.get_info().name);
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Wgsl("@vertex fn vs(@location(0) p: vec2<f32>) -> @builtin(position) vec4<f32> { return vec4<f32>(p, 0.0, 1.0); } @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }".into()) });
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor::default());
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: None, layout: Some(&layout),
+        vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[Some(wgpu::VertexBufferLayout { array_stride: 8, step_mode: wgpu::VertexStepMode::Vertex, attributes: &wgpu::vertex_attr_array![0 => Float32x2] })] },
+        fragment: Some(wgpu::FragmentState { module: &module, entry_point: Some("fs"), compilation_options: Default::default(), targets: &[Some(format.into())] }),
+        primitive: Default::default(), depth_stencil: None, multisample: Default::default(), multiview_mask: None, cache: None });
+    const VERTS: usize = 300_000; const INDICES: usize = 600_000;
+    let tex = device.create_texture(&wgpu::TextureDescriptor { label: None, size: wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC, view_formats: &[] });
+    for wide in [false, true] { for base in [0usize, 40_000, 65_532, 65_535, 65_536, 70_000, 131_072, 270_000] { for first in [0usize, 3, 65_536, 400_002] {
+        let mut v = vec![[5.0f32, 5.0]; VERTS]; v[base] = [-1.0, -1.0]; v[base + 1] = [3.0, -1.0]; v[base + 2] = [-1.0, 3.0];
+        let vb = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (VERTS * 8) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        queue.write_buffer(&vb, 0, bytemuck::cast_slice(&v));
+        let ib = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (INDICES * 4) as u64, usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        if wide { let mut i = vec![9u32; INDICES]; i[first..first + 3].copy_from_slice(&[0, 1, 2]); queue.write_buffer(&ib, 0, bytemuck::cast_slice(&i)); }
+        else { let mut i = vec![9u16; INDICES]; i[first..first + 3].copy_from_slice(&[0, 1, 2]); queue.write_buffer(&ib, 0, bytemuck::cast_slice(&i)); }
+        let read = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 256 * 64, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let mut enc = device.create_command_encoder(&Default::default());
+        { let view = tex.create_view(&Default::default());
+          let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor { label: None, color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } })], ..Default::default() });
+          pass.set_pipeline(&pipeline); pass.set_vertex_buffer(0, vb.slice(..)); pass.set_index_buffer(ib.slice(..), if wide { wgpu::IndexFormat::Uint32 } else { wgpu::IndexFormat::Uint16 });
+          pass.draw_indexed(first as u32..first as u32 + 3, base as i32, 0..1); }
+        enc.copy_texture_to_buffer(tex.as_image_copy(), wgpu::TexelCopyBufferInfo { buffer: &read, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(256), rows_per_image: None } }, wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 });
+        queue.submit([enc.finish()]);
+        read.slice(..).map_async(wgpu::MapMode::Read, |_| {}); device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let ok = read.slice(..).get_mapped_range().unwrap()[0] == 255;
+        if !ok || first == 0 { println!("RAW {} base {base} first {first}: {}", if wide { "u32" } else { "u16" }, if ok { "drawn" } else { "MISSING" }); }
     } } }
+}
+
+/// Many small chunks share indexed pages whose vertices pass 65,535.
+#[test]
+fn zz_small_chunk_pages() {
+    let Some((adapter, device, queue)) = device_with(wgpu::Features::DEPTH32FLOAT_STENCIL8 | wgpu::Features::CLIP_DISTANCES) else { return };
+    for chunks in [2u32, 6, 12] {
+        let shot = |packed: bool, indexed: bool| {
+            let mut h = ViewportHost::new_with_adapter(&device, &adapter, ViewportConfig { initial_px: [PX, PX], upload_budget: iletki_core::UploadBudget::UNLIMITED, ..ViewportConfig::default() }).unwrap();
+            let mut l = Scene3DLayer::new(1); l.set_profile_batch_geometry(packed); l.set_profile_indexed_geometry(indexed);
+            for k in 0..chunks { let mut m = make_large_box_field(1, 1_200, false, false); m.origin = ORIGIN + Vec3::new(f64::from(k % 4) * 3.0, f64::from(k / 4) * 3.0, 0.0); l.insert(m); }
+            *h.camera_mut() = Camera::perspective_3d(ORIGIN + Vec3::new(1.0, -7.0, 16.0), ORIGIN + Vec3::new(1.0, 0.0, 0.0), Vec3::Z, 45.0_f64.to_radians(), 0.1);
+            render_frame(&device, &queue, &mut h, &mut l)
+        };
+        let direct = shot(false, true);
+        println!("SMALL chunks {chunks}: packed indexed {} px, packed unindexed {} px of {}", diff_count(&direct, &shot(true, true)), diff_count(&direct, &shot(true, false)), PX * PX);
+    }
 }
