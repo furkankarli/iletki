@@ -637,6 +637,10 @@ pub struct Scene3DLayer {
     sorted_alpha_pipelines: Option<ScenePipelines>,
     /// Depth-only and depth-`Equal` siblings of the active pipelines for a depth prepass.
     depth_prepass_pipelines: Option<DepthPrepassPipelines>,
+    /// Pipelines of the phase-2 depth tie query, with the `active_pipelines_id` they mirror.
+    tie_probe_pipelines: Option<(u64, ScenePipelines)>,
+    /// Views whose tie query can run this frame.
+    tie_probe_views: Vec<ViewportId>,
     /// Viewports whose last frame preparation supports a depth prepass.
     depth_prepass_views: Vec<ViewportId>,
     shared_oit_draws: StorageDraws,
@@ -778,6 +782,19 @@ pub struct Scene3DLayer {
     uploaded_preprocess_us: usize,
 }
 
+/// `demand` without edges and selection masks, for passes that draw only the depth of faces.
+fn faces_only(demand: crate::shading::PipelineDemand) -> crate::shading::PipelineDemand {
+    crate::shading::PipelineDemand {
+        has_selection: false,
+        need_color_edges: false,
+        need_direct_edges: false,
+        need_packed_edges: false,
+        need_storage_edges: false,
+        need_repeated_edges: false,
+        ..demand
+    }
+}
+
 /// Depth prepass siblings of the active [`ScenePipelines`] ([`iletki_wgpu::DepthPrepass`]).
 struct DepthPrepassPipelines {
     /// `active_pipelines_id` of the pipelines these siblings mirror.
@@ -817,6 +834,8 @@ impl Scene3DLayer {
             oit_pipelines: None,
             sorted_alpha_pipelines: None,
             depth_prepass_pipelines: None,
+            tie_probe_pipelines: None,
+            tie_probe_views: Vec::new(),
             depth_prepass_views: Vec::new(),
             shared_oit_draws: StorageDraws::default(),
             shared_oit_paged: Vec::new(),
@@ -3751,6 +3770,13 @@ impl Scene3DLayer {
     ) -> Option<&ScenePipelines> {
         if role == DepthRole::Shaded {
             return self.pipelines_for_view(view);
+        }
+        if role == DepthRole::TieProbe {
+            return self
+                .tie_probe_pipelines
+                .as_ref()
+                .filter(|(source_id, _)| *source_id == view.pipelines_id)
+                .map(|(_, pipelines)| pipelines);
         }
         let set = self
             .depth_prepass_pipelines
@@ -6761,6 +6787,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
         if ctx.picking_rect_px().is_none() {
             let viewport_id = ctx.viewport_id;
             self.depth_prepass_views.retain(|id| *id != viewport_id);
+            self.tie_probe_views.retain(|id| *id != viewport_id);
         }
         self.ensure_pipelines(ctx);
         if self.clip_exempt_chunks > 0
@@ -8299,16 +8326,23 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
         // run the same shaders. Section caps need nothing more: they run after the opaque passes,
         // read only the depth those leave, which the prepass keeps exact, and clear the stencil
         // themselves, which no face pipeline writes.
-        let prepass_wanted = picking.is_none()
-            && ctx.depth_prepass_requested()
+        let depth_roles_exact = picking.is_none()
             && self.draw_order == DrawOrder::Normal
             && !uses_style
             && !is_xray
             && !has_custom_materials
             && (skip_translucent_opaque || !self.has_translucent_faces)
             && self.pipelines.as_ref().is_some_and(|p| p.depth_write);
+        let prepass_wanted = depth_roles_exact && ctx.depth_prepass_requested();
+        // Known from the previous frame: the first frame draws without the query's pipelines.
+        let tie_probe_wanted = depth_roles_exact
+            && self
+                .gpu_cull_scene
+                .as_ref()
+                .is_some_and(|scene| scene.has_ordered);
         let active_pipelines_id = self.active_pipelines_id;
         let mut prepass_ready = false;
+        let mut tie_probe_ready = false;
         if let Some(pipelines) = self.pipelines.as_mut() {
             let has_clip_planes = !ctx.camera.clip_planes().is_empty();
             let is_picking = picking.is_some();
@@ -8433,6 +8467,19 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
             if let Some(plain_edge_demand) = plain_edge_demand {
                 pipelines.ensure_for_demand(ctx, plain_edge_demand);
             }
+            if tie_probe_wanted {
+                #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+                let _profile = iletki_wgpu::profiling::scope("scene.tie_probe_pipelines");
+                let (_, probe) = match &mut self.tie_probe_pipelines {
+                    Some(set) if set.0 == active_pipelines_id => set,
+                    slot => slot.insert((
+                        active_pipelines_id,
+                        pipelines.new_depth_prepass_sharing_layouts(DepthRole::TieProbe),
+                    )),
+                };
+                probe.ensure_for_demand(ctx, faces_only(demand));
+                tie_probe_ready = true;
+            }
             if prepass_wanted {
                 #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
                 let _profile = iletki_wgpu::profiling::scope("scene.depth_prepass_pipelines");
@@ -8453,17 +8500,7 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                 if let Some(plain_edge_demand) = plain_edge_demand {
                     set.equal.ensure_for_demand(ctx, plain_edge_demand);
                 }
-                set.depth_only.ensure_for_demand(
-                    ctx,
-                    crate::shading::PipelineDemand {
-                        need_color_edges: false,
-                        need_direct_edges: false,
-                        need_packed_edges: false,
-                        need_storage_edges: false,
-                        need_repeated_edges: false,
-                        ..no_masks
-                    },
-                );
+                set.depth_only.ensure_for_demand(ctx, faces_only(demand));
                 prepass_ready = true;
             }
         }
@@ -8483,6 +8520,9 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
         // Later early returns keep this frame's answer.
         if prepass_ready {
             self.depth_prepass_views.push(ctx.viewport_id);
+        }
+        if tie_probe_ready {
+            self.tie_probe_views.push(ctx.viewport_id);
         }
         if use_storage {
             self.transform_table.sync(ctx.device, ctx.queue);
@@ -10598,6 +10638,39 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
         self.paint_layer(phase, pass, ctx, role);
     }
 
+    fn phase2_tie_query(&self, viewport_id: ViewportId) -> Option<&wgpu::QuerySet> {
+        let view = self
+            .views
+            .iter()
+            .find(|v| v.id == viewport_id && !v.picking && v.gpu_cull_active)?;
+        if !self.tie_probe_views.contains(&viewport_id) {
+            return None;
+        }
+        self.depth_pipelines_for_view(view, DepthRole::TieProbe)?;
+        view.gpu_cull.as_ref()?.tie_query()
+    }
+
+    fn paint_phase2_ties(&self, pass: &mut wgpu::RenderPass<'_>, ctx: &PaintCtx<'_, W>) {
+        self.paint_phase2_layer(DrawPhase::Opaque, pass, ctx, DepthRole::TieProbe);
+    }
+
+    fn encode_phase2_order(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        ctx: &GpuCullCtx<'_, W>,
+        tie_query: bool,
+    ) {
+        if let (Some(pipelines), Some(scene)) = (&self.gpu_cull_pipelines, &self.gpu_cull_scene)
+            && let Some(gpu_view) = self
+                .views
+                .iter()
+                .find(|v| v.id == ctx.viewport_id && !v.picking && v.gpu_cull_active)
+                .and_then(|view| view.gpu_cull.as_ref())
+        {
+            gpu_view.encode_ordered_redraw(encoder, pipelines, scene, tie_query);
+        }
+    }
+
     fn depth_prepass_ready(&self, viewport_id: ViewportId) -> bool {
         self.depth_prepass_views.contains(&viewport_id)
             && self.views.iter().any(|view| {
@@ -10735,9 +10808,7 @@ impl Scene3DLayer {
             repeated_slots: None,
             cull: None,
         };
-        if role == DepthRole::DepthOnly
-            || (self.defer_edges_to_post_opaque() && self.wide_edges_ready())
-        {
+        if role.skips_color() || (self.defer_edges_to_post_opaque() && self.wide_edges_ready()) {
             gpu_scene.paint_phase2(
                 pass,
                 gpu_view,

@@ -457,8 +457,8 @@ fn color_select_pipeline_with_cull<W>(
         depth_prepass::current()
     };
     let writes_depth = !edges && depth_write::current();
-    let writes_color = role != depth_prepass::Role::DepthOnly;
-    let depth_only = (!edges && role == depth_prepass::Role::DepthOnly)
+    let writes_color = !role.skips_color();
+    let depth_only = (!edges && role.skips_color())
         .then(|| depth_only_entries(vertex, fragment))
         .flatten();
     #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
@@ -520,8 +520,8 @@ fn color_select_pipeline_with_cull<W>(
             },
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: ctx.depth_format,
-                depth_write_enabled: Some(writes_depth && role != depth_prepass::Role::Equal),
-                depth_compare: Some(if writes_depth && role == depth_prepass::Role::Equal {
+                depth_write_enabled: Some(writes_depth && !role.tests_equal()),
+                depth_compare: Some(if writes_depth && role.tests_equal() {
                     wgpu::CompareFunction::Equal
                 } else {
                     wgpu::CompareFunction::GreaterEqual
@@ -574,7 +574,7 @@ fn color_pipeline_with_cull<W>(
         depth_prepass::current()
     };
     let writes_depth = !edges && depth_write::current();
-    let depth_only = (!edges && role == depth_prepass::Role::DepthOnly)
+    let depth_only = (!edges && role.skips_color())
         .then(|| depth_only_entries(vertex, fragment))
         .flatten();
     #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
@@ -588,7 +588,7 @@ fn color_pipeline_with_cull<W>(
     let targets = [Some(wgpu::ColorTargetState {
         format: ctx.color_format,
         blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-        write_mask: if role == depth_prepass::Role::DepthOnly {
+        write_mask: if role.skips_color() {
             wgpu::ColorWrites::empty()
         } else {
             wgpu::ColorWrites::ALL
@@ -626,8 +626,8 @@ fn color_pipeline_with_cull<W>(
             },
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: ctx.depth_format,
-                depth_write_enabled: Some(writes_depth && role != depth_prepass::Role::Equal),
-                depth_compare: Some(if writes_depth && role == depth_prepass::Role::Equal {
+                depth_write_enabled: Some(writes_depth && !role.tests_equal()),
+                depth_compare: Some(if writes_depth && role.tests_equal() {
                     wgpu::CompareFunction::Equal
                 } else {
                     wgpu::CompareFunction::GreaterEqual
@@ -3107,8 +3107,7 @@ impl ScenePipelines {
         }
     }
 
-    /// Creates a lazy depth-prepass sibling ([`depth_prepass::Role::DepthOnly`] or
-    /// [`depth_prepass::Role::Equal`]) sharing every bind group layout with `self`. Its face
+    /// Creates a lazy sibling with another [`depth_prepass::Role`], sharing every bind group layout with `self`. Its face
     /// pipelines keep the depth writes, bias and culling of `self`, so they rasterize the same
     /// depth; its edge pipelines match those of `self`.
     pub(crate) fn new_depth_prepass_sharing_layouts(&self, role: depth_prepass::Role) -> Self {
@@ -4945,10 +4944,24 @@ pub(crate) mod depth_prepass {
         /// After a prepass: faces shade where their depth is `Equal` to the stored depth, without
         /// writing it.
         Equal,
+        /// Counts samples whose depth is `Equal` to the stored depth, and writes nothing.
+        TieProbe,
     }
 
     thread_local! {
         static ROLE: Cell<Role> = const { Cell::new(Role::Shaded) };
+    }
+
+    impl Role {
+        /// Draws faces without color, with the position-only shaders where they exist.
+        pub(crate) fn skips_color(self) -> bool {
+            matches!(self, Self::DepthOnly | Self::TieProbe)
+        }
+
+        /// Tests `Equal` and leaves depth unchanged.
+        pub(crate) fn tests_equal(self) -> bool {
+            matches!(self, Self::Equal | Self::TieProbe)
+        }
     }
 
     pub(crate) fn current() -> Role {

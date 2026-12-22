@@ -591,11 +591,14 @@ fn cull_phase1_scatter(
 
 // At equal depth the last draw shows, so an ordered item that phase 2 adds would cover the items
 // after it that phase 1 drew. Those are drawn again after it. The depth is final by then, so every
-// sample ends with its last item.
+// sample ends with its last item. Without a sample where a new item has the depth of phase 1, there
+// is nothing to repair.
 @compute @workgroup_size(64, 1, 1)
 fn cull_phase2_ordered_redraw(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.x;
-    if (idx >= u.item_count) {
+    let tie_word = first_revealed_word() + 1u;
+    let ties = atomicLoad(&bucket_counts[tie_word]) | atomicLoad(&bucket_counts[tie_word + 1u]);
+    if (idx >= u.item_count || ties == 0u) {
         return;
     }
     let first = 0xffffffffu - atomicLoad(&bucket_counts[first_revealed_word()]);
@@ -636,15 +639,16 @@ fn cull_phase2_ordered_scatter(
         let slot = ordered_slot(item, idx >> 6u, lid.x);
         let indexed = (item.flags & FLAG_FACE_INDEXED) != 0u;
         if ((item.flags & FLAG_FACE_REPEATED) != 0u) {
-            emit_repeated_at_slot(
-                slot,
-                item.face_bucket,
-                item.face_indirect_base,
-                item.face_first,
-                item.face_count,
-                item.chunk_index,
-                indexed,
-            );
+            // `cull_phase2_finalize` ran before, and the count of the bucket is known.
+            out_u32[u.out_repeated_off + item.face_indirect_base + slot] = item.chunk_index;
+            if (slot == 0u) {
+                let total = atomicLoad(&bucket_counts[item.face_bucket]);
+                if (indexed) {
+                    write_indexed_arg(item.face_first, item.face_count, total, 0u, 0, 0u);
+                } else {
+                    write_non_indexed_arg(item.face_first, item.face_count, total, 0u, 0u);
+                }
+            }
         } else {
             emit_draw_at_slot(
                 slot,
@@ -1627,7 +1631,7 @@ pub(crate) struct GpuCullScene {
     /// Number of leading items in `items_buf` that carry `FLAG_HAS_EDGES`.
     pub(crate) edge_item_count: u32,
     /// Whether any item draws in submission order ([`FLAG_KEEP_ORDER`]).
-    has_ordered: bool,
+    pub(crate) has_ordered: bool,
     /// Whether the opaque buckets draw in submission order instead of front to back.
     submission_order: bool,
     pub(crate) extra_chunks: Vec<usize>,
@@ -2781,6 +2785,8 @@ pub(crate) struct GpuCullView {
     out_repeated_off: u32,
     group0_bg: wgpu::BindGroup,
     cached_hiz: Option<(u64, wgpu::BindGroup)>,
+    /// Only with ordered items.
+    ties: Option<TieQuery>,
     opaque_order: Vec<usize>,
     opaque_sort_scratch: Vec<(f64, f64, usize)>,
     /// The hidden-edge list, only while the view draws hidden edges.
@@ -3004,6 +3010,9 @@ impl GpuCullView {
                 out_repeated_off: layout.repeated_off,
                 group0_bg,
                 cached_hiz: None,
+                ties: scene
+                    .has_ordered
+                    .then(|| TieQuery::new(device, counts_bytes)),
                 opaque_order,
                 opaque_sort_scratch,
                 #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
@@ -3319,12 +3328,6 @@ impl GpuCullView {
             pass.set_bind_group(0, &self.group0_bg, &[]);
             pass.set_bind_group(1, hiz_bg, &[]);
             pass.dispatch_workgroups(item_wgs, 1, 1);
-            if scene.has_ordered {
-                pass.set_pipeline(&pipelines.phase2_ordered_redraw_pipeline);
-                pass.dispatch_workgroups(item_wgs, 1, 1);
-                pass.set_pipeline(&pipelines.phase2_ordered_scatter_pipeline);
-                pass.dispatch_workgroups(item_wgs, 1, 1);
-            }
             if edge_wgs != 0 {
                 pass.set_pipeline(&pipelines.phase2_edge_block_scan_pipeline);
                 pass.dispatch_workgroups(edge_blocks, 1, 1);
@@ -3357,12 +3360,6 @@ impl GpuCullView {
                 pass.set_bind_group(0, &self.group0_bg, &[]);
                 pass.set_bind_group(1, hiz_bg, &[]);
                 pass.dispatch_workgroups(item_wgs, 1, 1);
-                if scene.has_ordered {
-                    pass.set_pipeline(&pipelines.phase2_ordered_redraw_pipeline);
-                    pass.dispatch_workgroups(item_wgs, 1, 1);
-                    pass.set_pipeline(&pipelines.phase2_ordered_scatter_pipeline);
-                    pass.dispatch_workgroups(item_wgs, 1, 1);
-                }
             }
             if edge_wgs != 0 {
                 {
@@ -3412,6 +3409,15 @@ impl GpuCullView {
                 pass.dispatch_workgroups(finalize_count.div_ceil(64), 1, 1);
             }
         }
+        if scene.has_ordered {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("iletki-3d gpu cull phase2 ordered"),
+                timestamp_writes: None,
+            });
+            pass.set_bind_group(0, &self.group0_bg, &[]);
+            pass.set_pipeline(&pipelines.phase2_ordered_scatter_pipeline);
+            pass.dispatch_workgroups(item_wgs, 1, 1);
+        }
         #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
         if let Some((staging, count)) = self.stats_staging.as_ref()
             && !self.stats_pending
@@ -3421,17 +3427,90 @@ impl GpuCullView {
             self.stats_pending = true;
         }
     }
+
+    /// Occlusion query for the ordered items that phase 2 adds, tested `Equal` against the depth
+    /// of phase 1. `None` without ordered items.
+    pub(crate) fn tie_query(&self) -> Option<&wgpu::QuerySet> {
+        self.ties.as_ref().map(|ties| &ties.query)
+    }
+
+    /// Adds the phase-1 items that the new ordered items of phase 2 would wrongly cover to the
+    /// phase-2 draws. Does nothing when the query (`probed`) found no equal depth; without the
+    /// query it always adds them.
+    pub(crate) fn encode_ordered_redraw(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        pipelines: &GpuCullPipelines,
+        scene: &GpuCullScene,
+        probed: bool,
+    ) {
+        let Some(ties) = &self.ties else {
+            return;
+        };
+        let source = if probed {
+            encoder.resolve_query_set(&ties.query, 0..1, &ties.result, 0);
+            &ties.result
+        } else {
+            &ties.assumed
+        };
+        encoder.copy_buffer_to_buffer(source, 0, &self.bucket_counts_buf, ties.word_offset, 8);
+        let item_wgs = scene.item_count.div_ceil(64);
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("iletki-3d gpu cull phase2 ordered redraw"),
+            timestamp_writes: None,
+        });
+        pass.set_bind_group(0, &self.group0_bg, &[]);
+        pass.set_pipeline(&pipelines.phase2_ordered_redraw_pipeline);
+        pass.dispatch_workgroups(item_wgs, 1, 1);
+        pass.set_pipeline(&pipelines.phase2_ordered_scatter_pipeline);
+        pass.dispatch_workgroups(item_wgs, 1, 1);
+    }
+}
+
+/// Finds out on the GPU whether an ordered item of phase 2 has the depth of phase 1 anywhere.
+struct TieQuery {
+    query: wgpu::QuerySet,
+    result: wgpu::Buffer,
+    /// Stands in for `result` when the query did not run.
+    assumed: wgpu::Buffer,
+    /// Byte offset of the result in the bucket counter buffer.
+    word_offset: u64,
+}
+
+impl TieQuery {
+    fn new(device: &wgpu::Device, counts_bytes: u64) -> Self {
+        Self {
+            query: device.create_query_set(&wgpu::QuerySetDescriptor {
+                label: Some("iletki-3d gpu cull depth ties"),
+                ty: wgpu::QueryType::Occlusion,
+                count: 1,
+            }),
+            result: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("iletki-3d gpu cull depth ties"),
+                size: 8,
+                usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            }),
+            assumed: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("iletki-3d gpu cull assumed depth ties"),
+                contents: bytemuck::cast_slice(&[1u32, 0]),
+                usage: wgpu::BufferUsages::COPY_SRC,
+            }),
+            word_offset: counts_bytes.saturating_sub(8),
+        }
+    }
 }
 
 /// Words of the bucket counter buffer: draws and depth bands per bucket, then, for ordered items,
-/// emitted items per workgroup and per 64 workgroups and the first item that phase 2 adds.
+/// emitted items per workgroup and per 64 workgroups, the first item that phase 2 adds and the two
+/// words of the depth tie query.
 fn count_words(bucket_count: u32, ordered_items: Option<u32>) -> u64 {
     let buckets = u64::from(bucket_count.max(1)).saturating_mul(u64::from(1 + P1_DEPTH_BANDS));
     let workgroups = u64::from(ordered_items.unwrap_or(0).div_ceil(64));
     buckets
         .saturating_add(workgroups)
         .saturating_add(workgroups.div_ceil(64))
-        .saturating_add(u64::from(ordered_items.is_some()))
+        .saturating_add(if ordered_items.is_some() { 3 } else { 0 })
 }
 
 /// Whether the chunks reach the GPU culling minimum without the pages of large chunks.
@@ -3598,9 +3677,10 @@ mod tests {
                 assert_eq!(at - first, i.face_first as usize);
             }
         }
-        // 5 words per bucket, then 65 workgroups and 2 groups of 64.
+        // 5 words per bucket, then 65 workgroups, 2 groups of 64, the first revealed item and the
+        // tie query's 2 words.
         assert_eq!(count_words(4, None), 20);
-        assert_eq!(count_words(4, Some(64 * 65)), 20 + 65 + 2 + 1);
+        assert_eq!(count_words(4, Some(64 * 65)), 20 + 65 + 2 + 1 + 2);
     }
 
     #[test]
