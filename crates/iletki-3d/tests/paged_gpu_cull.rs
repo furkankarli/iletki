@@ -221,6 +221,76 @@ fn paged_large_chunks_match_unpaged_reference_with_zero_pixel_diff() {
     }
 }
 
+/// A chunk above 65,536 vertices whose merged vertices fit a shared page is culled in clusters with
+/// the small chunks of its scene, instead of being drawn whole.
+#[cfg(feature = "profiling")]
+#[test]
+fn chunks_that_fit_a_page_once_merged_are_culled_with_the_small_ones() {
+    const SMALL: usize = 1_100;
+    let wanted = wgpu::Features::MULTI_DRAW_INDIRECT_COUNT;
+    let Some((adapter, device, queue)) = device_with(wanted) else {
+        return;
+    };
+    if !device.features().contains(wanted) {
+        return;
+    }
+    // The large chunk has 4,000 boxes: 144,000 vertices, far fewer once merged.
+    let items = |large: bool| {
+        let mut layer = Scene3DLayer::new(1);
+        for i in 0..SMALL {
+            let mut m = Mesh3D::at_origin(ORIGIN + Vec3::new(0.0, 0.0, 0.5));
+            let at = Vec3::new(
+                (i % 40) as f64 * 0.1 - 2.0,
+                (i / 40) as f64 * 0.1 - 1.4,
+                0.0,
+            );
+            m.push_box(
+                at,
+                at + Vec3::splat(0.05),
+                [200, 90, 60, 255],
+                PickId::new(1, 50_000 + i as u32, 0),
+                false,
+            );
+            layer.insert(m);
+        }
+        if large {
+            layer.insert(make_large_box_field(1, 4_000, false, false));
+        }
+        let mut host = ViewportHost::new_with_adapter(
+            &device,
+            &adapter,
+            ViewportConfig {
+                initial_px: [PX, PX],
+                upload_budget: iletki_core::UploadBudget::UNLIMITED,
+                ..ViewportConfig::default()
+            },
+        )
+        .unwrap();
+        *host.camera_mut() = default_cam();
+        iletki_wgpu::profiling::begin(&device);
+        render_frame(&device, &queue, &mut host, &mut layer);
+        let counters = iletki_wgpu::profiling::finish(&device, &queue)
+            .unwrap()
+            .counters;
+        counters
+            .into_iter()
+            .filter(|(name, _)| *name == "scene.gpu_cull_items")
+            .map(|(_, items)| items)
+            .max()
+            .unwrap_or(0)
+    };
+    let small = items(false);
+    assert!(
+        small >= SMALL,
+        "{small} culled items without the large chunk"
+    );
+    let all = items(true);
+    assert!(
+        all > small + 200,
+        "{all} culled items with it, {small} without"
+    );
+}
+
 #[test]
 fn paged_large_chunk_preserves_transforms_selection_materials_oit_styles_caps_picks_and_cleanup() {
     let wanted = wgpu::Features::MULTI_DRAW_INDIRECT_COUNT

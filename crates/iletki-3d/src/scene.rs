@@ -7299,8 +7299,13 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                     let edge_bounds = bounds_cover_vertices(job.local_bounds, &job.mesh.edges);
                     #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
                     let prep_start = std::time::Instant::now();
-                    let use_paged = job.can_page && !has_translucent;
-                    let clusters = if !use_paged
+                    let orig_vertex_len = job.mesh.vertices.len();
+                    let mut use_paged = job.can_page && !has_translucent;
+                    // Merged vertices may still fit a shared page, which is culled in clusters
+                    // together with the small chunks.
+                    let may_fit =
+                        use_paged && use_indexed && orig_vertex_len <= MAX_CLUSTER_VERTICES;
+                    let clusters = if (!use_paged || may_fit)
                         && job.can_cluster
                         && !has_translucent
                         && job.mesh.vertices.len() >= cluster::MIN_CLUSTER_TRIS * 3
@@ -7314,11 +7319,10 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                     } else {
                         None
                     };
-                    let orig_vertex_len = job.mesh.vertices.len();
                     let orig_has_picks =
                         !job.mesh.pick_ids.is_empty() && job.mesh.pick_ids.len() == orig_vertex_len;
                     let mut indexed_mode: Option<bool> = None;
-                    if !use_paged && use_indexed && orig_vertex_len.is_multiple_of(3) {
+                    if (!use_paged || may_fit) && use_indexed && orig_vertex_len.is_multiple_of(3) {
                         let picks = (job.mesh.pick_ids.len() == orig_vertex_len)
                             .then_some(job.mesh.pick_ids.as_slice());
                         if orig_vertex_len > MAX_DEDUP_VERTICES {
@@ -7343,6 +7347,13 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                         } else if provoking::build_exact_indexed(&job.mesh.vertices, picks, scratch)
                         {
                             indexed_mode = Some(false);
+                        }
+                    }
+                    if may_fit {
+                        use_paged = indexed_mode.is_none()
+                            || scratch.vertices.len() > face_batch::MAX_VERTICES;
+                        if use_paged {
+                            indexed_mode = None;
                         }
                     }
                     let (dedup_verts, dedup_indices, dedup_picks) = if indexed_mode.is_some() {
@@ -7948,13 +7959,73 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                     chunk.vertex_count = u32::try_from(mesh.vertices.len()).unwrap_or(0);
                     #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
                     let prep_start = std::time::Instant::now();
-                    let use_paged = use_storage
+                    let mut use_paged = use_storage
                         && pack_geometry
                         && !chunk.clip_exempt
                         && !has_translucent
                         && vertex_layout == face_batch::VertexLayout::Separate
                         && mesh.vertices.len() > face_batch::MAX_VERTICES
                         && mesh.vertices.len().is_multiple_of(3);
+                    // As above: merged vertices may still fit a shared page.
+                    let may_fit =
+                        use_paged && use_indexed && mesh.vertices.len() <= MAX_CLUSTER_VERTICES;
+                    let clusters = if (!use_paged || may_fit)
+                        && pack_geometry
+                        && !chunk.clip_exempt
+                        && !chunk.has_translucent
+                        && mesh.vertices.len() >= cluster::MIN_CLUSTER_TRIS * 3
+                        && mesh.vertices.len() <= MAX_CLUSTER_VERTICES
+                    {
+                        let mesh_mut = Arc::make_mut(&mut mesh);
+                        cluster::cluster_mesh_triangles(
+                            &mut mesh_mut.vertices,
+                            &mut mesh_mut.pick_ids,
+                            chunk.local_bounds,
+                        )
+                    } else {
+                        None
+                    };
+                    let mut indexed_mode: Option<bool> = None; // Some(true)=flat, Some(false)=smooth
+                    if (!use_paged || may_fit)
+                        && use_indexed
+                        && mesh.vertices.len().is_multiple_of(3)
+                    {
+                        let picks = (mesh.pick_ids.len() == mesh.vertices.len())
+                            .then_some(mesh.pick_ids.as_slice());
+                        if mesh.vertices.len() > MAX_DEDUP_VERTICES {
+                            if provoking::build_large_exact_indexed(
+                                &mut mesh,
+                                provoking::local_index_workers(),
+                                &mut self.dedup_scratch,
+                            ) {
+                                indexed_mode = Some(false);
+                            }
+                        } else if let Some(corner) = flat_corner
+                            && flat_eligible
+                        {
+                            if provoking::build_provoking_indexed(
+                                &mesh.vertices,
+                                picks,
+                                corner,
+                                &mut self.dedup_scratch,
+                            ) {
+                                indexed_mode = Some(true);
+                            }
+                        } else if provoking::build_exact_indexed(
+                            &mesh.vertices,
+                            picks,
+                            &mut self.dedup_scratch,
+                        ) {
+                            indexed_mode = Some(false);
+                        }
+                    }
+                    if may_fit {
+                        use_paged = indexed_mode.is_none()
+                            || self.dedup_scratch.vertices.len() > face_batch::MAX_VERTICES;
+                        if use_paged {
+                            indexed_mode = None;
+                        }
+                    }
                     let single_picks = (mesh.pick_ids.len() == mesh.vertices.len()
                         && !mesh.pick_ids.is_empty())
                     .then_some(mesh.pick_ids.as_slice());
@@ -8005,52 +8076,6 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                         chunk.has_picks = single_picks.is_some();
                         chunk.vertex_buf = Some(VertexRange::Paged(Box::new(paged)));
                     } else {
-                        let clusters = if pack_geometry
-                            && !chunk.clip_exempt
-                            && !chunk.has_translucent
-                            && mesh.vertices.len() >= cluster::MIN_CLUSTER_TRIS * 3
-                            && mesh.vertices.len() <= MAX_CLUSTER_VERTICES
-                        {
-                            let mesh_mut = Arc::make_mut(&mut mesh);
-                            cluster::cluster_mesh_triangles(
-                                &mut mesh_mut.vertices,
-                                &mut mesh_mut.pick_ids,
-                                chunk.local_bounds,
-                            )
-                        } else {
-                            None
-                        };
-                        let mut indexed_mode: Option<bool> = None; // Some(true)=flat, Some(false)=smooth
-                        if use_indexed && mesh.vertices.len().is_multiple_of(3) {
-                            let picks = (mesh.pick_ids.len() == mesh.vertices.len())
-                                .then_some(mesh.pick_ids.as_slice());
-                            if mesh.vertices.len() > MAX_DEDUP_VERTICES {
-                                if provoking::build_large_exact_indexed(
-                                    &mut mesh,
-                                    provoking::local_index_workers(),
-                                    &mut self.dedup_scratch,
-                                ) {
-                                    indexed_mode = Some(false);
-                                }
-                            } else if let Some(corner) = flat_corner
-                                && flat_eligible
-                            {
-                                if provoking::build_provoking_indexed(
-                                    &mesh.vertices,
-                                    picks,
-                                    corner,
-                                    &mut self.dedup_scratch,
-                                ) {
-                                    indexed_mode = Some(true);
-                                }
-                            } else if provoking::build_exact_indexed(
-                                &mesh.vertices,
-                                picks,
-                                &mut self.dedup_scratch,
-                            ) {
-                                indexed_mode = Some(false);
-                            }
-                        }
                         // Unchanged when the chunk is not indexed, the only case that reads it.
                         let picks = (mesh.pick_ids.len() == mesh.vertices.len())
                             .then_some(mesh.pick_ids.as_slice());

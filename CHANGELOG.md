@@ -26,13 +26,13 @@
   also draws such edges in dense, distant views where they were partly missing. It applies where
   edges can be read from storage buffers, in views without clip planes; without MSAA nothing
   changes.
-- Cull parts of `Scene3DLayer` chunks above 65,536 vertices on the GPU, where the device supports
-  GPU culling and such chunks hold 2 million vertices or more together. They were drawn whole.
-  Chunks keep their submission order at equal depth. With a camera at the model, a 5M-triangle box
-  grid draws in 3.6 instead of 7.6 ms on an RTX 4050 and in 23.4 instead of 46.3 ms on a Radeon
-  680M (4x MSAA); a 5.3M-triangle building takes 1.8 instead of 3.4 ms and 5.5 instead of 7.0 ms.
-  Chunks of 65,537 to 524,288 vertices keep the corner order of their triangles, which can change
-  the last bit of a colour on some GPUs.
+- Cull parts of large `Scene3DLayer` chunks on the GPU: those with more than 65,536 vertices after
+  merging, where the device supports GPU culling and they hold 2 million vertices or more
+  together. They were drawn whole. Chunks keep their submission order at equal depth. With a
+  camera at the model, a 5M-triangle box grid draws in 3.6 instead of 7.0 ms on an RTX 4050 and in
+  22.9 instead of 45.2 ms on a Radeon 680M (4x MSAA); a 5.3M-triangle building takes 1.3 instead of
+  3.2 ms and 5.6 instead of 7.2 ms. Such a chunk of up to 524,288 vertices keeps the corner order
+  of its triangles, which can change the last bit of a colour on some GPUs.
 - `ViewportLayer` gains `phase2_tie_query`, `paint_phase2_ties` and `encode_phase2_order`, with
   defaults that do nothing.
 - Draw packed `Scene3DLayer` chunks with the exact opacity given to `set_chunk_opacity`. It was
