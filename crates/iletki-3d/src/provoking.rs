@@ -805,6 +805,16 @@ pub(crate) fn local_exact_index(
     picks: Option<&[[u32; 2]]>,
     workers: usize,
 ) -> Option<LocalIndex> {
+    local_exact_index_within(vertices, picks, workers, 75)
+}
+
+/// [`local_exact_index`] that keeps at most `max_kept` percent of the input records.
+fn local_exact_index_within(
+    vertices: &[Vertex3D],
+    picks: Option<&[[u32; 2]]>,
+    workers: usize,
+    max_kept: usize,
+) -> Option<LocalIndex> {
     if vertices.is_empty()
         || !vertices.len().is_multiple_of(3)
         || picks.is_some_and(|p| p.len() != vertices.len())
@@ -836,7 +846,7 @@ pub(crate) fn local_exact_index(
         return None;
     }
     let kept: usize = segments.iter().map(|(_, _, s)| s.len()).sum();
-    if kept.saturating_mul(4) > vertices.len().saturating_mul(3) {
+    if kept.saturating_mul(100) > vertices.len().saturating_mul(max_kept) {
         return None;
     }
     // Offset each segment's record numbers and sources by the records and input before it.
@@ -871,7 +881,7 @@ pub(crate) fn local_exact_index(
 }
 
 /// [`local_exact_index`] for a run of at most `u16::MAX` vertices: one index per vertex and the
-/// position of each kept record.
+/// position of each kept record. The smaller indices still save memory with 90% of the records.
 pub(crate) fn local_exact_index_u16(
     vertices: &[Vertex3D],
     picks: Option<&[[u32; 2]]>,
@@ -879,7 +889,7 @@ pub(crate) fn local_exact_index_u16(
     if vertices.len() > usize::from(u16::MAX) {
         return None;
     }
-    let LocalIndex { indices, sources } = local_exact_index(vertices, picks, 1)?;
+    let LocalIndex { indices, sources } = local_exact_index_within(vertices, picks, 1, 90)?;
     // Both hold positions below `vertices.len()`.
     let narrow = |items: Vec<u32>| items.into_iter().map(|i| i as u16).collect();
     Some((narrow(indices), narrow(sources)))

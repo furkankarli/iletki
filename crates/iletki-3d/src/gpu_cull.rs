@@ -391,8 +391,10 @@ fn cull_phase1_count(
     if (idx < u.item_count) {
         let item = items[idx];
         let t = chunk_transforms[item.chunk_index];
+        // An ordered item that comes into view draws in phase 1 with the others, in its place.
+        let kept = select(0u, CULL_VIS_PREV, (item.flags & FLAG_KEEP_ORDER) != 0u);
         if ((t.flags & 1u) == 0u) {
-            out_u32[idx] = CULL_VIS_CULLED_HIDDEN;
+            out_u32[idx] = CULL_VIS_CULLED_HIDDEN | kept;
         } else {
             let offset_rel = sub_q32_32(t.whole, t.frac, u.cam_whole, u.cam_frac);
             let trusted = (item.flags & FLAG_TRUSTED) != 0u;
@@ -401,7 +403,7 @@ fn cull_phase1_count(
                 reason = phase1_cull_reason(item, t, offset_rel);
             }
             if (reason != 0u) {
-                out_u32[idx] = reason;
+                out_u32[idx] = reason | kept;
             } else {
                 let prev_vis = (out_u32[idx] & CULL_VIS_PREV) != 0u;
                 let translucent = (item.flags & FLAG_TRANSLUCENT) != 0u;
@@ -602,14 +604,28 @@ fn cull_phase2_ordered_scatter(
     workgroupBarrier();
     if (emit) {
         let item = items[idx];
-        emit_draw_at_slot(
-            ordered_slot(item, idx >> 6u, lid.x),
-            item.face_indirect_base,
-            item.face_first,
-            item.face_count,
-            item.face_base_vertex,
-            (item.flags & FLAG_FACE_INDEXED) != 0u,
-        );
+        let slot = ordered_slot(item, idx >> 6u, lid.x);
+        let indexed = (item.flags & FLAG_FACE_INDEXED) != 0u;
+        if ((item.flags & FLAG_FACE_REPEATED) != 0u) {
+            emit_repeated_at_slot(
+                slot,
+                item.face_bucket,
+                item.face_indirect_base,
+                item.face_first,
+                item.face_count,
+                item.chunk_index,
+                indexed,
+            );
+        } else {
+            emit_draw_at_slot(
+                slot,
+                item.face_indirect_base,
+                item.face_first,
+                item.face_count,
+                item.face_base_vertex,
+                indexed,
+            );
+        }
     }
 }
 
@@ -1574,6 +1590,8 @@ pub(crate) struct GpuCullScene {
     pub(crate) edge_item_count: u32,
     /// Whether any item draws in submission order ([`FLAG_KEEP_ORDER`]).
     has_ordered: bool,
+    /// Whether the opaque buckets draw in submission order instead of front to back.
+    submission_order: bool,
     pub(crate) extra_chunks: Vec<usize>,
     /// Per-bucket static `[item_start, item_end, 0, 0]` spans in `items_buf` for O(1) 3-region
     /// deterministic Phase-2 edge prefix + popcount scatter.
@@ -1696,11 +1714,19 @@ impl GpuCullScene {
         generation: u64,
         chunks: impl Iterator<Item = CullChunkInput<'a>>,
     ) -> Option<Self> {
+        let chunks: Vec<_> = chunks.collect();
+        // Scenes with few chunks besides the large ones draw them all in submission order, as they
+        // do without GPU culling.
+        let submission_order = !reaches_gpu_cull_minimum(&chunks);
+        if submission_order && !faces_keep_submission_order(&chunks) {
+            return None;
+        }
+        let order_flag = if submission_order { FLAG_KEEP_ORDER } else { 0 };
         let mut buckets: Vec<GpuCullBucket> = Vec::new();
         let mut bucket_map: HashMap<(usize, BucketKind, bool), u32> = HashMap::new();
         let mut last_face_bucket: Option<((usize, BucketKind, bool), u32)> = None;
         let mut last_edge_bucket: Option<((usize, BucketKind, bool), u32)> = None;
-        let mut items: Vec<ChunkCullItem> = Vec::with_capacity(chunks.size_hint().0);
+        let mut items: Vec<ChunkCullItem> = Vec::with_capacity(chunks.len());
         let mut extra_chunks: Vec<usize> = Vec::new();
         let mut packed_chunk_count = 0usize;
         let mut has_edges = false;
@@ -1726,6 +1752,9 @@ impl GpuCullScene {
                 && ck == key
             {
                 Some(cid)
+            } else if kind != BucketKind::Edge && (submission_order || page.is_single_chunk()) {
+                // Only neighbours share an ordered bucket.
+                None
             } else {
                 bucket_map.get(&key).copied()
             };
@@ -1846,6 +1875,7 @@ impl GpuCullScene {
                                     }
                                     let trusted = input.trusted && !sub_bounds.is_empty();
                                     let flags = FLAG_HAS_FACES
+                                        | order_flag
                                         | indexed_flag
                                         | trans_flag
                                         | closed_flag
@@ -1883,12 +1913,14 @@ impl GpuCullScene {
                                 )?;
                                 let trusted = input.trusted && !input.local_bounds.is_empty();
                                 let flags = FLAG_HAS_FACES
+                                    | order_flag
                                     | indexed_flag
                                     | trans_flag
                                     | rep_flag
                                     | closed_flag
                                     | if trusted { FLAG_TRUSTED } else { 0 };
-                                single_face_item = Some(items.len());
+                                // Ordered items sort by face, so their edges get an item of their own.
+                                single_face_item = (!submission_order).then_some(items.len());
                                 items.push(ChunkCullItem {
                                     local_min: input.local_bounds.min.to_f32(),
                                     chunk_index,
@@ -2265,6 +2297,7 @@ impl GpuCullScene {
             edge_wg_init,
             items_buf,
             has_ordered,
+            submission_order,
             one_draw_count_buf,
             #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
             paged_pages,
@@ -2911,12 +2944,14 @@ impl GpuCullView {
                 .filter_map(|(idx, b)| (b.kind == BucketKind::OpaqueFace).then_some(idx))
                 .collect();
             let mut opaque_sort_scratch = Vec::with_capacity(opaque_order.len());
-            sort_opaque_order(
-                &mut opaque_order,
-                &mut opaque_sort_scratch,
-                &scene.buckets,
-                cam_pos,
-            );
+            if !scene.submission_order {
+                sort_opaque_order(
+                    &mut opaque_order,
+                    &mut opaque_sort_scratch,
+                    &scene.buckets,
+                    cam_pos,
+                );
+            }
             let hidden = hidden_pipelines
                 .and_then(|hp| HiddenEdgeLists::new(device, hp, scene, &uniform_buf, &out_buf));
             *slot = Some(Self {
@@ -2962,12 +2997,14 @@ impl GpuCullView {
             (None, true) => view.hidden = None,
             _ => {}
         }
-        sort_opaque_order(
-            &mut view.opaque_order,
-            &mut view.opaque_sort_scratch,
-            &scene.buckets,
-            cam_pos,
-        );
+        if !scene.submission_order {
+            sort_opaque_order(
+                &mut view.opaque_order,
+                &mut view.opaque_sort_scratch,
+                &scene.buckets,
+                cam_pos,
+            );
+        }
         if view.transforms_generation != transforms.generation() {
             view.group0_bg = make_group0_bg(
                 device,
@@ -3352,6 +3389,37 @@ fn count_words(bucket_count: u32, ordered_items: Option<u32>) -> u64 {
     buckets
         .saturating_add(workgroups)
         .saturating_add(workgroups.div_ceil(64))
+}
+
+/// Whether the chunks reach the GPU culling minimum without the pages of large chunks.
+fn reaches_gpu_cull_minimum(chunks: &[CullChunkInput<'_>]) -> bool {
+    let (mut packed_chunks, mut items) = (0usize, 0usize);
+    for chunk in chunks {
+        let has_ranges = chunk.face_ranges.is_some();
+        let faces = chunk
+            .vertex_buf
+            .filter(|v| matches!(v, VertexRange::Packed { .. }) && face_in_gpu_cull(v, has_ranges));
+        let edges = chunk.edge_buf.is_some_and(edge_in_gpu_cull);
+        let face_items = faces.map_or(0, |_| {
+            chunk.face_ranges.map_or(1, |r| {
+                r.iter_clusters().filter(|c| !c.range().is_empty()).count()
+            })
+        });
+        let own_edge_item = edges && (faces.is_none() || has_ranges);
+        items = items
+            .saturating_add(face_items)
+            .saturating_add(usize::from(own_edge_item));
+        packed_chunks = packed_chunks.saturating_add(usize::from(faces.is_some() || edges));
+    }
+    packed_chunks >= MIN_GPU_CULL_ITEMS || items >= MIN_GPU_CULL_ITEMS
+}
+
+/// Whether drawing the faces left out of GPU culling after the others keeps submission order.
+fn faces_keep_submission_order(chunks: &[CullChunkInput<'_>]) -> bool {
+    chunks
+        .iter()
+        .filter_map(|c| Some(face_in_gpu_cull(c.vertex_buf?, c.face_ranges.is_some())))
+        .is_sorted_by(|a, b| a >= b)
 }
 
 /// Pads sorted `items` so every ordered bucket starts and ends on a workgroup boundary, and stores

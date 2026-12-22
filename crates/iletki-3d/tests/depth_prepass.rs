@@ -18,7 +18,9 @@ use iletki_3d::{
     ChunkOptions, EdgeStyle, Grid3DConfig, HiddenEdgeStyle, InfiniteGrid3DLayer, Material3D,
     Mesh3D, Scene3DLayer, SectionCapConfig, TransparencyMode, VisualStyle,
 };
-use iletki_core::{Camera, DrawPhase, DrawPhaseMask, PickId, Plane, Vec3, ViewportMode};
+use iletki_core::{
+    Camera, DrawPhase, DrawPhaseMask, PickId, Plane, Quat, RigidTransform3, Vec3, ViewportMode,
+};
 use iletki_wgpu::{
     DepthPrepass, DrawOrder, PaintCtx, PassHookCtx, PassHookMask, PassHookStage, PrepareCtx,
     RgbaImage, ViewportConfig, ViewportHost, ViewportLayer, wgpu,
@@ -2166,7 +2168,7 @@ fn direct_chunks_with_one_pick_id_pick_like_their_streams() {
 #[test]
 fn coplanar_large_and_packed_chunks_keep_their_order() {
     let white = [235, 235, 235, 255];
-    let render = |gpu_cull: bool| {
+    let render = |gpu_cull: bool, large_last: bool| {
         let extra = if gpu_cull {
             wgpu::Features::MULTI_DRAW_INDIRECT_COUNT
         } else {
@@ -2177,13 +2179,18 @@ fn coplanar_large_and_packed_chunks_keep_their_order() {
         for i in 0..3u32 {
             let mut small = Mesh3D::at_origin(ORIGIN);
             quad(&mut small, 1.0, 1.5, white, PickId::new(1, 10 + i, 0));
-            layer.insert(small);
             let color = [200, 40 + 60 * i as u8, 40, 255];
             let pick = PickId::new(1, 20 + i, 0);
             let (mut large, options) = direct_grid(8_192, pick, 0, color, (false, false), true);
             large.origin = ORIGIN;
             quad(&mut large, 1.0, 1.2, color, pick);
-            layer.insert_with_options(large, options);
+            if large_last {
+                layer.insert(small);
+                layer.insert_with_options(large, options);
+            } else {
+                layer.insert_with_options(large, options);
+                layer.insert(small);
+            }
         }
         let mut frames = Vec::new();
         for setup in SETUPS {
@@ -2201,11 +2208,176 @@ fn coplanar_large_and_packed_chunks_keep_their_order() {
         }
         Some(frames)
     };
+    for large_last in [true, false] {
+        let (Some(gpu), Some(cpu)) = (render(true, large_last), render(false, large_last)) else {
+            return;
+        };
+        for (pose, (a, b)) in gpu.iter().zip(&cpu).enumerate() {
+            assert!(
+                a == b,
+                "large last {large_last}, frame {pose}: {}",
+                differences(a, b)
+            );
+        }
+    }
+}
+
+/// One frame per camera position while parts of coplanar large, packed and repeated chunks come
+/// into view and out from behind a wall: every frame matches CPU culling.
+#[test]
+fn coplanar_chunks_keep_their_order_while_the_camera_moves() {
+    let render = |gpu_cull: bool| {
+        let extra = if gpu_cull {
+            wgpu::Features::MULTI_DRAW_INDIRECT_COUNT
+        } else {
+            wgpu::Features::empty()
+        };
+        let (adapter, device, queue) = device_with(BASE | extra)?;
+        let mut layer = Scene3DLayer::new(1);
+        let mut plate = Mesh3D::at_origin(Vec3::ZERO);
+        quad(
+            &mut plate,
+            1.0,
+            0.3,
+            [90, 90, 240, 255],
+            PickId::new(1, 5, 0),
+        );
+        let plate = layer.register_prototype(plate);
+        let add_small = |layer: &mut Scene3DLayer, n: u32| {
+            for i in 0..40u32 {
+                let at = Vec3::new(f64::from(i % 8) * 0.8 - 2.8, f64::from(i / 8) - 2.0, 0.0);
+                if (i + n).is_multiple_of(3) {
+                    let transform = RigidTransform3::new(Quat::IDENTITY, ORIGIN + at);
+                    layer.insert_instance(plate, transform, ChunkOptions::default());
+                } else {
+                    let mut m = Mesh3D::at_origin(ORIGIN + at);
+                    let color = [40 + 5 * i as u8, 200 - 60 * n as u8, 60, 255];
+                    quad(&mut m, 1.0, 0.35, color, PickId::new(1, 10 + i, 0));
+                    layer.insert(m);
+                }
+            }
+        };
+        for n in 0..3u32 {
+            add_small(&mut layer, n);
+            let color = [220, 60 + 50 * n as u8, 40, 255];
+            let pick = PickId::new(1, 900 + n, 0);
+            let (mut large, options) = direct_grid(8_192, pick, 0, color, (false, false), true);
+            for i in 0..400u32 {
+                let (x, y) = (
+                    f64::from(i % 20) * 0.32 - 3.2,
+                    f64::from(i / 20) * 0.32 - 3.2,
+                );
+                if (i + n).is_multiple_of(2) {
+                    let v = |dx: f64, dy: f64| Vec3::new(x + dx, y + dy, 1.0);
+                    large.push_triangle(v(0.0, 0.0), v(0.3, 0.0), v(0.3, 0.3), color, pick);
+                }
+            }
+            layer.insert_with_options(large, options);
+        }
+        add_small(&mut layer, 3);
+        let mut wall = Mesh3D::at_origin(ORIGIN);
+        wall.push_box(
+            Vec3::new(-1.0, -4.0, 2.0),
+            Vec3::new(1.5, 4.0, 2.1),
+            [120, 120, 120, 255],
+            PickId::new(1, 990, 0),
+            true,
+        );
+        layer.insert(wall);
+
+        let mut frames = Vec::new();
+        for msaa in [1, 4] {
+            let mut host = ViewportHost::new_with_adapter(
+                &device,
+                &adapter,
+                ViewportConfig {
+                    initial_px: [PX, PX],
+                    msaa_samples: msaa,
+                    mode: ViewportMode::OnDemand,
+                    upload_budget: iletki_core::UploadBudget::UNLIMITED,
+                    ..ViewportConfig::default()
+                },
+            )
+            .unwrap();
+            for step in 0..60u32 {
+                let x = f64::from(step) * 0.23 - 7.0;
+                *host.camera_mut() = camera(Vec3::new(x, -0.5, 6.0), Vec3::new(x * 0.6, 0.0, 1.0));
+                let mut layers: [&mut dyn ViewportLayer<()>; 1] = [&mut layer];
+                let mut enc = device.create_command_encoder(&Default::default());
+                host.render_to_texture(&device, &queue, &mut enc, &(), &mut layers);
+                queue.submit([enc.finish()]);
+                assert_eq!(layers[0].uses_gpu_culling(host.id()), gpu_cull);
+                frames.push(host.readback_rgba_blocking(&device, &queue).unwrap());
+            }
+        }
+        Some(frames)
+    };
     let (Some(gpu), Some(cpu)) = (render(true), render(false)) else {
         return;
     };
-    for (pose, (a, b)) in gpu.iter().zip(&cpu).enumerate() {
-        assert!(a == b, "frame {pose}: {}", differences(a, b));
+    let wrong: Vec<_> = gpu
+        .iter()
+        .zip(&cpu)
+        .enumerate()
+        .filter(|(_, (a, b))| a.pixels != b.pixels)
+        .map(|(step, (a, b))| format!("{step}: {}", differences(&a.pixels, &b.pixels)))
+        .collect();
+    assert!(wrong.is_empty(), "{} frames: {wrong:#?}", wrong.len());
+}
+
+/// A translucent chunk shows the opacity it was given, whether it is packed or drawn on its own,
+/// and translucent chunks accumulate in the same order either way.
+#[test]
+fn packed_and_direct_chunks_show_the_same_opacity() {
+    let Some((adapter, device, queue)) = device_with(BASE) else {
+        return;
+    };
+    let render = |opacity: f32, direct: bool| {
+        let mut layer = Scene3DLayer::new(1);
+        let mut back = Mesh3D::at_origin(ORIGIN);
+        quad(
+            &mut back,
+            -1.0,
+            3.0,
+            [250, 250, 250, 255],
+            PickId::new(1, 1, 0),
+        );
+        layer.insert(back);
+        let mut front = Mesh3D::at_origin(ORIGIN);
+        quad(
+            &mut front,
+            0.0,
+            2.0,
+            [200, 40, 20, 255],
+            PickId::new(1, 2, 0),
+        );
+        // A chunk that ignores the section planes is never packed.
+        let id = layer.insert_with_options(front, ChunkOptions::new().clipped(!direct));
+        layer.set_chunk_opacity(id, opacity);
+        let mut layers: [&mut dyn ViewportLayer<()>; 1] = [&mut layer];
+        let (frames, _, _) = capture(
+            &adapter,
+            &device,
+            &queue,
+            SETUPS[0],
+            DepthPrepass::Off,
+            &[],
+            &mut layers,
+        );
+        frames.into_iter().map(|f| f.color).collect::<Vec<_>>()
+    };
+    for opacity in [0.02, 0.1, 0.25, 0.45, 0.517, 0.75, 0.985] {
+        for (pose, (a, b)) in render(opacity, false)
+            .iter()
+            .zip(&render(opacity, true))
+            .enumerate()
+        {
+            assert!(
+                a == b,
+                "opacity {opacity}, pose {pose}: {}",
+                differences(a, b)
+            );
+        }
     }
 }
 

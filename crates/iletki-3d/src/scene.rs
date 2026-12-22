@@ -640,6 +640,10 @@ pub struct Scene3DLayer {
     /// Viewports whose last frame preparation supports a depth prepass.
     depth_prepass_views: Vec<ViewportId>,
     shared_oit_draws: StorageDraws,
+    /// Large translucent chunks by slot, drawn in slot order with `shared_oit_direct` and before
+    /// `shared_oit_draws`: the accumulation target rounds every addition, so another order
+    /// changes the image.
+    shared_oit_paged: Vec<(usize, StorageDraws)>,
     shared_oit_direct: Vec<usize>,
     shared_oit_rev: u64,
     shared_oit_mode: u8,
@@ -815,6 +819,7 @@ impl Scene3DLayer {
             depth_prepass_pipelines: None,
             depth_prepass_views: Vec::new(),
             shared_oit_draws: StorageDraws::default(),
+            shared_oit_paged: Vec::new(),
             shared_oit_direct: Vec::new(),
             shared_oit_rev: 0,
             shared_oit_mode: 0,
@@ -1931,6 +1936,7 @@ impl Scene3DLayer {
             self.shared_mask_bounds_rev = 0;
             self.shared_selected_envelope = None;
             self.shared_oit_draws.clear();
+            self.shared_oit_paged.clear();
             self.shared_oit_direct.clear();
             self.shared_oit_rev = 0;
             for view in &mut self.views {
@@ -3344,54 +3350,70 @@ impl Scene3DLayer {
         if let Some(globals_bg) = self.view_globals_bg(view) {
             pass.set_bind_group(3, globals_bg, &[]);
         }
-        if !view_oit.direct_chunks.is_empty() {
-            let mut active_unclipped: Option<bool> = None;
-            for (direct_idx, &chunk_idx) in view_oit.direct_chunks.iter().enumerate() {
-                if let Some(Some(chunk)) = self.chunks.get(chunk_idx)
-                    && chunk.visible
-                    && chunk.vertex_count != 0
-                    && chunk.has_picks
-                    && let Some(geometry) = chunk.vertex_buf.as_ref()
-                    && view_oit.bind_direct_object(&mut pass, direct_idx, p.dynamic_uniforms)
-                {
-                    let unclipped = !has_clip_planes || chunk.clip_exempt;
-                    if active_unclipped != Some(unclipped) {
-                        pass.set_pipeline(if unclipped {
-                            &sel_pl.direct_unclipped
-                        } else {
-                            &sel_pl.direct
-                        });
-                        active_unclipped = Some(unclipped);
-                    }
-                    let slot_id = u32::try_from(chunk_idx)
-                        .unwrap_or(u32::MAX - 1)
-                        .saturating_add(1);
-                    geometry.draw_direct_instance(&mut pass, chunk.vertex_count, slot_id);
-                }
-            }
-        }
-        if view_oit.use_storage
-            && self.shared_oit_draws.has_packed()
-            && let (Some(st_bg), Some(st_pl)) = (storage_bg, sel_pl.storage.as_ref())
-        {
-            let pipes = PaintPipelines {
-                smooth: Some(st_pl),
-                flat: None,
-                repeated_smooth: sel_pl.repeated.as_ref(),
-                repeated_flat: None,
-                repeated_slots: None,
-                cull: None,
+        let storage_pipes = view_oit
+            .use_storage
+            .then(|| sel_pl.storage.as_ref().zip(storage_bg))
+            .flatten()
+            .map(|(st_pl, st_bg)| {
+                let pipes = PaintPipelines {
+                    smooth: Some(st_pl),
+                    flat: None,
+                    repeated_smooth: sel_pl.repeated.as_ref(),
+                    repeated_flat: None,
+                    repeated_slots: None,
+                    cull: None,
+                };
+                (pipes, st_bg)
+            });
+        let paint_storage = |pass: &mut wgpu::RenderPass<'_>, draws: &StorageDraws| {
+            let Some((pipes, st_bg)) = &storage_pipes else {
+                return;
             };
-            self.shared_oit_draws.paint_with_paged(
-                &mut pass,
+            draws.paint_with_paged(
+                pass,
                 st_bg,
-                &pipes,
+                pipes,
                 gpu_cull::PagedRenderContext {
                     root: None,
                     expanded: Some(&self.paged_expanded_bufs),
                 },
                 |_, _| {},
             );
+        };
+        let mut paged = self.shared_oit_paged.iter().peekable();
+        let mut active_unclipped: Option<bool> = None;
+        for (direct_idx, &chunk_idx) in view_oit.direct_chunks.iter().enumerate() {
+            while let Some((_, draws)) = paged.next_if(|(slot, _)| *slot < chunk_idx) {
+                paint_storage(&mut pass, draws);
+                active_unclipped = None;
+            }
+            if let Some(Some(chunk)) = self.chunks.get(chunk_idx)
+                && chunk.visible
+                && chunk.vertex_count != 0
+                && chunk.has_picks
+                && let Some(geometry) = chunk.vertex_buf.as_ref()
+                && view_oit.bind_direct_object(&mut pass, direct_idx, p.dynamic_uniforms)
+            {
+                let unclipped = !has_clip_planes || chunk.clip_exempt;
+                if active_unclipped != Some(unclipped) {
+                    pass.set_pipeline(if unclipped {
+                        &sel_pl.direct_unclipped
+                    } else {
+                        &sel_pl.direct
+                    });
+                    active_unclipped = Some(unclipped);
+                }
+                let slot_id = u32::try_from(chunk_idx)
+                    .unwrap_or(u32::MAX - 1)
+                    .saturating_add(1);
+                geometry.draw_direct_instance(&mut pass, chunk.vertex_count, slot_id);
+            }
+        }
+        for (_, draws) in paged {
+            paint_storage(&mut pass, draws);
+        }
+        if self.shared_oit_draws.has_packed() {
+            paint_storage(&mut pass, &self.shared_oit_draws);
         }
     }
 
@@ -4361,6 +4383,7 @@ impl Scene3DLayer {
                     stashed.oit = None;
                 }
                 self.shared_oit_draws.clear();
+                self.shared_oit_paged.clear();
                 self.shared_oit_direct.clear();
                 self.shared_oit_rev = 0;
                 self.shared_oit_mode = 0;
@@ -4445,9 +4468,11 @@ impl Scene3DLayer {
                 || self.shared_oit_mode != desired_mode)
         {
             self.shared_oit_direct.clear();
+            self.shared_oit_paged.clear();
             let chunks = &self.chunks;
             let materials = &self.materials;
             let direct = &mut self.shared_oit_direct;
+            let paged = &mut self.shared_oit_paged;
             let packed_iter = chunks.iter().enumerate().filter_map(|(slot, entry)| {
                 let chunk = entry.as_ref()?;
                 if chunk.vertex_count == 0 {
@@ -4459,6 +4484,12 @@ impl Scene3DLayer {
                 let geometry = chunk.vertex_buf.as_ref()?;
                 if geometry.is_direct() {
                     direct.push(slot);
+                    return None;
+                }
+                if matches!(geometry, VertexRange::Paged(_)) {
+                    let mut draws = StorageDraws::default();
+                    draws.push(geometry, slot);
+                    paged.push((slot, draws));
                     return None;
                 }
                 Some((slot, geometry))
@@ -6596,40 +6627,18 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                 pass.set_bind_group(3, globals_bg, &[]);
             }
 
-            if !view_oit.direct_chunks.is_empty() {
-                let mut active_flat: Option<bool> = None;
-                for (direct_idx, &chunk_idx) in view_oit.direct_chunks.iter().enumerate() {
-                    if let Some(Some(chunk)) = self.chunks.get(chunk_idx)
-                        && chunk.visible
-                        && chunk.vertex_count != 0
-                        && let Some(geometry) = chunk.vertex_buf.as_ref()
-                        && view_oit.bind_direct(&mut pass, direct_idx, p.dynamic_uniforms)
-                    {
-                        let use_flat = geometry.is_flat() && oit_pl.direct_flat.is_some();
-                        if active_flat != Some(use_flat) {
-                            let pl = if use_flat {
-                                oit_pl.direct_flat.as_ref().unwrap_or(&oit_pl.direct_smooth)
-                            } else {
-                                &oit_pl.direct_smooth
-                            };
-                            pass.set_pipeline(pl);
-                            active_flat = Some(use_flat);
-                        }
-                        geometry.draw_direct(&mut pass, chunk.vertex_count);
-                    }
-                }
-            }
-
-            if view_oit.use_storage {
-                let variant = if view_oit.use_materials {
-                    oit_pl.storage_materials.as_ref()
-                } else {
-                    oit_pl.storage.as_ref()
-                };
-                if self.shared_oit_draws.has_packed()
-                    && let (Some(variant), Some(st_bg)) = (variant, storage_bg)
-                {
-                    pass.set_bind_group(2, view_oit.global_bind_group(), &[]);
+            let storage_pipes = view_oit
+                .use_storage
+                .then(|| {
+                    let variant = if view_oit.use_materials {
+                        oit_pl.storage_materials.as_ref()
+                    } else {
+                        oit_pl.storage.as_ref()
+                    };
+                    variant.zip(storage_bg)
+                })
+                .flatten()
+                .map(|(variant, st_bg)| {
                     let pipes = PaintPipelines {
                         smooth: Some(&variant.smooth),
                         flat: variant.flat.as_ref(),
@@ -6638,16 +6647,57 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                         repeated_slots: None,
                         cull: None,
                     };
-                    self.shared_oit_draws.paint_with_paged(
-                        &mut pass,
-                        st_bg,
-                        &pipes,
-                        gpu_cull::PagedRenderContext {
-                            root: None,
-                            expanded: Some(&self.paged_expanded_bufs),
-                        },
-                        |_, _| {},
-                    );
+                    (pipes, st_bg)
+                });
+            let paint_storage = |pass: &mut wgpu::RenderPass<'_>, draws: &StorageDraws| {
+                let Some((pipes, st_bg)) = &storage_pipes else {
+                    return;
+                };
+                pass.set_bind_group(2, view_oit.global_bind_group(), &[]);
+                draws.paint_with_paged(
+                    pass,
+                    st_bg,
+                    pipes,
+                    gpu_cull::PagedRenderContext {
+                        root: None,
+                        expanded: Some(&self.paged_expanded_bufs),
+                    },
+                    |_, _| {},
+                );
+            };
+            let mut paged = self.shared_oit_paged.iter().peekable();
+            let mut active_flat: Option<bool> = None;
+            for (direct_idx, &chunk_idx) in view_oit.direct_chunks.iter().enumerate() {
+                while let Some((_, draws)) = paged.next_if(|(slot, _)| *slot < chunk_idx) {
+                    paint_storage(&mut pass, draws);
+                    active_flat = None;
+                }
+                if let Some(Some(chunk)) = self.chunks.get(chunk_idx)
+                    && chunk.visible
+                    && chunk.vertex_count != 0
+                    && let Some(geometry) = chunk.vertex_buf.as_ref()
+                    && view_oit.bind_direct(&mut pass, direct_idx, p.dynamic_uniforms)
+                {
+                    let use_flat = geometry.is_flat() && oit_pl.direct_flat.is_some();
+                    if active_flat != Some(use_flat) {
+                        let pl = if use_flat {
+                            oit_pl.direct_flat.as_ref().unwrap_or(&oit_pl.direct_smooth)
+                        } else {
+                            &oit_pl.direct_smooth
+                        };
+                        pass.set_pipeline(pl);
+                        active_flat = Some(use_flat);
+                    }
+                    geometry.draw_direct(&mut pass, chunk.vertex_count);
+                }
+            }
+            for (_, draws) in paged {
+                paint_storage(&mut pass, draws);
+            }
+
+            if view_oit.use_storage {
+                if self.shared_oit_draws.has_packed() {
+                    paint_storage(&mut pass, &self.shared_oit_draws);
                 }
             } else if view_oit.fallback_packed.has_packed()
                 && let Some(packed_smooth) = &oit_pl.packed_smooth
