@@ -216,6 +216,13 @@ fn count_ordered(wg: u32, n: u32) {
     atomicAdd(&bucket_counts[base + wg_count + (wg >> 6u)], n);
 }
 
+// Word after the ordered counts: `0xffffffff - i` for the first ordered item `i` that phase 2 adds
+// to the opaque faces, or 0 if there is none.
+fn first_revealed_word() -> u32 {
+    let wg_count = (u.item_count + 63u) >> 6u;
+    return u.bucket_count * 5u + wg_count + ((wg_count + 63u) >> 6u);
+}
+
 // Emitted items in workgroups `[first, wg)`.
 fn ordered_base(first: u32, wg: u32) -> u32 {
     let base = u.bucket_count * 5u;
@@ -582,7 +589,29 @@ fn cull_phase1_scatter(
     }
 }
 
-// Emits the ordered items that phase 2 found visible.
+// At equal depth the last draw shows, so an ordered item that phase 2 adds would cover the items
+// after it that phase 1 drew. Those are drawn again after it. The depth is final by then, so every
+// sample ends with its last item.
+@compute @workgroup_size(64, 1, 1)
+fn cull_phase2_ordered_redraw(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx >= u.item_count) {
+        return;
+    }
+    let first = 0xffffffffu - atomicLoad(&bucket_counts[first_revealed_word()]);
+    let state = out_u32[idx];
+    if (idx > first
+        && (items[idx].flags & FLAG_KEEP_ORDER) != 0u
+        && (state & CULL_VIS_DIAG_P1) != 0u
+        && (state & CULL_VIS_PREV) != 0u)
+    {
+        out_u32[idx] = state | CULL_VIS_REDRAW;
+        count_ordered(idx >> 6u, 1u);
+        atomicAdd(&bucket_counts[items[idx].face_bucket], 1u);
+    }
+}
+
+// Emits the ordered items that phase 2 found visible, and those it draws again.
 @compute @workgroup_size(64, 1, 1)
 fn cull_phase2_ordered_scatter(
     @builtin(global_invocation_id) gid: vec3<u32>,
@@ -592,7 +621,7 @@ fn cull_phase2_ordered_scatter(
     var emit = false;
     if (idx < u.item_count) {
         emit = (items[idx].flags & FLAG_KEEP_ORDER) != 0u
-            && (out_u32[idx] & CULL_VIS_DIAG_P2) != 0u;
+            && (out_u32[idx] & (CULL_VIS_DIAG_P2 | CULL_VIS_REDRAW)) != 0u;
     }
     if (lid.x < 2u) {
         atomicStore(&wg_ordered_mask[lid.x], 0u);
@@ -1026,6 +1055,9 @@ fn cull_phase2(
                 // `cull_phase2_ordered_scatter` emits it once every count is known.
                 count_ordered(idx >> 6u, 1u);
                 atomicAdd(&bucket_counts[item.face_bucket], 1u);
+                if (!translucent) {
+                    atomicMax(&bucket_counts[first_revealed_word()], 0xffffffffu - idx);
+                }
                 face_emit = false;
             }
         }
@@ -1338,6 +1370,7 @@ pub(crate) struct GpuCullPipelines {
     phase1_count_pipeline: wgpu::ComputePipeline,
     phase1_prefix_pipeline: wgpu::ComputePipeline,
     phase1_scatter_pipeline: wgpu::ComputePipeline,
+    phase2_ordered_redraw_pipeline: wgpu::ComputePipeline,
     phase2_ordered_scatter_pipeline: wgpu::ComputePipeline,
     phase2_pipeline: wgpu::ComputePipeline,
     phase2_edge_block_scan_pipeline: wgpu::ComputePipeline,
@@ -1496,6 +1529,10 @@ impl GpuCullPipelines {
             make_p1("iletki-3d gpu cull phase1 prefix", "cull_phase1_prefix");
         let phase1_scatter_pipeline =
             make_p1("iletki-3d gpu cull phase1 scatter", "cull_phase1_scatter");
+        let phase2_ordered_redraw_pipeline = make_p1(
+            "iletki-3d gpu cull phase2 ordered redraw",
+            "cull_phase2_ordered_redraw",
+        );
         let phase2_ordered_scatter_pipeline = make_p1(
             "iletki-3d gpu cull phase2 ordered scatter",
             "cull_phase2_ordered_scatter",
@@ -1533,6 +1570,7 @@ impl GpuCullPipelines {
             phase1_count_pipeline,
             phase1_prefix_pipeline,
             phase1_scatter_pipeline,
+            phase2_ordered_redraw_pipeline,
             phase2_ordered_scatter_pipeline,
             phase2_pipeline,
             phase2_edge_block_scan_pipeline,
@@ -3282,6 +3320,8 @@ impl GpuCullView {
             pass.set_bind_group(1, hiz_bg, &[]);
             pass.dispatch_workgroups(item_wgs, 1, 1);
             if scene.has_ordered {
+                pass.set_pipeline(&pipelines.phase2_ordered_redraw_pipeline);
+                pass.dispatch_workgroups(item_wgs, 1, 1);
                 pass.set_pipeline(&pipelines.phase2_ordered_scatter_pipeline);
                 pass.dispatch_workgroups(item_wgs, 1, 1);
             }
@@ -3318,6 +3358,8 @@ impl GpuCullView {
                 pass.set_bind_group(1, hiz_bg, &[]);
                 pass.dispatch_workgroups(item_wgs, 1, 1);
                 if scene.has_ordered {
+                    pass.set_pipeline(&pipelines.phase2_ordered_redraw_pipeline);
+                    pass.dispatch_workgroups(item_wgs, 1, 1);
                     pass.set_pipeline(&pipelines.phase2_ordered_scatter_pipeline);
                     pass.dispatch_workgroups(item_wgs, 1, 1);
                 }
@@ -3382,13 +3424,14 @@ impl GpuCullView {
 }
 
 /// Words of the bucket counter buffer: draws and depth bands per bucket, then, for ordered items,
-/// emitted items per workgroup and per 64 workgroups.
+/// emitted items per workgroup and per 64 workgroups and the first item that phase 2 adds.
 fn count_words(bucket_count: u32, ordered_items: Option<u32>) -> u64 {
     let buckets = u64::from(bucket_count.max(1)).saturating_mul(u64::from(1 + P1_DEPTH_BANDS));
     let workgroups = u64::from(ordered_items.unwrap_or(0).div_ceil(64));
     buckets
         .saturating_add(workgroups)
         .saturating_add(workgroups.div_ceil(64))
+        .saturating_add(u64::from(ordered_items.is_some()))
 }
 
 /// Whether the chunks reach the GPU culling minimum without the pages of large chunks.
@@ -3557,7 +3600,7 @@ mod tests {
         }
         // 5 words per bucket, then 65 workgroups and 2 groups of 64.
         assert_eq!(count_words(4, None), 20);
-        assert_eq!(count_words(4, Some(64 * 65)), 20 + 65 + 2);
+        assert_eq!(count_words(4, Some(64 * 65)), 20 + 65 + 2 + 1);
     }
 
     #[test]
