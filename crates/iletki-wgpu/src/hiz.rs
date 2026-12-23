@@ -718,7 +718,12 @@ fn create_pipeline(
         layout: Some(&pipeline_layout),
         module: &module,
         entry_point: Some("hiz_main"),
-        compilation_options: wgpu::PipelineCompilationOptions::default(),
+        // Every element of the reduction tiles is written before a barrier and read after it, so
+        // they need no zeroing. Zeroing the 256-element tile makes FXC (DX12) take about a second.
+        compilation_options: wgpu::PipelineCompilationOptions {
+            zero_initialize_workgroup_memory: false,
+            ..Default::default()
+        },
         cache,
     })
 }

@@ -27,6 +27,10 @@
   near draw in 0.7 instead of 9.3 ms on an RTX 4050 and in 1.6 instead of 6.3 ms on a Radeon 680M
   (1080p, 4x MSAA); scenes that keep the single pass draw as fast as before. Layers can take part
   through `PrepareCtx::depth_prepass_auto`.
+- Shorten the first `Scene3DLayer` frame on DX12 where wgpu compiles shaders with FXC (no
+  `dxcompiler.dll` beside the application and no `static-dxc`). Three GPU culling shaders took
+  most of that time, because their workgroup memory was zeroed although it is always written
+  first. Scenes below the GPU culling minimum no longer compile the culling shaders at all.
 - Fix 1 px `Scene3DLayer` edges that showed through surfaces in front of them with MSAA on some
   GPUs (seen on a Radeon 680M with RADV). A segment seen almost end-on, shorter than a pixel, now
   takes the depth of its nearer end, where the GPU could extrapolate its depth past that end. This

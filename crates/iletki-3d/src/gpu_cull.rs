@@ -1530,16 +1530,23 @@ impl GpuCullPipelines {
             immediate_size: 0,
         });
 
-        let make_p1 = |label, entry| {
+        let make_p1_with = |label, entry, zero_initialize_workgroup_memory| {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(label),
                 layout: Some(&p1_layout),
                 module: &p1_mod,
                 entry_point: Some(entry),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    zero_initialize_workgroup_memory,
+                    ..Default::default()
+                },
                 cache,
             })
         };
+        let make_p1 = |label, entry| make_p1_with(label, entry, true);
+        // Every invocation writes its element of both arrays before the first barrier, so they need
+        // no zeroing. Zeroing 256 elements makes FXC (DX12) take over a second per entry point.
+        let make_p1_unzeroed = |label, entry| make_p1_with(label, entry, false);
         let phase1_count_pipeline = make_p1("iletki-3d gpu cull phase1 count", "cull_phase1_count");
         let phase1_prefix_pipeline =
             make_p1("iletki-3d gpu cull phase1 prefix", "cull_phase1_prefix");
@@ -1553,11 +1560,11 @@ impl GpuCullPipelines {
             "iletki-3d gpu cull phase2 ordered scatter",
             "cull_phase2_ordered_scatter",
         );
-        let phase2_edge_block_scan_pipeline = make_p1(
+        let phase2_edge_block_scan_pipeline = make_p1_unzeroed(
             "iletki-3d gpu cull phase2 edge block scan",
             "cull_phase2_edge_block_scan",
         );
-        let phase2_edge_block_carry_pipeline = make_p1(
+        let phase2_edge_block_carry_pipeline = make_p1_unzeroed(
             "iletki-3d gpu cull phase2 edge block carry",
             "cull_phase2_edge_block_carry",
         );

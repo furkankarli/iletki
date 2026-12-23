@@ -8848,19 +8848,6 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
         #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
         let want_gpu_cull = want_gpu_cull && self.profile_gpu_culling;
         if want_gpu_cull {
-            if self.gpu_cull_pipelines.is_none() {
-                #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
-                let _profile = iletki_wgpu::profiling::scope("scene.gpu_cull_pipelines");
-                self.gpu_cull_pipelines =
-                    Some(GpuCullPipelines::new(ctx.device, ctx.pipeline_cache()));
-            }
-            if self.hidden_edges_active()
-                && let Some(pipelines) = self.gpu_cull_pipelines.as_mut()
-            {
-                #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
-                let _profile = iletki_wgpu::profiling::scope("scene.gpu_cull_pipelines");
-                pipelines.ensure_hidden(ctx.device, ctx.pipeline_cache());
-            }
             let cull_key = (
                 self.geometry_revision,
                 skip_translucent_opaque,
@@ -8912,6 +8899,20 @@ impl<W> ViewportLayer<W> for Scene3DLayer {
                 );
                 self.gpu_cull_built_key = cull_key;
                 self.gpu_cull_bounds_dirty = false;
+            }
+            // Scenes too small for GPU culling never pay for compiling its shaders.
+            if self.gpu_cull_scene.is_some() && self.gpu_cull_pipelines.is_none() {
+                #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+                let _profile = iletki_wgpu::profiling::scope("scene.gpu_cull_pipelines");
+                self.gpu_cull_pipelines =
+                    Some(GpuCullPipelines::new(ctx.device, ctx.pipeline_cache()));
+            }
+            if self.hidden_edges_active()
+                && let Some(pipelines) = self.gpu_cull_pipelines.as_mut()
+            {
+                #[cfg(all(feature = "profiling", not(target_arch = "wasm32")))]
+                let _profile = iletki_wgpu::profiling::scope("scene.gpu_cull_pipelines");
+                pipelines.ensure_hidden(ctx.device, ctx.pipeline_cache());
             }
             if self.gpu_cull_bounds_dirty && self.gpu_cull_scene.is_some() {
                 let bounds = self.world_bounds();
