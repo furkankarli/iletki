@@ -20,6 +20,8 @@ const _: () = assert!(MIN_PAGE_ELEMS <= MAX_PAGE_VERTICES && MIN_PAGE_ELEMS <= M
 
 /// Immutable GPU mega-page storing multiple packed PBR blocks with `u16` indices and `base_vertex`.
 pub(crate) struct PbrGeometryPage {
+    /// Creation order, which sorts draws the same way on every run (an address would not).
+    id: u64,
     positions: wgpu::Buffer,
     shade: wgpu::Buffer,
     slots: Option<wgpu::Buffer>,
@@ -29,6 +31,11 @@ pub(crate) struct PbrGeometryPage {
 }
 
 impl PbrGeometryPage {
+    #[inline]
+    pub(crate) const fn id(&self) -> u64 {
+        self.id
+    }
+
     #[inline]
     pub(crate) fn positions(&self) -> &wgpu::Buffer {
         &self.positions
@@ -167,7 +174,9 @@ impl OpenPage {
             contents: bytemuck::cast_slice(&self.indices),
             usage: wgpu::BufferUsages::INDEX,
         });
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let page = Arc::new(PbrGeometryPage {
+            id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             positions,
             shade,
             slots,

@@ -393,6 +393,7 @@ impl ColorVariantGroup {
     #[allow(clippy::too_many_arguments)]
     fn ensure(
         &mut self,
+        role: DepthRole,
         device: &wgpu::Device,
         layout: &wgpu::PipelineLayout,
         module: &wgpu::ShaderModule,
@@ -427,6 +428,7 @@ impl ColorVariantGroup {
         };
         if slot.is_none() {
             *slot = Some(create_color_pipeline(
+                role,
                 device,
                 layout,
                 module,
@@ -443,6 +445,37 @@ impl ColorVariantGroup {
     }
 }
 
+/// What an opaque draw does with depth.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DepthRole {
+    /// Draws color where the depth is at least as near.
+    Color,
+    /// Writes nothing and passes where the depth is equal.
+    TieProbe,
+}
+
+#[derive(Default)]
+struct ColorVariants {
+    color: ColorVariantGroup,
+    tie_probe: ColorVariantGroup,
+}
+
+impl ColorVariants {
+    fn get(&self, role: DepthRole) -> &ColorVariantGroup {
+        match role {
+            DepthRole::Color => &self.color,
+            DepthRole::TieProbe => &self.tie_probe,
+        }
+    }
+
+    fn get_mut(&mut self, role: DepthRole) -> &mut ColorVariantGroup {
+        match role {
+            DepthRole::Color => &mut self.color,
+            DepthRole::TieProbe => &mut self.tie_probe,
+        }
+    }
+}
+
 struct ModePipelines {
     layout: wgpu::PipelineLayout,
     shadow_pl_layout: wgpu::PipelineLayout,
@@ -453,10 +486,10 @@ struct ModePipelines {
     smooth_shader: Option<wgpu::ShaderModule>,
     flat_shader: Option<wgpu::ShaderModule>,
     shadow_shader: Option<wgpu::ShaderModule>,
-    smooth: ColorVariantGroup,
-    flat: ColorVariantGroup,
-    select_smooth: ColorVariantGroup,
-    select_flat: ColorVariantGroup,
+    smooth: ColorVariants,
+    flat: ColorVariants,
+    select_smooth: ColorVariants,
+    select_flat: ColorVariants,
     pick_uniform_unclipped: Option<wgpu::RenderPipeline>,
     pick_uniform_clipped: Option<wgpu::RenderPipeline>,
     pick_varying_unclipped: Option<wgpu::RenderPipeline>,
@@ -519,10 +552,10 @@ impl ModePipelines {
             smooth_shader: None,
             flat_shader: None,
             shadow_shader: None,
-            smooth: ColorVariantGroup::default(),
-            flat: ColorVariantGroup::default(),
-            select_smooth: ColorVariantGroup::default(),
-            select_flat: ColorVariantGroup::default(),
+            smooth: ColorVariants::default(),
+            flat: ColorVariants::default(),
+            select_smooth: ColorVariants::default(),
+            select_flat: ColorVariants::default(),
             pick_uniform_unclipped: None,
             pick_uniform_clipped: None,
             pick_varying_unclipped: None,
@@ -608,6 +641,7 @@ impl ModePipelines {
     #[allow(clippy::too_many_arguments)]
     fn ensure_color(
         &mut self,
+        role: DepthRole,
         device: &wgpu::Device,
         color_format: wgpu::TextureFormat,
         depth_format: wgpu::TextureFormat,
@@ -628,7 +662,8 @@ impl ModePipelines {
                 &mut self.flat
             };
             if let Some(sh) = self.flat_shader.as_ref() {
-                group.ensure(
+                group.get_mut(role).ensure(
+                    role,
                     device,
                     &self.layout,
                     sh,
@@ -651,7 +686,8 @@ impl ModePipelines {
                 &mut self.smooth
             };
             if let Some(sh) = self.smooth_shader.as_ref() {
-                group.ensure(
+                group.get_mut(role).ensure(
+                    role,
                     device,
                     &self.layout,
                     sh,
@@ -742,6 +778,7 @@ impl ModePipelines {
 
     fn color_pipeline(
         &self,
+        role: DepthRole,
         flat: bool,
         has_clips: bool,
         select_mrt: bool,
@@ -760,7 +797,7 @@ impl ModePipelines {
         } else {
             &self.smooth
         };
-        group.pick(has_clips, backface_culling, cull_face)
+        group.get(role).pick(has_clips, backface_culling, cull_face)
     }
 
     fn pick_pipeline(&self, varying_picks: bool, has_clips: bool) -> Option<&wgpu::RenderPipeline> {
@@ -775,6 +812,7 @@ impl ModePipelines {
 
 #[allow(clippy::too_many_arguments)]
 fn create_color_pipeline(
+    role: DepthRole,
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
     module: &wgpu::ShaderModule,
@@ -819,16 +857,20 @@ fn create_color_pipeline(
         &uniform_bufs
     };
 
+    let color_writes = match role {
+        DepthRole::Color => wgpu::ColorWrites::ALL,
+        DepthRole::TieProbe => wgpu::ColorWrites::empty(),
+    };
     let single = [Some(wgpu::ColorTargetState {
         format: color_format,
         blend: None,
-        write_mask: wgpu::ColorWrites::ALL,
+        write_mask: color_writes,
     })];
     let mrt = [
         Some(wgpu::ColorTargetState {
             format: color_format,
             blend: None,
-            write_mask: wgpu::ColorWrites::ALL,
+            write_mask: color_writes,
         }),
         Some(wgpu::ColorTargetState {
             format: SELECTION_ID_FORMAT,
@@ -861,8 +903,11 @@ fn create_color_pipeline(
         },
         depth_stencil: Some(wgpu::DepthStencilState {
             format: depth_format,
-            depth_write_enabled: Some(true),
-            depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+            depth_write_enabled: Some(role == DepthRole::Color),
+            depth_compare: Some(match role {
+                DepthRole::Color => wgpu::CompareFunction::GreaterEqual,
+                DepthRole::TieProbe => wgpu::CompareFunction::Equal,
+            }),
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),
         }),
@@ -1359,7 +1404,7 @@ impl Pipelines {
 #[derive(Clone)]
 struct PreparedDraw {
     page: Arc<PbrGeometryPage>,
-    page_ptr: usize,
+    page_ptr: u64,
     material_index: usize,
     flat: bool,
     cull_face: PbrCullFace,
@@ -1373,7 +1418,7 @@ struct PreparedDraw {
 #[derive(Clone)]
 struct PreparedShadowDraw {
     page: Arc<PbrGeometryPage>,
-    page_ptr: usize,
+    page_ptr: u64,
     base_vertex: i32,
     first_index: u32,
     index_count: u32,
@@ -2287,12 +2332,13 @@ impl PbrScene3DLayer {
 
         let mut active_pl: Option<(bool, PbrCullFace)> = None;
         let mut active_mat: Option<usize> = None;
-        let mut active_page: Option<usize> = None;
+        let mut active_page: Option<u64> = None;
 
         for d in &view.draws {
             let key = (d.flat, d.cull_face);
             if active_pl != Some(key) {
                 let pl = mode.color_pipeline(
+                    DepthRole::Color,
                     d.flat,
                     view.has_clips,
                     select_mrt,
@@ -2329,13 +2375,29 @@ impl PbrScene3DLayer {
         }))
     }
 
+    fn paint_culled_phase2<W>(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        ctx: &PaintCtx<'_, W>,
+        role: DepthRole,
+    ) {
+        if let Some(p) = &self.pipelines
+            && let Some(view) = self
+                .views
+                .iter()
+                .find(|v| v.id == ctx.viewport_id && !v.picking && v.gpu_cull_active)
+        {
+            self.paint_gpu_culled(pass, p, view, ctx.selection_id_attachment(), role);
+        }
+    }
+
     fn paint_gpu_culled(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
         p: &Pipelines,
         view: &ViewState,
         select_mrt: bool,
-        front_to_back: bool,
+        role: DepthRole,
     ) {
         let (Some(mode), Some(scene), Some(gcv), Some((_, env_bg)), Some(storage_bg)) = (
             p.storage_mode.as_ref(),
@@ -2351,33 +2413,16 @@ impl PbrScene3DLayer {
 
         let mut active_pl: Option<(bool, PbrCullFace)> = None;
         let mut active_mat: Option<usize> = None;
-        let mut active_page: Option<usize> = None;
+        let mut active_page: Option<u64> = None;
 
-        let iter_indices: &[usize] = if front_to_back {
-            &gcv.bucket_order
-        } else {
-            &[]
-        };
-        let count = if front_to_back {
-            iter_indices.len()
-        } else {
-            scene.buckets.len()
-        };
-        for pos in 0..count {
-            let bucket_idx = if front_to_back {
-                iter_indices.get(pos).copied().unwrap_or(pos)
-            } else {
-                pos
-            };
-            let Some(bk) = scene.buckets.get(bucket_idx) else {
-                continue;
-            };
+        for (bucket_idx, bk) in scene.buckets.iter().enumerate() {
             if bk.max_draws == 0 {
                 continue;
             }
             let pl_key = (bk.flat, bk.cull_face);
             if active_pl != Some(pl_key) {
                 let Some(pl) = mode.color_pipeline(
+                    role,
                     bk.flat,
                     view.has_clips,
                     select_mrt,
@@ -2400,7 +2445,7 @@ impl PbrScene3DLayer {
                 pass.set_bind_group(2, mat_bg, &[]);
                 active_mat = Some(bk.material_index);
             }
-            let page_ptr = Arc::as_ptr(&bk.page) as usize;
+            let page_ptr = bk.page.id();
             if active_page != Some(page_ptr) {
                 let Some(slots) = bk.page.slots() else {
                     continue;
@@ -2718,7 +2763,7 @@ impl<W> ViewportLayer<W> for PbrScene3DLayer {
                 let origin_rel = (m.origin - cam_pos).to_f32();
 
                 for block in &m.blocks {
-                    let page_ptr = Arc::as_ptr(&block.page) as usize;
+                    let page_ptr = block.page.id();
                     if need_cpu_main && in_frustum {
                         draws.push(PreparedDraw {
                             page: Arc::clone(&block.page),
@@ -2932,7 +2977,6 @@ impl<W> ViewportLayer<W> for PbrScene3DLayer {
                     scene,
                     &self.object_table,
                     &cull_uniforms,
-                    cam_pos,
                 ) && gpu_csm_active
                     && csm_dirty_mask != 0
                 {
@@ -3033,23 +3077,27 @@ impl<W> ViewportLayer<W> for PbrScene3DLayer {
                             if bk.max_draws == 0 {
                                 continue;
                             }
-                            mode.ensure_color(
-                                ctx.device,
-                                ctx.color_format,
-                                ctx.depth_format,
-                                ctx.msaa_samples,
-                                bk.flat,
-                                has_clips,
-                                select_mrt,
-                                self.backface_culling,
-                                bk.cull_face,
-                                cache,
-                            );
+                            for role in [DepthRole::Color, DepthRole::TieProbe] {
+                                mode.ensure_color(
+                                    role,
+                                    ctx.device,
+                                    ctx.color_format,
+                                    ctx.depth_format,
+                                    ctx.msaa_samples,
+                                    bk.flat,
+                                    has_clips,
+                                    select_mrt,
+                                    self.backface_culling,
+                                    bk.cull_face,
+                                    cache,
+                                );
+                            }
                         }
                     }
                 } else {
                     for d in &view.draws {
                         mode.ensure_color(
+                            DepthRole::Color,
                             ctx.device,
                             ctx.color_format,
                             ctx.depth_format,
@@ -3270,7 +3318,7 @@ impl<W> ViewportLayer<W> for PbrScene3DLayer {
                         pass.set_viewport(x0 as f32, 0.0, res as f32, res as f32, 0.0, 1.0);
                         pass.set_scissor_rect(x0, 0, res, res);
                         pass.set_bind_group(0, cascade_bg, &[]);
-                        let mut active_page: Option<usize> = None;
+                        let mut active_page: Option<u64> = None;
                         for d in list {
                             if active_page != Some(d.page_ptr) {
                                 let Some(slots) = d.page.slots() else {
@@ -3312,7 +3360,7 @@ impl<W> ViewportLayer<W> for PbrScene3DLayer {
                         pass.set_viewport(x0 as f32, 0.0, res as f32, res as f32, 0.0, 1.0);
                         pass.set_scissor_rect(x0, 0, res, res);
                         pass.set_bind_group(0, cascade_bg, &[]);
-                        let mut active_page: Option<usize> = None;
+                        let mut active_page: Option<u64> = None;
                         let mut active_slot: Option<u32> = None;
                         for d in list {
                             if active_slot != Some(d.dyn_slot) {
@@ -3436,7 +3484,13 @@ impl<W> ViewportLayer<W> for PbrScene3DLayer {
         };
 
         if !picking && view.gpu_cull_active {
-            self.paint_gpu_culled(pass, p, view, ctx.selection_id_attachment(), true);
+            self.paint_gpu_culled(
+                pass,
+                p,
+                view,
+                ctx.selection_id_attachment(),
+                DepthRole::Color,
+            );
             return;
         }
 
@@ -3473,7 +3527,7 @@ impl<W> ViewportLayer<W> for PbrScene3DLayer {
             pass.set_bind_group(3, storage_bg, &[]);
             if picking {
                 let mut active_varying: Option<bool> = None;
-                let mut active_page: Option<usize> = None;
+                let mut active_page: Option<u64> = None;
                 for d in &view.draws {
                     if active_varying != Some(d.varying_picks) {
                         let Some(pl) = mode.pick_pipeline(d.varying_picks, view.has_clips) else {
@@ -3510,11 +3564,12 @@ impl<W> ViewportLayer<W> for PbrScene3DLayer {
             } else {
                 let mut active_pl: Option<(bool, PbrCullFace)> = None;
                 let mut active_mat: Option<usize> = None;
-                let mut active_page: Option<usize> = None;
+                let mut active_page: Option<u64> = None;
                 for d in &view.draws {
                     let key = (d.flat, d.cull_face);
                     if active_pl != Some(key) {
                         let Some(pl) = mode.color_pipeline(
+                            DepthRole::Color,
                             d.flat,
                             view.has_clips,
                             select_mrt,
@@ -3568,7 +3623,7 @@ impl<W> ViewportLayer<W> for PbrScene3DLayer {
         let stride = view.dyn_uniforms.stride();
         if picking {
             let mut active_varying: Option<bool> = None;
-            let mut active_page: Option<usize> = None;
+            let mut active_page: Option<u64> = None;
             let mut active_slot: Option<u32> = None;
             for d in &view.draws {
                 if active_varying != Some(d.varying_picks) {
@@ -3603,12 +3658,13 @@ impl<W> ViewportLayer<W> for PbrScene3DLayer {
         } else {
             let mut active_pl: Option<(bool, PbrCullFace)> = None;
             let mut active_mat: Option<usize> = None;
-            let mut active_page: Option<usize> = None;
+            let mut active_page: Option<u64> = None;
             let mut active_slot: Option<u32> = None;
             for d in &view.draws {
                 let key = (d.flat, d.cull_face);
                 if active_pl != Some(key) {
                     let Some(pl) = mode.color_pipeline(
+                        DepthRole::Color,
                         d.flat,
                         view.has_clips,
                         select_mrt,
@@ -3650,26 +3706,45 @@ impl<W> ViewportLayer<W> for PbrScene3DLayer {
         }
     }
 
+    fn phase2_tie_query(&self, viewport_id: ViewportId) -> Option<&wgpu::QuerySet> {
+        let view = self
+            .views
+            .iter()
+            .find(|v| v.id == viewport_id && !v.picking && v.gpu_cull_active)?;
+        view.gpu_cull_view.as_ref()?.tie_query()
+    }
+
+    fn paint_phase2_ties(&self, pass: &mut wgpu::RenderPass<'_>, ctx: &PaintCtx<'_, W>) {
+        self.paint_culled_phase2(pass, ctx, DepthRole::TieProbe);
+    }
+
+    fn encode_phase2_order(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        ctx: &GpuCullCtx<'_, W>,
+        tie_query: bool,
+    ) {
+        if let Some(scene) = &self.gpu_cull_scene
+            && let Some(pipelines) = self.pipelines.as_ref().and_then(|p| p.gpu_cull.as_ref())
+            && let Some(gcv) = self
+                .views
+                .iter()
+                .find(|v| v.id == ctx.viewport_id && !v.picking && v.gpu_cull_active)
+                .and_then(|v| v.gpu_cull_view.as_ref())
+        {
+            gcv.encode_phase2_order(encoder, pipelines, scene, tie_query);
+        }
+    }
+
     fn paint_phase2(
         &self,
         phase: DrawPhase,
         pass: &mut wgpu::RenderPass<'_>,
         ctx: &PaintCtx<'_, W>,
     ) {
-        if phase != DrawPhase::Opaque {
-            return;
+        if phase == DrawPhase::Opaque {
+            self.paint_culled_phase2(pass, ctx, DepthRole::Color);
         }
-        let Some(p) = &self.pipelines else {
-            return;
-        };
-        let Some(view) = self
-            .views
-            .iter()
-            .find(|v| v.id == ctx.viewport_id && !v.picking && v.gpu_cull_active)
-        else {
-            return;
-        };
-        self.paint_gpu_culled(pass, p, view, ctx.selection_id_attachment(), false);
     }
 }
 

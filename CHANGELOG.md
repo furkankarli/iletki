@@ -27,6 +27,11 @@
   near draw in 0.7 instead of 9.3 ms on an RTX 4050 and in 1.6 instead of 6.3 ms on a Radeon 680M
   (1080p, 4x MSAA); scenes that keep the single pass draw as fast as before. Layers can take part
   through `PrepareCtx::depth_prepass_auto`.
+- `PbrScene3DLayer` renders the same image with and without GPU culling where surfaces share a
+  depth. Culling changed the order of the draws, so which of two coinciding surfaces showed could
+  change from frame to frame (issue #5). Draws now keep one order. In a 5.3M-triangle hospital
+  model at 1080p with 4x MSAA, close views draw up to 27% faster and distant views up to 0.7 ms slower,
+  because the fixed order no longer draws near clusters first.
 - Shorten the first `Scene3DLayer` frame on DX12 where wgpu compiles shaders with FXC (no
   `dxcompiler.dll` beside the application and no `static-dxc`). Three GPU culling shaders took
   most of that time, because their workgroup memory was zeroed although it is always written
