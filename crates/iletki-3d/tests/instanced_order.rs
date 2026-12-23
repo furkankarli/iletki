@@ -82,6 +82,8 @@ struct Case {
     msaa: u32,
     /// Overlapping sheets of 4096 pieces.
     sheets: u32,
+    /// Pieces of different thickness, so their centers differ in depth where their tops meet.
+    thick: bool,
 }
 
 /// Sheets of overlapping pieces whose tops share one depth, and a wall that hides some of
@@ -101,7 +103,13 @@ fn instances(case: Case) -> Vec<Instance3D> {
                 (i * 57 % 239) as u8,
                 case.alpha,
             ];
-            Instance3D::new([x, y, z], [sign, 1.0, 1.0], color, PickId::new(1, i + 1, 0))
+            let thickness = if case.thick {
+                (i % 5) as f32 * 10.0 + 1.0
+            } else {
+                1.0
+            };
+            let scale = [sign, 1.0, thickness];
+            Instance3D::new([x, y, z], scale, color, PickId::new(1, i + 1, 0))
         })
         .collect();
     list.insert(
@@ -200,6 +208,7 @@ fn culled_instances_keep_their_upload_order() {
         alpha: 255,
         msaa: 1,
         sheets: 3,
+        thick: false,
     };
     // Ranking the instances of more than 32,768 takes several workgroups.
     let many = 9;
@@ -215,6 +224,19 @@ fn culled_instances_keep_their_upload_order() {
             closed: true,
             mirrored: true,
             msaa: 4,
+            ..base
+        },
+        Case {
+            name: "different thickness",
+            thick: true,
+            ..base
+        },
+        Case {
+            name: "different thickness, occlusion, solids, MSAA",
+            occlusion: true,
+            closed: true,
+            msaa: 4,
+            thick: true,
             ..base
         },
         Case {
