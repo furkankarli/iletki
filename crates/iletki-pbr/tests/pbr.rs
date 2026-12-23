@@ -1309,20 +1309,21 @@ fn pbr_gpu_cull_activates_on_four_storage_buffer_downlevel_device() {
     );
 }
 
-/// At equal depth the last draw shows, so culling must not change the order of the draws: not
-/// between the items of a phase, and not for items that come into view and draw in phase 2.
-#[test]
-fn coplanar_items_keep_their_order_under_gpu_culling() {
-    let Some((device, queue)) = create_headless_device_with_mdi(true) else {
-        return;
-    };
-    let quad = |material, center: Vec3, half: f32, color: [u8; 4]| {
-        let mut mesh = PbrMesh::at_origin(center).with_material(material);
-        let corners = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];
-        for (x, y) in corners {
+/// A square that faces +Z, with a second one `depth` behind it if `depth` is not zero.
+fn facing_piece(
+    material: iletki_pbr::PbrMaterialId,
+    center: Vec3,
+    half: f32,
+    color: [u8; 4],
+    depth: f32,
+) -> PbrMesh {
+    let mut mesh = PbrMesh::at_origin(center).with_material(material);
+    let planes: &[f32] = if depth == 0.0 { &[0.0] } else { &[0.0, -depth] };
+    for (first, &z) in (0u32..).step_by(4).zip(planes) {
+        for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
             mesh.push_vertex(
                 PbrVertex {
-                    position: [x * half, y * half, 0.0],
+                    position: [x * half, y * half, z],
                     normal: [0.0, 0.0, 1.0],
                     color,
                     ..PbrVertex::default()
@@ -1330,8 +1331,68 @@ fn coplanar_items_keep_their_order_under_gpu_culling() {
                 PickId::NONE,
             );
         }
-        mesh.indices.extend([0, 1, 2, 0, 2, 3]);
-        mesh
+        mesh.indices
+            .extend([0, 1, 2, 0, 2, 3].map(|corner| first + corner));
+    }
+    mesh
+}
+
+/// Compares the scene with and without GPU culling while three cameras alternate.
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+#[track_caller]
+fn assert_culling_keeps_the_image(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    build_scene: impl Fn(bool) -> PbrScene3DLayer,
+) {
+    let mut culled = build_scene(true);
+    let mut reference = build_scene(false);
+    for msaa_samples in [1, 4] {
+        let cfg = ViewportConfig {
+            color_format: wgpu::TextureFormat::Rgba8Unorm,
+            msaa_samples,
+            upload_budget: UploadBudget::UNLIMITED,
+            initial_px: [320, 320],
+            ..ViewportConfig::default()
+        };
+        let mut culled_host = ViewportHost::new(device, cfg).unwrap();
+        let mut reference_host = ViewportHost::new(device, cfg).unwrap();
+        let render = |host: &mut ViewportHost, layer: &mut PbrScene3DLayer| {
+            let mut enc = device.create_command_encoder(&Default::default());
+            host.render_to_texture(device, queue, &mut enc, &(), &mut [layer]);
+            queue.submit([enc.finish()]);
+            host.readback_rgba_blocking(device, queue).unwrap()
+        };
+        for frame in 0..12 {
+            let x = [-1.6, 1.6, 0.0][frame % 3];
+            let eye = Vec3::new(x, 0.1, 9.0);
+            let camera =
+                Camera::perspective_3d(eye, eye - Vec3::Z, Vec3::Y, 45.0_f64.to_radians(), 0.1);
+            *culled_host.camera_mut() = camera.clone();
+            *reference_host.camera_mut() = camera;
+            let expected = render(&mut reference_host, &mut reference);
+            let actual = render(&mut culled_host, &mut culled);
+            if iletki_wgpu::cull::supports_indirect_count_cull(device, 4) {
+                assert!(ViewportLayer::<()>::uses_gpu_culling(
+                    &culled,
+                    culled_host.id()
+                ));
+            }
+            assert_shadow_image(
+                &expected,
+                &actual,
+                &format!("msaa {msaa_samples} frame {frame}"),
+            );
+        }
+    }
+}
+
+/// At equal depth the last draw shows, so culling must not change the order of the draws: not
+/// between the items of a phase, and not for items that come into view and draw in phase 2.
+#[test]
+fn coplanar_items_keep_their_order_under_gpu_culling() {
+    let Some((device, queue)) = create_headless_device_with_mdi(true) else {
+        return;
     };
     let build_scene = |gpu_cull: bool| {
         let mut layer = PbrScene3DLayer::new(3);
@@ -1345,7 +1406,7 @@ fn coplanar_items_keep_their_order_under_gpu_culling() {
             let center = Vec3::new(x * 0.25 - 2.9 + shift, y * 0.25 - 2.9 + shift, 0.0);
             let shade = (i.wrapping_mul(97) % 200) as u8;
             let color = [shade + 55, 255 - shade, (i % 7) as u8 * 30, 255];
-            layer.insert_mesh(quad(first, center, 0.12, color));
+            layer.insert_mesh(facing_piece(first, center, 0.12, color, 0.0));
         }
         // Larger tiles that draw later and so cover the small ones.
         for (x, y) in [
@@ -1355,50 +1416,65 @@ fn coplanar_items_keep_their_order_under_gpu_culling() {
             (2.0, -1.5),
             (2.0, 1.5),
         ] {
-            layer.insert_mesh(quad(last, Vec3::new(x, y, 0.0), 0.7, [240, 40, 40, 255]));
+            layer.insert_mesh(facing_piece(
+                last,
+                Vec3::new(x, y, 0.0),
+                0.7,
+                [240, 40, 40, 255],
+                0.0,
+            ));
         }
         // Hides other tiles from every camera.
-        layer.insert_mesh(quad(last, Vec3::new(0.0, 0.0, 4.0), 1.1, [90, 90, 90, 255]));
+        layer.insert_mesh(facing_piece(
+            last,
+            Vec3::new(0.0, 0.0, 4.0),
+            1.1,
+            [90, 90, 90, 255],
+            0.0,
+        ));
         layer
     };
-    let mut culled = build_scene(true);
-    let mut reference = build_scene(false);
-    for msaa_samples in [1, 4] {
-        let cfg = ViewportConfig {
-            color_format: wgpu::TextureFormat::Rgba8Unorm,
-            msaa_samples,
-            upload_budget: UploadBudget::UNLIMITED,
-            initial_px: [320, 320],
-            ..ViewportConfig::default()
-        };
-        let mut culled_host = ViewportHost::new(&device, cfg).unwrap();
-        let mut reference_host = ViewportHost::new(&device, cfg).unwrap();
-        let render = |host: &mut ViewportHost, layer: &mut PbrScene3DLayer| {
-            let mut enc = device.create_command_encoder(&Default::default());
-            host.render_to_texture(&device, &queue, &mut enc, &(), &mut [layer]);
-            queue.submit([enc.finish()]);
-            host.readback_rgba_blocking(&device, &queue).unwrap()
-        };
-        for frame in 0..12 {
-            let x = [-1.6, 1.6, 0.0][frame % 3];
-            let eye = Vec3::new(x, 0.1, 9.0);
-            let camera =
-                Camera::perspective_3d(eye, eye - Vec3::Z, Vec3::Y, 45.0_f64.to_radians(), 0.1);
-            *culled_host.camera_mut() = camera.clone();
-            *reference_host.camera_mut() = camera;
-            let expected = render(&mut reference_host, &mut reference);
-            let actual = render(&mut culled_host, &mut culled);
-            if iletki_wgpu::cull::supports_indirect_count_cull(&device, 4) {
-                assert!(ViewportLayer::<()>::uses_gpu_culling(
-                    &culled,
-                    culled_host.id()
-                ));
+    assert_culling_keeps_the_image(&device, &queue, build_scene);
+}
+
+/// Pieces of different thickness, material and closed state share one front plane. Their centers
+/// lie at different depths, so an order by distance would show other pieces than the upload order.
+#[test]
+fn pieces_of_different_thickness_keep_their_order_where_their_fronts_meet() {
+    let Some((device, queue)) = create_headless_device_with_mdi(true) else {
+        return;
+    };
+    let build_scene = |gpu_cull: bool| {
+        let mut layer = PbrScene3DLayer::new(3);
+        layer.set_gpu_culling_enabled(gpu_cull);
+        let materials = [0.7, 0.8, 0.9].map(|roughness| {
+            layer.insert_material(PbrMaterial::metallic_roughness([1.0; 4], 0.0, roughness))
+        });
+        // Three overlapping sheets.
+        for i in 0..1_728_u32 {
+            let (x, y) = (f64::from(i % 24), f64::from((i / 24) % 24));
+            let shift = f64::from(i / 576) * 0.07;
+            let center = Vec3::new(x * 0.25 - 2.9 + shift, y * 0.25 - 2.9 + shift, 0.0);
+            let color = [
+                (i * 97 % 251) as u8,
+                (i * 31 % 241) as u8,
+                (i * 57 % 239) as u8,
+                255,
+            ];
+            let depth = if i % 2 == 0 {
+                0.0
+            } else {
+                (i % 5) as f32 + 1.0
+            };
+            for (k, &material) in (0..).zip(&materials) {
+                if i * 7 % 3 == k {
+                    let mut piece = facing_piece(material, center, 0.15, color, depth);
+                    piece.closed_solid = i % 4 == 0;
+                    layer.insert_mesh(piece);
+                }
             }
-            assert_shadow_image(
-                &expected,
-                &actual,
-                &format!("msaa {msaa_samples} frame {frame}"),
-            );
         }
-    }
+        layer
+    };
+    assert_culling_keeps_the_image(&device, &queue, build_scene);
 }
