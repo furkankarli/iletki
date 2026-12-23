@@ -4,12 +4,11 @@
 use crate::object_table::{PbrObjectGpu, PbrObjectTable};
 use crate::page::{PbrBlockRef, PbrGeometryPage};
 use bytemuck::{Pod, Zeroable};
-use iletki_core::{Bounds3, Camera, MAX_CLIP_PLANES, Vec2, Vec3};
+use iletki_core::{Camera, MAX_CLIP_PLANES, Vec2, Vec3};
 use iletki_wgpu::cull::{
     CULL_COMMON_WGSL, CULL_HIZ_WGSL, DRAW_INDEXED_INDIRECT_STRIDE, Q32_SUB_WGSL,
-    bucket_distance_key, compute_depth_cuts, create_hiz_sample_bind_group,
-    create_hiz_sample_layout, dispatch_grid_2d, pack_clip_planes, pack_frustum_planes,
-    supports_indirect_count_cull,
+    create_hiz_sample_bind_group, create_hiz_sample_layout, dispatch_grid_2d, pack_clip_planes,
+    pack_frustum_planes, supports_indirect_count_cull,
 };
 use iletki_wgpu::wgpu;
 use iletki_wgpu::wgpu::util::DeviceExt;
@@ -20,7 +19,6 @@ use std::sync::Arc;
 /// Minimum spatial cluster items before enabling compute GPU culling + `multi_draw_indexed_indirect_count`.
 pub(crate) const MIN_GPU_CULL_ITEMS: usize = 512;
 
-const P1_DEPTH_BANDS: u32 = 4;
 const WORKGROUP_SIZE: u32 = 64;
 
 const ITEM_FLAG_TRUSTED: u32 = 1 << 0;
@@ -36,7 +34,6 @@ struct PbrCullUniforms {
     frustum: array<vec4<f32>, 6>,
     clip_planes: array<vec4<f32>, 6>,
     cam_forward: vec4<f32>,
-    depth_cuts: vec4<f32>,
     cam_whole: vec3<i32>,
     frustum_count: u32,
     cam_frac: vec3<u32>,
@@ -81,6 +78,59 @@ fn write_indexed_arg(
     out_u32[o + 3u] = bitcast<u32>(base_vertex);
     out_u32[o + 4u] = first_instance;
 }
+
+// Draws keep the order of `items`, the order of the draws without culling: at equal depth the last
+// draw shows. After the draws of every bucket, `bucket_counts` holds for each group of 64 items
+// (one workgroup) a two-word mask of the emitted items and the emitted items before the group, then
+// the emitted items of every 64 groups, the first item that phase 2 adds (as `0xffffffff - i`, or
+// 0) and the two words of the depth tie query.
+fn group_count() -> u32 {
+    return (u.item_count + 63u) >> 6u;
+}
+
+fn rank_word(group: u32) -> u32 {
+    return u.bucket_count + group_count() * 2u + group;
+}
+
+fn block_word(block: u32) -> u32 {
+    return u.bucket_count + group_count() * 3u + block;
+}
+
+fn first_revealed_word() -> u32 {
+    return block_word((group_count() + 63u) >> 6u);
+}
+
+var<workgroup> wg_mask: array<atomic<u32>, 2>;
+
+// Adds the items in `wg_mask` to the emitted items of the group of `idx`. Needs a barrier before.
+fn emit_group(idx: u32, lane: u32) {
+    if (idx >= u.item_count) {
+        return;
+    }
+    let added = vec2<u32>(atomicLoad(&wg_mask[0]), atomicLoad(&wg_mask[1]));
+    let group = idx >> 6u;
+    let bucket = items[idx].bucket;
+    // Items are sorted by bucket, so equal ends mean one bucket.
+    let one_bucket = items[group << 6u].bucket
+        == items[min((group << 6u) + 63u, u.item_count - 1u)].bucket;
+    if (lane == 0u) {
+        let w = u.bucket_count + group * 2u;
+        let all = vec2<u32>(atomicLoad(&bucket_counts[w]), atomicLoad(&bucket_counts[w + 1u])) | added;
+        atomicStore(&bucket_counts[w], all.x);
+        atomicStore(&bucket_counts[w + 1u], all.y);
+        atomicStore(&bucket_counts[rank_word(group)], countOneBits(all.x) + countOneBits(all.y));
+        let n = countOneBits(added.x) + countOneBits(added.y);
+        if (n > 0u) {
+            atomicAdd(&bucket_counts[block_word(group >> 6u)], n);
+            if (one_bucket) {
+                atomicAdd(&bucket_counts[bucket], n);
+            }
+        }
+    }
+    if (!one_bucket && ((added[lane >> 5u] >> (lane & 31u)) & 1u) != 0u) {
+        atomicAdd(&bucket_counts[bucket], 1u);
+    }
+}
 "#;
 
 const MAIN_PHASE1_SUFFIX: &str = r#"
@@ -119,179 +169,120 @@ fn test_visible_phase1(item: PbrCullItem, bmin: vec3<f32>, bmax: vec3<f32>, scal
     return true;
 }
 
-var<workgroup> wg_bucket: atomic<u32>;
-var<workgroup> wg_uniform: atomic<u32>;
-var<workgroup> wg_band_counts: array<atomic<u32>, 4>;
-var<workgroup> wg_band_bases: array<u32, 4>;
-
 @compute @workgroup_size(64, 1, 1)
 fn cull_pbr_p1_count(
     @builtin(global_invocation_id) gid: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
 ) {
     let idx = gid.y * u.dispatch_x_threads + gid.x;
-    var is_active = false;
-    var my_bucket: u32 = 0xffffffffu;
-    var my_band: u32 = 0u;
     if (idx < u.item_count) {
         let item = items[idx];
         let obj = objects[item.object_index];
-        if ((obj.flags & 1u) == 0u) {
-            out_u32[idx] = 0u;
-        } else {
+        var visible = (obj.flags & 1u) != 0u;
+        if (visible) {
             let bounds = item_world_rel_bounds(item, obj, u.cam_whole, u.cam_frac);
-            let bmin = bounds[0];
-            let bmax = bounds[1];
-            let trusted = (item.flags & ITEM_FLAG_TRUSTED) != 0u && cull_bounds_finite(bmin, bmax);
-            if (trusted && !test_visible_phase1(item, bmin, bmax, obj.scale)) {
-                out_u32[idx] = 0u;
-            } else {
-                let prev_vis = (out_u32[idx] & CULL_VIS_PREV) != 0u;
-                if (prev_vis) {
-                    var band: u32 = 0u;
-                    if (trusted) {
-                        let center_rel = (bmin + bmax) * 0.5;
-                        let depth_z = dot(center_rel, u.cam_forward.xyz);
-                        band = select(0u, 1u, depth_z >= u.depth_cuts.x)
-                            + select(0u, 1u, depth_z >= u.depth_cuts.y)
-                            + select(0u, 1u, depth_z >= u.depth_cuts.z);
-                    }
-                    is_active = true;
-                    my_bucket = item.bucket;
-                    my_band = band;
-                    out_u32[idx] =
-                        CULL_VIS_PREV | CULL_VIS_DRAWN_P1 | CULL_VIS_PASSED_FS | (band << 8u);
-                } else {
-                    out_u32[idx] = CULL_VIS_PASSED_FS;
-                }
-            }
+            let trusted =
+                (item.flags & ITEM_FLAG_TRUSTED) != 0u && cull_bounds_finite(bounds[0], bounds[1]);
+            visible = !trusted || test_visible_phase1(item, bounds[0], bounds[1], obj.scale);
+        }
+        if (!visible) {
+            // An item that comes into view draws in phase 1 with the others, in its place.
+            out_u32[idx] = CULL_VIS_PREV;
+        } else if ((out_u32[idx] & CULL_VIS_PREV) != 0u) {
+            out_u32[idx] = CULL_VIS_PREV | CULL_VIS_DRAWN_P1 | CULL_VIS_PASSED_FS;
+            atomicOr(&wg_mask[lid.x >> 5u], 1u << (lid.x & 31u));
+        } else {
+            out_u32[idx] = CULL_VIS_PASSED_FS;
         }
     }
+    workgroupBarrier();
+    emit_group(idx, lid.x);
+}
 
+var<workgroup> wg_counts: array<u32, 64>;
+var<workgroup> wg_base: u32;
+
+// Turns the emitted items of every group into the emitted items before it.
+@compute @workgroup_size(64, 1, 1)
+fn cull_pbr_rank(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let group = gid.x;
+    let in_range = group < group_count();
+    var n = 0u;
+    if (in_range) {
+        n = atomicLoad(&bucket_counts[rank_word(group)]);
+    }
+    wg_counts[lid.x] = n;
     if (lid.x == 0u) {
-        atomicStore(&wg_bucket, 0xffffffffu);
-        atomicStore(&wg_uniform, 1u);
-    }
-    if (lid.x < 4u) {
-        atomicStore(&wg_band_counts[lid.x], 0u);
-    }
-    workgroupBarrier();
-
-    if (is_active) {
-        atomicMin(&wg_bucket, my_bucket);
-    }
-    workgroupBarrier();
-
-    let shared_bucket = atomicLoad(&wg_bucket);
-    if (is_active && my_bucket != shared_bucket) {
-        atomicStore(&wg_uniform, 0u);
-    }
-    workgroupBarrier();
-
-    let is_uniform = atomicLoad(&wg_uniform) != 0u && shared_bucket != 0xffffffffu;
-    if (is_uniform && is_active) {
-        atomicAdd(&wg_band_counts[my_band], 1u);
-    }
-    workgroupBarrier();
-
-    if (is_uniform) {
-        if (lid.x < 4u) {
-            let c = atomicLoad(&wg_band_counts[lid.x]);
-            if (c > 0u) {
-                atomicAdd(&bucket_counts[u.bucket_count + shared_bucket * 4u + lid.x], c);
-            }
+        var base = 0u;
+        for (var b = 0u; b < (group >> 6u); b++) {
+            base += atomicLoad(&bucket_counts[block_word(b)]);
         }
-    } else if (is_active) {
-        atomicAdd(&bucket_counts[u.bucket_count + my_bucket * 4u + my_band], 1u);
+        wg_base = base;
+    }
+    workgroupBarrier();
+    if (in_range) {
+        var sum = wg_base;
+        for (var i = 0u; i < lid.x; i++) {
+            sum += wg_counts[i];
+        }
+        atomicStore(&bucket_counts[rank_word(group)], sum);
     }
 }
 
+fn emitted_mask(idx: u32) -> vec2<u32> {
+    let w = u.bucket_count + (idx >> 6u) * 2u;
+    return vec2<u32>(atomicLoad(&bucket_counts[w]), atomicLoad(&bucket_counts[w + 1u]));
+}
+
+// Emitted items before `idx`.
+fn emitted_before(idx: u32, mask: vec2<u32>) -> u32 {
+    let bit = idx & 63u;
+    let part = (1u << (bit & 31u)) - 1u;
+    let below = select(vec2<u32>(mask.x & part, 0u), vec2<u32>(mask.x, mask.y & part), bit >= 32u);
+    return atomicLoad(&bucket_counts[rank_word(idx >> 6u)]) + countOneBits(below.x)
+        + countOneBits(below.y);
+}
+
 @compute @workgroup_size(64, 1, 1)
-fn cull_pbr_p1_prefix(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let b = gid.x;
-    if (b >= u.bucket_count) {
+fn cull_pbr_scatter(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.y * u.dispatch_x_threads + gid.x;
+    if (idx >= u.item_count) {
         return;
     }
-    let base = u.bucket_count + b * 4u;
-    let c0 = atomicLoad(&bucket_counts[base]);
-    let c1 = atomicLoad(&bucket_counts[base + 1u]);
-    let c2 = atomicLoad(&bucket_counts[base + 2u]);
-    let c3 = atomicLoad(&bucket_counts[base + 3u]);
-    atomicStore(&bucket_counts[base], 0u);
-    atomicStore(&bucket_counts[base + 1u], c0);
-    atomicStore(&bucket_counts[base + 2u], c0 + c1);
-    atomicStore(&bucket_counts[base + 3u], c0 + c1 + c2);
-    atomicStore(&bucket_counts[b], c0 + c1 + c2 + c3);
+    let mask = emitted_mask(idx);
+    if (((mask[(idx >> 5u) & 1u] >> (idx & 31u)) & 1u) == 0u) {
+        return;
+    }
+    // `indirect_base` is also the first item of the bucket.
+    let item = items[idx];
+    let start = item.indirect_base;
+    let dst = start + emitted_before(idx, mask) - emitted_before(start, emitted_mask(start));
+    write_indexed_arg(dst, item.index_count, 1u, item.first_index, item.base_vertex, 0u);
 }
 
+// Draws the visible phase-1 items after the first one that phase 2 adds again, in order, when the
+// tie query found equal depth.
 @compute @workgroup_size(64, 1, 1)
-fn cull_pbr_p1_scatter(
+fn cull_pbr_p2_redraw(
     @builtin(global_invocation_id) gid: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
 ) {
     let idx = gid.y * u.dispatch_x_threads + gid.x;
-    var is_active = false;
-    var my_bucket: u32 = 0xffffffffu;
-    var my_band: u32 = 0u;
-    var item: PbrCullItem;
     if (idx < u.item_count) {
-        let state = out_u32[idx];
-        if ((state & CULL_VIS_DRAWN_P1) != 0u) {
-            is_active = true;
-            my_band = (state >> 8u) & 3u;
-            item = items[idx];
-            my_bucket = item.bucket;
-        }
-    }
-
-    if (lid.x == 0u) {
-        atomicStore(&wg_bucket, 0xffffffffu);
-        atomicStore(&wg_uniform, 1u);
-    }
-    if (lid.x < 4u) {
-        atomicStore(&wg_band_counts[lid.x], 0u);
-    }
-    workgroupBarrier();
-
-    if (is_active) {
-        atomicMin(&wg_bucket, my_bucket);
-    }
-    workgroupBarrier();
-
-    let shared_bucket = atomicLoad(&wg_bucket);
-    if (is_active && my_bucket != shared_bucket) {
-        atomicStore(&wg_uniform, 0u);
-    }
-    workgroupBarrier();
-
-    let is_uniform = atomicLoad(&wg_uniform) != 0u && shared_bucket != 0xffffffffu;
-    var local_slot: u32 = 0u;
-    if (is_uniform && is_active) {
-        local_slot = atomicAdd(&wg_band_counts[my_band], 1u);
-    }
-    workgroupBarrier();
-
-    if (is_uniform && lid.x < 4u) {
-        let c = atomicLoad(&wg_band_counts[lid.x]);
-        if (c > 0u) {
-            wg_band_bases[lid.x] =
-                atomicAdd(&bucket_counts[u.bucket_count + shared_bucket * 4u + lid.x], c);
-        } else {
-            wg_band_bases[lid.x] = 0u;
+        let w = first_revealed_word();
+        let revealed = atomicLoad(&bucket_counts[w]);
+        let ties = (atomicLoad(&bucket_counts[w + 1u]) | atomicLoad(&bucket_counts[w + 2u])) != 0u;
+        let drawn = CULL_VIS_PREV | CULL_VIS_DRAWN_P1;
+        if (ties && revealed != 0u && idx > 0xffffffffu - revealed
+            && (out_u32[idx] & drawn) == drawn) {
+            atomicOr(&wg_mask[lid.x >> 5u], 1u << (lid.x & 31u));
         }
     }
     workgroupBarrier();
-
-    if (is_active) {
-        var slot: u32 = 0u;
-        if (is_uniform) {
-            slot = wg_band_bases[my_band] + local_slot;
-        } else {
-            slot = atomicAdd(&bucket_counts[u.bucket_count + item.bucket * 4u + my_band], 1u);
-        }
-        let dst = item.indirect_base + slot;
-        write_indexed_arg(dst, item.index_count, 1u, item.first_index, item.base_vertex, 0u);
-    }
+    emit_group(idx, lid.x);
 }
 "#;
 
@@ -299,24 +290,16 @@ const MAIN_PHASE2_SUFFIX: &str = r#"
 @group(1) @binding(0)
 var hiz_tex: texture_2d<f32>;
 
-var<workgroup> wg_p2_bucket: atomic<u32>;
-var<workgroup> wg_p2_uniform: atomic<u32>;
-var<workgroup> wg_p2_count: atomic<u32>;
-var<workgroup> wg_p2_base: u32;
-
 @compute @workgroup_size(64, 1, 1)
 fn cull_pbr_p2(
     @builtin(global_invocation_id) gid: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
 ) {
     let idx = gid.y * u.dispatch_x_threads + gid.x;
-    var emit = false;
-    var my_bucket: u32 = 0xffffffffu;
-    var item: PbrCullItem;
     if (idx < u.item_count) {
         let state = out_u32[idx];
         if ((state & CULL_VIS_PASSED_FS) != 0u) {
-            item = items[idx];
+            let item = items[idx];
             let obj = objects[item.object_index];
             var vis = true;
             if ((item.flags & ITEM_FLAG_TRUSTED) != 0u) {
@@ -334,59 +317,15 @@ fn cull_pbr_p2(
                     );
                 }
             }
-            out_u32[idx] = select(0u, CULL_VIS_PREV, vis);
+            out_u32[idx] = select(0u, CULL_VIS_PREV, vis) | (state & CULL_VIS_DRAWN_P1);
             if (vis && (state & CULL_VIS_DRAWN_P1) == 0u) {
-                emit = true;
-                my_bucket = item.bucket;
+                atomicOr(&wg_mask[lid.x >> 5u], 1u << (lid.x & 31u));
+                atomicMax(&bucket_counts[first_revealed_word()], 0xffffffffu - idx);
             }
         }
     }
-
-    if (lid.x == 0u) {
-        atomicStore(&wg_p2_bucket, 0xffffffffu);
-        atomicStore(&wg_p2_uniform, 1u);
-        atomicStore(&wg_p2_count, 0u);
-    }
     workgroupBarrier();
-
-    if (emit) {
-        atomicMin(&wg_p2_bucket, my_bucket);
-    }
-    workgroupBarrier();
-
-    let shared_bucket = atomicLoad(&wg_p2_bucket);
-    if (emit && my_bucket != shared_bucket) {
-        atomicStore(&wg_p2_uniform, 0u);
-    }
-    workgroupBarrier();
-
-    let is_uniform = atomicLoad(&wg_p2_uniform) != 0u && shared_bucket != 0xffffffffu;
-    var local_slot: u32 = 0u;
-    if (is_uniform && emit) {
-        local_slot = atomicAdd(&wg_p2_count, 1u);
-    }
-    workgroupBarrier();
-
-    if (is_uniform && lid.x == 0u) {
-        let c = atomicLoad(&wg_p2_count);
-        if (c > 0u) {
-            wg_p2_base = atomicAdd(&bucket_counts[shared_bucket], c);
-        } else {
-            wg_p2_base = 0u;
-        }
-    }
-    workgroupBarrier();
-
-    if (emit) {
-        var slot: u32 = 0u;
-        if (is_uniform) {
-            slot = wg_p2_base + local_slot;
-        } else {
-            slot = atomicAdd(&bucket_counts[item.bucket], 1u);
-        }
-        let dst = item.indirect_base + slot;
-        write_indexed_arg(dst, item.index_count, 1u, item.first_index, item.base_vertex, 0u);
-    }
+    emit_group(idx, lid.x);
 }
 "#;
 
@@ -677,7 +616,6 @@ pub(crate) struct PbrCullUniforms {
     frustum: [[f32; 4]; 6],
     clip_planes: [[f32; 4]; MAX_CLIP_PLANES],
     cam_forward: [f32; 4],
-    depth_cuts: [f32; 4],
     cam_whole: [i32; 3],
     frustum_count: u32,
     cam_frac: [u32; 3],
@@ -713,7 +651,6 @@ impl PbrCullUniforms {
         } else {
             [0.0, 0.0, -1.0, 0.0]
         };
-        let depth_cuts = compute_depth_cuts(scene.world_bounds, cam_pos, fwd);
         let (frustum, frustum_count) = pack_frustum_planes(camera, logical_size);
         let (clip_planes, clip_plane_count) = pack_clip_planes(camera);
         let mut cull_flags = 0u32;
@@ -731,7 +668,6 @@ impl PbrCullUniforms {
             frustum,
             clip_planes,
             cam_forward,
-            depth_cuts,
             cam_whole: origin.cam_whole,
             frustum_count,
             cam_frac: origin.cam_frac,
@@ -831,7 +767,17 @@ pub(crate) struct PbrCullBucket {
     pub(crate) cull_face: PbrCullFace,
     pub(crate) indirect_base: u32,
     pub(crate) max_draws: u32,
-    pub(crate) world_bounds: Bounds3,
+}
+
+impl PbrCullBucket {
+    fn order_key(&self) -> (u64, usize, bool, u8) {
+        (
+            self.page.id(),
+            self.material_index,
+            self.flat,
+            self.cull_face as u8,
+        )
+    }
 }
 
 /// Shadow-pass draw bucket grouping all clusters on one [`PbrGeometryPage`] regardless of material.
@@ -855,8 +801,9 @@ pub(crate) struct PbrCullPipelines {
     hiz_layout: wgpu::BindGroupLayout,
     csm_group0_layout: wgpu::BindGroupLayout,
     p1_count: wgpu::ComputePipeline,
-    p1_prefix: wgpu::ComputePipeline,
-    p1_scatter: wgpu::ComputePipeline,
+    rank: wgpu::ComputePipeline,
+    scatter: wgpu::ComputePipeline,
+    p2_redraw: wgpu::ComputePipeline,
     p2_hiz: wgpu::ComputePipeline,
     csm_cull: wgpu::ComputePipeline,
     pub(crate) max_wg_x: u32,
@@ -974,17 +921,18 @@ impl PbrCullPipelines {
                 &p1_mod,
                 "cull_pbr_p1_count",
             ),
-            p1_prefix: make(
-                "iletki-pbr cull p1 prefix",
+            rank: make("iletki-pbr cull rank", &p1_layout, &p1_mod, "cull_pbr_rank"),
+            scatter: make(
+                "iletki-pbr cull scatter",
                 &p1_layout,
                 &p1_mod,
-                "cull_pbr_p1_prefix",
+                "cull_pbr_scatter",
             ),
-            p1_scatter: make(
-                "iletki-pbr cull p1 scatter",
+            p2_redraw: make(
+                "iletki-pbr cull p2 redraw",
                 &p1_layout,
                 &p1_mod,
-                "cull_pbr_p1_scatter",
+                "cull_pbr_p2_redraw",
             ),
             p2_hiz: make("iletki-pbr cull p2 hiz", &p2_layout, &p2_mod, "cull_pbr_p2"),
             csm_cull: make("iletki-pbr cull csm", &csm_layout, &csm_mod, "cull_pbr_csm"),
@@ -1013,7 +961,6 @@ pub(crate) struct PbrCullScene {
     pub(crate) shadow_buckets: Vec<PbrShadowBucket>,
     pub(crate) bucket_count: u32,
     pub(crate) shadow_bucket_count: u32,
-    pub(crate) world_bounds: Bounds3,
     pub(crate) item_count: u32,
     pub(crate) total_draws: u32,
     pub(crate) total_shadow_draws: u32,
@@ -1027,11 +974,10 @@ impl PbrCullScene {
         meshes: impl Iterator<Item = PbrCullMeshInput<'a>>,
     ) -> Option<Self> {
         let mut buckets: Vec<PbrCullBucket> = Vec::new();
-        let mut bucket_map: HashMap<(usize, usize, bool, PbrCullFace), u32> = HashMap::new();
+        let mut bucket_map: HashMap<(u64, usize, bool, PbrCullFace), u32> = HashMap::new();
         let mut shadow_buckets: Vec<PbrShadowBucket> = Vec::new();
-        let mut shadow_map: HashMap<usize, u32> = HashMap::new();
+        let mut shadow_map: HashMap<u64, u32> = HashMap::new();
         let mut items: Vec<PbrCullItem> = Vec::new();
-        let mut scene_world_bounds = Bounds3::EMPTY;
 
         for input in meshes {
             let det = input.scale[0] * input.scale[1] * input.scale[2];
@@ -1056,36 +1002,12 @@ impl PbrCullScene {
                 if valid_clusters == 0 {
                     continue;
                 }
-                let block_wb = if input.origin.is_finite() && !block.bounds.is_empty() {
-                    let a = Vec3::new(
-                        block.bounds.min.x * f64::from(input.scale[0]),
-                        block.bounds.min.y * f64::from(input.scale[1]),
-                        block.bounds.min.z * f64::from(input.scale[2]),
-                    );
-                    let b = Vec3::new(
-                        block.bounds.max.x * f64::from(input.scale[0]),
-                        block.bounds.max.y * f64::from(input.scale[1]),
-                        block.bounds.max.z * f64::from(input.scale[2]),
-                    );
-                    Bounds3::from_corners(input.origin + a, input.origin + b)
-                } else {
-                    Bounds3::EMPTY
-                };
-                if !block_wb.is_empty() {
-                    scene_world_bounds.include(block_wb.min);
-                    scene_world_bounds.include(block_wb.max);
-                }
-
-                let page_ptr = Arc::as_ptr(&block.page) as usize;
+                let page_ptr = block.page.id();
                 let flat = block.page.is_flat();
                 let bkey = (page_ptr, input.material_index, flat, cull_face);
                 let bucket_id = if let Some(&id) = bucket_map.get(&bkey) {
                     if let Some(bk) = buckets.get_mut(id as usize) {
                         bk.max_draws = bk.max_draws.saturating_add(valid_clusters);
-                        if !block_wb.is_empty() {
-                            bk.world_bounds.include(block_wb.min);
-                            bk.world_bounds.include(block_wb.max);
-                        }
                     }
                     id
                 } else {
@@ -1097,7 +1019,6 @@ impl PbrCullScene {
                         cull_face,
                         indirect_base: 0,
                         max_draws: valid_clusters,
-                        world_bounds: block_wb,
                     });
                     bucket_map.insert(bkey, id);
                     id
@@ -1150,6 +1071,22 @@ impl PbrCullScene {
             return None;
         }
 
+        // The order in which the opaque draws of a scene without GPU culling are sorted: at equal
+        // depth the last draw shows, so both must agree.
+        let mut order: Vec<usize> = (0..buckets.len()).collect();
+        order.sort_by_key(|&i| buckets.get(i).map(PbrCullBucket::order_key));
+        let mut rank = vec![0u32; buckets.len()];
+        for (new, &old) in order.iter().enumerate() {
+            if let Some(r) = rank.get_mut(old) {
+                *r = new as u32;
+            }
+        }
+        buckets.sort_by_key(PbrCullBucket::order_key);
+        for item in &mut items {
+            item.bucket = rank.get(item.bucket as usize).copied()?;
+        }
+        items.sort_by_key(|i| (i.bucket, i.base_vertex, i.first_index));
+
         let mut total_draws = 0u32;
         for bk in &mut buckets {
             bk.indirect_base = total_draws;
@@ -1184,7 +1121,6 @@ impl PbrCullScene {
             shadow_buckets,
             bucket_count,
             shadow_bucket_count,
-            world_bounds: scene_world_bounds,
             item_count,
             total_draws,
             total_shadow_draws,
@@ -1210,6 +1146,7 @@ pub(crate) struct PbrCullView {
     scene_generation: u64,
     objects_generation: u64,
     uniform_buf: wgpu::Buffer,
+    uniforms: PbrCullUniforms,
     /// Packed `u32` buffer holding `vis_state | indexed_args`.
     pub(crate) out_buf: wgpu::Buffer,
     pub(crate) out_indexed_off: u32,
@@ -1221,8 +1158,7 @@ pub(crate) struct PbrCullView {
     pub(crate) shadow_args_buf: Option<wgpu::Buffer>,
     pub(crate) shadow_counts_buf: Option<wgpu::Buffer>,
     csm_bg: Option<wgpu::BindGroup>,
-    pub(crate) bucket_order: Vec<usize>,
-    sort_scratch: Vec<(f64, f64, usize)>,
+    ties: TieQuery,
 }
 
 impl PbrCullView {
@@ -1235,7 +1171,6 @@ impl PbrCullView {
         scene: &PbrCullScene,
         objects: &PbrObjectTable,
         uniforms: &PbrCullUniforms,
-        cam_pos: Vec3,
     ) -> Option<&'a mut Self> {
         let obj_buf = objects.buffer()?;
         let rebuild = slot
@@ -1247,8 +1182,9 @@ impl PbrCullView {
             let max_ssbo = limits
                 .max_storage_buffer_binding_size
                 .min(limits.max_buffer_size);
-            let count_words =
-                u64::from(scene.bucket_count.max(1)).saturating_mul(u64::from(1 + P1_DEPTH_BANDS));
+            // Draws per bucket, then the words that `group_count` describes in the shader.
+            let groups = u64::from(scene.item_count.div_ceil(64));
+            let count_words = u64::from(scene.bucket_count) + groups * 3 + groups.div_ceil(64) + 3;
             let counts_bytes = count_words.saturating_mul(4);
             if out_bytes > max_ssbo || counts_bytes > max_ssbo {
                 *slot = None;
@@ -1286,14 +1222,6 @@ impl PbrCullView {
                 &bucket_counts_buf,
                 &out_buf,
             );
-            let mut bucket_order: Vec<usize> = (0..scene.buckets.len()).collect();
-            let mut sort_scratch = Vec::with_capacity(bucket_order.len());
-            sort_buckets(
-                &mut bucket_order,
-                &mut sort_scratch,
-                &scene.buckets,
-                cam_pos,
-            );
             *slot = Some(Self {
                 scene_generation: scene.generation,
                 objects_generation: objects.generation(),
@@ -1307,20 +1235,17 @@ impl PbrCullView {
                 shadow_args_buf: None,
                 shadow_counts_buf: None,
                 csm_bg: None,
-                bucket_order,
-                sort_scratch,
+                uniforms: PbrCullUniforms::zeroed(),
+                ties: TieQuery::new(device, counts_bytes),
             });
             return slot.as_mut();
         }
 
         let view = slot.as_mut()?;
-        queue.write_buffer(&view.uniform_buf, 0, bytemuck::bytes_of(uniforms));
-        sort_buckets(
-            &mut view.bucket_order,
-            &mut view.sort_scratch,
-            &scene.buckets,
-            cam_pos,
-        );
+        let bytes = bytemuck::bytes_of(uniforms);
+        view.ties.wanted = bytemuck::bytes_of(&view.uniforms) != bytes;
+        view.uniforms = *uniforms;
+        queue.write_buffer(&view.uniform_buf, 0, bytes);
         if view.objects_generation != objects.generation() {
             view.main_bg = make_main_bg(
                 device,
@@ -1457,55 +1382,75 @@ impl PbrCullView {
         scene: &PbrCullScene,
     ) {
         encoder.clear_buffer(&self.bucket_counts_buf, 0, None);
+        let label = "iletki-pbr gpu cull p1";
+        let gpu_timer = crate::trace::PassTimer::new(label);
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some(label),
+            timestamp_writes: gpu_timer.compute_writes(),
+        });
+        pass.set_bind_group(0, &self.main_bg, &[]);
+        self.dispatch_items(&mut pass, &pipelines.p1_count, pipelines, scene);
+        self.dispatch_args(&mut pass, pipelines, scene);
+    }
+
+    fn dispatch_items(
+        &self,
+        pass: &mut wgpu::ComputePass<'_>,
+        pipeline: &wgpu::ComputePipeline,
+        pipelines: &PbrCullPipelines,
+        scene: &PbrCullScene,
+    ) {
         let (wg_x, wg_y, _) =
             dispatch_grid_2d(scene.item_count, WORKGROUP_SIZE, pipelines.max_wg_x);
-        let bucket_wgs = scene.bucket_count.div_ceil(WORKGROUP_SIZE).max(1);
-        if !crate::trace::is_active() {
-            // Coalesce all three dispatches into a single compute pass when not capturing
-            // per-dispatch GPU timestamps to cut CommandEncoder::finish() overhead.
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("iletki-pbr gpu cull p1"),
-                timestamp_writes: None,
-            });
-            pass.set_bind_group(0, &self.main_bg, &[]);
-            pass.set_pipeline(&pipelines.p1_count);
-            pass.dispatch_workgroups(wg_x, wg_y, 1);
-            pass.set_pipeline(&pipelines.p1_prefix);
-            pass.dispatch_workgroups(bucket_wgs, 1, 1);
-            pass.set_pipeline(&pipelines.p1_scatter);
-            pass.dispatch_workgroups(wg_x, wg_y, 1);
-            return;
-        }
-        {
-            let gpu_timer = crate::trace::PassTimer::new("iletki-pbr gpu cull p1 count");
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("iletki-pbr gpu cull p1 count"),
-                timestamp_writes: gpu_timer.compute_writes(),
-            });
-            pass.set_pipeline(&pipelines.p1_count);
-            pass.set_bind_group(0, &self.main_bg, &[]);
-            pass.dispatch_workgroups(wg_x, wg_y, 1);
-        }
-        {
-            let gpu_timer = crate::trace::PassTimer::new("iletki-pbr gpu cull p1 prefix");
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("iletki-pbr gpu cull p1 prefix"),
-                timestamp_writes: gpu_timer.compute_writes(),
-            });
-            pass.set_pipeline(&pipelines.p1_prefix);
-            pass.set_bind_group(0, &self.main_bg, &[]);
-            pass.dispatch_workgroups(bucket_wgs, 1, 1);
-        }
-        {
-            let gpu_timer = crate::trace::PassTimer::new("iletki-pbr gpu cull p1 scatter");
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("iletki-pbr gpu cull p1 scatter"),
-                timestamp_writes: gpu_timer.compute_writes(),
-            });
-            pass.set_pipeline(&pipelines.p1_scatter);
-            pass.set_bind_group(0, &self.main_bg, &[]);
-            pass.dispatch_workgroups(wg_x, wg_y, 1);
-        }
+        pass.set_pipeline(pipeline);
+        pass.dispatch_workgroups(wg_x, wg_y, 1);
+    }
+
+    /// Writes the indirect draws of the items that the previous dispatch emitted.
+    fn dispatch_args(
+        &self,
+        pass: &mut wgpu::ComputePass<'_>,
+        pipelines: &PbrCullPipelines,
+        scene: &PbrCullScene,
+    ) {
+        pass.set_pipeline(&pipelines.rank);
+        let groups = scene.item_count.div_ceil(WORKGROUP_SIZE);
+        pass.dispatch_workgroups(groups.div_ceil(WORKGROUP_SIZE), 1, 1);
+        self.dispatch_items(pass, &pipelines.scatter, pipelines, scene);
+    }
+
+    /// The query that tells whether phase 2 adds an item at equal depth, on frames worth its cost.
+    pub(crate) fn tie_query(&self) -> Option<&wgpu::QuerySet> {
+        self.ties.wanted.then_some(&self.ties.query)
+    }
+
+    /// Adds the phase-1 items that the new items of phase 2 would wrongly cover to the phase-2
+    /// draws. Adds nothing when the query (`probed`) found no equal depth; without the query it
+    /// always adds them.
+    pub(crate) fn encode_phase2_order(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        pipelines: &PbrCullPipelines,
+        scene: &PbrCullScene,
+        probed: bool,
+    ) {
+        let ties = &self.ties;
+        let source = if probed {
+            encoder.resolve_query_set(&ties.query, 0..1, &ties.result, 0);
+            &ties.result
+        } else {
+            &ties.assumed
+        };
+        encoder.copy_buffer_to_buffer(source, 0, &self.bucket_counts_buf, ties.word_offset, 8);
+        let label = "iletki-pbr gpu cull p2 order";
+        let gpu_timer = crate::trace::PassTimer::new(label);
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some(label),
+            timestamp_writes: gpu_timer.compute_writes(),
+        });
+        pass.set_bind_group(0, &self.main_bg, &[]);
+        self.dispatch_items(&mut pass, &pipelines.p2_redraw, pipelines, scene);
+        self.dispatch_args(&mut pass, pipelines, scene);
     }
 
     pub(crate) fn encode_phase2(
@@ -1534,42 +1479,56 @@ impl PbrCullView {
         let Some((_, hiz_bg)) = &self.cached_hiz else {
             return;
         };
-        let (wg_x, wg_y, _) =
-            dispatch_grid_2d(scene.item_count, WORKGROUP_SIZE, pipelines.max_wg_x);
-        let gpu_timer = crate::trace::PassTimer::new("iletki-pbr gpu cull p2 hiz");
+        let label = "iletki-pbr gpu cull p2 hiz";
+        let gpu_timer = crate::trace::PassTimer::new(label);
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("iletki-pbr gpu cull p2 hiz"),
+            label: Some(label),
             timestamp_writes: gpu_timer.compute_writes(),
         });
-        pass.set_pipeline(&pipelines.p2_hiz);
         pass.set_bind_group(0, &self.main_bg, &[]);
         pass.set_bind_group(1, hiz_bg, &[]);
-        pass.dispatch_workgroups(wg_x, wg_y, 1);
+        self.dispatch_items(&mut pass, &pipelines.p2_hiz, pipelines, scene);
+        self.dispatch_args(&mut pass, pipelines, scene);
     }
 }
 
-fn sort_buckets(
-    order: &mut Vec<usize>,
-    scratch: &mut Vec<(f64, f64, usize)>,
-    buckets: &[PbrCullBucket],
-    cam_pos: Vec3,
-) {
-    scratch.clear();
-    for &idx in order.iter() {
-        let (near_d2, center_d2) = buckets
-            .get(idx)
-            .map_or((f64::INFINITY, f64::INFINITY), |bk| {
-                bucket_distance_key(bk.world_bounds, cam_pos)
-            });
-        scratch.push((near_d2, center_d2, idx));
+/// Finds out on the GPU whether an item that phase 2 adds has the depth of phase 1 anywhere.
+///
+/// Reading a query costs up to 0.2 ms. A view that culls like the frame before rarely adds items in
+/// phase 2, and without added items the assumed result draws nothing again.
+struct TieQuery {
+    query: wgpu::QuerySet,
+    wanted: bool,
+    result: wgpu::Buffer,
+    /// Stands in for `result` when the query did not run.
+    assumed: wgpu::Buffer,
+    /// Byte offset of the result in the bucket counter buffer.
+    word_offset: u64,
+}
+
+impl TieQuery {
+    fn new(device: &wgpu::Device, counts_bytes: u64) -> Self {
+        Self {
+            query: device.create_query_set(&wgpu::QuerySetDescriptor {
+                label: Some("iletki-pbr gpu cull depth ties"),
+                ty: wgpu::QueryType::Occlusion,
+                count: 1,
+            }),
+            wanted: true,
+            result: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("iletki-pbr gpu cull depth ties"),
+                size: 8,
+                usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            }),
+            assumed: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("iletki-pbr gpu cull assumed depth ties"),
+                contents: bytemuck::cast_slice(&[1u32, 0]),
+                usage: wgpu::BufferUsages::COPY_SRC,
+            }),
+            word_offset: counts_bytes.saturating_sub(8),
+        }
     }
-    scratch.sort_unstable_by(|a, b| {
-        a.0.total_cmp(&b.0)
-            .then_with(|| a.1.total_cmp(&b.1))
-            .then_with(|| a.2.cmp(&b.2))
-    });
-    order.clear();
-    order.extend(scratch.iter().map(|&(_, _, idx)| idx));
 }
 
 fn make_main_bg(
