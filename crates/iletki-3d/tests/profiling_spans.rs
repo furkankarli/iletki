@@ -518,3 +518,56 @@ fn downlevel_four_storage_buffers_activates_gpu_culling_and_hidden_edges() {
         "hidden-edge GPU cull must run on 4-SSBO device: {gpu_labels:?}"
     );
 }
+
+/// Compiling the culling shaders can take seconds on DX12 without DXC, so a scene pays for it only
+/// once it is large enough to be culled on the GPU.
+#[test]
+fn culling_shaders_compile_only_once_the_scene_is_large_enough() {
+    let Some((adapter, device, queue)) = timing_device(true) else {
+        return;
+    };
+    let add = |scene: &mut Scene3DLayer, range: std::ops::Range<u32>| {
+        for i in range {
+            let cell = Vec3::new(f64::from(i % 40), f64::from(i / 40), 0.0) * 0.2;
+            let mut mesh = Mesh3D::at_origin(ORIGIN + cell);
+            mesh.push_box_with_edges(
+                Vec3::ZERO,
+                Vec3::splat(0.15),
+                [120, 150, 200, 255],
+                [10, 10, 10, 255],
+                PickId::new(1, i, 0),
+                true,
+            );
+            scene.insert(mesh);
+        }
+    };
+    let captured = |host: &mut ViewportHost, scene: &mut Scene3DLayer| {
+        profiling::begin(&device);
+        let image = settle(&device, &queue, host, scene);
+        let capture = profiling::finish(&device, &queue).unwrap();
+        let compiled = capture
+            .cpu
+            .iter()
+            .filter(|(label, _)| *label == "scene.gpu_cull_pipelines")
+            .count();
+        (image, compiled)
+    };
+
+    let mut grown_host = host(&device, &adapter);
+    let mut grown = Scene3DLayer::new(1);
+    add(&mut grown, 0..8);
+    let (_, compiled) = captured(&mut grown_host, &mut grown);
+    assert_eq!(compiled, 0, "a small scene compiled the culling shaders");
+
+    add(&mut grown, 8..1600);
+    let (after_growth, compiled) = captured(&mut grown_host, &mut grown);
+    assert_eq!(
+        compiled, 1,
+        "a large scene compiles the culling shaders once"
+    );
+
+    let mut fresh = Scene3DLayer::new(1);
+    add(&mut fresh, 0..1600);
+    let (from_start, _) = captured(&mut host(&device, &adapter), &mut fresh);
+    assert_same_image(&after_growth, &from_start, "grown and fresh scenes");
+}
