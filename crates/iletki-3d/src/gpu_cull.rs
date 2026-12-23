@@ -3489,13 +3489,7 @@ impl GpuCullView {
         let Some(ties) = &self.ties else {
             return;
         };
-        let source = if probed {
-            encoder.resolve_query_set(&ties.query, 0..1, &ties.result, 0);
-            &ties.result
-        } else {
-            &ties.assumed
-        };
-        encoder.copy_buffer_to_buffer(source, 0, &self.bucket_counts_buf, ties.word_offset, 8);
+        ties.copy_result(encoder, &self.bucket_counts_buf, probed);
         let item_wgs = scene.ordered_wgs.len() as u32;
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("iletki-3d gpu cull phase2 ordered redraw"),
@@ -3510,8 +3504,8 @@ impl GpuCullView {
 }
 
 /// Finds out on the GPU whether an ordered item of phase 2 has the depth of phase 1 anywhere.
-struct TieQuery {
-    query: wgpu::QuerySet,
+pub(crate) struct TieQuery {
+    pub(crate) query: wgpu::QuerySet,
     result: wgpu::Buffer,
     /// Stands in for `result` when the query did not run.
     assumed: wgpu::Buffer,
@@ -3520,7 +3514,8 @@ struct TieQuery {
 }
 
 impl TieQuery {
-    fn new(device: &wgpu::Device, counts_bytes: u64) -> Self {
+    /// The result goes to the last 8 of the `counts_bytes` bytes of the counter buffer.
+    pub(crate) fn new(device: &wgpu::Device, counts_bytes: u64) -> Self {
         Self {
             query: device.create_query_set(&wgpu::QuerySetDescriptor {
                 label: Some("iletki-3d gpu cull depth ties"),
@@ -3540,6 +3535,22 @@ impl TieQuery {
             }),
             word_offset: counts_bytes.saturating_sub(8),
         }
+    }
+
+    /// Copies the query result, or the assumed result if the query did not run, to `counts`.
+    pub(crate) fn copy_result(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        counts: &wgpu::Buffer,
+        probed: bool,
+    ) {
+        let source = if probed {
+            encoder.resolve_query_set(&self.query, 0..1, &self.result, 0);
+            &self.result
+        } else {
+            &self.assumed
+        };
+        encoder.copy_buffer_to_buffer(source, 0, counts, self.word_offset, 8);
     }
 }
 

@@ -61,6 +61,11 @@
   less peak and GPU memory; the first frame stays within 25 ms of before. Smaller chunks are
   indexed as before. Like the depth prepass, this is verified at runtime on Vulkan (NVIDIA,
   RADV, lavapipe), Mesa OpenGL, DX12 (WARP) and Metal (see `docs/testing.md`).
+- Keep the upload order of `InstancedMesh3DLayer` instances under GPU culling. Coinciding surfaces
+  of batches with 4096 or more instances could show another instance on every frame, and they
+  changed with the side the camera looked from. The last uploaded instance now always shows, as in
+  smaller batches. Batches with translucent instances no longer use occlusion culling, which could
+  leave out instances behind translucent ones.
 - Add `ViewportHost::set_depth_prepass` with `DepthPrepass::{Auto, On, Off}`. `On` draws opaque
   depth in a prepass, then shades each sample once with depth `Equal`; the image, depth, selection
   preview and picks are the same as the single pass, depth ties included. It covers
