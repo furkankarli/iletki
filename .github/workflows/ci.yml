@@ -70,8 +70,8 @@ jobs:
         shell: pwsh
         run: |
           "WGPU_VALIDATION=1" >> $env:GITHUB_ENV
-          # WARP runs this test in its own job (`dx12-large-chunks`).
-          "ILETKI_CI_SKIP_TESTS=large_chunks_render_the_same_indexed_and_unindexed" >> $env:GITHUB_ENV
+          # WARP runs these tests in their own job (`dx12-large-chunks`).
+          "ILETKI_CI_SKIP_TESTS=large_chunks_render_the_same_indexed_and_unindexed direct_chunks_with_one_pick_id_pick_like_their_streams direct_chunks_with_one_colour_render_like_their_streams" >> $env:GITHUB_ENV
 
       - name: Verify rendered pixels and 64-bit picking
         run: >-
@@ -161,10 +161,13 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Render large chunks indexed and unindexed on WARP
+      - name: Render large, single-id and single-colour chunks on WARP
         run: >-
           cargo test --locked -p iletki-3d --all-features --test depth_prepass
-          large_chunks_render_the_same_indexed_and_unindexed -- --exact --nocapture
+          -- --exact --nocapture
+          large_chunks_render_the_same_indexed_and_unindexed
+          direct_chunks_with_one_pick_id_pick_like_their_streams
+          direct_chunks_with_one_colour_render_like_their_streams
 
   opengl:
     name: Native OpenGL (ubuntu-24.04, Mesa GL)

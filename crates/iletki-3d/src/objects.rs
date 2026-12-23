@@ -276,6 +276,12 @@ pub(crate) struct ViewObjects {
     pub(crate) mask: PackedDraws,
     pub(crate) storage_binding: Option<StorageViewBinding>,
     pub(crate) storage_faces: StorageDraws,
+    /// The faces of `storage_faces` near to far, for the depth prepass. Valid while
+    /// `depth_faces_ready`; otherwise the prepass draws `storage_faces`.
+    pub(crate) depth_faces: StorageDraws,
+    pub(crate) depth_faces_ready: bool,
+    /// Sort keys of `depth_faces`, kept for their allocation.
+    pub(crate) depth_keys: Vec<(f64, usize)>,
     pub(crate) storage_edges: StorageDraws,
     pub(crate) gpu_cull: Option<GpuCullView>,
     pub(crate) gpu_cull_active: bool,
@@ -328,6 +334,9 @@ impl ViewObjects {
             mask: PackedDraws::default(),
             storage_binding: None,
             storage_faces: StorageDraws::default(),
+            depth_faces: StorageDraws::default(),
+            depth_faces_ready: false,
+            depth_keys: Vec::new(),
             storage_edges: StorageDraws::default(),
             gpu_cull: None,
             gpu_cull_active: false,

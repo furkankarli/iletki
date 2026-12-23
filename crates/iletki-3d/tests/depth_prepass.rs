@@ -2909,3 +2909,94 @@ fn viewports_sharing_a_layer_keep_their_own_edges() {
         }
     }
 }
+
+/// `Auto` turns the prepass on where submission order shades many hidden layers, keeps the single
+/// pass where it does not, and renders what `Off` renders in both.
+#[test]
+fn auto_uses_the_prepass_only_where_layers_hide_each_other() {
+    const SIZE: u32 = 640;
+    let Some((adapter, device, queue)) = device_with(BASE) else {
+        return;
+    };
+    let sheets = |far_to_near: bool| {
+        let mut layer = Scene3DLayer::new(1);
+        for i in 0..64_u32 {
+            let level = if far_to_near { i } else { 63 - i };
+            let mut m = Mesh3D::at_origin(ORIGIN);
+            let color = [
+                (i * 37 % 200) as u8 + 40,
+                (i * 91 % 200) as u8 + 40,
+                90,
+                255,
+            ];
+            // Every second pair of sheets is coplanar, and each leaves a rim of the one below.
+            let z = f64::from(level / 4 * 4 + level % 4 / 2) * 0.05 - 4.0;
+            quad(
+                &mut m,
+                z,
+                6.0 - f64::from(level) * 0.05,
+                color,
+                PickId::new(1, 1 + i, 0),
+            );
+            layer.insert(m);
+        }
+        layer
+    };
+    let front = camera(Vec3::new(0.0, -0.01, 7.0), Vec3::ZERO);
+    let behind = camera(Vec3::new(0.0, -0.01, -12.0), Vec3::ZERO);
+    let oblique = camera(Vec3::new(5.0, -4.0, 5.0), Vec3::new(0.0, 0.0, -2.0));
+    let exact = device.adapter_info().backend == wgpu::Backend::Vulkan;
+    for msaa in [1, 4] {
+        for far_to_near in [true, false] {
+            let run = |prepass| {
+                let mut host = ViewportHost::new_with_adapter(
+                    &device,
+                    &adapter,
+                    ViewportConfig {
+                        initial_px: [SIZE, SIZE],
+                        msaa_samples: msaa,
+                        mode: ViewportMode::OnDemand,
+                        upload_budget: iletki_core::UploadBudget::UNLIMITED,
+                        ..ViewportConfig::default()
+                    },
+                )
+                .unwrap();
+                host.set_depth_prepass(prepass);
+                let mut layer = sheets(far_to_near);
+                // Coming back to a view after others checks that no answer or order goes stale.
+                [&front, &behind, &oblique, &front].map(|pose| {
+                    *host.camera_mut() = pose.clone();
+                    render(&device, &queue, &mut host, &mut [&mut layer]);
+                    let active = host.depth_prepass_active();
+                    let image = host.readback_rgba_blocking(&device, &queue).unwrap();
+                    (active, image.pixels)
+                })
+            };
+            let label = format!("msaa {msaa} far to near {far_to_near}");
+            let off = run(DepthPrepass::Off);
+            let auto = run(DepthPrepass::Auto);
+            assert!(off.iter().all(|(active, _)| !active), "{label}: Off");
+            let [front, behind, _, again] = auto.each_ref().map(|(active, _)| *active);
+            assert_eq!(
+                [front, behind, again],
+                [far_to_near, !far_to_near, far_to_near].map(|wasteful| wasteful && exact),
+                "{label}: Auto in the front, back and front view"
+            );
+            for (view, (off, auto)) in off.iter().zip(&auto).enumerate() {
+                let differ = off
+                    .1
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(auto.1.as_chunks::<4>().0)
+                    .filter(|(a, b)| a != b)
+                    .count();
+                assert_eq!(differ, 0, "{label} view {view}: pixels differ");
+                assert!(
+                    off.1.as_chunks::<4>().0.iter().any(|p| p[..] != off.1[..4]),
+                    "{label} view {view}: the scene is visible"
+                );
+            }
+        }
+    }
+}

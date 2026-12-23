@@ -13,6 +13,8 @@ or one colour against the single-pass, per-vertex rendering. With profiling they
 the depth-only, single pick id and single-colour paths really draw (OpenGL keeps per-vertex
 colours). OpenGL cannot sample multisampled depth, so there the depth is read through depth
 tests, resolved per sample; a self-check compares that readout with sampling where both exist.
+Another test checks that `DepthPrepass::Auto` turns the prepass on only where layers hide each
+other, on Vulkan only, and compares its colour pixels with the single pass.
 
 CI runs them on Vulkan (lavapipe), Mesa OpenGL, DX12 (WARP) and Metal. The slowest of them run
 in their own jobs on software adapters (`vulkan-slow`, `opengl-slow`, `dx12-large-chunks`);

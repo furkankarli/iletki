@@ -20,6 +20,13 @@
 
 ### Rendering
 
+- `DepthPrepass::Auto`, the default, now uses the depth prepass where it pays off: on Vulkan, in
+  `Scene3DLayer` scenes of up to 1024 chunks whose submission order shades many layers that
+  nearer chunks then cover. The prepass draws storage-buffer scenes of up to 4096 chunks near to
+  far, also with `DepthPrepass::On`. The image does not change. 64 stacked plates submitted far to
+  near draw in 0.7 instead of 9.3 ms on an RTX 4050 and in 1.6 instead of 6.3 ms on a Radeon 680M
+  (1080p, 4x MSAA); scenes that keep the single pass draw as fast as before. Layers can take part
+  through `PrepareCtx::depth_prepass_auto`.
 - Shorten the first `Scene3DLayer` frame on DX12 where wgpu compiles shaders with FXC (no
   `dxcompiler.dll` beside the application and no `static-dxc`). Three GPU culling shaders took
   most of that time, because their workgroup memory was zeroed although it is always written

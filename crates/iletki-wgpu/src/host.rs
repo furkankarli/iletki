@@ -389,8 +389,7 @@ impl ViewportHost {
 
     /// Whether this frame's opaque layers draw with a depth prepass.
     fn use_depth_prepass<W>(&self, layers: &[&mut dyn ViewportLayer<W>]) -> bool {
-        // `Auto` keeps the single pass until the viewport measures where the prepass pays off.
-        self.depth_prepass == DepthPrepass::On && {
+        self.depth_prepass != DepthPrepass::Off && {
             let mut opaque = layers
                 .iter()
                 .filter(|l| l.phases().contains(DrawPhase::Opaque))
@@ -1213,7 +1212,11 @@ impl ViewportHost {
         let logical = self.logical_size();
         let mut prep_ctx = PrepareCtx {
             viewport_lifetime: &self.lifetime,
-            depth_prepass: picking_rect.is_none() && self.depth_prepass == DepthPrepass::On,
+            depth_prepass: if picking_rect.is_none() {
+                self.depth_prepass
+            } else {
+                DepthPrepass::Off
+            },
             section_antialiasing: self.section_antialiasing,
             selection_id_attachment,
             // Capability, not current state: the depth attachment becomes sampleable right after
