@@ -1,24 +1,20 @@
 // GPU compute culling for `InstancedMesh3DLayer`
 // (built on `iletki_wgpu::cull::{CULL_COMMON_WGSL, CULL_HIZ_WGSL}`):
-// - Single-dispatch 64-instance tile frustum + 6 clip-plane culling with automatic front-to-back
-//   tile reversal (zero reads of per-instance data for completely-outside and completely-inside
-//   uniform tiles, preserving 2D spatial cache locality).
+// - 64-instance tile frustum + 6 clip-plane culling (zero reads of per-instance data for
+//   completely-outside and completely-inside uniform tiles).
+// - Emitted instances keep the upload order.
 // - Mirror-safe normal/front bucket splitting (`det >= 0` vs `det < 0`, WebGPU core `first_instance == 0`).
 // - Opt-in conservative two-phase full-res Reversed-Z Hi-Z occlusion culling.
 
 const INST_FLAG_BOUNDS_TRUSTED: u32 = 1u;
 const INST_FLAG_SPLIT_MIRRORED: u32 = 2u;
-const INST_FLAG_REVERSE_TILES: u32 = 4u;
-const INST_FLAG_REVERSE_LANES: u32 = 8u;
 
 const TILE_FLAG_FINITE: u32 = 1u;
 const TILE_FLAG_HAS_NORMAL: u32 = 2u;
 const TILE_FLAG_HAS_MIRRORED: u32 = 4u;
 
-const TILE_OUTSIDE: u32 = 0u;
-const TILE_STRADDLING: u32 = 1u;
-const TILE_INSIDE_NORMAL: u32 = 2u;
-const TILE_INSIDE_MIRRORED: u32 = 3u;
+// Phase 2 adds the instance to the draws of this frame.
+const CULL_VIS_REVEALED: u32 = 8u;
 
 struct ColorInstGpu {
     offset: vec3<f32>,
@@ -48,10 +44,9 @@ struct InstCullUniforms {
     active_h: u32,
     normal_capacity: u32,
     flags: u32,
-    dispatch_x_threads: u32,
     tile_count: u32,
     tile_wg_x: u32,
-    _pad0: u32,
+    block_wg_x: u32,
 };
 
 fn test_aabb_planes(

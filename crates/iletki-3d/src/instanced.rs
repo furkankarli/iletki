@@ -1,9 +1,10 @@
 //! GPU-instanced 3D layer (`InstancedMesh3DLayer`) for drawing 100,000+ repeated CAD blocks,
 //! structural columns, bolts, trees or markers in a single draw call with per-instance 64-bit GPU
 //! picking, flat provoking-vertex prototype indexing, opt-in mirror-safe hardware backface culling,
-//! single-dispatch tile-culled GPU compute culling, opt-in two-phase Hi-Z occlusion culling, and
+//! tile-culled GPU compute culling that keeps the upload order, opt-in two-phase Hi-Z occlusion culling, and
 //! multi-viewport support.
 
+use crate::gpu_cull::TieQuery;
 use crate::provoking::{self, DedupScratch, FlatSupport};
 use crate::section::SectionAa;
 use crate::vertex::{Mesh3D, Vertex3D};
@@ -27,8 +28,6 @@ use std::num::NonZeroU64;
 const MIN_GPU_CULL_INSTANCES: u32 = 4096;
 const INST_FLAG_BOUNDS_TRUSTED: u32 = 1 << 0;
 const INST_FLAG_SPLIT_MIRRORED: u32 = 1 << 1;
-const INST_FLAG_REVERSE_TILES: u32 = 1 << 2;
-const INST_FLAG_REVERSE_LANES: u32 = 1 << 3;
 
 const TILE_FLAG_FINITE: u32 = 1 << 0;
 const TILE_FLAG_HAS_NORMAL: u32 = 1 << 1;
@@ -37,6 +36,7 @@ const TILE_FLAG_HAS_MIRRORED: u32 = 1 << 2;
 const DRAW_ARGS_BUF_BYTES: u64 = 64;
 const MIRRORED_ARGS_OFFSET: u64 = 32;
 const WORKGROUP_SIZE: u32 = 64;
+const TILES_PER_BLOCK: u32 = 8;
 const MAX_DISPATCH_X: u32 = 65_535;
 
 const STORAGE_PICK_SUFFIX: &str = r#"
@@ -66,147 +66,287 @@ fn vs_inst_pick_direct_storage(v: VertIn, @builtin(instance_index) inst_idx: u32
 }
 "#;
 
-const CULL_TILE_SINGLE_SUFFIX: &str = r#"
+/// Layout of the `order` buffer, shared by every culling shader.
+const CULL_ORDER_WGSL: &str = r#"
+// Culled instances keep the upload order: the color pass keeps the last draw at equal depth, so
+// another order would show another one of two coinciding surfaces. Every tile of 64 instances has a
+// mask of its emitted instances per bucket and the number of instances that its block emits before
+// it. A block is 8 tiles and has its emitted instances and those of the blocks before it.
 @group(0) @binding(0)
 var<uniform> u: InstCullUniforms;
 
+fn tile_word(tile: u32) -> u32 {
+    return tile * 6u;
+}
+
+fn block_word(block: u32) -> u32 {
+    return u.tile_count * 6u + block * 4u;
+}
+
+fn block_count() -> u32 {
+    return (u.tile_count + 7u) >> 3u;
+}
+
+// `0xffffffff - k` for the first position `k` in draw order that phase 2 adds, or 0 if it adds
+// nothing. The 2 words of the tie query follow.
+fn first_revealed_word() -> u32 {
+    return block_word(block_count());
+}
+"#;
+
+/// Reads instances.
+const CULL_INSTANCE_WGSL: &str = r#"
 @group(0) @binding(1)
 var<storage, read> color_insts: array<ColorInstGpu>;
 
-@group(0) @binding(2)
-var<storage, read> tiles: array<InstTileGpu>;
+fn instance_bounds(ci: ColorInstGpu) -> array<vec3<f32>, 2> {
+    let a = u.proto_min * ci.scale;
+    let c = u.proto_max * ci.scale;
+    let offset = ci.offset + u.batch_offset_rel;
+    return array<vec3<f32>, 2>(min(a, c) + offset, max(a, c) + offset);
+}
 
-@group(0) @binding(3)
-var<storage, read_write> draw_args: array<atomic<u32>>;
+fn mirror_bucket(scale: vec3<f32>) -> u32 {
+    let split = (u.flags & INST_FLAG_SPLIT_MIRRORED) != 0u;
+    return select(0u, 1u, split && (scale.x * scale.y * scale.z) < 0.0);
+}
+"#;
 
-@group(0) @binding(4)
-var<storage, read_write> visible_indices: array<u32>;
+/// Collects the emitted instances. A workgroup handles a block tile by tile, so its invocations
+/// always read neighbouring instances.
+const CULL_COUNT_WGSL: &str = r#"
+// Emitted instances: 2 words for each tile of the block, for each bucket.
+var<workgroup> wg_masks: array<atomic<u32>, 32>;
 
-var<workgroup> wg_tile_cls: u32;
-var<workgroup> wg_tile_len: u32;
-var<workgroup> wg_counts: array<atomic<u32>, 2>;
-var<workgroup> wg_bases: array<u32, 2>;
+fn emit(tile: u32, lane: u32, bucket: u32) {
+    atomicOr(&wg_masks[bucket * 16u + tile * 2u + (lane >> 5u)], 1u << (lane & 31u));
+}
 
-@compute @workgroup_size(64, 1, 1)
-fn cull_inst_tile_single(
-    @builtin(workgroup_id) wgid: vec3<u32>,
-    @builtin(local_invocation_id) lid: vec3<u32>,
-) {
-    let wg_linear = wgid.y * u.tile_wg_x + wgid.x;
-    let rev = (u.flags & INST_FLAG_REVERSE_TILES) != 0u;
-    let t = select(wg_linear, u.tile_count - 1u - wg_linear, rev && wg_linear < u.tile_count);
-
-    if (lid.x < 2u) {
-        atomicStore(&wg_counts[lid.x], 0u);
-    }
-    if (lid.x == 0u) {
-        var cls: u32 = TILE_OUTSIDE;
-        var tlen: u32 = 0u;
-        if (wg_linear < u.tile_count) {
-            let tile = tiles[t];
-            tlen = tile.count;
-            if ((tile.flags & TILE_FLAG_FINITE) == 0u || (u.flags & INST_FLAG_BOUNDS_TRUSTED) == 0u) {
-                let split = (u.flags & INST_FLAG_SPLIT_MIRRORED) != 0u;
-                let has_n = (tile.flags & TILE_FLAG_HAS_NORMAL) != 0u;
-                let has_m = (tile.flags & TILE_FLAG_HAS_MIRRORED) != 0u;
-                if (!split || (has_n && !has_m)) {
-                    cls = TILE_INSIDE_NORMAL;
-                } else if (has_m && !has_n) {
-                    cls = TILE_INSIDE_MIRRORED;
-                } else {
-                    cls = TILE_STRADDLING;
-                }
-            } else {
-                let bmin = tile.bmin + u.batch_offset_rel;
-                let bmax = tile.bmax + u.batch_offset_rel;
-                let plane_cls = classify_tile_planes(u, bmin, bmax);
-                if (plane_cls == 2u) {
-                    let split = (u.flags & INST_FLAG_SPLIT_MIRRORED) != 0u;
-                    let has_n = (tile.flags & TILE_FLAG_HAS_NORMAL) != 0u;
-                    let has_m = (tile.flags & TILE_FLAG_HAS_MIRRORED) != 0u;
-                    if (!split || (has_n && !has_m)) {
-                        cls = TILE_INSIDE_NORMAL;
-                    } else if (has_m && !has_n) {
-                        cls = TILE_INSIDE_MIRRORED;
-                    } else {
-                        cls = TILE_STRADDLING;
-                    }
-                } else if (plane_cls == 1u) {
-                    cls = TILE_STRADDLING;
-                }
-            }
-            if (cls == TILE_INSIDE_NORMAL) {
-                wg_bases[0u] = atomicAdd(&draw_args[1u], tlen);
-            } else if (cls == TILE_INSIDE_MIRRORED) {
-                wg_bases[1u] = atomicAdd(&draw_args[9u], tlen);
-            }
-        }
-        wg_tile_cls = cls;
-        wg_tile_len = tlen;
-    }
+// Every invocation of the workgroup calls this once, after its last `emit`.
+fn store_block(block: u32, lane: u32) {
     workgroupBarrier();
-
-    let cls = wg_tile_cls;
-    let tlen = wg_tile_len;
-    let rev_lane = (u.flags & INST_FLAG_REVERSE_LANES) != 0u;
-    var straddle_emit = false;
-    var bucket: u32 = 0u;
-    var idx: u32 = 0u;
-    var local_slot: u32 = 0u;
-
-    if (cls != TILE_OUTSIDE && lid.x < tlen) {
-        let lane = select(lid.x, tlen - 1u - lid.x, rev_lane);
-        idx = t * 64u + lane;
-        if (cls == TILE_INSIDE_NORMAL) {
-            visible_indices[wg_bases[0u] + lid.x] = idx;
-        } else if (cls == TILE_INSIDE_MIRRORED) {
-            visible_indices[u.normal_capacity + wg_bases[1u] + lid.x] = idx;
-        } else {
-            let ci = color_insts[idx];
-            let scale = ci.scale;
-            let a = u.proto_min * scale;
-            let c = u.proto_max * scale;
-            let bmin = min(a, c) + ci.offset + u.batch_offset_rel;
-            let bmax = max(a, c) + ci.offset + u.batch_offset_rel;
-            if (test_aabb_planes(u, bmin, bmax)) {
-                straddle_emit = true;
-                if ((u.flags & INST_FLAG_SPLIT_MIRRORED) != 0u
-                    && (scale.x * scale.y * scale.z) < 0.0)
-                {
-                    bucket = 1u;
-                }
-            }
-        }
+    let tile = block * 8u + (lane & 7u);
+    if (lane >= 16u || tile >= u.tile_count) {
+        return;
     }
-
-    if (straddle_emit) {
-        local_slot = atomicAdd(&wg_counts[bucket], 1u);
+    let bucket = lane >> 3u;
+    let first = bucket * 16u;
+    let at = first + (lane & 7u) * 2u;
+    var before = 0u;
+    for (var i = first; i < at; i++) {
+        before += countOneBits(atomicLoad(&wg_masks[i]));
     }
-    workgroupBarrier();
-
-    if (lid.x < 2u) {
-        let cnt = atomicLoad(&wg_counts[lid.x]);
-        if (cnt > 0u) {
-            let word = select(1u, 9u, lid.x == 1u);
-            wg_bases[lid.x] = atomicAdd(&draw_args[word], cnt);
-        }
-    }
-    workgroupBarrier();
-
-    if (straddle_emit) {
-        let out_base = select(0u, u.normal_capacity, bucket == 1u);
-        visible_indices[out_base + wg_bases[bucket] + local_slot] = idx;
+    let lo = atomicLoad(&wg_masks[at]);
+    let hi = atomicLoad(&wg_masks[at + 1u]);
+    let w = tile_word(tile);
+    order[w + bucket * 2u] = lo;
+    order[w + bucket * 2u + 1u] = hi;
+    order[w + 4u + bucket] = before;
+    if ((lane & 7u) == 7u || tile + 1u == u.tile_count) {
+        order[block_word(block) + bucket] = before + countOneBits(lo) + countOneBits(hi);
     }
 }
 "#;
 
-const CULL_HIZ_COMMON_SUFFIX: &str = r#"
-@group(0) @binding(0)
-var<uniform> u: InstCullUniforms;
+/// Turns the masks of all tiles into slots in `visible_indices`.
+const CULL_SLOTS_WGSL: &str = r#"
+@group(0) @binding(3)
+var<storage, read_write> draw_args: array<u32>;
 
-@group(0) @binding(1)
-var<storage, read> color_insts: array<ColorInstGpu>;
+@group(0) @binding(4)
+var<storage, read_write> visible_indices: array<u32>;
 
+@group(0) @binding(5)
+var<storage, read_write> order: array<u32>;
+
+var<workgroup> wg_counts: array<vec2<u32>, 64>;
+// Emitted instances of the blocks before this workgroup: every invocation adds up its share.
+var<workgroup> wg_earlier: array<vec2<u32>, 64>;
+
+fn emitted_by(block: u32) -> vec2<u32> {
+    let w = block_word(block);
+    return vec2<u32>(order[w], order[w + 1u]);
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn rank_blocks(
+    @builtin(workgroup_id) wgid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let block = wgid.x * 64u + lid.x;
+    let blocks = block_count();
+    var earlier = vec2<u32>(0u);
+    for (var i = 0u; i < wgid.x; i++) {
+        earlier += emitted_by(i * 64u + lid.x);
+    }
+    wg_earlier[lid.x] = earlier;
+    var n = vec2<u32>(0u);
+    if (block < blocks) {
+        n = emitted_by(block);
+    }
+    wg_counts[lid.x] = n;
+    workgroupBarrier();
+    if (block < blocks) {
+        var before = vec2<u32>(0u);
+        for (var i = 0u; i < 64u; i++) {
+            before += wg_earlier[i] + select(vec2<u32>(0u), wg_counts[i], i < lid.x);
+        }
+        let w = block_word(block);
+        order[w + 2u] = before.x;
+        order[w + 3u] = before.y;
+        if (block + 1u == blocks) {
+            draw_args[1] = before.x + n.x;
+            draw_args[9] = before.y + n.y;
+        }
+    }
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn scatter_instances(
+    @builtin(workgroup_id) wgid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let tile = wgid.y * u.tile_wg_x + wgid.x;
+    if (tile >= u.tile_count) {
+        return;
+    }
+    let high = lid.x >= 32u;
+    let bit = 1u << (lid.x & 31u);
+    let w = tile_word(tile);
+    let buckets = select(1u, 2u, (u.flags & INST_FLAG_SPLIT_MIRRORED) != 0u);
+    for (var bucket = 0u; bucket < buckets; bucket++) {
+        let lo = order[w + bucket * 2u];
+        let mask = select(lo, order[w + bucket * 2u + 1u], high);
+        if ((mask & bit) != 0u) {
+            let slot = order[block_word(tile >> 3u) + 2u + bucket]
+                + order[w + 4u + bucket]
+                + countOneBits(mask & (bit - 1u))
+                + select(0u, countOneBits(lo), high);
+            visible_indices[bucket * u.normal_capacity + slot] = tile * 64u + lid.x;
+        }
+    }
+}
+"#;
+
+const CULL_TILES_WGSL: &str = r#"
+@group(0) @binding(2)
+var<storage, read> tiles: array<InstTileGpu>;
+
+@group(0) @binding(5)
+var<storage, read_write> order: array<u32>;
+
+// Instances of every tile of the block to test, or 0 for tiles that are outside or inside.
+var<workgroup> wg_test_count: array<u32, 8>;
+
+fn low_bits(n: u32) -> u32 {
+    return select((1u << (n & 31u)) - 1u, 0xffffffffu, n >= 32u);
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn cull_inst_tiles(
+    @builtin(workgroup_id) wgid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let block = wgid.y * u.block_wg_x + wgid.x;
+    // One invocation per tile finds the tiles whose instances need a test of their own.
+    if (lid.x < 8u && block * 8u + lid.x < u.tile_count) {
+        let tile = tiles[block * 8u + lid.x];
+        let split = (u.flags & INST_FLAG_SPLIT_MIRRORED) != 0u;
+        let has_n = (tile.flags & TILE_FLAG_HAS_NORMAL) != 0u;
+        let has_m = (tile.flags & TILE_FLAG_HAS_MIRRORED) != 0u;
+        var plane_cls = 2u;
+        if ((tile.flags & TILE_FLAG_FINITE) != 0u && (u.flags & INST_FLAG_BOUNDS_TRUSTED) != 0u) {
+            let bmin = tile.bmin + u.batch_offset_rel;
+            let bmax = tile.bmax + u.batch_offset_rel;
+            plane_cls = classify_tile_planes(u, bmin, bmax);
+        }
+        if (plane_cls == 2u && !(split && has_n && has_m)) {
+            let at = select(0u, 16u, split && has_m) + lid.x * 2u;
+            atomicStore(&wg_masks[at], low_bits(tile.count));
+            atomicStore(&wg_masks[at + 1u], low_bits(max(tile.count, 32u) - 32u));
+        } else if (plane_cls != 0u) {
+            wg_test_count[lid.x] = tile.count;
+        }
+    }
+    workgroupBarrier();
+    for (var k = 0u; k < 8u; k++) {
+        if (lid.x < wg_test_count[k]) {
+            let ci = color_insts[(block * 8u + k) * 64u + lid.x];
+            let bounds = instance_bounds(ci);
+            if (test_aabb_planes(u, bounds[0], bounds[1])) {
+                emit(k, lid.x, mirror_bucket(ci.scale));
+            }
+        }
+    }
+    store_block(block, lid.x);
+}
+"#;
+
+const CULL_PHASE1_WGSL: &str = r#"
+@group(0) @binding(2)
+var<storage, read_write> vis_state: array<u32>;
+
+@group(0) @binding(5)
+var<storage, read_write> order: array<u32>;
+
+@compute @workgroup_size(64, 1, 1)
+fn cull_inst_phase1(
+    @builtin(workgroup_id) wgid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let block = wgid.y * u.block_wg_x + wgid.x;
+    for (var k = 0u; k < 8u; k++) {
+        let idx = (block * 8u + k) * 64u + lid.x;
+        if (idx >= u.instance_count) {
+            break;
+        }
+        let ci = color_insts[idx];
+        let bounds = instance_bounds(ci);
+        let prev = vis_state[idx] & CULL_VIS_PREV;
+        if (!test_aabb_planes(u, bounds[0], bounds[1])) {
+            // Draws in phase 1 when it comes back into view.
+            vis_state[idx] = prev;
+        } else if (prev != 0u) {
+            emit(k, lid.x, mirror_bucket(ci.scale));
+            vis_state[idx] = CULL_VIS_PREV | CULL_VIS_DRAWN_P1 | CULL_VIS_PASSED_FS;
+        } else {
+            vis_state[idx] = CULL_VIS_PASSED_FS;
+        }
+    }
+    store_block(block, lid.x);
+}
+
+// Orders the instances that phase 2 adds. When the tie query found equal depth, the visible phase-1
+// instances after the first of them draw again.
+@compute @workgroup_size(64, 1, 1)
+fn cull_inst_redraw(
+    @builtin(workgroup_id) wgid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let block = wgid.y * u.block_wg_x + wgid.x;
+    let w = first_revealed_word();
+    let revealed = order[w];
+    let ties = (order[w + 1u] | order[w + 2u]) != 0u;
+    let drawn = select(0u, CULL_VIS_DRAWN_P1, ties);
+    for (var k = 0u; k < 8u; k++) {
+        let idx = (block * 8u + k) * 64u + lid.x;
+        if (revealed == 0u || idx >= u.instance_count) {
+            break;
+        }
+        let state = vis_state[idx];
+        if ((state & (CULL_VIS_REVEALED | drawn)) != 0u) {
+            let bucket = mirror_bucket(color_insts[idx].scale);
+            // An instance that phase 2 adds is never before the first one.
+            if (bucket * u.instance_count + idx >= 0xffffffffu - revealed) {
+                emit(k, lid.x, bucket);
+            }
+        }
+    }
+    store_block(block, lid.x);
+}
+"#;
+
+const CULL_PHASE2_WGSL: &str = r#"
 @group(0) @binding(2)
 var<storage, read_write> vis_state: array<u32>;
 
@@ -216,122 +356,71 @@ var<storage, read_write> draw_args: array<atomic<u32>>;
 @group(0) @binding(4)
 var<storage, read_write> visible_indices: array<u32>;
 
-var<workgroup> wg_counts: array<atomic<u32>, 2>;
-var<workgroup> wg_bases: array<u32, 2>;
+@group(0) @binding(5)
+var<storage, read_write> order: array<atomic<u32>>;
 
-fn emit_workgroup_compacted(lid: u32, emit: bool, bucket: u32, idx: u32) {
-    if (lid < 2u) {
-        atomicStore(&wg_counts[lid], 0u);
-    }
-    workgroupBarrier();
-
-    var local_slot: u32 = 0u;
-    if (emit) {
-        local_slot = atomicAdd(&wg_counts[bucket], 1u);
-    }
-    workgroupBarrier();
-
-    if (lid < 2u) {
-        let cnt = atomicLoad(&wg_counts[lid]);
-        if (cnt > 0u) {
-            let word = select(1u, 9u, lid == 1u);
-            wg_bases[lid] = atomicAdd(&draw_args[word], cnt);
-        } else {
-            wg_bases[lid] = 0u;
-        }
-    }
-    workgroupBarrier();
-
-    if (emit) {
-        let out_base = select(0u, u.normal_capacity, bucket == 1u);
-        visible_indices[out_base + wg_bases[bucket] + local_slot] = idx;
-    }
-}
-"#;
-
-const CULL_PHASE1_SUFFIX: &str = r#"
-@compute @workgroup_size(64, 1, 1)
-fn cull_inst_phase1(
-    @builtin(global_invocation_id) gid: vec3<u32>,
-    @builtin(local_invocation_id) lid: vec3<u32>,
-) {
-    let idx = gid.y * u.dispatch_x_threads + gid.x;
-    var emit = false;
-    var bucket: u32 = 0u;
-    if (idx < u.instance_count) {
-        let ci = color_insts[idx];
-        let scale = ci.scale;
-        let a = u.proto_min * scale;
-        let c = u.proto_max * scale;
-        let bmin = min(a, c) + ci.offset + u.batch_offset_rel;
-        let bmax = max(a, c) + ci.offset + u.batch_offset_rel;
-        if (!test_aabb_planes(u, bmin, bmax)) {
-            vis_state[idx] = 0u;
-        } else {
-            let prev_vis = (vis_state[idx] & CULL_VIS_PREV) != 0u;
-            if (prev_vis) {
-                emit = true;
-                if ((u.flags & INST_FLAG_SPLIT_MIRRORED) != 0u
-                    && (scale.x * scale.y * scale.z) < 0.0)
-                {
-                    bucket = 1u;
-                }
-                vis_state[idx] = CULL_VIS_PREV | CULL_VIS_DRAWN_P1 | CULL_VIS_PASSED_FS;
-            } else {
-                vis_state[idx] = CULL_VIS_PASSED_FS;
-            }
-        }
-    }
-    emit_workgroup_compacted(lid.x, emit, bucket, idx);
-}
-"#;
-
-const CULL_PHASE2_SUFFIX: &str = r#"
 @group(1) @binding(0)
 var hiz_tex: texture_2d<f32>;
 
+var<workgroup> wg_counts: array<atomic<u32>, 2>;
+var<workgroup> wg_first: atomic<u32>;
+var<workgroup> wg_bases: array<u32, 2>;
+
 @compute @workgroup_size(64, 1, 1)
 fn cull_inst_phase2(
-    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(workgroup_id) wgid: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
 ) {
-    let idx = gid.y * u.dispatch_x_threads + gid.x;
-    var emit = false;
-    var bucket: u32 = 0u;
+    let idx = (wgid.y * u.tile_wg_x + wgid.x) * 64u + lid.x;
+    var revealed = false;
+    var bucket = 0u;
+    var slot = 0u;
     if (idx < u.instance_count) {
         let state = vis_state[idx];
         if ((state & CULL_VIS_PASSED_FS) != 0u) {
             let ci = color_insts[idx];
-            let scale = ci.scale;
             var vis = true;
             if ((u.flags & INST_FLAG_BOUNDS_TRUSTED) != 0u) {
-                let a = u.proto_min * scale;
-                let c = u.proto_max * scale;
-                let bmin = min(a, c) + ci.offset + u.batch_offset_rel;
-                let bmax = max(a, c) + ci.offset + u.batch_offset_rel;
-                if (cull_bounds_finite(bmin, bmax)) {
+                let bounds = instance_bounds(ci);
+                if (cull_bounds_finite(bounds[0], bounds[1])) {
                     vis = cull_test_hiz_aabb(
                         hiz_tex,
                         u.view_proj,
-                        bmin,
-                        bmax,
+                        bounds[0],
+                        bounds[1],
                         u.active_w,
                         u.active_h,
                     );
                 }
             }
-            vis_state[idx] = select(0u, CULL_VIS_PREV, vis);
-            if (vis && (state & CULL_VIS_DRAWN_P1) == 0u) {
-                emit = true;
-                if ((u.flags & INST_FLAG_SPLIT_MIRRORED) != 0u
-                    && (scale.x * scale.y * scale.z) < 0.0)
-                {
-                    bucket = 1u;
-                }
-            }
+            let drawn = state & CULL_VIS_DRAWN_P1;
+            revealed = vis && drawn == 0u;
+            vis_state[idx] = select(
+                0u,
+                CULL_VIS_PREV | select(drawn, CULL_VIS_REVEALED, revealed),
+                vis,
+            );
+            bucket = mirror_bucket(ci.scale);
         }
     }
-    emit_workgroup_compacted(lid.x, emit, bucket, idx);
+    if (revealed) {
+        slot = atomicAdd(&wg_counts[bucket], 1u);
+        atomicMax(&wg_first, 0xffffffffu - (bucket * u.instance_count + idx));
+    }
+    workgroupBarrier();
+    // The tie query draws these in any order. `cull_inst_redraw` orders them for the color pass.
+    if (lid.x < 2u) {
+        let n = atomicLoad(&wg_counts[lid.x]);
+        if (n != 0u) {
+            wg_bases[lid.x] = atomicAdd(&draw_args[select(1u, 9u, lid.x == 1u)], n);
+        }
+    } else if (lid.x == 2u && atomicLoad(&wg_first) != 0u) {
+        atomicMax(&order[first_revealed_word()], atomicLoad(&wg_first));
+    }
+    workgroupBarrier();
+    if (revealed) {
+        visible_indices[bucket * u.normal_capacity + wg_bases[bucket] + slot] = idx;
+    }
 }
 "#;
 
@@ -376,10 +465,10 @@ struct InstCullUniforms {
     active_h: u32,
     normal_capacity: u32,
     flags: u32,
-    dispatch_x_threads: u32,
     tile_count: u32,
     tile_wg_x: u32,
-    _pad0: u32,
+    block_wg_x: u32,
+    _pad: u32,
 }
 
 /// One GPU instance payload (36 bytes): local offset relative to the batch's `f64` world origin,
@@ -414,12 +503,8 @@ fn supports_gpu_cull(device: &wgpu::Device) -> bool {
     supports_compute_cull(device, 5)
 }
 
-fn dispatch_grid(count: u32) -> (u32, u32, u32) {
-    dispatch_grid_2d(count, WORKGROUP_SIZE, MAX_DISPATCH_X)
-}
-
-fn tile_dispatch_grid(tile_count: u32, max_wg_x: u32) -> (u32, u32) {
-    let (wg_x, wg_y, _) = dispatch_grid_2d(tile_count, 1, max_wg_x);
+fn workgroup_grid(count: u32, max_wg_x: u32) -> (u32, u32) {
+    let (wg_x, wg_y, _) = dispatch_grid_2d(count, 1, max_wg_x);
     (wg_x, wg_y)
 }
 
@@ -431,8 +516,6 @@ fn build_cull_uniforms(
     active_px: [u32; 2],
     batch_offset_rel: [f32; 3],
     proto_bounds: Option<([f32; 3], [f32; 3])>,
-    tile_axis: Option<[f32; 3]>,
-    lane_axis: Option<[f32; 3]>,
     instance_count: u32,
     tile_count: u32,
     normal_capacity: u32,
@@ -441,20 +524,6 @@ fn build_cull_uniforms(
     pick_rect: Option<[u32; 4]>,
 ) -> InstCullUniforms {
     let cam_data = camera.to_uniform_data(logical_size, dpi_scale);
-    let fwd_v = camera.forward_3d();
-    let axis_backwards = |axis: Option<[f32; 3]>| -> bool {
-        if let Some(a) = axis
-            && fwd_v.is_finite()
-        {
-            (f64::from(a[0]) * fwd_v.x + f64::from(a[1]) * fwd_v.y + f64::from(a[2]) * fwd_v.z)
-                < 0.0
-        } else {
-            false
-        }
-    };
-    let reverse_tiles = axis_backwards(tile_axis);
-    let reverse_lanes = axis_backwards(lane_axis);
-
     let (frustum, frustum_count) = match pick_rect {
         Some(rect) => pack_pick_subfrustum_planes(camera, logical_size, active_px, rect),
         None => pack_frustum_planes(camera, logical_size),
@@ -470,19 +539,9 @@ fn build_cull_uniforms(
             INST_FLAG_SPLIT_MIRRORED
         } else {
             0
-        }
-        | if reverse_tiles {
-            INST_FLAG_REVERSE_TILES
-        } else {
-            0
-        }
-        | if reverse_lanes {
-            INST_FLAG_REVERSE_LANES
-        } else {
-            0
         };
-    let (_, _, dispatch_x_threads) = dispatch_grid(instance_count);
-    let (tile_wg_x, _) = tile_dispatch_grid(tile_count, max_wg_x);
+    let (tile_wg_x, _) = workgroup_grid(tile_count, max_wg_x);
+    let (block_wg_x, _) = workgroup_grid(tile_count.div_ceil(TILES_PER_BLOCK), max_wg_x);
 
     InstCullUniforms {
         view_proj: cam_data.view_proj_rel,
@@ -498,11 +557,20 @@ fn build_cull_uniforms(
         active_h: active_px[1].max(1),
         normal_capacity,
         flags,
-        dispatch_x_threads,
         tile_count,
         tile_wg_x,
-        _pad0: 0,
+        block_wg_x,
+        _pad: 0,
     }
+}
+
+/// What a lit pipeline does with its output.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LitOutput {
+    Opaque,
+    Blended,
+    /// Tests for equal depth and writes nothing.
+    TieProbe,
 }
 
 struct InstLitVariants {
@@ -552,13 +620,24 @@ struct InstStoragePipelines {
     pick_unclipped: wgpu::RenderPipeline,
     pick_direct: wgpu::RenderPipeline,
     pick_direct_unclipped: wgpu::RenderPipeline,
-    tile_single_layout: wgpu::BindGroupLayout,
-    hiz_group0_layout: wgpu::BindGroupLayout,
-    cull_hiz_layout: wgpu::BindGroupLayout,
-    cull_tile_single: wgpu::ComputePipeline,
-    cull_phase1: wgpu::ComputePipeline,
-    cull_phase2: wgpu::ComputePipeline,
+    tile_layout: wgpu::BindGroupLayout,
+    slots_layout: wgpu::BindGroupLayout,
+    cull_tiles: wgpu::ComputePipeline,
+    cull_rank_blocks: wgpu::ComputePipeline,
+    cull_scatter: wgpu::ComputePipeline,
+    occlusion: Option<InstOcclusionPipelines>,
     max_wg_x: u32,
+}
+
+/// Pipelines of the opt-in occlusion culling.
+struct InstOcclusionPipelines {
+    group0_layout: wgpu::BindGroupLayout,
+    hiz_layout: wgpu::BindGroupLayout,
+    phase1: wgpu::ComputePipeline,
+    phase2: wgpu::ComputePipeline,
+    redraw: wgpu::ComputePipeline,
+    /// Tests `Equal` against the phase-1 depth and writes nothing.
+    ties: InstLitVariants,
 }
 
 struct InstPipelines {
@@ -580,11 +659,38 @@ struct InstCullView {
     pick_uniform_buf: wgpu::Buffer,
     draw_args_buf: wgpu::Buffer,
     visible_indices_buf: wgpu::Buffer,
-    vis_state_buf: Option<wgpu::Buffer>,
-    tile_single_bg: wgpu::BindGroup,
-    pick_tile_single_bg: wgpu::BindGroup,
-    hiz_group0_bg: Option<wgpu::BindGroup>,
+    order_buf: wgpu::Buffer,
+    tile_count: u32,
+    tile_bg: wgpu::BindGroup,
+    pick_tile_bg: wgpu::BindGroup,
+    slots_bg: wgpu::BindGroup,
+    pick_slots_bg: wgpu::BindGroup,
+    occlusion: Option<InstOcclusionView>,
+    /// Uniforms of the last color frame.
+    uniforms: Option<InstCullUniforms>,
+}
+
+/// Per-view state of the opt-in occlusion culling.
+struct InstOcclusionView {
+    group0_bg: wgpu::BindGroup,
     cached_hiz: Option<(u64, wgpu::BindGroup)>,
+    ties: TieQuery,
+    /// Whether the view changed since the last frame. Reading the query costs up to 0.2 ms; an
+    /// unchanged view rarely adds instances in phase 2, and without them the assumed result draws
+    /// nothing again.
+    ask_ties: bool,
+}
+
+/// Byte offset of the first revealed instance in the `order` buffer: 6 words per tile and 4 per
+/// block come before it.
+fn first_revealed_offset(tile_count: u32) -> u64 {
+    let blocks = tile_count.div_ceil(TILES_PER_BLOCK);
+    u64::from(tile_count) * 24 + u64::from(blocks) * 16
+}
+
+/// Bytes of the `order` buffer. The tie query follows the first revealed instance.
+fn order_bytes(tile_count: u32) -> u64 {
+    first_revealed_offset(tile_count) + 12
 }
 
 impl InstCullView {
@@ -593,7 +699,7 @@ impl InstCullView {
         st: &InstStoragePipelines,
         color_inst_buf: &wgpu::Buffer,
         tile_bounds_buf: &wgpu::Buffer,
-        instance_count: u32,
+        [instance_count, tile_count]: [u32; 2],
         instance_generation: u64,
         initial_uniforms: &InstCullUniforms,
     ) -> Self {
@@ -623,38 +729,42 @@ impl InstCullView {
             mapped_at_creation: false,
         });
 
-        let make_single_bg = |label, u_buf: &wgpu::Buffer| {
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(label),
-                layout: &st.tile_single_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: u_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: color_inst_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: tile_bounds_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: draw_args_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: visible_indices_buf.as_entire_binding(),
-                    },
+        let order_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("iletki-3d inst cull order"),
+            size: order_bytes(tile_count),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let make_tile_bg = |label, uniforms: &wgpu::Buffer| {
+            buffer_bind_group(
+                device,
+                label,
+                &st.tile_layout,
+                &[
+                    (0, uniforms),
+                    (1, color_inst_buf),
+                    (2, tile_bounds_buf),
+                    (5, &order_buf),
                 ],
-            })
+            )
         };
-
-        let tile_single_bg = make_single_bg("iletki-3d inst tile single bg", &uniform_buf);
-        let pick_tile_single_bg =
-            make_single_bg("iletki-3d inst pick tile single bg", &pick_uniform_buf);
+        let tile_bg = make_tile_bg("iletki-3d inst tile cull bg", &uniform_buf);
+        let pick_tile_bg = make_tile_bg("iletki-3d inst pick tile cull bg", &pick_uniform_buf);
+        let make_slots_bg = |label, uniforms: &wgpu::Buffer| {
+            buffer_bind_group(
+                device,
+                label,
+                &st.slots_layout,
+                &[
+                    (0, uniforms),
+                    (3, &draw_args_buf),
+                    (4, &visible_indices_buf),
+                    (5, &order_buf),
+                ],
+            )
+        };
+        let slots_bg = make_slots_bg("iletki-3d inst cull slots bg", &uniform_buf);
+        let pick_slots_bg = make_slots_bg("iletki-3d inst pick cull slots bg", &pick_uniform_buf);
 
         Self {
             instance_generation,
@@ -662,22 +772,40 @@ impl InstCullView {
             pick_uniform_buf,
             draw_args_buf,
             visible_indices_buf,
-            vis_state_buf: None,
-            tile_single_bg,
-            pick_tile_single_bg,
-            hiz_group0_bg: None,
-            cached_hiz: None,
+            order_buf,
+            tile_count,
+            tile_bg,
+            pick_tile_bg,
+            slots_bg,
+            pick_slots_bg,
+            occlusion: None,
+            uniforms: None,
         }
     }
 
-    fn ensure_hiz_state(
+    /// Writes the uniforms of the color pass.
+    fn write_uniforms(&mut self, queue: &wgpu::Queue, uniforms: &InstCullUniforms) {
+        let changed = self
+            .uniforms
+            .as_ref()
+            .is_none_or(|last| bytemuck::bytes_of(last) != bytemuck::bytes_of(uniforms));
+        if changed {
+            queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(uniforms));
+            self.uniforms = Some(*uniforms);
+        }
+        if let Some(occlusion) = &mut self.occlusion {
+            occlusion.ask_ties = changed;
+        }
+    }
+
+    fn ensure_occlusion(
         &mut self,
         device: &wgpu::Device,
-        st: &InstStoragePipelines,
+        pipelines: &InstOcclusionPipelines,
         color_inst_buf: &wgpu::Buffer,
         instance_count: u32,
     ) {
-        if self.hiz_group0_bg.is_some() {
+        if self.occlusion.is_some() {
             return;
         }
         let vis_state_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -686,35 +814,90 @@ impl InstCullView {
             usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
-        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("iletki-3d inst hiz cull bg"),
-            layout: &st.hiz_group0_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: color_inst_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: vis_state_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: self.draw_args_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: self.visible_indices_buf.as_entire_binding(),
-                },
-            ],
+        self.occlusion = Some(InstOcclusionView {
+            group0_bg: buffer_bind_group(
+                device,
+                "iletki-3d inst hiz cull bg",
+                &pipelines.group0_layout,
+                &[
+                    (0, &self.uniform_buf),
+                    (1, color_inst_buf),
+                    (2, &vis_state_buf),
+                    (3, &self.draw_args_buf),
+                    (4, &self.visible_indices_buf),
+                    (5, &self.order_buf),
+                ],
+            ),
+            cached_hiz: None,
+            ties: TieQuery::new(device, order_bytes(self.tile_count)),
+            ask_ties: true,
         });
-        self.vis_state_buf = Some(vis_state_buf);
-        self.hiz_group0_bg = Some(bg);
     }
+
+    /// Starts a culling pass that fills the draw with the arguments in `template`.
+    fn begin_cull<'e>(
+        &self,
+        encoder: &'e mut wgpu::CommandEncoder,
+        label: &str,
+        template: &wgpu::Buffer,
+    ) -> wgpu::ComputePass<'e> {
+        encoder.copy_buffer_to_buffer(template, 0, &self.draw_args_buf, 0, DRAW_ARGS_BUF_BYTES);
+        encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some(label),
+            timestamp_writes: None,
+        })
+    }
+
+    fn dispatch_blocks(
+        &self,
+        pass: &mut wgpu::ComputePass<'_>,
+        st: &InstStoragePipelines,
+        pipeline: &wgpu::ComputePipeline,
+    ) {
+        let blocks = self.tile_count.div_ceil(TILES_PER_BLOCK);
+        let (wg_x, wg_y) = workgroup_grid(blocks, st.max_wg_x);
+        pass.set_pipeline(pipeline);
+        pass.dispatch_workgroups(wg_x, wg_y, 1);
+    }
+
+    fn dispatch_tiles(
+        &self,
+        pass: &mut wgpu::ComputePass<'_>,
+        st: &InstStoragePipelines,
+        pipeline: &wgpu::ComputePipeline,
+    ) {
+        let (wg_x, wg_y) = workgroup_grid(self.tile_count, st.max_wg_x);
+        pass.set_pipeline(pipeline);
+        pass.dispatch_workgroups(wg_x, wg_y, 1);
+    }
+
+    /// Writes the emitted instances in upload order. `slots_bg` is bound.
+    fn dispatch_slots(&self, pass: &mut wgpu::ComputePass<'_>, st: &InstStoragePipelines) {
+        let blocks = self.tile_count.div_ceil(TILES_PER_BLOCK);
+        pass.set_pipeline(&st.cull_rank_blocks);
+        pass.dispatch_workgroups(blocks.div_ceil(WORKGROUP_SIZE), 1, 1);
+        self.dispatch_tiles(pass, st, &st.cull_scatter);
+    }
+}
+
+fn buffer_bind_group(
+    device: &wgpu::Device,
+    label: &str,
+    layout: &wgpu::BindGroupLayout,
+    buffers: &[(u32, &wgpu::Buffer)],
+) -> wgpu::BindGroup {
+    let entries: Vec<_> = buffers
+        .iter()
+        .map(|(binding, buffer)| wgpu::BindGroupEntry {
+            binding: *binding,
+            resource: buffer.as_entire_binding(),
+        })
+        .collect();
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some(label),
+        layout,
+        entries: &entries,
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -914,9 +1097,24 @@ struct ViewportBinding {
     active_args_template: Option<wgpu::Buffer>,
 }
 
+impl ViewportBinding {
+    /// Draw arguments of the color pass: those of the visible faces if some faces are left out.
+    fn args_template<'a>(&'a self, all_faces: &'a wgpu::Buffer) -> &'a wgpu::Buffer {
+        self.active_args_template
+            .as_ref()
+            .filter(|_| self.active_face_mask != 0x3F)
+            .unwrap_or(all_faces)
+    }
+
+    fn occlusion(&self) -> Option<(&InstCullView, &InstOcclusionView)> {
+        let cull = self.cull.as_ref()?;
+        Some((cull, cull.occlusion.as_ref()?))
+    }
+}
+
 /// GPU-instanced 3D mesh layer rendering up to millions of copies of a prototype [`Mesh3D`]
 /// with `f64` world-origin precision, per-instance 64-bit GPU picking, opt-in mirror-safe
-/// hardware backface culling, and automatic single-dispatch GPU compute tile/frustum/clip culling
+/// hardware backface culling, and automatic GPU compute tile/frustum/clip culling
 /// on capable backends.
 pub struct InstancedMesh3DLayer {
     layer_id: u16,
@@ -932,8 +1130,6 @@ pub struct InstancedMesh3DLayer {
     proto_bounds: Option<([f32; 3], [f32; 3])>,
     proto_face_buckets: Option<ProtoFaceBuckets>,
     local_bounds: Option<Bounds3>,
-    tile_axis: Option<[f32; 3]>,
-    lane_axis: Option<[f32; 3]>,
     pending_instances: Option<Vec<Instance3D>>,
     vertex_buf: Option<wgpu::Buffer>,
     vertex_count: u32,
@@ -991,8 +1187,6 @@ impl InstancedMesh3DLayer {
             proto_bounds: None,
             proto_face_buckets: None,
             local_bounds: None,
-            tile_axis: None,
-            lane_axis: None,
             pending_instances: None,
             vertex_buf: None,
             vertex_count: 0,
@@ -1038,10 +1232,13 @@ impl InstancedMesh3DLayer {
 
     /// Enables or disables opt-in two-phase Hi-Z occlusion culling (`false` by default).
     ///
-    /// When `false` (default), large batches (`>= 4096` instances) run single-dispatch tile-level
-    /// GPU compute frustum + clip-plane culling with automatic front-to-back reversal and zero
-    /// MSAA store/reload overhead. Enable `true` for densely occluded interior scenes where
-    /// foreground walls or slabs hide most instances behind them.
+    /// When `false` (default), large batches (`>= 4096` instances) run tile-level GPU compute
+    /// frustum + clip-plane culling with zero MSAA store/reload overhead. Enable `true` for densely
+    /// occluded interior scenes where foreground walls or slabs hide most instances behind them.
+    /// Batches with translucent instances always use the default culling.
+    ///
+    /// Both kinds of culling keep the upload order: where surfaces coincide, the last uploaded
+    /// instance shows.
     pub fn set_occlusion_culling(&mut self, enabled: bool) {
         if self.occlusion_culling != enabled {
             self.occlusion_culling = enabled;
@@ -1083,6 +1280,8 @@ impl InstancedMesh3DLayer {
                 && p.msaa == ctx.msaa_samples
                 && p.proto_flat == self.proto_flat
                 && (section_aa.is_none() || p.opaque.section_lit.is_some())
+                && (!self.occlusion_culling
+                    || p.storage.as_ref().is_none_or(|st| st.occlusion.is_some()))
         }) {
             return;
         }
@@ -1149,7 +1348,8 @@ impl InstancedMesh3DLayer {
                         vertex: &str,
                         fragment: &str,
                         cull_mode: Option<wgpu::Face>,
-                        blend: Option<wgpu::BlendState>| {
+                        output: LitOutput| {
+            let tie_probe = output == LitOutput::TieProbe;
             ctx.device
                 .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                     label: Some("iletki-3d instanced lit"),
@@ -1166,8 +1366,13 @@ impl InstancedMesh3DLayer {
                         compilation_options: wgpu::PipelineCompilationOptions::default(),
                         targets: &[Some(wgpu::ColorTargetState {
                             format: ctx.color_format,
-                            blend,
-                            write_mask: wgpu::ColorWrites::ALL,
+                            blend: (output == LitOutput::Blended)
+                                .then_some(wgpu::BlendState::ALPHA_BLENDING),
+                            write_mask: if tie_probe {
+                                wgpu::ColorWrites::empty()
+                            } else {
+                                wgpu::ColorWrites::ALL
+                            },
                         })],
                     }),
                     primitive: wgpu::PrimitiveState {
@@ -1177,8 +1382,12 @@ impl InstancedMesh3DLayer {
                     },
                     depth_stencil: Some(wgpu::DepthStencilState {
                         format: ctx.depth_format,
-                        depth_write_enabled: Some(true),
-                        depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                        depth_write_enabled: Some(!tie_probe),
+                        depth_compare: Some(if tie_probe {
+                            wgpu::CompareFunction::Equal
+                        } else {
+                            wgpu::CompareFunction::GreaterEqual
+                        }),
                         stencil: wgpu::StencilState::default(),
                         bias: wgpu::DepthBiasState::default(),
                     }),
@@ -1199,7 +1408,7 @@ impl InstancedMesh3DLayer {
                                  vertex_back: &str,
                                  sec_sampled_vs: &str,
                                  sec_raster_vs: &str,
-                                 blend: Option<wgpu::BlendState>| {
+                                 output: LitOutput| {
             let section_lit = section_aa.zip(sec_shader).map(|(aa, sec)| match aa {
                 SectionAa::Sampled => make_lit(
                     layout,
@@ -1208,7 +1417,7 @@ impl InstancedMesh3DLayer {
                     sec_sampled_vs,
                     "fs_inst_sampled",
                     None,
-                    blend,
+                    output,
                 ),
                 SectionAa::Raster => make_lit(
                     layout,
@@ -1217,10 +1426,10 @@ impl InstancedMesh3DLayer {
                     sec_raster_vs,
                     "fs_inst_raster",
                     None,
-                    blend,
+                    output,
                 ),
             });
-            let use_fast = blend.is_none() && self.proto_flat;
+            let use_fast = output != LitOutput::Blended && self.proto_flat;
             InstLitVariants {
                 lit: make_lit(
                     layout,
@@ -1229,7 +1438,7 @@ impl InstancedMesh3DLayer {
                     vertex,
                     "fs_inst_lit",
                     None,
-                    blend,
+                    output,
                 ),
                 lit_unclipped: make_lit(
                     layout,
@@ -1238,7 +1447,7 @@ impl InstancedMesh3DLayer {
                     vertex,
                     "fs_inst_lit_unclipped",
                     None,
-                    blend,
+                    output,
                 ),
                 lit_cull_back: make_lit(
                     layout,
@@ -1251,7 +1460,7 @@ impl InstancedMesh3DLayer {
                         "fs_inst_lit_unclipped"
                     },
                     Some(wgpu::Face::Back),
-                    blend,
+                    output,
                 ),
                 lit_cull_front: make_lit(
                     layout,
@@ -1264,7 +1473,7 @@ impl InstancedMesh3DLayer {
                         "fs_inst_lit_unclipped"
                     },
                     Some(wgpu::Face::Front),
-                    blend,
+                    output,
                 ),
                 section_lit,
             }
@@ -1340,7 +1549,7 @@ impl InstancedMesh3DLayer {
             "vs_inst_color_back",
             "vs_inst_sampled",
             "vs_inst_raster",
-            None,
+            LitOutput::Opaque,
         );
         let blended = make_lit_variants(
             &pipeline_layout,
@@ -1352,7 +1561,7 @@ impl InstancedMesh3DLayer {
             "vs_inst_color_back",
             "vs_inst_sampled",
             "vs_inst_raster",
-            Some(wgpu::BlendState::ALPHA_BLENDING),
+            LitOutput::Blended,
         );
         let pick = make_pick(
             &pipeline_layout,
@@ -1489,7 +1698,7 @@ impl InstancedMesh3DLayer {
                 "vs_inst_color_storage_back",
                 "vs_inst_sampled_storage",
                 "vs_inst_raster_storage",
-                None,
+                LitOutput::Opaque,
             );
             let st_blended = make_lit_variants(
                 &st_color_pipeline_layout,
@@ -1501,7 +1710,7 @@ impl InstancedMesh3DLayer {
                 "vs_inst_color_storage_back",
                 "vs_inst_sampled_storage",
                 "vs_inst_raster_storage",
-                Some(wgpu::BlendState::ALPHA_BLENDING),
+                LitOutput::Blended,
             );
             let st_opaque_direct = make_lit_variants(
                 &st_color_pipeline_layout,
@@ -1513,7 +1722,7 @@ impl InstancedMesh3DLayer {
                 "vs_inst_color_direct_storage_back",
                 "vs_inst_sampled_direct_storage",
                 "vs_inst_raster_direct_storage",
-                None,
+                LitOutput::Opaque,
             );
             let st_blended_direct = make_lit_variants(
                 &st_color_pipeline_layout,
@@ -1525,7 +1734,7 @@ impl InstancedMesh3DLayer {
                 "vs_inst_color_direct_storage_back",
                 "vs_inst_sampled_direct_storage",
                 "vs_inst_raster_direct_storage",
-                Some(wgpu::BlendState::ALPHA_BLENDING),
+                LitOutput::Blended,
             );
             let st_pick = make_pick(
                 &st_pick_pipeline_layout,
@@ -1577,89 +1786,66 @@ impl InstancedMesh3DLayer {
                 count: None,
             };
 
-            let tile_single_layout =
+            let make_group_layout = |label, storage: &[(u32, bool, u64)]| {
+                let entries: Vec<_> = std::iter::once(uniform_cs_entry)
+                    .chain(storage.iter().map(|&(binding, read_only, bytes)| {
+                        storage_entry(binding, read_only, bytes)
+                    }))
+                    .collect();
                 ctx.device
                     .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                        label: Some("iletki-3d inst tile single cull layout"),
-                        entries: &[
-                            uniform_cs_entry,
-                            storage_entry(1, true, size_of::<ColorInstGpu>() as u64),
-                            storage_entry(2, true, size_of::<InstTileGpu>() as u64),
-                            storage_entry(3, false, DRAW_ARGS_BUF_BYTES),
-                            storage_entry(4, false, 4),
-                        ],
-                    });
-            let hiz_group0_layout =
+                        label: Some(label),
+                        entries: &entries,
+                    })
+            };
+            let inst_bytes = size_of::<ColorInstGpu>() as u64;
+            let tile_layout = make_group_layout(
+                "iletki-3d inst tile cull layout",
+                &[
+                    (1, true, inst_bytes),
+                    (2, true, size_of::<InstTileGpu>() as u64),
+                    (5, false, 4),
+                ],
+            );
+            let slots_layout = make_group_layout(
+                "iletki-3d inst cull slots layout",
+                &[
+                    (3, false, DRAW_ARGS_BUF_BYTES),
+                    (4, false, 4),
+                    (5, false, 4),
+                ],
+            );
+
+            let make_module = |label, parts: &[&str]| {
+                let mut source = String::from(CULL_COMMON_WGSL);
+                for part in [
+                    include_str!("shaders/instanced3d_cull.wgsl"),
+                    CULL_ORDER_WGSL,
+                ]
+                .iter()
+                .chain(parts)
+                {
+                    source.push('\n');
+                    source.push_str(part);
+                }
                 ctx.device
-                    .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                        label: Some("iletki-3d inst hiz cull layout"),
-                        entries: &[
-                            uniform_cs_entry,
-                            storage_entry(1, true, size_of::<ColorInstGpu>() as u64),
-                            storage_entry(2, false, 4),
-                            storage_entry(3, false, DRAW_ARGS_BUF_BYTES),
-                            storage_entry(4, false, 4),
-                        ],
-                    });
-            let cull_hiz_layout =
-                create_hiz_sample_layout(ctx.device, "iletki-3d inst cull hiz tex layout");
-
-            let cull_common = include_str!("shaders/instanced3d_cull.wgsl");
-            let single_mod = ctx
-                .device
-                .create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("iletki-3d inst tile single cull shader"),
-                    source: wgpu::ShaderSource::Wgsl(
-                        format!("{CULL_COMMON_WGSL}\n{cull_common}\n{CULL_TILE_SINGLE_SUFFIX}")
-                            .into(),
-                    ),
-                });
-            let p1_mod = ctx
-                .device
-                .create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("iletki-3d inst cull phase1 shader"),
-                    source: wgpu::ShaderSource::Wgsl(
-                        format!(
-                            "{CULL_COMMON_WGSL}\n{cull_common}\n{CULL_HIZ_COMMON_SUFFIX}\n{CULL_PHASE1_SUFFIX}"
-                        )
-                        .into(),
-                    ),
-                });
-            let p2_mod = ctx
-                .device
-                .create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("iletki-3d inst cull phase2 shader"),
-                    source: wgpu::ShaderSource::Wgsl(
-                        format!(
-                            "{CULL_COMMON_WGSL}\n{CULL_HIZ_WGSL}\n{cull_common}\n{CULL_HIZ_COMMON_SUFFIX}\n{CULL_PHASE2_SUFFIX}"
-                        )
-                        .into(),
-                    ),
-                });
-
-            let single_pl_layout =
+                    .create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some(label),
+                        source: wgpu::ShaderSource::Wgsl(source.into()),
+                    })
+            };
+            let make_layout = |label, groups: &[Option<&wgpu::BindGroupLayout>]| {
                 ctx.device
                     .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                        label: Some("iletki-3d inst tile single pipeline layout"),
-                        bind_group_layouts: &[Some(&tile_single_layout)],
+                        label: Some(label),
+                        bind_group_layouts: groups,
                         immediate_size: 0,
-                    });
-            let p1_layout = ctx
-                .device
-                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                    label: Some("iletki-3d inst cull phase1 layout"),
-                    bind_group_layouts: &[Some(&hiz_group0_layout)],
-                    immediate_size: 0,
-                });
-            let p2_layout = ctx
-                .device
-                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                    label: Some("iletki-3d inst cull phase2 layout"),
-                    bind_group_layouts: &[Some(&hiz_group0_layout), Some(&cull_hiz_layout)],
-                    immediate_size: 0,
-                });
-
-            let make_compute = |label, layout: &wgpu::PipelineLayout, module, entry| {
+                    })
+            };
+            let make_compute = |label: &str,
+                                layout: &wgpu::PipelineLayout,
+                                module: &wgpu::ShaderModule,
+                                entry: &str| {
                 ctx.device
                     .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                         label: Some(label),
@@ -1671,24 +1857,91 @@ impl InstancedMesh3DLayer {
                     })
             };
 
-            let cull_tile_single = make_compute(
-                "iletki-3d inst cull tile single",
-                &single_pl_layout,
-                &single_mod,
-                "cull_inst_tile_single",
+            let cull_tiles = make_compute(
+                "iletki-3d inst cull tiles",
+                &make_layout("iletki-3d inst tile cull layout", &[Some(&tile_layout)]),
+                &make_module(
+                    "iletki-3d inst tile cull shader",
+                    &[CULL_INSTANCE_WGSL, CULL_COUNT_WGSL, CULL_TILES_WGSL],
+                ),
+                "cull_inst_tiles",
             );
-            let cull_phase1 = make_compute(
-                "iletki-3d inst cull phase1",
-                &p1_layout,
-                &p1_mod,
-                "cull_inst_phase1",
+            let slots_pl_layout =
+                make_layout("iletki-3d inst cull slots layout", &[Some(&slots_layout)]);
+            let slots_mod = make_module("iletki-3d inst cull slots shader", &[CULL_SLOTS_WGSL]);
+            let cull_rank_blocks = make_compute(
+                "iletki-3d inst cull rank blocks",
+                &slots_pl_layout,
+                &slots_mod,
+                "rank_blocks",
             );
-            let cull_phase2 = make_compute(
-                "iletki-3d inst cull phase2",
-                &p2_layout,
-                &p2_mod,
-                "cull_inst_phase2",
+            let cull_scatter = make_compute(
+                "iletki-3d inst cull scatter",
+                &slots_pl_layout,
+                &slots_mod,
+                "scatter_instances",
             );
+
+            let occlusion = self.occlusion_culling.then(|| {
+                let group0_layout = make_group_layout(
+                    "iletki-3d inst hiz cull layout",
+                    &[
+                        (1, true, inst_bytes),
+                        (2, false, 4),
+                        (3, false, DRAW_ARGS_BUF_BYTES),
+                        (4, false, 4),
+                        (5, false, 4),
+                    ],
+                );
+                let hiz_layout =
+                    create_hiz_sample_layout(ctx.device, "iletki-3d inst cull hiz tex layout");
+                let p1_layout =
+                    make_layout("iletki-3d inst cull phase1 layout", &[Some(&group0_layout)]);
+                let p1_mod = make_module(
+                    "iletki-3d inst cull phase1 shader",
+                    &[CULL_INSTANCE_WGSL, CULL_COUNT_WGSL, CULL_PHASE1_WGSL],
+                );
+                InstOcclusionPipelines {
+                    phase1: make_compute(
+                        "iletki-3d inst cull phase1",
+                        &p1_layout,
+                        &p1_mod,
+                        "cull_inst_phase1",
+                    ),
+                    redraw: make_compute(
+                        "iletki-3d inst cull redraw",
+                        &p1_layout,
+                        &p1_mod,
+                        "cull_inst_redraw",
+                    ),
+                    phase2: make_compute(
+                        "iletki-3d inst cull phase2",
+                        &make_layout(
+                            "iletki-3d inst cull phase2 layout",
+                            &[Some(&group0_layout), Some(&hiz_layout)],
+                        ),
+                        &make_module(
+                            "iletki-3d inst cull phase2 shader",
+                            &[CULL_HIZ_WGSL, CULL_INSTANCE_WGSL, CULL_PHASE2_WGSL],
+                        ),
+                        "cull_inst_phase2",
+                    ),
+                    ties: make_lit_variants(
+                        &st_color_pipeline_layout,
+                        &st_buffers,
+                        &st_shader,
+                        st_sec_shader.as_ref(),
+                        "vs_inst_color_storage",
+                        "vs_inst_color_storage_front",
+                        "vs_inst_color_storage_back",
+                        "vs_inst_sampled_storage",
+                        "vs_inst_raster_storage",
+                        LitOutput::TieProbe,
+                    ),
+                    group0_layout,
+                    hiz_layout,
+                }
+            });
 
             let max_wg_x = ctx
                 .device
@@ -1707,12 +1960,12 @@ impl InstancedMesh3DLayer {
                 pick_unclipped: st_pick_unclipped,
                 pick_direct: st_pick_direct,
                 pick_direct_unclipped: st_pick_direct_unclipped,
-                tile_single_layout,
-                hiz_group0_layout,
-                cull_hiz_layout,
-                cull_tile_single,
-                cull_phase1,
-                cull_phase2,
+                tile_layout,
+                slots_layout,
+                cull_tiles,
+                cull_rank_blocks,
+                cull_scatter,
+                occlusion,
                 max_wg_x,
             }
         });
@@ -1732,48 +1985,62 @@ impl InstancedMesh3DLayer {
         });
     }
 
-    fn encode_tile_single_pass(
+    /// Returns what the opt-in occlusion culling of `viewport_id` needs, if it runs.
+    fn occlusion_view(
         &self,
+        viewport_id: ViewportId,
+    ) -> Option<(
+        &InstStoragePipelines,
+        &InstOcclusionPipelines,
+        &wgpu::Buffer,
+        &ViewportBinding,
+    )> {
+        let st = self.pipelines.as_ref()?.storage.as_ref()?;
+        let binding = self
+            .per_viewport
+            .iter()
+            .find(|b| b.id == viewport_id && b.color_cull_mode == ColorCullMode::TwoPhaseHiZ)?;
+        binding.occlusion()?;
+        Some((
+            st,
+            st.occlusion.as_ref()?,
+            self.args_template_buf.as_ref()?,
+            binding,
+        ))
+    }
+
+    fn encode_tile_pass(
         encoder: &mut wgpu::CommandEncoder,
         st: &InstStoragePipelines,
         template: &wgpu::Buffer,
         cull: &InstCullView,
         for_pick: bool,
     ) {
-        encoder.copy_buffer_to_buffer(template, 0, &cull.draw_args_buf, 0, DRAW_ARGS_BUF_BYTES);
-        let bg = if for_pick {
-            &cull.pick_tile_single_bg
+        let (label, bg, slots_bg) = if for_pick {
+            (
+                "iletki-3d inst pick tile cull",
+                &cull.pick_tile_bg,
+                &cull.pick_slots_bg,
+            )
         } else {
-            &cull.tile_single_bg
+            ("iletki-3d inst tile cull", &cull.tile_bg, &cull.slots_bg)
         };
-        let (wg_x, wg_y) = tile_dispatch_grid(self.tile_count, st.max_wg_x);
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some(if for_pick {
-                "iletki-3d inst pick tile cull"
-            } else {
-                "iletki-3d inst tile cull"
-            }),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&st.cull_tile_single);
+        let mut pass = cull.begin_cull(encoder, label, template);
         pass.set_bind_group(0, bg, &[]);
-        pass.dispatch_workgroups(wg_x, wg_y, 1);
+        cull.dispatch_blocks(&mut pass, st, &st.cull_tiles);
+        pass.set_bind_group(0, slots_bg, &[]);
+        cull.dispatch_slots(&mut pass, st);
     }
 
     fn draw_indirect_color(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
         vbuf: &wgpu::Buffer,
-        st: &InstStoragePipelines,
+        variants: &InstLitVariants,
         binding: &ViewportBinding,
     ) {
         let (Some((_, storage_bg)), Some(cull)) = (&binding.color_storage_bg, &binding.cull) else {
             return;
-        };
-        let variants = if self.all_opaque {
-            &st.opaque
-        } else {
-            &st.blended
         };
         let has_clips = binding.color_has_clips;
         pass.set_bind_group(1, storage_bg, &[]);
@@ -1860,13 +2127,7 @@ impl<W> ViewportLayer<W> for InstancedMesh3DLayer {
     }
 
     fn uses_gpu_culling(&self, viewport_id: ViewportId) -> bool {
-        self.pipelines.as_ref().is_some_and(|p| p.storage.is_some())
-            && self.args_template_buf.is_some()
-            && self.per_viewport.iter().any(|b| {
-                b.id == viewport_id
-                    && b.color_cull_mode == ColorCullMode::TwoPhaseHiZ
-                    && b.cull.as_ref().is_some_and(|c| c.hiz_group0_bg.is_some())
-            })
+        self.occlusion_view(viewport_id).is_some()
     }
 
     fn pass_hooks(&self, viewport_id: ViewportId) -> PassHookMask {
@@ -1907,12 +2168,7 @@ impl<W> ViewportLayer<W> for InstancedMesh3DLayer {
         let Some(cull) = &binding.cull else {
             return;
         };
-        let active_tpl = if binding.active_face_mask != 0x3F {
-            binding.active_args_template.as_ref().unwrap_or(template)
-        } else {
-            template
-        };
-        self.encode_tile_single_pass(encoder, st, active_tpl, cull, false);
+        Self::encode_tile_pass(encoder, st, binding.args_template(template), cull, false);
     }
 
     fn encode_gpu_cull_phase1(
@@ -1920,39 +2176,18 @@ impl<W> ViewportLayer<W> for InstancedMesh3DLayer {
         encoder: &mut wgpu::CommandEncoder,
         ctx: &GpuCullCtx<'_, W>,
     ) {
-        let (Some(st), Some(template)) = (
-            self.pipelines.as_ref().and_then(|p| p.storage.as_ref()),
-            self.args_template_buf.as_ref(),
-        ) else {
+        let Some((st, pipelines, template, binding)) = self.occlusion_view(ctx.viewport_id) else {
             return;
         };
-        let Some(binding) = self
-            .per_viewport
-            .iter()
-            .find(|b| b.id == ctx.viewport_id && b.color_cull_mode == ColorCullMode::TwoPhaseHiZ)
-        else {
+        let Some((cull, occlusion)) = binding.occlusion() else {
             return;
         };
-        let Some(cull) = &binding.cull else {
-            return;
-        };
-        let Some(hiz_bg0) = &cull.hiz_group0_bg else {
-            return;
-        };
-        let active_tpl = if binding.active_face_mask != 0x3F {
-            binding.active_args_template.as_ref().unwrap_or(template)
-        } else {
-            template
-        };
-        encoder.copy_buffer_to_buffer(active_tpl, 0, &cull.draw_args_buf, 0, DRAW_ARGS_BUF_BYTES);
-        let (wg_x, wg_y, _) = dispatch_grid(self.instance_count);
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("iletki-3d inst cull phase1"),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&st.cull_phase1);
-        pass.set_bind_group(0, hiz_bg0, &[]);
-        pass.dispatch_workgroups(wg_x, wg_y, 1);
+        let template = binding.args_template(template);
+        let mut pass = cull.begin_cull(encoder, "iletki-3d inst cull phase1", template);
+        pass.set_bind_group(0, &occlusion.group0_bg, &[]);
+        cull.dispatch_blocks(&mut pass, st, &pipelines.phase1);
+        pass.set_bind_group(0, &cull.slots_bg, &[]);
+        cull.dispatch_slots(&mut pass, st);
     }
 
     fn encode_gpu_cull_phase2(
@@ -1964,53 +2199,84 @@ impl<W> ViewportLayer<W> for InstancedMesh3DLayer {
         hiz_generation: u64,
         ctx: &GpuCullCtx<'_, W>,
     ) {
-        let (Some(st), Some(template)) = (
-            self.pipelines.as_ref().and_then(|p| p.storage.as_ref()),
-            self.args_template_buf.as_ref(),
-        ) else {
-            return;
-        };
-        let Some(binding) = self
-            .per_viewport
-            .iter_mut()
-            .find(|b| b.id == ctx.viewport_id && b.color_cull_mode == ColorCullMode::TwoPhaseHiZ)
-        else {
-            return;
-        };
-        let Some(cull) = binding.cull.as_mut() else {
-            return;
-        };
-        let active_tpl = if binding.active_face_mask != 0x3F {
-            binding.active_args_template.as_ref().unwrap_or(template)
-        } else {
-            template
-        };
-        encoder.copy_buffer_to_buffer(active_tpl, 0, &cull.draw_args_buf, 0, DRAW_ARGS_BUF_BYTES);
-        let rebuild_hiz = cull
-            .cached_hiz
+        if let Some(pipelines) = self
+            .pipelines
             .as_ref()
-            .is_none_or(|(cached_gen, _)| *cached_gen != hiz_generation);
-        if rebuild_hiz {
+            .and_then(|p| p.storage.as_ref()?.occlusion.as_ref())
+            && let Some(occlusion) = self
+                .per_viewport
+                .iter_mut()
+                .find(|b| b.id == ctx.viewport_id)
+                .and_then(|b| b.cull.as_mut()?.occlusion.as_mut())
+            && occlusion
+                .cached_hiz
+                .as_ref()
+                .is_none_or(|(generation, _)| *generation != hiz_generation)
+        {
             let hiz_bg = create_hiz_sample_bind_group(
                 ctx.device,
-                &st.cull_hiz_layout,
+                &pipelines.hiz_layout,
                 hiz_view,
                 "iletki-3d inst cull hiz bg",
             );
-            cull.cached_hiz = Some((hiz_generation, hiz_bg));
+            occlusion.cached_hiz = Some((hiz_generation, hiz_bg));
         }
-        let (Some(hiz_bg0), Some((_, hiz_bg))) = (&cull.hiz_group0_bg, &cull.cached_hiz) else {
+        let Some((st, pipelines, template, binding)) = self.occlusion_view(ctx.viewport_id) else {
             return;
         };
-        let (wg_x, wg_y, _) = dispatch_grid(self.instance_count);
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("iletki-3d inst cull phase2"),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&st.cull_phase2);
-        pass.set_bind_group(0, hiz_bg0, &[]);
+        let Some((cull, occlusion)) = binding.occlusion() else {
+            return;
+        };
+        let Some((_, hiz_bg)) = &occlusion.cached_hiz else {
+            return;
+        };
+        encoder.clear_buffer(
+            &cull.order_buf,
+            first_revealed_offset(cull.tile_count),
+            Some(4),
+        );
+        let template = binding.args_template(template);
+        let mut pass = cull.begin_cull(encoder, "iletki-3d inst cull phase2", template);
+        pass.set_bind_group(0, &occlusion.group0_bg, &[]);
         pass.set_bind_group(1, hiz_bg, &[]);
-        pass.dispatch_workgroups(wg_x, wg_y, 1);
+        cull.dispatch_tiles(&mut pass, st, &pipelines.phase2);
+    }
+
+    fn phase2_tie_query(&self, viewport_id: ViewportId) -> Option<&wgpu::QuerySet> {
+        let (_, _, _, binding) = self.occlusion_view(viewport_id)?;
+        let (_, occlusion) = binding.occlusion()?;
+        occlusion.ask_ties.then_some(&occlusion.ties.query)
+    }
+
+    fn paint_phase2_ties(&self, pass: &mut wgpu::RenderPass<'_>, ctx: &PaintCtx<'_, W>) {
+        if let (Some((_, pipelines, _, binding)), Some(vbuf)) =
+            (self.occlusion_view(ctx.viewport_id), &self.vertex_buf)
+        {
+            self.draw_indirect_color(pass, vbuf, &pipelines.ties, binding);
+        }
+    }
+
+    fn encode_phase2_order(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        ctx: &GpuCullCtx<'_, W>,
+        tie_query: bool,
+    ) {
+        let Some((st, pipelines, template, binding)) = self.occlusion_view(ctx.viewport_id) else {
+            return;
+        };
+        let Some((cull, occlusion)) = binding.occlusion() else {
+            return;
+        };
+        occlusion
+            .ties
+            .copy_result(encoder, &cull.order_buf, tie_query);
+        let template = binding.args_template(template);
+        let mut pass = cull.begin_cull(encoder, "iletki-3d inst cull phase2 order", template);
+        pass.set_bind_group(0, &occlusion.group0_bg, &[]);
+        cull.dispatch_blocks(&mut pass, st, &pipelines.redraw);
+        pass.set_bind_group(0, &cull.slots_bg, &[]);
+        cull.dispatch_slots(&mut pass, st);
     }
 
     fn encode_pick_prepare(&mut self, encoder: &mut wgpu::CommandEncoder, ctx: &GpuCullCtx<'_, W>) {
@@ -2028,7 +2294,7 @@ impl<W> ViewportLayer<W> for InstancedMesh3DLayer {
             return;
         };
         if let Some(cull) = self.per_viewport.get(idx).and_then(|b| b.cull.as_ref()) {
-            self.encode_tile_single_pass(encoder, st, template, cull, true);
+            Self::encode_tile_pass(encoder, st, template, cull, true);
         }
         if let Some(binding) = self.per_viewport.get_mut(idx) {
             binding.pick_cull_encoded = true;
@@ -2044,20 +2310,11 @@ impl<W> ViewportLayer<W> for InstancedMesh3DLayer {
         if phase != DrawPhase::Opaque || self.vertex_count == 0 || self.instance_count == 0 {
             return;
         }
-        let (Some(st), Some(vbuf)) = (
-            self.pipelines.as_ref().and_then(|p| p.storage.as_ref()),
-            self.vertex_buf.as_ref(),
-        ) else {
-            return;
-        };
-        let Some(binding) = self
-            .per_viewport
-            .iter()
-            .find(|b| b.id == ctx.viewport_id && b.color_cull_mode == ColorCullMode::TwoPhaseHiZ)
-        else {
-            return;
-        };
-        self.draw_indirect_color(pass, vbuf, st, binding);
+        if let (Some((st, _, _, binding)), Some(vbuf)) =
+            (self.occlusion_view(ctx.viewport_id), &self.vertex_buf)
+        {
+            self.draw_indirect_color(pass, vbuf, &st.opaque, binding);
+        }
     }
 
     fn prepare(&mut self, ctx: &mut PrepareCtx<'_, W>) -> bool {
@@ -2213,8 +2470,6 @@ impl<W> ViewportLayer<W> for InstancedMesh3DLayer {
             self.all_scale_positive = true;
             self.all_opaque = true;
             self.local_bounds = None;
-            self.tile_axis = None;
-            self.lane_axis = None;
             self.instance_buf = None;
             self.color_inst_buf = None;
             self.pick_inst_buf = None;
@@ -2346,51 +2601,6 @@ impl<W> ViewportLayer<W> for InstancedMesh3DLayer {
                     },
                 ));
                 if build_cull_tiles {
-                    // Compute linear-index covariance across tiles (primary progression axis, e.g. +Y
-                    // for row-major grids) and wrap-safe normalized adjacent-step mean (lane axis, +X).
-                    let t_len = tiles.len();
-                    if t_len >= 2 {
-                        let denom = (t_len - 1) as f64;
-                        let mut cov = [0.0_f64; 3];
-                        for (ti, tile) in tiles.iter().enumerate() {
-                            if (tile.flags & TILE_FLAG_FINITE) != 0 {
-                                let w = (ti as f64 / denom) * 2.0 - 1.0;
-                                cov[0] +=
-                                    w * 0.5 * (f64::from(tile.bmin[0]) + f64::from(tile.bmax[0]));
-                                cov[1] +=
-                                    w * 0.5 * (f64::from(tile.bmin[1]) + f64::from(tile.bmax[1]));
-                                cov[2] +=
-                                    w * 0.5 * (f64::from(tile.bmin[2]) + f64::from(tile.bmax[2]));
-                            }
-                        }
-                        let ax = [cov[0] as f32, cov[1] as f32, cov[2] as f32];
-                        if ax.into_iter().all(f32::is_finite) {
-                            self.tile_axis = Some(ax);
-                        }
-                    }
-                    let sample_step = (insts.len() / 512).max(1);
-                    let mut lane_sum = [0.0_f64; 3];
-                    let mut k = 0usize;
-                    while k + 1 < insts.len() {
-                        if let (Some(a), Some(b)) = (insts.get(k), insts.get(k + 1)) {
-                            let dx = f64::from(b.offset[0]) - f64::from(a.offset[0]);
-                            let dy = f64::from(b.offset[1]) - f64::from(a.offset[1]);
-                            let dz = f64::from(b.offset[2]) - f64::from(a.offset[2]);
-                            let len = (dx * dx + dy * dy + dz * dz).sqrt();
-                            if len.is_finite() && len > 1e-6 {
-                                let inv = 1.0 / len;
-                                lane_sum[0] += dx * inv;
-                                lane_sum[1] += dy * inv;
-                                lane_sum[2] += dz * inv;
-                            }
-                        }
-                        k = k.saturating_add(sample_step);
-                    }
-                    let lax = [lane_sum[0] as f32, lane_sum[1] as f32, lane_sum[2] as f32];
-                    if lax.into_iter().all(f32::is_finite) {
-                        self.lane_axis = Some(lax);
-                    }
-
                     self.tile_count = u32::try_from(tiles.len()).unwrap_or(0);
                     self.tile_bounds_buf = Some(ctx.device.create_buffer_init(
                         &wgpu::util::BufferInitDescriptor {
@@ -2589,8 +2799,6 @@ impl<W> ViewportLayer<W> for InstancedMesh3DLayer {
                     ctx.active_px,
                     offset_rel,
                     self.proto_bounds,
-                    self.tile_axis,
-                    self.lane_axis,
                     self.instance_count,
                     self.tile_count,
                     self.normal_count,
@@ -2609,7 +2817,7 @@ impl<W> ViewportLayer<W> for InstancedMesh3DLayer {
                         st,
                         cbuf,
                         tbuf,
-                        self.instance_count,
+                        [self.instance_count, self.tile_count],
                         self.instance_generation,
                         &cull_u,
                     ));
@@ -2626,11 +2834,15 @@ impl<W> ViewportLayer<W> for InstancedMesh3DLayer {
                         binding.pick_cull_encoded = false;
                         binding.pick_has_clips = has_clip_planes;
                     } else {
-                        ctx.queue
-                            .write_buffer(&cull.uniform_buf, 0, bytemuck::bytes_of(&cull_u));
-                        let use_hiz = self.occlusion_culling && ctx.supports_gpu_culling();
-                        if use_hiz {
-                            cull.ensure_hiz_state(ctx.device, st, cbuf, self.instance_count);
+                        // Blending needs every translucent instance once, in upload order.
+                        let occlusion = st.occlusion.as_ref().filter(|_| {
+                            self.occlusion_culling && self.all_opaque && ctx.supports_gpu_culling()
+                        });
+                        if let Some(pipelines) = occlusion {
+                            cull.ensure_occlusion(ctx.device, pipelines, cbuf, self.instance_count);
+                        }
+                        cull.write_uniforms(ctx.queue, &cull_u);
+                        if occlusion.is_some() {
                             binding.color_cull_mode = ColorCullMode::TwoPhaseHiZ;
                         } else {
                             binding.color_cull_mode = ColorCullMode::SinglePassPreScene;
@@ -2726,7 +2938,12 @@ impl<W> ViewportLayer<W> for InstancedMesh3DLayer {
                 if binding.color_cull_mode != ColorCullMode::Direct
                     && let Some(st) = p.storage.as_ref()
                 {
-                    self.draw_indirect_color(pass, vbuf, st, binding);
+                    let variants = if self.all_opaque {
+                        &st.opaque
+                    } else {
+                        &st.blended
+                    };
+                    self.draw_indirect_color(pass, vbuf, variants, binding);
                     return;
                 }
                 let has_clips = binding.color_has_clips;
